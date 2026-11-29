@@ -5,12 +5,14 @@
 -- 30 000 обратно; потеря каждого четвёртого пакета; закрытие с обеих сторон и
 -- TIME-WAIT; закрытый порт — ConnectionRefused; оборванный провод — ConnectionTimedOut.
 --
--- Duo { left, right, now, count, drop_every } — два соединения и провод между ними:
+-- Checks — хозяин проверки (закон 22): pattern(size, seed) -> буфер; joined(left,
+--     right) -> склейка; same(a, b) -> yes/no; pair(drop_every) -> Duo с открытым
+--     соединением; text — hex.Hex (tarantul.hex)
+-- Checks.Duo { left, right, now, count, drop_every } — вложенный: два соединения
+--     tcp.Connection и провод между ними:
 --     carry(packets, to, from_ip) — доставить, кроме каждого drop_every-го
 --     step() -> сколько пакетов прошло; тишина — время +STEP и tick обоим
 --     run(steps) — шагать; got_left / got_right — что приняли стороны
--- pattern(size, seed) -> буфер; joined(left, right) -> склейка; same(a, b) -> yes/no
--- pair(drop_every) -> Duo с открытым соединением; text — hex.Hex (tarantul.hex)
 -- program() -> none; TestsFailed
 
 use io
@@ -30,54 +32,104 @@ LEFT_IP = [10, 0, 0, 1]
 RIGHT_IP = [10, 0, 0, 2]
 STEP = 250
 
+Checks = Box {
+    Duo = Box {
+        left = tcp.Connection {},
+        right = tcp.Connection {},
+        now = 0,
+        count = 0,
+        drop_every = 0,
+        got_left = bytes.new(0),
+        got_right = bytes.new(0),
+        kit = Checks {}
 
-
-
-Duo = Box {
-    left = tcp.Tcp {},
-    right = tcp.Tcp {},
-    now = 0,
-    count = 0,
-    drop_every = 0,
-    got_left = bytes.new(0),
-    got_right = bytes.new(0),
-    kit = Checks {}
-
-    skill carry(packets, to, from_ip) {
-        @moved = 0
-        drum (packets) {
-            @packet = group.get(packets, beat)
-            count = count + 1
-            @lost = ((drop_every > 0) ○ ((count % drop_every) == 0))
-            (lost == no) {
-                to.feed(packet, from_ip, now)
+        skill carry(packets, to, from_ip) {
+            @moved = 0
+            drum (packets) {
+                @packet = group.get(packets, beat)
+                count = count + 1
+                @lost = ((drop_every > 0) ○ ((count % drop_every) == 0))
+                (lost == no) {
+                    to.feed(packet, from_ip, now)
+                }
+                moved = moved + 1
             }
-            moved = moved + 1
+            out moved
         }
-        out moved
+
+        skill step() {
+            @moved = carry(left.packets(), right, LEFT_IP)
+            moved = moved + carry(right.packets(), left, RIGHT_IP)
+            got_left = kit.joined(got_left, left.take())
+            got_right = kit.joined(got_right, right.take())
+            (moved == 0) {
+                now = now + STEP
+                left.tick(now)
+                right.tick(now)
+            }
+            out moved
+        }
+
+        skill run(steps) {
+            drum (steps) {
+                step()
+            }
+            out none
+        }
     }
 
-    skill step() {
-        @moved = carry(left.packets(), right, LEFT_IP)
-        moved = moved + carry(right.packets(), left, RIGHT_IP)
-        got_left = kit.joined(got_left, left.take())
-        got_right = kit.joined(got_right, right.take())
-        (moved == 0) {
-            now = now + STEP
-            left.tick(now)
-            right.tick(now)
+    skill joined(left, right) {
+        @made = bytes.new(bytes.count(left) + bytes.count(right))
+        drum (bytes.count(left)) {
+            bytes.set(made, beat, bytes.get(left, beat))
         }
-        out moved
+        drum (bytes.count(right)) {
+            bytes.set(made, bytes.count(left) + beat, bytes.get(right, beat))
+        }
+        out made
     }
 
-    skill run(steps) {
-        drum (steps) {
-            step()
+    skill same(left, right) {
+        ((bytes.count(left) == bytes.count(right)) == no) {
+            out no
         }
-        out none
+        drum (bytes.count(left)) {
+            ((bytes.get(left, beat) == bytes.get(right, beat)) == no) {
+                out no
+            }
+        }
+        out yes
+    }
+
+    skill pattern(size, seed) {
+        @made = bytes.new(size)
+        drum (size) {
+            bytes.set(made, beat, (beat * 31 + seed) % 256)
+        }
+        out made
+    }
+
+    skill pair(drop_every) {
+        @duo = Duo {
+            left = tcp.Connection {
+                local_ip = LEFT_IP,
+                local_port = 40000,
+                remote_ip = RIGHT_IP,
+                remote_port = 80
+            },
+            right = tcp.Connection {
+                local_ip = RIGHT_IP,
+                local_port = 80
+            },
+            drop_every = drop_every
+        }
+        @server = duo.right
+        @client = duo.left
+        server.listen(700000)
+        client.connect(0, 4294967000)
+        out duo
     }
 }
-
 
 program() {
     @kit = Checks {}
@@ -128,8 +180,8 @@ program() {
     @client = duo.left
     @server = duo.right
     duo.run(20)
-    exam.equal("рукопожатие: клиент", client.state, Tcp.Stage.ESTABLISHED)
-    exam.equal("рукопожатие: сервер", server.state, Tcp.Stage.ESTABLISHED)
+    exam.equal("рукопожатие: клиент", client.state, tcp.Connection.Stage.ESTABLISHED)
+    exam.equal("рукопожатие: сервер", server.state, tcp.Connection.Stage.ESTABLISHED)
     @there = kit.pattern(100000, 7)
     @back_data = kit.pattern(30000, 91)
     client.write(there, duo.now)
@@ -140,14 +192,14 @@ program() {
 
     client.close(duo.now)
     duo.run(20)
-    exam.equal("клиент закрыл: сервер", server.state, Tcp.Stage.CLOSE_WAIT)
-    exam.equal("клиент закрыл: клиент", client.state, Tcp.Stage.FIN_WAIT_2)
+    exam.equal("клиент закрыл: сервер", server.state, tcp.Connection.Stage.CLOSE_WAIT)
+    exam.equal("клиент закрыл: клиент", client.state, tcp.Connection.Stage.FIN_WAIT_2)
     server.close(duo.now)
     duo.run(20)
-    exam.equal("сервер закрыл: сервер", server.state, Tcp.Stage.CLOSED)
-    exam.equal("сервер закрыл: клиент в TIME-WAIT", client.state, Tcp.Stage.TIME_WAIT)
+    exam.equal("сервер закрыл: сервер", server.state, tcp.Connection.Stage.CLOSED)
+    exam.equal("сервер закрыл: клиент в TIME-WAIT", client.state, tcp.Connection.Stage.TIME_WAIT)
     duo.run(300)
-    exam.equal("TIME-WAIT истёк", client.state, Tcp.Stage.CLOSED)
+    exam.equal("TIME-WAIT истёк", client.state, tcp.Connection.Stage.CLOSED)
 
     @lossy = kit.pair(4)
     lossy.run(200)
@@ -166,14 +218,14 @@ program() {
     @spent = lossy.now - started
     io.show("tcp: с потерями — пакетов {sent_count}, доставка за {spent} мс времени провода")
 
-    @shut = Duo {
-        left = tcp.Tcp {
+    @shut = Checks.Duo {
+        left = tcp.Connection {
             local_ip = LEFT_IP,
             local_port = 40001,
             remote_ip = RIGHT_IP,
             remote_port = 81
         },
-        right = tcp.Tcp {
+        right = tcp.Connection {
             local_ip = RIGHT_IP,
             local_port = 81
         }
@@ -191,58 +243,4 @@ program() {
         none
     }
     out exam.done()
-}
-
-Checks = Box {
-    skill joined(left, right) {
-        @made = bytes.new(bytes.count(left) + bytes.count(right))
-        drum (bytes.count(left)) {
-            bytes.set(made, beat, bytes.get(left, beat))
-        }
-        drum (bytes.count(right)) {
-            bytes.set(made, bytes.count(left) + beat, bytes.get(right, beat))
-        }
-        out made
-    }
-
-    skill same(left, right) {
-        ((bytes.count(left) == bytes.count(right)) == no) {
-            out no
-        }
-        drum (bytes.count(left)) {
-            ((bytes.get(left, beat) == bytes.get(right, beat)) == no) {
-                out no
-            }
-        }
-        out yes
-    }
-
-    skill pattern(size, seed) {
-        @made = bytes.new(size)
-        drum (size) {
-            bytes.set(made, beat, (beat * 31 + seed) % 256)
-        }
-        out made
-    }
-
-    skill pair(drop_every) {
-        @duo = Duo {
-            left = tcp.Tcp {
-                local_ip = LEFT_IP,
-                local_port = 40000,
-                remote_ip = RIGHT_IP,
-                remote_port = 80
-            },
-            right = tcp.Tcp {
-                local_ip = RIGHT_IP,
-                local_port = 80
-            },
-            drop_every = drop_every
-        }
-        @server = duo.right
-        @client = duo.left
-        server.listen(700000)
-        client.connect(0, 4294967000)
-        out duo
-    }
 }
