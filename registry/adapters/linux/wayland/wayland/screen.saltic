@@ -22,6 +22,7 @@
 --     изменившиеся куски [[x, y, ширина, высота]] (частичная перерисовка Attacus)
 -- Внутри: wayland_typed(scan, shift) -> знак или ""; wayland_named(scan) -> имя клавиши из
 --     KEYS или ""; wheel_step(value) -> ±1
+-- Ребёнок talk (29.11.2026): разбор событий, сокет, глобальные объекты, ping.
 
 use core.str
 use core.bytes
@@ -34,6 +35,7 @@ use registry.adapters.linux.wayland.wayland.cursor
 use registry.libraries.graphics.graphics
 use registry.libraries.input.events
 use registry.libraries.input.gestures
+use registry.adapters.linux.wayland.wayland.talk
 
 DISPLAY = 1
 REGISTRY = 2
@@ -58,8 +60,6 @@ LEFT_BUTTON = 272
 MIDDLE_BUTTON = 274
 SHIFT = 1
 CONTROL = 4
-SIGN = 2147483648
-LETTERS = [[2, "1", "!"], [3, "2", "@"], [4, "3", "#"], [5, "4", "$"], [6, "5", "%"], [7, "6", "^"], [8, "7", "&"], [9, "8", "*"], [10, "9", "("], [11, "0", ")"], [12, "-", "_"], [13, "=", "+"], [14, "⌫", "⌫"], [15, "\t", "\t"], [16, "q", "Q"], [17, "w", "W"], [18, "e", "E"], [19, "r", "R"], [20, "t", "T"], [21, "y", "Y"], [22, "u", "U"], [23, "i", "I"], [24, "o", "O"], [25, "p", "P"], [26, "[", "\{"], [27, "]", "\}"], [28, "\n", "\n"], [30, "a", "A"], [31, "s", "S"], [32, "d", "D"], [33, "f", "F"], [34, "g", "G"], [35, "h", "H"], [36, "j", "J"], [37, "k", "K"], [38, "l", "L"], [39, ";", ":"], [40, "'", "\""], [41, "`", "~"], [43, "\\", "|"], [44, "z", "Z"], [45, "x", "X"], [46, "c", "C"], [47, "v", "V"], [48, "b", "B"], [49, "n", "N"], [50, "m", "M"], [51, ",", "<"], [52, ".", ">"], [53, "/", "?"], [57, " ", " "]]
 KEYS = [[103, "up"], [105, "left"], [106, "right"], [108, "down"], [102, "home"], [107, "end"], [111, "delete"], [104, "page_up"], [109, "page_down"], [1, "escape"], [59, "f1"], [60, "f2"], [61, "f3"], [62, "f4"], [63, "f5"], [64, "f6"], [65, "f7"], [66, "f8"], [67, "f9"], [68, "f10"], [87, "f11"], [88, "f12"]]
 MINIMIZE = 13
 STREAM = 2049
@@ -95,25 +95,6 @@ Link = Box {
     way_events = events.Core {}
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 program() {
     out none
 }
@@ -121,138 +102,8 @@ program() {
 WaylandScreen = Box {
     cursor_ops = cursor.Cursor {},
     wire_ops = wire.Wire {},
-    events_ops = events.Events {}
-
-    skill wayland_typed(scan, shift) {
-        drum (LETTERS) {
-            @letter = group.get(LETTERS, beat)
-            (group.get(letter, 0) == scan) {
-                (shift == yes) {
-                    out group.get(letter, 2)
-                }
-                out group.get(letter, 1)
-            }
-        }
-        out ""
-    }
-
-    skill wayland_named(scan) {
-        drum (KEYS) {
-            @key = group.get(KEYS, beat)
-            (group.get(key, 0) == scan) {
-                out group.get(key, 1)
-            }
-        }
-        out ""
-    }
-
-    skill wheel_step(value) {
-        (value >= SIGN) {
-            out -1
-        }
-        out 1
-    }
-
-    skill cap(version, limit) {
-        (version > limit) {
-            out limit
-        }
-        (version < 1) {
-            out 1
-        }
-        out version
-    }
-
-    skill value_of(name) {
-        @found = ""
-        @rows = process.environment()
-        drum (rows) {
-            @row = group.get(rows, beat)
-            @cut = 0
-            drum (str.bytes(row)) {
-                (str.byte(row, beat) == 61) {
-                    cut = beat
-                }
-            }
-            (cut > 0) {
-                (str.slice(row, 0, cut) == name) {
-                    found = str.slice(row, cut + 1, str.bytes(row))
-                }
-            }
-        }
-        out found
-    }
-
-    skill socket_path() {
-        @dir = value_of("XDG_RUNTIME_DIR")
-        @name = value_of("WAYLAND_DISPLAY")
-        (str.bytes(name) == 0) {
-            out ""
-        }
-        (str.byte(name, 0) == 47) {
-            out name
-        }
-        out "{dir}/{name}"
-    }
-
-    skill unix_address(path) {
-        @buffer = bytes.new(str.bytes(path) + 3)
-        bytes.set(buffer, 0, 1)
-        drum (str.bytes(path)) {
-            bytes.set(buffer, beat + 2, str.byte(path, beat))
-        }
-        out buffer
-    }
-
-    skill send_buffer(fd, buffer) {
-        out socket.write(fd, buffer, bytes.count(buffer)) rescue |err| { -1 }
-    }
-
-    skill bind(fd, name, interface, version, id) {
-        @len = str.bytes(interface) + 1
-        @size = 24 + (len + 3) / 4 * 4
-        @buffer = wire_ops.request(REGISTRY, 0, size)
-        wire_ops.put32(buffer, 8, name)
-        @at = wire_ops.put_text(buffer, 12, interface)
-        wire_ops.put32(buffer, at, version)
-        wire_ops.put32(buffer, at + 4, id)
-        out send_buffer(fd, buffer)
-    }
-
-    skill remember(link, packet, at) {
-        @name = wire_ops.get32(packet, at + 8)
-        @len = wire_ops.get32(packet, at + 12)
-        @text = at + 16
-        @version = wire_ops.get32(packet, text + (len + 3) / 4 * 4)
-        (wire_ops.text_is(packet, text, "wl_compositor") == yes) {
-            link.way_compositor_name = name
-            link.way_compositor_version = version
-        }
-        (wire_ops.text_is(packet, text, "wl_shm") == yes) {
-            link.way_shm_name = name
-            link.way_shm_version = version
-        }
-        (wire_ops.text_is(packet, text, "xdg_wm_base") == yes) {
-            link.way_shell_name = name
-            link.way_shell_version = version
-        }
-        (wire_ops.text_is(packet, text, "wl_seat") == yes) {
-            link.way_seat_name = name
-            link.way_seat_version = version
-        }
-        out none
-    }
-
-    skill reply_ping(link) {
-        (link.way_pinged == no) {
-            out none
-        }
-        @pong = wire_ops.request(SHELL, 3, 12)
-        wire_ops.put32(pong, 8, link.way_ping)
-        send_buffer(link.way_fd, pong)
-        link.way_pinged = no
-        out none
-    }
+    events_ops = events.Events {},
+    talk_ops = talk.Talk {}
 
     skill wayland_take(link, packet, count) {
         @at = 0
@@ -270,119 +121,125 @@ WaylandScreen = Box {
             }
             @object = wire_ops.get32(packet, at)
             @opcode = wire_ops.get16(packet, at + 4)
-            (object == DISPLAY) {
-                (opcode == 0) {
-                    link.way_failed = yes
-                }
-            }
-            (object == REGISTRY) {
-                (opcode == 0) {
-                    remember(link, packet, at)
-                }
-            }
-            (object == CALLBACK) {
-                (opcode == 0) {
-                    link.way_synced = yes
-                }
-            }
-            (object == SHELL) {
-                (opcode == 0) {
-                    link.way_ping = wire_ops.get32(packet, at + 8)
-                    link.way_pinged = yes
-                }
-            }
-            (object == XDG_SURFACE) {
-                (opcode == 0) {
-                    link.way_serial = wire_ops.get32(packet, at + 8)
-                    link.way_configured = yes
-                }
-            }
-            (object == TOPLEVEL) {
-                (opcode == 1) {
-                    link.way_closed = yes
-                }
-            }
-            (object == POINTER) {
-                (opcode == 1) {
-                    link.way_inside = no
-                }
-                (opcode == 0) {
-                    link.way_inside = yes
-                    cursor_ops.cursor_shown(link.way_fd, wire_ops.get32(packet, at + 8))
-                    (size >= 24) {
-                        link.way_pointer_x = wire_ops.get32(packet, at + 16) / 256
-                        link.way_pointer_y = wire_ops.get32(packet, at + 20) / 256
+            pick {
+                (object == DISPLAY) {
+                    (opcode == 0) {
+                        link.way_failed = yes
                     }
                 }
-                (opcode == 2) {
-                    (size >= 20) {
-                        link.way_pointer_x = wire_ops.get32(packet, at + 12) / 256
-                        link.way_pointer_y = wire_ops.get32(packet, at + 16) / 256
-                        link.way_events = events_ops.pair(link.way_events, gestures.POINTER_X, link.way_pointer_x, gestures.POINTER_Y, link.way_pointer_y, wire_ops.get32(packet, at + 8))
+                (object == REGISTRY) {
+                    (opcode == 0) {
+                        talk_ops.remember(link, packet, at)
                     }
                 }
-                (opcode == 4) {
-                    (size >= 20) {
-                        (wire_ops.get32(packet, at + 12) == 0) {
-                            @wheel = events_ops.current(link.way_events, gestures.POINTER_WHEEL)
-                            link.way_events = events_ops.change(link.way_events, gestures.POINTER_WHEEL, wheel.change.number + wheel_step(wire_ops.get32(packet, at + 16)), "", wire_ops.get32(packet, at + 8))
+                (object == CALLBACK) {
+                    (opcode == 0) {
+                        link.way_synced = yes
+                    }
+                }
+                (object == SHELL) {
+                    (opcode == 0) {
+                        link.way_ping = wire_ops.get32(packet, at + 8)
+                        link.way_pinged = yes
+                    }
+                }
+                (object == XDG_SURFACE) {
+                    (opcode == 0) {
+                        link.way_serial = wire_ops.get32(packet, at + 8)
+                        link.way_configured = yes
+                    }
+                }
+                (object == TOPLEVEL) {
+                    (opcode == 1) {
+                        link.way_closed = yes
+                    }
+                }
+                (object == POINTER) {
+                    pick {
+                        (opcode == 1) {
+                            link.way_inside = no
                         }
-                    }
-                }
-                (opcode == 3) {
-                    (size >= 24) {
-                        @button = wire_ops.get32(packet, at + 16)
-                        @state = wire_ops.get32(packet, at + 20)
-                        (button == MIDDLE_BUTTON) {
-                            link.way_events = events_ops.change(link.way_events, gestures.POINTER_MIDDLE_HELD, state, "", wire_ops.get32(packet, at + 12))
+                        (opcode == 0) {
+                            link.way_inside = yes
+                            cursor_ops.cursor_shown(link.way_fd, wire_ops.get32(packet, at + 8))
+                            (size >= 24) {
+                                link.way_pointer_x = wire_ops.get32(packet, at + 16) / 256
+                                link.way_pointer_y = wire_ops.get32(packet, at + 20) / 256
+                            }
                         }
-                        (button == LEFT_BUTTON) {
-                            link.way_events = events_ops.change(link.way_events, gestures.POINTER_LEFT_HELD, state, "", wire_ops.get32(packet, at + 12))
-                            (state == 1) {
-                                link.way_clicked = yes
-                                link.way_click_x = link.way_pointer_x
-                                link.way_click_y = link.way_pointer_y
-                                link.way_events = events_ops.pair(link.way_events, gestures.POINTER_X, link.way_pointer_x, gestures.POINTER_Y, link.way_pointer_y, wire_ops.get32(packet, at + 12))
-                                link.way_events = events_ops.bump(link.way_events, gestures.POINTER_LEFT, wire_ops.get32(packet, at + 12))
+                        (opcode == 2) {
+                            (size >= 20) {
+                                link.way_pointer_x = wire_ops.get32(packet, at + 12) / 256
+                                link.way_pointer_y = wire_ops.get32(packet, at + 16) / 256
+                                link.way_events = events_ops.pair(link.way_events, gestures.POINTER_X, link.way_pointer_x, gestures.POINTER_Y, link.way_pointer_y, wire_ops.get32(packet, at + 8))
+                            }
+                        }
+                        (opcode == 4) {
+                            ((size >= 20) ○ (wire_ops.get32(packet, at + 12) == 0)) {
+                                @wheel = events_ops.current(link.way_events, gestures.POINTER_WHEEL)
+                                link.way_events = events_ops.change(link.way_events, gestures.POINTER_WHEEL, wheel.change.number + talk_ops.wheel_step(wire_ops.get32(packet, at + 16)), "", wire_ops.get32(packet, at + 8))
+                            }
+                        }
+                        (opcode == 3) {
+                            (size >= 24) {
+                                @button = wire_ops.get32(packet, at + 16)
+                                @state = wire_ops.get32(packet, at + 20)
+                                pick {
+                                    (button == MIDDLE_BUTTON) {
+                                        link.way_events = events_ops.change(link.way_events, gestures.POINTER_MIDDLE_HELD, state, "", wire_ops.get32(packet, at + 12))
+                                    }
+                                    (button == LEFT_BUTTON) {
+                                        link.way_events = events_ops.change(link.way_events, gestures.POINTER_LEFT_HELD, state, "", wire_ops.get32(packet, at + 12))
+                                        (state == 1) {
+                                            link.way_clicked = yes
+                                            link.way_click_x = link.way_pointer_x
+                                            link.way_click_y = link.way_pointer_y
+                                            link.way_events = events_ops.pair(link.way_events, gestures.POINTER_X, link.way_pointer_x, gestures.POINTER_Y, link.way_pointer_y, wire_ops.get32(packet, at + 12))
+                                            link.way_events = events_ops.bump(link.way_events, gestures.POINTER_LEFT, wire_ops.get32(packet, at + 12))
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
-            (object == KEYBOARD) {
-                (opcode == 3) {
-                    (size >= 24) {
-                        @scan = wire_ops.get32(packet, at + 16)
-                        @down = wire_ops.get32(packet, at + 20)
-                        (down == 1) {
-                            (scan == 1) {
-                                link.way_closed = yes
-                            }
-                            @letter = wayland_typed(scan, link.way_shift)
-                            (str.bytes(letter) > 0) {
-                                @before = events_ops.current(link.way_events, gestures.TYPED)
-                                link.way_events = events_ops.change(link.way_events, gestures.TYPED, before.change.number + 1, letter, wire_ops.get32(packet, at + 12))
-                            }
-                            @key = wayland_named(scan)
-                            (str.bytes(key) > 0) {
-                                link.way_events = events_ops.bump(link.way_events, "{gestures.KEY}{key}", wire_ops.get32(packet, at + 12))
+                (object == KEYBOARD) {
+                    pick {
+                        (opcode == 3) {
+                            (size >= 24) {
+                                @scan = wire_ops.get32(packet, at + 16)
+                                @down = wire_ops.get32(packet, at + 20)
+                                (down == 1) {
+                                    (scan == 1) {
+                                        link.way_closed = yes
+                                    }
+                                    @letter = talk_ops.wayland_typed(scan, link.way_shift)
+                                    (str.bytes(letter) > 0) {
+                                        @before = events_ops.current(link.way_events, gestures.TYPED)
+                                        link.way_events = events_ops.change(link.way_events, gestures.TYPED, before.change.number + 1, letter, wire_ops.get32(packet, at + 12))
+                                    }
+                                    @key = talk_ops.wayland_named(scan)
+                                    (str.bytes(key) > 0) {
+                                        link.way_events = events_ops.bump(link.way_events, "{gestures.KEY}{key}", wire_ops.get32(packet, at + 12))
+                                    }
+                                }
                             }
                         }
-                    }
-                }
-                (opcode == 4) {
-                    (size >= 28) {
-                        link.way_shift = (wire_ops.get32(packet, at + 12) % 2 == SHIFT)
-                    }
-                    (size >= 28) {
-                        @held = wire_ops.get32(packet, at + 12) / CONTROL % 2
-                        link.way_events = events_ops.change(link.way_events, gestures.CTRL, held, "", 0)
+                        (opcode == 4) {
+                            (size >= 28) {
+                                link.way_shift = (wire_ops.get32(packet, at + 12) % 2 == SHIFT)
+                            }
+                            (size >= 28) {
+                                @held = wire_ops.get32(packet, at + 12) / CONTROL % 2
+                                link.way_events = events_ops.change(link.way_events, gestures.CTRL, held, "", 0)
+                            }
+                        }
                     }
                 }
             }
             at = at + size
         }
-        reply_ping(link)
+        talk_ops.reply_ping(link)
         out at
     }
 
@@ -405,14 +262,16 @@ WaylandScreen = Box {
             (link.way_failed == yes) {
                 leave
             }
-            (until_synced == yes) {
-                (link.way_synced == yes) {
-                    leave
+            pick {
+                (until_synced == yes) {
+                    (link.way_synced == yes) {
+                        leave
+                    }
                 }
-            }
-            (until_synced == no) {
-                (link.way_configured == yes) {
-                    leave
+                (until_synced == no) {
+                    (link.way_configured == yes) {
+                        leave
+                    }
                 }
             }
             pump(link, packet, hold, joined)
@@ -422,25 +281,25 @@ WaylandScreen = Box {
     }
 
     skill minimize(link) {
-        out send_buffer(link.way_fd, wire_ops.request(TOPLEVEL, MINIMIZE, 8))
+        out talk_ops.send_buffer(link.way_fd, wire_ops.request(TOPLEVEL, MINIMIZE, 8))
     }
 
     skill present(link) {
         @attach = wire_ops.request(SURFACE, 1, 20)
         wire_ops.put32(attach, 8, BUFFER)
-        send_buffer(link.way_fd, attach)
+        talk_ops.send_buffer(link.way_fd, attach)
         @damage = wire_ops.request(SURFACE, 2, 24)
         wire_ops.put32(damage, 16, link.way_width)
         wire_ops.put32(damage, 20, link.way_height)
-        send_buffer(link.way_fd, damage)
+        talk_ops.send_buffer(link.way_fd, damage)
         @commit = wire_ops.request(SURFACE, 6, 8)
-        out send_buffer(link.way_fd, commit)
+        out talk_ops.send_buffer(link.way_fd, commit)
     }
 
     skill present_parts(link, rects) {
         @attach = wire_ops.request(SURFACE, 1, 20)
         wire_ops.put32(attach, 8, BUFFER)
-        send_buffer(link.way_fd, attach)
+        talk_ops.send_buffer(link.way_fd, attach)
         drum (rects) {
             @rect_2 = group.get(rects, beat)
             @damage = wire_ops.request(SURFACE, 2, 24)
@@ -448,10 +307,10 @@ WaylandScreen = Box {
             wire_ops.put32(damage, 12, group.get(rect_2, 1))
             wire_ops.put32(damage, 16, group.get(rect_2, 2))
             wire_ops.put32(damage, 20, group.get(rect_2, 3))
-            send_buffer(link.way_fd, damage)
+            talk_ops.send_buffer(link.way_fd, damage)
         }
         @commit = wire_ops.request(SURFACE, 6, 8)
-        out send_buffer(link.way_fd, commit)
+        out talk_ops.send_buffer(link.way_fd, commit)
     }
 
     skill wayland_open() {
@@ -460,7 +319,7 @@ WaylandScreen = Box {
 
     skill wayland_sized(name, width, height) {
         @pixels = width * height * PIXEL
-        @path = socket_path()
+        @path = talk_ops.socket_path()
         (str.bytes(path) == 0) {
             io.show("нет сокета")
             out []
@@ -469,7 +328,7 @@ WaylandScreen = Box {
             io.show("сокет")
             out []
         }
-        @linked = socket.connect(fd, unix_address(path)) rescue |err| {
+        @linked = socket.connect(fd, talk_ops.unix_address(path)) rescue |err| {
             io.show("соединение")
             out []
         }
@@ -480,10 +339,10 @@ WaylandScreen = Box {
         }
         @registry = wire_ops.request(DISPLAY, 1, 12)
         wire_ops.put32(registry, 8, REGISTRY)
-        send_buffer(fd, registry)
+        talk_ops.send_buffer(fd, registry)
         @sync = wire_ops.request(DISPLAY, 0, 12)
         wire_ops.put32(sync, 8, CALLBACK)
-        send_buffer(fd, sync)
+        talk_ops.send_buffer(fd, sync)
         @packet = bytes.new(8192)
         @hold = bytes.new(4096)
         @joined = bytes.new(12288)
@@ -504,45 +363,45 @@ WaylandScreen = Box {
             io.show("нет оболочки")
             out []
         }
-        (bind(fd, link.way_compositor_name, "wl_compositor", cap(link.way_compositor_version, 4), COMPOSITOR) < 0) {
+        (talk_ops.bind(fd, link.way_compositor_name, "wl_compositor", talk_ops.cap(link.way_compositor_version, 4), COMPOSITOR) < 0) {
             io.show("bind композитора")
             out []
         }
-        (bind(fd, link.way_shm_name, "wl_shm", cap(link.way_shm_version, 1), SHM) < 0) {
+        (talk_ops.bind(fd, link.way_shm_name, "wl_shm", talk_ops.cap(link.way_shm_version, 1), SHM) < 0) {
             io.show("bind shm")
             out []
         }
-        (bind(fd, link.way_shell_name, "xdg_wm_base", cap(link.way_shell_version, 1), SHELL) < 0) {
+        (talk_ops.bind(fd, link.way_shell_name, "xdg_wm_base", talk_ops.cap(link.way_shell_version, 1), SHELL) < 0) {
             io.show("bind оболочки")
             out []
         }
         @surface = wire_ops.request(COMPOSITOR, 0, 12)
         wire_ops.put32(surface, 8, SURFACE)
-        send_buffer(fd, surface)
+        talk_ops.send_buffer(fd, surface)
         @xdg = wire_ops.request(SHELL, 2, 16)
         wire_ops.put32(xdg, 8, XDG_SURFACE)
         wire_ops.put32(xdg, 12, SURFACE)
-        send_buffer(fd, xdg)
+        talk_ops.send_buffer(fd, xdg)
         @top = wire_ops.request(XDG_SURFACE, 1, 12)
         wire_ops.put32(top, 8, TOPLEVEL)
-        send_buffer(fd, top)
+        talk_ops.send_buffer(fd, top)
         @title_len = str.bytes(name) + 1
         @title = wire_ops.request(TOPLEVEL, 2, 12 + (title_len + 3) / 4 * 4)
         wire_ops.put_text(title, 8, name)
-        send_buffer(fd, title)
+        talk_ops.send_buffer(fd, title)
         (link.way_seat_name == 0) {
             io.show("нет места")
             out []
         }
-        bind(fd, link.way_seat_name, "wl_seat", 1, SEAT)
+        talk_ops.bind(fd, link.way_seat_name, "wl_seat", 1, SEAT)
         @point = wire_ops.request(SEAT, 0, 12)
         wire_ops.put32(point, 8, POINTER)
-        send_buffer(fd, point)
+        talk_ops.send_buffer(fd, point)
         @keys = wire_ops.request(SEAT, 1, 12)
         wire_ops.put32(keys, 8, KEYBOARD)
-        send_buffer(fd, keys)
+        talk_ops.send_buffer(fd, keys)
         @bare = wire_ops.request(SURFACE, 6, 8)
-        send_buffer(fd, bare)
+        talk_ops.send_buffer(fd, bare)
         wait(link, packet, hold, joined, no)
         (link.way_configured == no) {
             io.show("нет configure")
@@ -550,7 +409,7 @@ WaylandScreen = Box {
         }
         @ack = wire_ops.request(XDG_SURFACE, 4, 12)
         wire_ops.put32(ack, 8, link.way_serial)
-        send_buffer(fd, ack)
+        talk_ops.send_buffer(fd, ack)
         @memfd = socket.memory("saltic-screen") rescue |err| {
             io.show("memfd")
             out []
@@ -573,7 +432,7 @@ WaylandScreen = Box {
         wire_ops.put32(made, 20, height)
         wire_ops.put32(made, 24, width * PIXEL)
         wire_ops.put32(made, 28, FORMAT_BGR)
-        send_buffer(fd, made)
+        talk_ops.send_buffer(fd, made)
         @address = socket.map(memfd, pixels) rescue |err| {
             io.show("память: {err}")
             out []

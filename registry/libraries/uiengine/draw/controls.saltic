@@ -1,0 +1,167 @@
+-- controls — рисунок управляющих атомов JTML (ребёнок atoms, 29.11.2026: atoms перерос
+-- 512 строк). Controls — хозяин (tones_ops — Tones): draw_field — скруглённая рамка и
+--     текст поля; ui_draw_slider — дорожка и круглая ручка; draw_icon — значок посреди box
+--     цветом ink; shift_of(palette, index) — сдвиг куска холста (draw/regions)
+
+use core.group
+use core.bytes
+use core.num
+use core.mem
+use core.u32
+use core.usize
+use core.address
+use registry.libraries.graphics.graphics
+use registry.libraries.lettering.lettering
+use registry.libraries.uiengine.draw.typeface
+use registry.libraries.ink.text_field
+use registry.libraries.uiengine.jtml.slider
+use registry.libraries.uiengine.draw.tones
+use registry.libraries.icons.icons
+use registry.libraries.uiengine.draw.shapes
+use registry.libraries.uiengine.jtml
+
+INSET = 6
+KNOB = 8
+TRACK = 4
+FIELD_RADIUS = 6
+ROUND_KNOB = 14
+
+Controls = Box {
+    tones_ops = tones.Tones {},
+    lettering_ops = lettering.Lettering {},
+    shapes_ops = shapes.Shapes {},
+    typeface_ops = typeface.Typefaces {},
+    jtml_ops = jtml.Jtml {},
+    graphics_ops = graphics.Graphics {},
+    icons_ops = icons.IconSet {}
+
+    skill draw_field(screen, runtime, palette, id) {
+        @lookup = jtml_ops.find_field(runtime, id)
+        (lookup.found == no) {
+            out none
+        }
+        @field = lookup.slot.field
+        @fx = field.x - shift_of(palette, 0)
+        @fy = field.y - shift_of(palette, 1)
+        (palette.typed == yes) {
+            @size = 15
+            @tall = typeface_ops.line_height(palette.regular, size) + INSET * 2
+            @upper = fy + (text_field.TEXT_FIELD_HEIGHT - tall) / 2
+            @edge = palette.line
+            (id == runtime.focused) {
+                edge = palette.accent
+            }
+            shapes_ops.shape(screen, fx, upper, field.width, tall, FIELD_RADIUS, palette.ground)
+            shapes_ops.shape_ring(screen, fx, upper, field.width, tall, FIELD_RADIUS, 1, edge)
+            @after = typeface_ops.face_paint(screen, palette.regular, fx + INSET + 2, upper + INSET, field.text, typeface.Brush {
+                size = size,
+                ink = palette.ink,
+                fade = palette.ink
+            })
+            (id == runtime.focused) {
+                graphics_ops.gfx_fill(screen, after + 1, upper + INSET, 2, tall - INSET * 2, palette.accent)
+            }
+            out none
+        }
+        @face = lettering.FACE_SMALL
+        @height = face.height + INSET * 2
+        @top = fy + (text_field.TEXT_FIELD_HEIGHT - height) / 2
+        @color = palette.line
+        (id == runtime.focused) {
+            color = palette.accent
+        }
+        shapes_ops.shape_frame(screen, fx, top, field.width, height, color)
+        @end = lettering_ops.paint_text(screen, face, fx + INSET, top + INSET, field.text, palette.ink)
+        (id == runtime.focused) {
+            graphics_ops.gfx_fill(screen, end + 1, top + INSET, 2, face.height, palette.accent)
+        }
+        out none
+    }
+
+    skill ui_draw_slider(screen, runtime, palette, id) {
+        @lookup = jtml_ops.find_slider(runtime, id)
+        (lookup.found == no) {
+            out none
+        }
+        @slot = lookup.slot
+        @sx = slot.x - shift_of(palette, 0)
+        @sy = slot.y - shift_of(palette, 1)
+        @span = slot.most - slot.least
+        (span < 1) {
+            span = 1
+        }
+        @filled = (slot.level - slot.least) * slot.width / span
+        @middle = sy + slider.HEIGHT / 2
+        graphics_ops.gfx_fill(screen, sx, middle - TRACK / 2, slot.width, TRACK, palette.line)
+        graphics_ops.gfx_fill(screen, sx, middle - TRACK / 2, filled, TRACK, palette.accent)
+        @knob = palette.ink
+        (id == runtime.focused) {
+            knob = palette.accent
+        }
+        (palette.typed == yes) {
+            out shapes_ops.shape(screen, sx + filled - ROUND_KNOB / 2, middle - ROUND_KNOB / 2, ROUND_KNOB, ROUND_KNOB, ROUND_KNOB / 2, knob)
+        }
+        out graphics_ops.gfx_fill(screen, sx + filled - KNOB / 2, sy + 3, KNOB, slider.HEIGHT - 6, knob)
+    }
+
+    skill draw_icon(screen, palette, node, place) {
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        @width = group.get(place, 2)
+        @height = group.get(place, 3)
+        @sides = node.sides
+        (group.count(sides) == 0) {
+            sides = [node.padding, node.padding, node.padding, node.padding]
+        }
+        @inner_width = width - group.get(sides, 1) - group.get(sides, 3)
+        @inner_height = height - group.get(sides, 0) - group.get(sides, 2)
+        @size = inner_width
+        (inner_height < size) {
+            size = inner_height
+        }
+        (size < 1) {
+            out none
+        }
+        @made = icons_ops.mask(palette.icons, node.icon, size)
+        @ink = tones_ops.tone_color(palette, node.ink, palette.ink)
+        @left = x + group.get(sides, 3) + (inner_width - size) / 2 + made.left
+        @top = y + group.get(sides, 0) + (inner_height - size) / 2 - made.top
+        drum (made.height) {
+            @row = top + beat
+            @line = beat * made.width
+            @inside = (row >= 0)
+            (row >= screen.height) {
+                inside = no
+            }
+            (inside == yes) {
+                drum (made.width) {
+                    @column = left + beat
+                    @alpha = bytes.get(made.mask, line + beat)
+                    @lit = (alpha > 0)
+                    (column < 0) {
+                        lit = no
+                    }
+                    (column >= screen.width) {
+                        lit = no
+                    }
+                    (lit == yes) {
+                        @at = usize.from((row * screen.stride + column) * graphics.PIXEL_BYTES)
+                        @value = ink
+                        (alpha < 255) {
+                            value = graphics_ops.gfx_mix(num.from(mem.load32(address.from(screen.memory), at)), ink, alpha)
+                        }
+                        mem.store32(address.from(screen.memory), at, u32.from(value))
+                    }
+                }
+            }
+        }
+        out none
+    }
+
+    skill shift_of(palette, index) {
+        (group.count(palette.shift) == 4) {
+            out group.get(palette.shift, index)
+        }
+        out 0
+    }
+}
