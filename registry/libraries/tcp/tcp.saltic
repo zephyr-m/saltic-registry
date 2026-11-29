@@ -7,7 +7,11 @@
 -- Пока проще RFC: чужие сегменты не по порядку отбрасываются (собеседник
 -- повторит), нет контроля перегрузки (RFC 5681) и пробы нулевого окна.
 --
--- Connection { state, local_ip, local_port, remote_ip, remote_port, … } — соединение:
+-- Tcp { state, local_ip, local_port, remote_ip, remote_port, … } — соединение;
+--     state — автомат Stage (29.11.2026; было строкой): CLOSED, LISTEN, SYN_SENT,
+--     SYN_RECEIVED, ESTABLISHED, FIN_WAIT_1/2, CLOSE_WAIT, CLOSING, LAST_ACK, TIME_WAIT —
+--     переходы только событиями по RFC (dial, syn_came, handshaken, fin_out, fin_in,
+--     fin_acked, aged, abort, refused, peer_reset, give_up):
 --     connect(now, initial) — открыть клиентом; listen(initial) — ждать SYN
 --     feed(packet, from_ip, now) — принять сегмент; ConnectionRefused, ConnectionReset
 --     write(data, now) — отдать данные на отправку; NotOpen
@@ -35,8 +39,8 @@ RTO_MOST = 60000
 TRIES = 8
 TIME_WAIT = 60000
 
-Connection = Box {
-    state = "closed",
+Tcp = Box {
+    state = Stage.CLOSED,
     local_ip = [0, 0, 0, 0],
     local_port = 0,
     remote_ip = [0, 0, 0, 0],
@@ -58,6 +62,65 @@ Connection = Box {
     wire = codec.Codec {},
     circle = sequence.Sequence {}
 
+
+    Stage = machine {
+        CLOSED {
+            dial => SYN_SENT,
+            listen_for => LISTEN
+        }
+        LISTEN {
+            syn_came => SYN_RECEIVED,
+            abort => CLOSED
+        }
+        SYN_SENT {
+            handshaken => ESTABLISHED,
+            refused => CLOSED,
+            abort => CLOSED,
+            give_up => CLOSED
+        }
+        SYN_RECEIVED {
+            handshaken => ESTABLISHED,
+            peer_reset => CLOSED,
+            give_up => CLOSED
+        }
+        ESTABLISHED {
+            fin_out => FIN_WAIT_1,
+            fin_in => CLOSE_WAIT,
+            peer_reset => CLOSED,
+            give_up => CLOSED
+        }
+        CLOSE_WAIT {
+            fin_out => LAST_ACK,
+            peer_reset => CLOSED,
+            give_up => CLOSED
+        }
+        FIN_WAIT_1 {
+            fin_acked => FIN_WAIT_2,
+            fin_in => CLOSING,
+            peer_reset => CLOSED,
+            give_up => CLOSED
+        }
+        FIN_WAIT_2 {
+            fin_in => TIME_WAIT,
+            peer_reset => CLOSED,
+            give_up => CLOSED
+        }
+        CLOSING {
+            fin_acked => TIME_WAIT,
+            peer_reset => CLOSED,
+            give_up => CLOSED
+        }
+        LAST_ACK {
+            fin_acked => CLOSED,
+            peer_reset => CLOSED,
+            give_up => CLOSED
+        }
+        TIME_WAIT {
+            aged => CLOSED,
+            peer_reset => CLOSED,
+            give_up => CLOSED
+        }
+    }
     skill emit(flags, number, data, now, remember) {
         @mss = 0
         (num_has(flags, segment.SYN) == yes) {
@@ -81,28 +144,28 @@ Connection = Box {
     }
 
     skill connect(now, initial) {
-        ((state == "closed") == no) {
+        ((state == Stage.CLOSED) == no) {
             out error.AlreadyOpen
         }
         unacked = initial
         next_send = circle.after(initial, 1)
-        state = "syn_sent"
+        dial()
         emit(segment.SYN, initial, bytes.new(0), now, yes)
         out none
     }
 
     skill listen(initial) {
-        ((state == "closed") == no) {
+        ((state == Stage.CLOSED) == no) {
             out error.AlreadyOpen
         }
         unacked = initial
         next_send = initial
-        state = "listen"
+        listen_for()
         out none
     }
 
     skill sending() {
-        out ((state == "established") ○○ (state == "close_wait"))
+        out ((state == Stage.ESTABLISHED) ○○ (state == Stage.CLOSE_WAIT))
     }
 
     skill in_flight() {
@@ -140,11 +203,11 @@ Connection = Box {
             next_send = circle.after(next_send, 1)
             fin_sent = yes
             pick {
-                (state == "established") {
-                    state = "fin_wait_1"
+                (state == Stage.ESTABLISHED) {
+                    fin_out()
                 }
-                (state == "close_wait") {
-                    state = "last_ack"
+                (state == Stage.CLOSE_WAIT) {
+                    fin_out()
                 }
             }
         }
@@ -152,7 +215,7 @@ Connection = Box {
     }
 
     skill write(data, now) {
-        ((sending() == no) ○ ((state == "syn_sent") == no) ○ ((state == "syn_received") == no)) {
+        ((sending() == no) ○ ((state == Stage.SYN_SENT) == no) ○ ((state == Stage.SYN_RECEIVED) == no)) {
             out error.NotOpen
         }
         (fin_wanted == yes) {
@@ -177,8 +240,8 @@ Connection = Box {
     }
 
     skill close(now) {
-        ((state == "listen") ○○ (state == "syn_sent")) {
-            state = "closed"
+        ((state == Stage.LISTEN) ○○ (state == Stage.SYN_SENT)) {
+            abort()
             out none
         }
         fin_wanted = yes
@@ -245,7 +308,7 @@ Connection = Box {
     }
 
     skill opening(item, from_ip, now) {
-        (state == "listen") {
+        (state == Stage.LISTEN) {
             (item.has(segment.RST) == yes) {
                 out none
             }
@@ -261,7 +324,7 @@ Connection = Box {
                 (item.mss > 0) {
                     peer_mss = item.mss
                 }
-                state = "syn_received"
+                syn_came()
                 emit(segment.SYN + segment.ACK, unacked, bytes.new(0), now, yes)
                 next_send = circle.after(unacked, 1)
             }
@@ -274,7 +337,7 @@ Connection = Box {
         }
         (item.has(segment.RST) == yes) {
             (good == yes) {
-                state = "closed"
+                refused()
                 out error.ConnectionRefused
             }
             out none
@@ -286,7 +349,7 @@ Connection = Box {
                 peer_mss = item.mss
             }
             acknowledge(item.acknowledgment)
-            state = "established"
+            handshaken()
             emit(segment.ACK, next_send, bytes.new(0), now, no)
             flush(now)
         }
@@ -301,11 +364,11 @@ Connection = Box {
         (item == none) {
             out none
         }
-        (state == "closed") {
+        (state == Stage.CLOSED) {
             reset_reply(item, from_ip)
             out none
         }
-        ((state == "listen") ○○ (state == "syn_sent")) {
+        ((state == Stage.LISTEN) ○○ (state == Stage.SYN_SENT)) {
             out opening(item, from_ip, now)
         }
         out talking(item, now)
@@ -324,7 +387,7 @@ Connection = Box {
             out none
         }
         (item.has(segment.RST) == yes) {
-            state = "closed"
+            peer_reset()
             out error.ConnectionReset
         }
         (item.has(segment.ACK) == no) {
@@ -339,23 +402,23 @@ Connection = Box {
             acknowledge(ack)
         }
         peer_window = item.window
-        ((state == "syn_received") ○ (unacked == next_send)) {
-            state = "established"
+        ((state == Stage.SYN_RECEIVED) ○ (unacked == next_send)) {
+            handshaken()
         }
         @fin_done = ((fin_sent == yes) ○ (unacked == next_send))
-        ((state == "fin_wait_1") ○ (fin_done == yes)) {
-            state = "fin_wait_2"
+        ((state == Stage.FIN_WAIT_1) ○ (fin_done == yes)) {
+            fin_acked()
         }
-        ((state == "closing") ○ (fin_done == yes)) {
-            state = "time_wait"
+        ((state == Stage.CLOSING) ○ (fin_done == yes)) {
+            fin_acked()
             wait_until = now + TIME_WAIT
         }
-        ((state == "last_ack") ○ (fin_done == yes)) {
-            state = "closed"
+        ((state == Stage.LAST_ACK) ○ (fin_done == yes)) {
+            fin_acked()
             out none
         }
         @answer = no
-        @reading = ((state == "established") ○○ (state == "fin_wait_1") ○○ (state == "fin_wait_2"))
+        @reading = ((state == Stage.ESTABLISHED) ○○ (state == Stage.FIN_WAIT_1) ○○ (state == Stage.FIN_WAIT_2))
         ((length > 0) ○ (reading == yes)) {
             @joined = bytes.new(bytes.count(inbox) + length)
             drum (bytes.count(inbox)) {
@@ -372,14 +435,14 @@ Connection = Box {
             received = circle.after(received, 1)
             answer = yes
             pick {
-                (state == "established") {
-                    state = "close_wait"
+                (state == Stage.ESTABLISHED) {
+                    fin_in()
                 }
-                (state == "fin_wait_1") {
-                    state = "closing"
+                (state == Stage.FIN_WAIT_1) {
+                    fin_in()
                 }
-                (state == "fin_wait_2") {
-                    state = "time_wait"
+                (state == Stage.FIN_WAIT_2) {
+                    fin_in()
                     wait_until = now + TIME_WAIT
                 }
             }
@@ -392,8 +455,8 @@ Connection = Box {
     }
 
     skill tick(now) {
-        ((state == "time_wait") ○ (now >= wait_until)) {
-            state = "closed"
+        ((state == Stage.TIME_WAIT) ○ (now >= wait_until)) {
+            aged()
             out none
         }
         (group.count(flight) == 0) {
@@ -404,7 +467,7 @@ Connection = Box {
             out none
         }
         (group.get(oldest, 4) >= TRIES) {
-            state = "closed"
+            give_up()
             out error.ConnectionTimedOut
         }
         emit(group.get(oldest, 2), group.get(oldest, 0), group.get(oldest, 1), now, no)
