@@ -5,7 +5,7 @@
 --
 -- codes(text) -> группа [scan, char]: имя клавиши (NAMES) или буквы текста
 --     по одной (UTF-8 → кодовая точка); UnknownKey для пустого
--- push(base, text) -> сколько нажатий встало в очередь; KeysFull
+-- keys_push(base, text) -> сколько нажатий встало в очередь; KeysFull
 -- pop(base) -> [scan, char] или none
 
 use core.str
@@ -28,65 +28,69 @@ NAMES = [
     ["space", 0, 32]
 ]
 
-skill codes(text) {
-    (str.bytes(text) == 0) {
-        out error.UnknownKey
-    }
-    drum (NAMES) {
-        @row = group.get(NAMES, beat)
-        (group.get(row, 0) == str.lower(text)) {
-            out [[group.get(row, 1), group.get(row, 2)]]
-        }
-    }
-    @found = []
-    @at = 0
-    drum (str.bytes(text)) {
-        (beat == at) {
-            @lead = str.byte(text, at)
-            @point = lead
-            @length = 1
-            (lead > 191) {
-                length = 2
-                point = (lead - 192) * 64 + str.byte(text, at + 1) - 128
-            }
-            (lead > 223) {
-                length = 3
-                point = ((lead - 224) * 64 + str.byte(text, at + 1) - 128) * 64 + str.byte(text, at + 2) - 128
-            }
-            found = group.add(found, [0, point])
-            at = at + length
-        }
-    }
-    out found
-}
+Keys = Box {
+    firmware_ops = firmware.Firmware {}
 
-skill push(base, text) {
-    @wanted = codes(text)
-    @queue = firmware.region(base, "keys")
-    @count = firmware.read16(queue, base, 0)
-    (count + group.count(wanted) > LIMIT) {
-        out error.KeysFull
+    skill codes(text) {
+        (str.bytes(text) == 0) {
+            out error.UnknownKey
+        }
+        drum (NAMES) {
+            @row = group.get(NAMES, beat)
+            (group.get(row, 0) == str.lower(text)) {
+                out [[group.get(row, 1), group.get(row, 2)]]
+            }
+        }
+        @found = []
+        @at = 0
+        drum (str.bytes(text)) {
+            (beat == at) {
+                @lead = str.byte(text, at)
+                @point = lead
+                @length = 1
+                (lead > 191) {
+                    length = 2
+                    point = (lead - 192) * 64 + str.byte(text, at + 1) - 128
+                }
+                (lead > 223) {
+                    length = 3
+                    point = ((lead - 224) * 64 + str.byte(text, at + 1) - 128) * 64 + str.byte(text, at + 2) - 128
+                }
+                found = group.add(found, [0, point])
+                at = at + length
+            }
+        }
+        out found
     }
-    drum (wanted) {
-        @key = group.get(wanted, beat)
-        @cell = CELL + (count + beat) * CELL
-        firmware.write16(queue, base, cell, group.get(key, 0))
-        firmware.write16(queue, base, cell + 2, group.get(key, 1))
-    }
-    firmware.write16(queue, base, 0, count + group.count(wanted))
-    out group.count(wanted)
-}
 
-skill pop(base) {
-    @queue = firmware.region(base, "keys")
-    @count = firmware.read16(queue, base, 0)
-    (count == 0) {
-        out none
+    skill keys_push(base, text) {
+        @wanted = codes(text)
+        @queue = firmware_ops.fw_region(base, "keys")
+        @count = firmware_ops.read16(queue, base, 0)
+        (count + group.count(wanted) > LIMIT) {
+            out error.KeysFull
+        }
+        drum (wanted) {
+            @key = group.get(wanted, beat)
+            @cell = CELL + (count + beat) * CELL
+            firmware_ops.write16(queue, base, cell, group.get(key, 0))
+            firmware_ops.write16(queue, base, cell + 2, group.get(key, 1))
+        }
+        firmware_ops.write16(queue, base, 0, count + group.count(wanted))
+        out group.count(wanted)
     }
-    @key = [firmware.read16(queue, base, CELL), firmware.read16(queue, base, CELL + 2)]
-    drum ((count - 1) * 2) {
-        firmware.write16(queue, base, CELL + beat * 2, firmware.read16(queue, base, CELL + CELL + beat * 2))
+
+    skill pop(base) {
+        @queue = firmware_ops.fw_region(base, "keys")
+        @count = firmware_ops.read16(queue, base, 0)
+        (count == 0) {
+            out none
+        }
+        @key = [firmware_ops.read16(queue, base, CELL), firmware_ops.read16(queue, base, CELL + 2)]
+        drum ((count - 1) * 2) {
+            firmware_ops.write16(queue, base, CELL + beat * 2, firmware_ops.read16(queue, base, CELL + CELL + beat * 2))
+        }
+        firmware_ops.write16(queue, base, 0, count - 1)
+        out key
     }
-    firmware.write16(queue, base, 0, count - 1)
-    out key
 }

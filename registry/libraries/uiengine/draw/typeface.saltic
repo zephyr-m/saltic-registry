@@ -9,17 +9,17 @@
 --
 -- Typeface { font, keys, glyphs, place, pages } — разобранный шрифт, кэш букв и
 --     страницы прошивки, где лежит файл
--- load(base, name) -> Typeface; ReadFailed (agent/programs), NotTrueType
+-- face_load(base, name) -> Typeface; ReadFailed (agent/programs), NotTrueType
 -- from_bytes(buffer) -> Typeface из буфера core.bytes (файл, прочитанный хостом)
 -- Sheet { set, place, pages } / load_icons(base) -> Sheet — значки os/icons из
 --     \SALTIC\FONTS\ICONS.TXT так же, страницами окна (их тоже — remote.own)
--- glyph(face, code, size) -> raster.Glyph из кэша
--- measure(face, text, size, spacing) -> ширина строки в пикселях; spacing —
+-- face_glyph(face, code, size) -> raster.Glyph из кэша
+-- face_measure(face, text, size, spacing) -> ширина строки в пикселях; spacing —
 --     добавка к шагу пера после каждой буквы (разрядка)
--- rise(face, size) / line_height(face, size) -> над базовой линией / вся строка
+-- face_rise(face, size) / line_height(face, size) -> над базовой линией / вся строка
 -- Brush { size, ink, fade, spacing } — чем писать: кегль, цвет, цвет правого
 --     края строки (переливание от ink; равен ink — сплошной), разрядка
--- paint(screen, face, x, y, text, brush) -> x после строки; y — верх строки;
+-- face_paint(screen, face, x, y, text, brush) -> x после строки; y — верх строки;
 --     за края экрана не рисует
 -- Смешивание точек — graphics.mix
 
@@ -59,17 +59,6 @@ Typeface = Box {
     pages = 0
 }
 
-skill load(base, name) {
-    @pages = LIMIT / PAGE
-    @place = uefi.pages_in_window(base, pages)
-    files.load_file(base, str.concat(FOLDER, name), place, LIMIT)
-    firmware.guest(place, base)
-    out Typeface {
-        font = ttf.open(ttf.from_memory(place - base)),
-        place = place,
-        pages = pages
-    }
-}
 
 Sheet = Box {
     set = icons.Icons {},
@@ -77,99 +66,121 @@ Sheet = Box {
     pages = 0
 }
 
-skill load_icons(base) {
-    @pages = LIMIT / PAGE
-    @place = uefi.pages_in_window(base, pages)
-    @length = files.load_file(base, str.concat(FOLDER, ICONS), place, LIMIT)
-    firmware.guest(place, base)
-    out Sheet {
-        set = icons.open(ttf.from_memory(place - base), length),
-        place = place,
-        pages = pages
-    }
-}
+Typefaces = Box {
+    files_ops = files.Files {},
+    graphics_ops = graphics.Graphics {},
+    icons_ops = icons.IconSet {},
+    uefi_ops = uefi.Uefi {},
+    raster_ops = raster.Raster {},
+    ttf_ops = ttf.Ttf {},
+    firmware_ops = firmware.Firmware {}
 
-skill from_bytes(buffer) {
-    out Typeface {
-        font = ttf.open(ttf.from_bytes(buffer))
-    }
-}
-
-skill glyph(face, code, size) {
-    @key = code * 256 + size
-    drum (face.keys) {
-        (group.get(face.keys, beat) == key) {
-            out group.get(face.glyphs, beat)
+    skill face_load(base, name) {
+        @pages = LIMIT / PAGE
+        @place = uefi_ops.pages_in_window(base, pages)
+        files_ops.load_file(base, str.concat(FOLDER, name), place, LIMIT)
+        firmware_ops.guest(place, base)
+        out Typeface {
+            font = ttf_ops.ttf_open(ttf_ops.from_memory(place - base)),
+            place = place,
+            pages = pages
         }
     }
-    @made = raster.render(face.font, code, size)
-    face.keys = group.add(face.keys, key)
-    face.glyphs = group.add(face.glyphs, made)
-    out made
-}
 
-skill measure(face, text, size, spacing) {
-    @width = 0
-    @letters_2 = str.letters(text)
-    drum (letters_2) {
-        @letter = group.get(letters_2, beat)
-        @made = glyph(face, raster.code_of(letter), size)
-        width = width + made.advance + spacing
+    skill load_icons(base) {
+        @pages = LIMIT / PAGE
+        @place = uefi_ops.pages_in_window(base, pages)
+        @length = files_ops.load_file(base, str.concat(FOLDER, ICONS), place, LIMIT)
+        firmware_ops.guest(place, base)
+        out Sheet {
+            set = icons_ops.icon_open(ttf_ops.from_memory(place - base), length),
+            place = place,
+            pages = pages
+        }
     }
-    out width
-}
 
-skill rise(face, size) {
-    out raster.above(face.font.ascent * size, face.font.units)
-}
-
-skill line_height(face, size) {
-    out rise(face, size) + raster.above((0 - face.font.descent) * size, face.font.units)
-}
-
-skill paint(screen, face, x, y, text, brush) {
-    @pen = x
-    @size = brush.size
-    @ink = brush.ink
-    @fade = brush.fade
-    @spacing = brush.spacing
-    @wide = measure(face, text, size, spacing)
-    (wide < 1) {
-        wide = 1
+    skill from_bytes(buffer) {
+        out Typeface {
+            font = ttf_ops.ttf_open(ttf_ops.from_bytes(buffer))
+        }
     }
-    @base_line = y + rise(face, size)
-    @letters_2 = str.letters(text)
-    drum (letters_2) {
-        @letter = group.get(letters_2, beat)
-        @made = glyph(face, raster.code_of(letter), size)
-        drum (made.height) {
-            @row = base_line - made.top + beat
-            (row >= 0) {
-                (row < screen.height) {
-                    @line = beat * made.width
-                    drum (made.width) {
-                        @column = pen + made.left + beat
-                        @alpha = bytes.get(made.mask, line + beat)
-                        (alpha > 0) {
-                            (column >= 0) {
-                                (column < screen.width) {
-                                    @at = usize.from((row * screen.stride + column) * graphics.PIXEL_BYTES)
-                                    @value = ink
-                                    ((fade == ink) == no) {
-                                        value = graphics.mix(ink, fade, (column - x) * 255 / wide)
+
+    skill face_glyph(face, code, size) {
+        @key = code * 256 + size
+        drum (face.keys) {
+            (group.get(face.keys, beat) == key) {
+                out group.get(face.glyphs, beat)
+            }
+        }
+        @made = raster_ops.raster_render(face.font, code, size)
+        face.keys = group.add(face.keys, key)
+        face.glyphs = group.add(face.glyphs, made)
+        out made
+    }
+
+    skill face_measure(face, text, size, spacing) {
+        @width = 0
+        @letters_2 = str.letters(text)
+        drum (letters_2) {
+            @letter = group.get(letters_2, beat)
+            @made = face_glyph(face, raster_ops.code_of(letter), size)
+            width = width + made.advance + spacing
+        }
+        out width
+    }
+
+    skill face_rise(face, size) {
+        out raster_ops.above(face.font.ascent * size, face.font.units)
+    }
+
+    skill line_height(face, size) {
+        out face_rise(face, size) + raster_ops.above((0 - face.font.descent) * size, face.font.units)
+    }
+
+    skill face_paint(screen, face, x, y, text, brush) {
+        @pen = x
+        @size = brush.size
+        @ink = brush.ink
+        @fade = brush.fade
+        @spacing = brush.spacing
+        @wide = face_measure(face, text, size, spacing)
+        (wide < 1) {
+            wide = 1
+        }
+        @base_line = y + face_rise(face, size)
+        @letters_2 = str.letters(text)
+        drum (letters_2) {
+            @letter = group.get(letters_2, beat)
+            @made = face_glyph(face, raster_ops.code_of(letter), size)
+            drum (made.height) {
+                @row = base_line - made.top + beat
+                (row >= 0) {
+                    (row < screen.height) {
+                        @line = beat * made.width
+                        drum (made.width) {
+                            @column = pen + made.left + beat
+                            @alpha = bytes.get(made.mask, line + beat)
+                            (alpha > 0) {
+                                (column >= 0) {
+                                    (column < screen.width) {
+                                        @at = usize.from((row * screen.stride + column) * graphics.PIXEL_BYTES)
+                                        @value = ink
+                                        ((fade == ink) == no) {
+                                            value = graphics_ops.gfx_mix(ink, fade, (column - x) * 255 / wide)
+                                        }
+                                        (alpha < 255) {
+                                            value = graphics_ops.gfx_mix(num.from(mem.load32(address.from(screen.memory), at)), value, alpha)
+                                        }
+                                        mem.store32(address.from(screen.memory), at, u32.from(value))
                                     }
-                                    (alpha < 255) {
-                                        value = graphics.mix(num.from(mem.load32(address.from(screen.memory), at)), value, alpha)
-                                    }
-                                    mem.store32(address.from(screen.memory), at, u32.from(value))
                                 }
                             }
                         }
                     }
                 }
             }
+            pen = pen + made.advance + spacing
         }
-        pen = pen + made.advance + spacing
+        out pen
     }
-    out pen
 }

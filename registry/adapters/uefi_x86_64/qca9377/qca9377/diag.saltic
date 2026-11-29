@@ -3,15 +3,15 @@
 -- (CORE_CTRL & 0x7ff) << 21 | (≥ 0x100000 ? 0x100000) | (адрес & 0xfffff);
 -- дальше 0x500000 — через окно FW_RAM_CONFIG (по 1 МБ), потом вернуть 4.
 --
--- copy(chip, from, to, length) -> байт; DiagTimeout
--- read(chip, address) -> число; address — адрес в карте
+-- diag_copy(chip, from, to, length) -> байт; DiagTimeout
+-- diag_read(chip, address) -> число; address — адрес в карте
 -- write(chip, address, value) — value — 32-битное число
 -- configure(chip) -> текст; NoPcieState — init_config ath10k: раскладка колец,
 --     карта служб, L1 выкл., early_alloc, EARLY_CFG_DONE (без него загрузчик молчит).
 --     PIPES и SERVICES — с поправкой ath10k_pci_override_ce_config для
 --     QCA6174/QCA9377: CE5 у карты — от хоста (OUT, 2048 байт), HTT к хосту —
 --     в CE1. С обычной таблицей прошивка молча застревает на WMI_INIT
--- segment(chip, data, row, index, sent) -> байт — кусок прошивки [адрес, смещение, длина]
+-- diag_segment(chip, data, row, index, sent) -> байт — кусок прошивки [адрес, смещение, длина]
 
 use core.group
 use registry.adapters.uefi_x86_64.firmware.firmware
@@ -35,119 +35,125 @@ IRAM_BANKS = 9
 PIPES = [[0, 2, 32, 256, 0, 0], [1, 1, 32, 2048, 0, 0], [2, 1, 64, 2048, 0, 0], [3, 2, 32, 2048, 0, 0], [4, 2, 256, 256, 0, 0], [5, 2, 32, 2048, 0, 0], [6, 3, 32, 4096, 0, 0]]
 SERVICES = [[260, 2, 3], [260, 1, 2], [258, 2, 3], [258, 1, 2], [257, 2, 3], [257, 1, 2], [259, 2, 3], [259, 1, 2], [256, 2, 3], [256, 1, 2], [1, 2, 0], [1, 1, 1], [65024, 2, 0], [65024, 1, 1], [768, 2, 4], [768, 1, 1], [0, 0, 0]]
 
-skill engine_address(chip, address) {
-    @control = firmware.read16(chip.bar, chip.base, CORE_CTRL)
-    @high = control % 2048 * 32 + address / firmware.PAGE % 16
-    (address / firmware.PAGE > 15) {
-        high = high + 16
-    }
-    out high * firmware.PAGE + address % firmware.PAGE
-}
+Diag = Box {
+    rings_ops = rings.Rings {},
+    card_ops = card.CardKit {},
+    firmware_ops = firmware.Firmware {}
 
-skill copy(chip, from, to, length) {
-    @slot = chip.diag_receive % rings.DIAG_ENTRIES
-    rings.descriptor(rings.at(chip, "wifi_diag_destination"), chip.base, slot, to, 0, 0)
-    chip.diag_receive = chip.diag_receive + 1
-    card.put(chip, rings.CE7 + 64, chip.diag_receive % rings.DIAG_ENTRIES)
-    rings.descriptor(rings.at(chip, "wifi_diag_source"), chip.base, chip.diag_send % rings.DIAG_ENTRIES, from, length, 0)
-    chip.diag_send = chip.diag_send + 1
-    card.put(chip, rings.CE7 + 60, chip.diag_send % rings.DIAG_ENTRIES)
-    drum (1000) {
-        @got = firmware.read16(rings.at(chip, "wifi_diag_destination"), chip.base, slot * 8 + 4)
-        (got > 0) {
-            out got
+    skill engine_address(chip, address) {
+        @control = firmware_ops.read16(chip.bar, chip.base, CORE_CTRL)
+        @high = control % 2048 * 32 + address / firmware.PAGE % 16
+        (address / firmware.PAGE > 15) {
+            high = high + 16
         }
-        card.stall(chip, 100)
+        out high * firmware.PAGE + address % firmware.PAGE
     }
-    out error.DiagTimeout
-}
 
-skill read(chip, address) {
-    copy(chip, engine_address(chip, address), rings.at(chip, "wifi_diag_buffer"), 4)
-    out firmware.read32(rings.at(chip, "wifi_diag_buffer"), chip.base, 0)
-}
-
-skill write(chip, address, value) {
-    firmware.write_phys32(rings.at(chip, "wifi_diag_buffer"), chip.base, 0, value)
-    out copy(chip, rings.at(chip, "wifi_diag_buffer"), engine_address(chip, address), 4)
-}
-
-skill write_rows(chip, address, rows) {
-    @offset = 0
-    drum (rows) {
-        @row = group.get(rows, beat)
-        drum (row) {
-            @entry = group.get(row, beat)
-            firmware.write_phys32(rings.at(chip, "wifi_diag_buffer"), chip.base, offset, firmware.number(entry))
-            offset = offset + 4
+    skill diag_copy(chip, from, to, length) {
+        @slot = chip.diag_receive % rings.DIAG_ENTRIES
+        rings_ops.ring_descriptor(rings_ops.ring_at(chip, "wifi_diag_destination"), chip.base, slot, to, 0, 0)
+        chip.diag_receive = chip.diag_receive + 1
+        card_ops.card_put(chip, rings.CE7 + 64, chip.diag_receive % rings.DIAG_ENTRIES)
+        rings_ops.ring_descriptor(rings_ops.ring_at(chip, "wifi_diag_source"), chip.base, chip.diag_send % rings.DIAG_ENTRIES, from, length, 0)
+        chip.diag_send = chip.diag_send + 1
+        card_ops.card_put(chip, rings.CE7 + 60, chip.diag_send % rings.DIAG_ENTRIES)
+        drum (1000) {
+            @got = firmware_ops.read16(rings_ops.ring_at(chip, "wifi_diag_destination"), chip.base, slot * 8 + 4)
+            (got > 0) {
+                out got
+            }
+            card_ops.stall(chip, 100)
         }
+        out error.DiagTimeout
     }
-    out copy(chip, rings.at(chip, "wifi_diag_buffer"), engine_address(chip, address), offset)
-}
 
-skill host_item(offset) {
-    out firmware.add(firmware.number(0), HOST_INTEREST + offset)
-}
-
-skill configure(chip) {
-    @state = read(chip, host_item(HI_INTERCONNECT))
-    (firmware.phys_text(state) == "00000000") {
-        out error.NoPcieState
+    skill diag_read(chip, address) {
+        diag_copy(chip, engine_address(chip, address), rings_ops.ring_at(chip, "wifi_diag_buffer"), 4)
+        out firmware_ops.fw_read32(rings_ops.ring_at(chip, "wifi_diag_buffer"), chip.base, 0)
     }
-    @state_text = firmware.phys_text(state)
-    card.say(chip, "   pcie_state in card memory at {state_text}")
-    write_rows(chip, read(chip, state), PIPES)
-    write_rows(chip, read(chip, firmware.add(state, 4)), SERVICES)
-    @flags = read(chip, firmware.add(state, 32))
-    write(chip, firmware.add(state, 32), flags - flags % firmware.PAGE + card.without_bit(flags % firmware.PAGE, 1))
-    @early = read(chip, host_item(HI_EARLY_ALLOC))
-    write(chip, host_item(HI_EARLY_ALLOC), EALLOC_MAGIC * firmware.PAGE + early % firmware.PAGE - early % 16 + IRAM_BANKS)
-    @flag2 = read(chip, host_item(HI_FLAG2))
-    write(chip, host_item(HI_FLAG2), flag2 - flag2 % firmware.PAGE + card.with_bit(flag2 % firmware.PAGE, EARLY_CFG_DONE))
-    @after = firmware.phys_text(read(chip, host_item(HI_FLAG2)))
-    out "flag2 {after}"
-}
 
-skill stream(chip, from, address, length, sent) {
-    @done = 0
-    drum ((length + CHUNK - 1) / CHUNK) {
-        @size = length - done
-        (size > CHUNK) {
-            size = CHUNK
+    skill write(chip, address, value) {
+        firmware_ops.write_phys32(rings_ops.ring_at(chip, "wifi_diag_buffer"), chip.base, 0, value)
+        out diag_copy(chip, rings_ops.ring_at(chip, "wifi_diag_buffer"), engine_address(chip, address), 4)
+    }
+
+    skill write_rows(chip, address, rows) {
+        @offset = 0
+        drum (rows) {
+            @row = group.get(rows, beat)
+            drum (row) {
+                @entry = group.get(row, beat)
+                firmware_ops.write_phys32(rings_ops.ring_at(chip, "wifi_diag_buffer"), chip.base, offset, firmware_ops.number(entry))
+                offset = offset + 4
+            }
         }
-        @target = firmware.add(firmware.number(0), address + done)
-        copy(chip, firmware.add(from, done), engine_address(chip, target), size)
-        done = done + size
-        @total = sent + done
-        (beat % 32 == 31) {
-            card.say(chip, "   firmware: {total} of {FIRMWARE_BYTES} bytes")
-        }
+        out diag_copy(chip, rings_ops.ring_at(chip, "wifi_diag_buffer"), engine_address(chip, address), offset)
     }
-    out done
-}
 
-skill segment(chip, data, row, index, sent) {
-    @address = group.get(row, 0)
-    @from = firmware.add(data, group.get(row, 1))
-    @length = group.get(row, 2)
-    @where = firmware.hex(address, 8)
-    card.say(chip, "J{index}. segment {index}/6 -> card address {where}, {length} bytes")
-    (address < DIRECT_LIMIT) {
-        out stream(chip, from, address, length, sent)
+    skill host_item(offset) {
+        out firmware_ops.add(firmware_ops.number(0), HOST_INTEREST + offset)
     }
-    @window = address / WINDOW % 16
-    card.put(chip, FW_RAM_CONFIG, window)
-    @inside = address % WINDOW
-    @first = length
-    (inside + length > WINDOW) {
-        first = WINDOW - inside
+
+    skill configure(chip) {
+        @state = diag_read(chip, host_item(HI_INTERCONNECT))
+        (firmware_ops.phys_text(state) == "00000000") {
+            out error.NoPcieState
+        }
+        @state_text = firmware_ops.phys_text(state)
+        card_ops.say(chip, "   pcie_state in card memory at {state_text}")
+        write_rows(chip, diag_read(chip, state), PIPES)
+        write_rows(chip, diag_read(chip, firmware_ops.add(state, 4)), SERVICES)
+        @flags = diag_read(chip, firmware_ops.add(state, 32))
+        write(chip, firmware_ops.add(state, 32), flags - flags % firmware.PAGE + card_ops.without_bit(flags % firmware.PAGE, 1))
+        @early = diag_read(chip, host_item(HI_EARLY_ALLOC))
+        write(chip, host_item(HI_EARLY_ALLOC), EALLOC_MAGIC * firmware.PAGE + early % firmware.PAGE - early % 16 + IRAM_BANKS)
+        @flag2 = diag_read(chip, host_item(HI_FLAG2))
+        write(chip, host_item(HI_FLAG2), flag2 - flag2 % firmware.PAGE + card_ops.with_bit(flag2 % firmware.PAGE, EARLY_CFG_DONE))
+        @after = firmware_ops.phys_text(diag_read(chip, host_item(HI_FLAG2)))
+        out "flag2 {after}"
     }
-    @done = stream(chip, from, address, first, sent)
-    (first < length) {
-        card.say(chip, "   crossing a 1 MB window: window {window} -> next")
-        card.put(chip, FW_RAM_CONFIG, window + 1)
-        done = done + stream(chip, firmware.add(from, first), address - inside + WINDOW, length - first, sent + first)
+
+    skill stream(chip, from, address, length, sent) {
+        @done = 0
+        drum ((length + CHUNK - 1) / CHUNK) {
+            @size = length - done
+            (size > CHUNK) {
+                size = CHUNK
+            }
+            @target = firmware_ops.add(firmware_ops.number(0), address + done)
+            diag_copy(chip, firmware_ops.add(from, done), engine_address(chip, target), size)
+            done = done + size
+            @total = sent + done
+            (beat % 32 == 31) {
+                card_ops.say(chip, "   firmware: {total} of {FIRMWARE_BYTES} bytes")
+            }
+        }
+        out done
     }
-    card.put(chip, FW_RAM_CONFIG, DRAM_WINDOW)
-    out done
+
+    skill diag_segment(chip, data, row, index, sent) {
+        @address = group.get(row, 0)
+        @from = firmware_ops.add(data, group.get(row, 1))
+        @length = group.get(row, 2)
+        @where = firmware_ops.hex(address, 8)
+        card_ops.say(chip, "J{index}. segment {index}/6 -> card address {where}, {length} bytes")
+        (address < DIRECT_LIMIT) {
+            out stream(chip, from, address, length, sent)
+        }
+        @window = address / WINDOW % 16
+        card_ops.card_put(chip, FW_RAM_CONFIG, window)
+        @inside = address % WINDOW
+        @first = length
+        (inside + length > WINDOW) {
+            first = WINDOW - inside
+        }
+        @done = stream(chip, from, address, first, sent)
+        (first < length) {
+            card_ops.say(chip, "   crossing a 1 MB window: window {window} -> next")
+            card_ops.card_put(chip, FW_RAM_CONFIG, window + 1)
+            done = done + stream(chip, firmware_ops.add(from, first), address - inside + WINDOW, length - first, sent + first)
+        }
+        card_ops.card_put(chip, FW_RAM_CONFIG, DRAM_WINDOW)
+        out done
+    }
 }

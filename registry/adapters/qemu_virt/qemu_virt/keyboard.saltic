@@ -33,67 +33,71 @@ Keyboard = Box {
     shift = no
 }
 
-skill keyboard_open() {
-    @device = virtio_mmio.virtio_find_input(no)
-    (group.count(device) < 2) {
+KeyboardKit = Box {
+    skill keyboard_open() {
+        @virtio_mmio_ops = virtio_mmio.Virtio {}
+        @device = virtio_mmio_ops.virtio_find_input(no)
+        (group.count(device) < 2) {
+            out Keyboard {
+                status = 1
+            }
+        }
+        @queue = virtio_mmio_ops.virtio_open_queue(device)
+        (queue.ready == no) {
+            out Keyboard {
+                status = queue.status
+            }
+        }
         out Keyboard {
-            status = 1
+            ready = yes,
+            status = 4,
+            queue = queue
         }
     }
-    @queue = virtio_mmio.virtio_open_queue(device)
-    (queue.ready == no) {
-        out Keyboard {
-            status = queue.status
-        }
-    }
-    out Keyboard {
-        ready = yes,
-        status = 4,
-        queue = queue
-    }
-}
 
-skill keyboard_poll(keyboard) {
-    keyboard.event.ready = no
-    @used = virtio_mmio.virtio_next_used(keyboard.queue)
-    (used == no) {
+    skill keyboard_poll(keyboard) {
+        @virtio_mmio_ops = virtio_mmio.Virtio {}
+        keyboard.event.ready = no
+        @used = virtio_mmio_ops.virtio_next_used(keyboard.queue)
+        (used == no) {
+            out keyboard.event
+        }
+
+        @offset = keyboard.queue.used_id * 8
+        keyboard.event.ready = yes
+        keyboard.event.type = num.from(mem.load16(virtio_mmio_ops.virtio_place(keyboard.queue.buffers), usize.from(offset)))
+        keyboard.event.code = num.from(mem.load16(virtio_mmio_ops.virtio_place(keyboard.queue.buffers), usize.from(offset + 2)))
+        keyboard.event.value = virtio_mmio_ops.virtio_signed32(keyboard.queue.buffers, offset + 4)
+        virtio_mmio_ops.virtio_recycle(keyboard.queue, keyboard.queue.used_id)
+
+        (keyboard.event.type == VIRTIO_EVENT_KEY) {
+            (keyboard.event.code == KEY_LEFT_SHIFT) {
+                keyboard.shift = yes
+                (keyboard.event.value == 0) {
+                    keyboard.shift = no
+                }
+            }
+            (keyboard.event.code == KEY_RIGHT_SHIFT) {
+                keyboard.shift = yes
+                (keyboard.event.value == 0) {
+                    keyboard.shift = no
+                }
+            }
+        }
         out keyboard.event
     }
 
-    @offset = keyboard.queue.used_id * 8
-    keyboard.event.ready = yes
-    keyboard.event.type = num.from(mem.load16(virtio_mmio.virtio_place(keyboard.queue.buffers), usize.from(offset)))
-    keyboard.event.code = num.from(mem.load16(virtio_mmio.virtio_place(keyboard.queue.buffers), usize.from(offset + 2)))
-    keyboard.event.value = virtio_mmio.virtio_signed32(keyboard.queue.buffers, offset + 4)
-    virtio_mmio.virtio_recycle(keyboard.queue, keyboard.queue.used_id)
-
-    (keyboard.event.type == VIRTIO_EVENT_KEY) {
-        (keyboard.event.code == KEY_LEFT_SHIFT) {
-            keyboard.shift = yes
-            (keyboard.event.value == 0) {
-                keyboard.shift = no
+    skill keyboard_read(keyboard) {
+        @attempt = 0
+        always {
+            @event = keyboard_poll(keyboard)
+            (event.ready == yes) {
+                (event.type == VIRTIO_EVENT_KEY) {
+                    out event
+                }
             }
+            attempt = attempt + 1
         }
-        (keyboard.event.code == KEY_RIGHT_SHIFT) {
-            keyboard.shift = yes
-            (keyboard.event.value == 0) {
-                keyboard.shift = no
-            }
-        }
+        out error.KeyboardTimeout
     }
-    out keyboard.event
-}
-
-skill keyboard_read(keyboard) {
-    @attempt = 0
-    always {
-        @event = keyboard_poll(keyboard)
-        (event.ready == yes) {
-            (event.type == VIRTIO_EVENT_KEY) {
-                out event
-            }
-        }
-        attempt = attempt + 1
-    }
-    out error.KeyboardTimeout
 }

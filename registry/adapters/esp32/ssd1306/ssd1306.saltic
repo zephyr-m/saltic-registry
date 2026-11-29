@@ -32,112 +32,117 @@ STEP = 6
 PIECE = 30
 INIT = [174, 213, 128, 168, 63, 211, 0, 64, 141, 20, 32, 0, 161, 200, 218, 18, 129, 207, 217, 241, 219, 64, 164, 166, 175]
 
-skill command(bytes) {
-    out i2c.send(group.concat([ADDRESS, COMMANDS], bytes))
-}
+Display = Box {
+    i2c_ops = i2c.I2c {},
+    font_ops = font.Font {}
 
-skill stream(bytes) {
-    @at = 0
-    @count = group.count(bytes)
-    drum (count / PIECE + 1) {
-        (at < count) {
-            @end = at + PIECE
-            (end > count) {
-                end = count
-            }
-            i2c.send(group.concat([ADDRESS, DATA], group.slice(bytes, at, end)))
-            at = end
-        }
+    skill command(bytes) {
+        out i2c_ops.send(group.concat([ADDRESS, COMMANDS], bytes))
     }
-    out none
-}
 
-skill column(glyph, x) {
-    @byte = 0
-    @weight = 1
-    @mask = 16
-    drum (x) {
-        mask = mask / 2
-    }
-    drum (8) {
-        (group.get(glyph, beat) / mask % 2 == 1) {
-            byte = byte + weight
-        }
-        weight = weight * 2
-    }
-    out byte
-}
-
-skill page(index, text) {
-    command([34, index, index, 33, 0, WIDTH - 1])
-    @bytes = []
-    @at = 0
-    drum (str.bytes(text)) {
-        (at < str.bytes(text)) {
-            (group.count(bytes) + STEP <= WIDTH) {
-                @code = font.font_decode(text, at)
-                @glyph = group.get(spleen.GLYPHS_5X8, font.font_glyph_index(code.value))
-                drum (GLYPH) {
-                    bytes = group.add(bytes, column(glyph, beat))
+    skill stream(bytes) {
+        @at = 0
+        @count = group.count(bytes)
+        drum (count / PIECE + 1) {
+            (at < count) {
+                @end = at + PIECE
+                (end > count) {
+                    end = count
                 }
-                bytes = group.add(bytes, 0)
-                at = at + code.width
-            }
-            (group.count(bytes) + STEP > WIDTH) {
-                at = str.bytes(text)
+                i2c_ops.send(group.concat([ADDRESS, DATA], group.slice(bytes, at, end)))
+                at = end
             }
         }
+        out none
     }
-    drum (WIDTH - group.count(bytes)) {
-        bytes = group.add(bytes, 0)
-    }
-    out stream(bytes)
-}
 
-skill start() {
-    i2c.setup()
-    out command(INIT)
-}
-
-skill lines(texts) {
-    drum (PAGES) {
-        @text = ""
-        (beat < group.count(texts)) {
-            text = group.get(texts, beat)
+    skill column(glyph, x) {
+        @byte = 0
+        @weight = 1
+        @mask = 16
+        drum (x) {
+            mask = mask / 2
         }
-        page(beat, text)
-    }
-    out none
-}
-
-skill picture() {
-    out region(0, PAGES - 1, 0, WIDTH - 1)
-}
-
-skill region(first_page, last_page, left, right) {
-    command([33, left, right, 34, first_page, last_page])
-    @width = right - left + 1
-    @total = width * (last_page - first_page + 1)
-    @fifo = i2c.fifo()
-    @zero = usize.from(0)
-    @sent = 0
-    drum (total / PIECE + 1) {
-        @end = sent + PIECE
-        (end > total) {
-            end = total
-        }
-        (end > sent) {
-            i2c.begin()
-            i2c.push(ADDRESS)
-            i2c.push(DATA)
-            drum (end - sent) {
-                @index = sent + beat
-                @at = (first_page + index / width) * WIDTH + left + index % width
-                mem.store32(fifo, zero, u32.from(arena.load8(at)))
+        drum (8) {
+            (group.get(glyph, beat) / mask % 2 == 1) {
+                byte = byte + weight
             }
-            i2c.finish(end - sent + 2)
+            weight = weight * 2
         }
-        sent = end
+        out byte
     }
-    out none
+
+    skill page(index, text) {
+        command([34, index, index, 33, 0, WIDTH - 1])
+        @bytes = []
+        @at = 0
+        drum (str.bytes(text)) {
+            (at < str.bytes(text)) {
+                (group.count(bytes) + STEP <= WIDTH) {
+                    @code = font_ops.font_decode(text, at)
+                    @glyph = group.get(spleen.GLYPHS_5X8, font_ops.font_glyph_index(code.value))
+                    drum (GLYPH) {
+                        bytes = group.add(bytes, column(glyph, beat))
+                    }
+                    bytes = group.add(bytes, 0)
+                    at = at + code.width
+                }
+                (group.count(bytes) + STEP > WIDTH) {
+                    at = str.bytes(text)
+                }
+            }
+        }
+        drum (WIDTH - group.count(bytes)) {
+            bytes = group.add(bytes, 0)
+        }
+        out stream(bytes)
+    }
+
+    skill start() {
+        i2c_ops.setup()
+        out command(INIT)
+    }
+
+    skill lines(texts) {
+        drum (PAGES) {
+            @text = ""
+            (beat < group.count(texts)) {
+                text = group.get(texts, beat)
+            }
+            page(beat, text)
+        }
+        out none
+    }
+
+    skill picture() {
+        out region(0, PAGES - 1, 0, WIDTH - 1)
+    }
+
+    skill region(first_page, last_page, left, right) {
+        command([33, left, right, 34, first_page, last_page])
+        @width = right - left + 1
+        @total = width * (last_page - first_page + 1)
+        @fifo = i2c_ops.fifo()
+        @zero = usize.from(0)
+        @sent = 0
+        drum (total / PIECE + 1) {
+            @end = sent + PIECE
+            (end > total) {
+                end = total
+            }
+            (end > sent) {
+                i2c_ops.begin()
+                i2c_ops.push(ADDRESS)
+                i2c_ops.push(DATA)
+                drum (end - sent) {
+                    @index = sent + beat
+                    @at = (first_page + index / width) * WIDTH + left + index % width
+                    mem.store32(fifo, zero, u32.from(arena.load8(at)))
+                }
+                i2c_ops.finish(end - sent + 2)
+            }
+            sent = end
+        }
+        out none
+    }
 }

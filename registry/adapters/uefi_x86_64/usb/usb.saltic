@@ -2,7 +2,7 @@
 -- GUID и смещения UsbIo (USB_IO_GUID, USB_DEVICE_DESCRIPTOR, SCRATCH_*) —
 -- общие с camera.
 --
--- class_name(code, subclass) -> имя класса USB по-русски
+-- usb_class_name(code, subclass) -> имя класса USB по-русски
 -- string_of(base, usb_io, index) -> строковый дескриптор (английский) или ""
 -- isochronous_answer(base, usb_io) -> текст: умеет ли прошивка изохронную передачу
 -- interface_line(base, index, handle) -> строка об интерфейсе
@@ -32,147 +32,153 @@ SCRATCH_DATA = 1104
 VIDEO_CLASS = 14
 NAME_LIMIT = 64
 
-skill class_name(code, subclass) {
-    (code == 1) {
-        out "звук"
-    }
-    (code == 2) {
-        out "связь"
-    }
-    (code == 3) {
-        out "ввод"
-    }
-    (code == 8) {
-        out "накопитель"
-    }
-    (code == 9) {
-        out "хаб"
-    }
-    (code == 11) {
-        out "смарт-карта"
-    }
-    (code == 224) {
-        out "радио (Bluetooth)"
-    }
-    (code == 255) {
-        out "своё у производителя"
-    }
-    (code == VIDEO_CLASS) {
-        (subclass == 1) {
-            out "видео: управление (камера!)"
+Usb = Box {
+    files_ops = files.Files {},
+    uefi_ops = uefi.Uefi {},
+    firmware_ops = firmware.Firmware {}
+
+    skill usb_class_name(code, subclass) {
+        (code == 1) {
+            out "звук"
         }
-        (subclass == 2) {
-            out "видео: поток кадров"
+        (code == 2) {
+            out "связь"
         }
-        out "видео"
-    }
-    out "класс {code}"
-}
-
-skill string_of(base, usb_io, index) {
-    (index == 0) {
-        out ""
-    }
-    @at = firmware.scratch(base, SCRATCH_STRING)
-    @asked = firmware.call(base, firmware.pointer(usb_io, base, USB_STRING_DESCRIPTOR), [usb_io, firmware.number(ENGLISH), firmware.number(index), at])
-    (asked.failed == yes) {
-        out ""
-    }
-    out files.read_wide(base, firmware.pointer(at, base, 0), 0, NAME_LIMIT)
-}
-
-skill isochronous_answer(base, usb_io) {
-    @status = firmware.scratch(base, SCRATCH_STATUS)
-    @data = firmware.scratch(base, SCRATCH_DATA)
-    @asked = firmware.call(base, firmware.pointer(usb_io, base, USB_ISOCHRONOUS), [usb_io, firmware.number(129), data, firmware.number(0), status])
-    (asked.failed == no) {
-        out "изохронная передача: прошивка приняла вызов"
-    }
-    (asked.value == 3) {
-        out "изохронная передача: прошивка не умеет (Unsupported)"
-    }
-    @code = asked.value
-    out "изохронная передача: ответ прошивки {code}"
-}
-
-skill interface_line(base, index, handle) {
-    @usb_io = files.protocol_of(base, handle, USB_IO_GUID) rescue |err| {
-        out "  {index}: нет UsbIo"
-    }
-    @device = firmware.scratch(base, SCRATCH_DESCRIPTOR)
-    @got = firmware.call(base, firmware.pointer(usb_io, base, USB_DEVICE_DESCRIPTOR), [usb_io, device])
-    (got.failed == yes) {
-        out "  {index}: нет описания устройства"
-    }
-    @vendor = firmware.hex(firmware.read16(device, base, 8), 4)
-    @model = firmware.hex(firmware.read16(device, base, 10), 4)
-    @product = string_of(base, usb_io, firmware.read8(device, base, 15))
-    @maker = string_of(base, usb_io, firmware.read8(device, base, 14))
-    @face = firmware.scratch(base, SCRATCH_DESCRIPTOR)
-    @asked = firmware.call(base, firmware.pointer(usb_io, base, USB_INTERFACE_DESCRIPTOR), [usb_io, face])
-    (asked.failed == yes) {
-        out "  {index}: {vendor}:{model} {maker} {product}, нет описания интерфейса"
-    }
-    @slot = firmware.read8(face, base, 2)
-    @code = firmware.read8(face, base, 5)
-    @kind = class_name(code, firmware.read8(face, base, 6))
-    @line = "  {index}: {vendor}:{model} интерфейс {slot}, {kind} | {maker} {product}"
-    (code == VIDEO_CLASS) {
-        out str.concat(line, str.concat("\n     ", isochronous_answer(base, usb_io)))
-    }
-    out line
-}
-
-skill report(base) {
-    @connected = files.connect_all(base)
-    @handles = files.handles_with(base, files.BY_PROTOCOL, USB_IO_GUID)
-    @total = group.count(handles)
-    @controllers = group.count(files.handles_with(base, files.BY_PROTOCOL, USB2_HC_GUID))
-    @lines = ["подключил драйверы к {connected} устройствам", "контроллеров USB у прошивки: {controllers}", "интерфейсов USB: {total}"]
-    drum (handles) {
-        lines = group.add(lines, interface_line(base, beat, group.get(handles, beat)))
-    }
-    out str.join(lines, "\n")
-}
-
-skill guid_text(base, at) {
-    @first = str.concat(firmware.hex(firmware.read16(at, base, 2), 4), firmware.hex(firmware.read16(at, base, 0), 4))
-    @text = "{first}-"
-    @second = firmware.hex(firmware.read16(at, base, 4), 4)
-    @third = firmware.hex(firmware.read16(at, base, 6), 4)
-    text = str.concat(text, "{second}-{third}-")
-    drum (8) {
-        (beat == 2) {
-            text = str.concat(text, "-")
+        (code == 3) {
+            out "ввод"
         }
-        text = str.concat(text, firmware.hex(firmware.read8(at, base, 8 + beat), 2))
+        (code == 8) {
+            out "накопитель"
+        }
+        (code == 9) {
+            out "хаб"
+        }
+        (code == 11) {
+            out "смарт-карта"
+        }
+        (code == 224) {
+            out "радио (Bluetooth)"
+        }
+        (code == 255) {
+            out "своё у производителя"
+        }
+        (code == VIDEO_CLASS) {
+            (subclass == 1) {
+                out "видео: управление (камера!)"
+            }
+            (subclass == 2) {
+                out "видео: поток кадров"
+            }
+            out "видео"
+        }
+        out "класс {code}"
     }
-    out text
-}
 
-skill protocols(base, words) {
-    @parse_ops = parse.TextParse {}
-    files.connect_all(base)
-    @disks = files.handles_with(base, files.BY_PROTOCOL, files.BLOCK_IO_GUID)
-    @index = 0
-    (group.count(words) > 1) {
-        @asked_index = parse_ops.parse_hex(group.get(words, 1))
-        index = asked_index
+    skill string_of(base, usb_io, index) {
+        (index == 0) {
+            out ""
+        }
+        @at = firmware_ops.scratch(base, SCRATCH_STRING)
+        @asked = firmware_ops.fw_call(base, firmware_ops.pointer(usb_io, base, USB_STRING_DESCRIPTOR), [usb_io, firmware_ops.number(ENGLISH), firmware_ops.number(index), at])
+        (asked.failed == yes) {
+            out ""
+        }
+        out files_ops.read_wide(base, firmware_ops.pointer(at, base, 0), 0, NAME_LIMIT)
     }
-    (index >= group.count(disks)) {
-        out "нет диска {index}"
+
+    skill isochronous_answer(base, usb_io) {
+        @status = firmware_ops.scratch(base, SCRATCH_STATUS)
+        @data = firmware_ops.scratch(base, SCRATCH_DATA)
+        @asked = firmware_ops.fw_call(base, firmware_ops.pointer(usb_io, base, USB_ISOCHRONOUS), [usb_io, firmware_ops.number(129), data, firmware_ops.number(0), status])
+        (asked.failed == no) {
+            out "изохронная передача: прошивка приняла вызов"
+        }
+        (asked.value == 3) {
+            out "изохронная передача: прошивка не умеет (Unsupported)"
+        }
+        @code = asked.value
+        out "изохронная передача: ответ прошивки {code}"
     }
-    @services = uefi.boot_services(base)
-    @list_at = firmware.scratch(base, SCRATCH_STRING)
-    @count_at = firmware.scratch(base, SCRATCH_STATUS)
-    @asked = firmware.call(base, firmware.pointer(services, base, PROTOCOLS_PER_HANDLE), [group.get(disks, index), list_at, count_at])
-    (asked.failed == yes) {
-        out "прошивка не отдала протоколы"
+
+    skill interface_line(base, index, handle) {
+        @usb_io = files_ops.protocol_of(base, handle, USB_IO_GUID) rescue |err| {
+            out "  {index}: нет UsbIo"
+        }
+        @device = firmware_ops.scratch(base, SCRATCH_DESCRIPTOR)
+        @got = firmware_ops.fw_call(base, firmware_ops.pointer(usb_io, base, USB_DEVICE_DESCRIPTOR), [usb_io, device])
+        (got.failed == yes) {
+            out "  {index}: нет описания устройства"
+        }
+        @vendor = firmware_ops.hex(firmware_ops.read16(device, base, 8), 4)
+        @model = firmware_ops.hex(firmware_ops.read16(device, base, 10), 4)
+        @product = string_of(base, usb_io, firmware_ops.read8(device, base, 15))
+        @maker = string_of(base, usb_io, firmware_ops.read8(device, base, 14))
+        @face = firmware_ops.scratch(base, SCRATCH_DESCRIPTOR)
+        @asked = firmware_ops.fw_call(base, firmware_ops.pointer(usb_io, base, USB_INTERFACE_DESCRIPTOR), [usb_io, face])
+        (asked.failed == yes) {
+            out "  {index}: {vendor}:{model} {maker} {product}, нет описания интерфейса"
+        }
+        @slot = firmware_ops.read8(face, base, 2)
+        @code = firmware_ops.read8(face, base, 5)
+        @kind = usb_class_name(code, firmware_ops.read8(face, base, 6))
+        @line = "  {index}: {vendor}:{model} интерфейс {slot}, {kind} | {maker} {product}"
+        (code == VIDEO_CLASS) {
+            out str.concat(line, str.concat("\n     ", isochronous_answer(base, usb_io)))
+        }
+        out line
     }
-    @list = firmware.pointer(list_at, base, 0)
-    @lines = ["протоколы диска {index}:"]
-    drum (firmware.read16(count_at, base, 0)) {
-        lines = group.add(lines, str.concat("  ", guid_text(base, firmware.pointer(list, base, beat * 8))))
+
+    skill report(base) {
+        @connected = files_ops.connect_all(base)
+        @handles = files_ops.handles_with(base, files.BY_PROTOCOL, USB_IO_GUID)
+        @total = group.count(handles)
+        @controllers = group.count(files_ops.handles_with(base, files.BY_PROTOCOL, USB2_HC_GUID))
+        @lines = ["подключил драйверы к {connected} устройствам", "контроллеров USB у прошивки: {controllers}", "интерфейсов USB: {total}"]
+        drum (handles) {
+            lines = group.add(lines, interface_line(base, beat, group.get(handles, beat)))
+        }
+        out str.join(lines, "\n")
     }
-    out str.join(lines, "\n")
+
+    skill guid_text(base, at) {
+        @first = str.concat(firmware_ops.hex(firmware_ops.read16(at, base, 2), 4), firmware_ops.hex(firmware_ops.read16(at, base, 0), 4))
+        @text = "{first}-"
+        @second = firmware_ops.hex(firmware_ops.read16(at, base, 4), 4)
+        @third = firmware_ops.hex(firmware_ops.read16(at, base, 6), 4)
+        text = str.concat(text, "{second}-{third}-")
+        drum (8) {
+            (beat == 2) {
+                text = str.concat(text, "-")
+            }
+            text = str.concat(text, firmware_ops.hex(firmware_ops.read8(at, base, 8 + beat), 2))
+        }
+        out text
+    }
+
+    skill protocols(base, words) {
+        @parse_ops = parse.TextParse {}
+        files_ops.connect_all(base)
+        @disks = files_ops.handles_with(base, files.BY_PROTOCOL, files.BLOCK_IO_GUID)
+        @index = 0
+        (group.count(words) > 1) {
+            @asked_index = parse_ops.parse_hex(group.get(words, 1))
+            index = asked_index
+        }
+        (index >= group.count(disks)) {
+            out "нет диска {index}"
+        }
+        @services = uefi_ops.boot_services(base)
+        @list_at = firmware_ops.scratch(base, SCRATCH_STRING)
+        @count_at = firmware_ops.scratch(base, SCRATCH_STATUS)
+        @asked = firmware_ops.fw_call(base, firmware_ops.pointer(services, base, PROTOCOLS_PER_HANDLE), [group.get(disks, index), list_at, count_at])
+        (asked.failed == yes) {
+            out "прошивка не отдала протоколы"
+        }
+        @list = firmware_ops.pointer(list_at, base, 0)
+        @lines = ["протоколы диска {index}:"]
+        drum (firmware_ops.read16(count_at, base, 0)) {
+            lines = group.add(lines, str.concat("  ", guid_text(base, firmware_ops.pointer(list, base, beat * 8))))
+        }
+        out str.join(lines, "\n")
+    }
 }

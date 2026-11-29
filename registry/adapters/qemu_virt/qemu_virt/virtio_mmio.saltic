@@ -94,241 +94,243 @@ VirtioQueue = Box {
     used_length = 0
 }
 
-skill virtio_find_nth(device_id, occurrence) {
-    @slot = 0
-    @found = 0
-    drum (VIRTIO_SLOT_COUNT) {
-        @device = [VIRTIO_MMIO_HIGH, (slot + 1) * VIRTIO_SLOT_SIZE]
-        @found_id = num.from(mem.load32(virtio_place(device), usize.from(VIRTIO_DEVICE_ID)))
-        (found_id == device_id) {
-            @version = num.from(mem.load32(virtio_place(device), usize.from(VIRTIO_VERSION)))
-            (version == 2) {
-                (found == occurrence) {
-                    out device
-                }
-                found = found + 1
-            }
-        }
-        slot = slot + 1
-    }
-    out []
-}
-
-skill virtio_word(pair) {
-    out u32.from(group.get(pair, 0)) * u32.from(65536) + u32.from(group.get(pair, 1))
-}
-
-skill virtio_place(pair) {
-    out address.from(virtio_word(pair))
-}
-
-skill virtio_signed32(pair, offset) {
-    @low = num.from(mem.load16(virtio_place(pair), usize.from(offset)))
-    @high = num.from(mem.load16(virtio_place(pair), usize.from(offset + 2)))
-    (high > 32767) {
-        high = high - 65536
-    }
-    out high * 65536 + low
-}
-
-skill virtio_find(device_id) {
-    out virtio_find_nth(device_id, 0)
-}
-
-skill virtio_input_has_absolute(device) {
-    mem.store8(virtio_place(device), usize.from(VIRTIO_DEVICE_CONFIG + VIRTIO_INPUT_CFG_SELECT), u8.from(VIRTIO_INPUT_CFG_EVENT_BITS))
-    mem.store8(virtio_place(device), usize.from(VIRTIO_DEVICE_CONFIG + VIRTIO_INPUT_CFG_SUBSELECT), u8.from(VIRTIO_INPUT_EVENT_ABSOLUTE))
-    cpu.fence()
-    out (num.from(mem.load8(virtio_place(device), usize.from(VIRTIO_DEVICE_CONFIG + VIRTIO_INPUT_CFG_SIZE))) > 0)
-}
-
-skill virtio_find_input(absolute) {
-    drum (VIRTIO_SLOT_COUNT) {
-        @device = [VIRTIO_MMIO_HIGH, (beat + 1) * VIRTIO_SLOT_SIZE]
-        @found_id = num.from(mem.load32(virtio_place(device), usize.from(VIRTIO_DEVICE_ID)))
-        (found_id == VIRTIO_INPUT_DEVICE) {
-            @version = num.from(mem.load32(virtio_place(device), usize.from(VIRTIO_VERSION)))
-            (version == 2) {
-                @has_absolute = virtio_input_has_absolute(device)
-                (has_absolute == absolute) {
-                    out device
+Virtio = Box {
+    skill virtio_find_nth(device_id, occurrence) {
+        @slot = 0
+        @found = 0
+        drum (VIRTIO_SLOT_COUNT) {
+            @device = [VIRTIO_MMIO_HIGH, (slot + 1) * VIRTIO_SLOT_SIZE]
+            @found_id = num.from(mem.load32(virtio_place(device), usize.from(VIRTIO_DEVICE_ID)))
+            (found_id == device_id) {
+                @version = num.from(mem.load32(virtio_place(device), usize.from(VIRTIO_VERSION)))
+                (version == 2) {
+                    (found == occurrence) {
+                        out device
+                    }
+                    found = found + 1
                 }
             }
+            slot = slot + 1
         }
-    }
-    out []
-}
-
-skill virtio_prepare(device) {
-    mem.store32(virtio_place(device), usize.from(VIRTIO_STATUS), u32.from(0))
-    mem.store32(virtio_place(device), usize.from(VIRTIO_STATUS), u32.from(VIRTIO_STATUS_ACKNOWLEDGE))
-    mem.store32(virtio_place(device), usize.from(VIRTIO_STATUS), u32.from(VIRTIO_STATUS_DRIVER))
-
-    mem.store32(virtio_place(device), usize.from(VIRTIO_DEVICE_FEATURES_SELECT), u32.from(1))
-    @features = num.from(mem.load32(virtio_place(device), usize.from(VIRTIO_DEVICE_FEATURES)))
-    (features < VIRTIO_VERSION_1) {
-        out no
+        out []
     }
 
-    mem.store32(virtio_place(device), usize.from(VIRTIO_DRIVER_FEATURES_SELECT), u32.from(0))
-    mem.store32(virtio_place(device), usize.from(VIRTIO_DRIVER_FEATURES), u32.from(0))
-    mem.store32(virtio_place(device), usize.from(VIRTIO_DRIVER_FEATURES_SELECT), u32.from(1))
-    mem.store32(virtio_place(device), usize.from(VIRTIO_DRIVER_FEATURES), u32.from(VIRTIO_VERSION_1))
-    mem.store32(virtio_place(device), usize.from(VIRTIO_STATUS), u32.from(VIRTIO_STATUS_FEATURES_OK))
-
-    @status = num.from(mem.load32(virtio_place(device), usize.from(VIRTIO_STATUS)))
-    (status < VIRTIO_STATUS_FEATURES_OK) {
-        out no
+    skill virtio_word(pair) {
+        out u32.from(group.get(pair, 0)) * u32.from(65536) + u32.from(group.get(pair, 1))
     }
-    out yes
-}
 
-skill virtio_queue_address(memory_slot, offset) {
-    @total = memory_slot * VIRTIO_QUEUE_REGION_SIZE + offset
-    @carry = total / 65536
-    out [VIRTIO_QUEUE_MEMORY_HIGH + carry, total - carry * 65536]
-}
-
-skill virtio_descriptor_address(buffers, index) {
-    @total = group.get(buffers, 1) + index * 8
-    @carry = total / 65536
-    out [group.get(buffers, 0) + carry, total - carry * 65536]
-}
-
-skill virtio_initialize_empty_memory(descriptors, available, used) {
-    mem.store16(virtio_place(available), usize.from(0), u16.from(0))
-    mem.store16(virtio_place(available), usize.from(2), u16.from(0))
-    mem.store16(virtio_place(used), usize.from(0), u16.from(0))
-    mem.store16(virtio_place(used), usize.from(2), u16.from(0))
-
-    drum (VIRTIO_QUEUE_COUNT) {
-        @descriptor_offset = beat * 16
-        mem.store32(virtio_place(descriptors), usize.from(descriptor_offset), u32.from(0))
-        mem.store32(virtio_place(descriptors), usize.from(descriptor_offset + 4), u32.from(0))
-        mem.store32(virtio_place(descriptors), usize.from(descriptor_offset + 8), u32.from(0))
-        mem.store16(virtio_place(descriptors), usize.from(descriptor_offset + 12), u16.from(0))
-        mem.store16(virtio_place(descriptors), usize.from(descriptor_offset + 14), u16.from(0))
-        mem.store16(virtio_place(available), usize.from(4 + beat * 2), u16.from(0))
-        mem.store32(virtio_place(used), usize.from(4 + beat * 8), u32.from(0))
-        mem.store32(virtio_place(used), usize.from(8 + beat * 8), u32.from(0))
+    skill virtio_place(pair) {
+        out address.from(virtio_word(pair))
     }
-    cpu.fence()
-    out none
-}
 
-skill virtio_open_empty_queue(device, queue_index, memory_slot) {
-    mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_SELECT), u32.from(queue_index))
-    @maximum = num.from(mem.load32(virtio_place(device), usize.from(VIRTIO_QUEUE_SIZE_MAX)))
-    (maximum < VIRTIO_QUEUE_COUNT) {
+    skill virtio_signed32(pair, offset) {
+        @low = num.from(mem.load16(virtio_place(pair), usize.from(offset)))
+        @high = num.from(mem.load16(virtio_place(pair), usize.from(offset + 2)))
+        (high > 32767) {
+            high = high - 65536
+        }
+        out high * 65536 + low
+    }
+
+    skill virtio_find(device_id) {
+        out virtio_find_nth(device_id, 0)
+    }
+
+    skill virtio_input_has_absolute(device) {
+        mem.store8(virtio_place(device), usize.from(VIRTIO_DEVICE_CONFIG + VIRTIO_INPUT_CFG_SELECT), u8.from(VIRTIO_INPUT_CFG_EVENT_BITS))
+        mem.store8(virtio_place(device), usize.from(VIRTIO_DEVICE_CONFIG + VIRTIO_INPUT_CFG_SUBSELECT), u8.from(VIRTIO_INPUT_EVENT_ABSOLUTE))
+        cpu.fence()
+        out (num.from(mem.load8(virtio_place(device), usize.from(VIRTIO_DEVICE_CONFIG + VIRTIO_INPUT_CFG_SIZE))) > 0)
+    }
+
+    skill virtio_find_input(absolute) {
+        drum (VIRTIO_SLOT_COUNT) {
+            @device = [VIRTIO_MMIO_HIGH, (beat + 1) * VIRTIO_SLOT_SIZE]
+            @found_id = num.from(mem.load32(virtio_place(device), usize.from(VIRTIO_DEVICE_ID)))
+            (found_id == VIRTIO_INPUT_DEVICE) {
+                @version = num.from(mem.load32(virtio_place(device), usize.from(VIRTIO_VERSION)))
+                (version == 2) {
+                    @has_absolute = virtio_input_has_absolute(device)
+                    (has_absolute == absolute) {
+                        out device
+                    }
+                }
+            }
+        }
+        out []
+    }
+
+    skill virtio_prepare(device) {
+        mem.store32(virtio_place(device), usize.from(VIRTIO_STATUS), u32.from(0))
+        mem.store32(virtio_place(device), usize.from(VIRTIO_STATUS), u32.from(VIRTIO_STATUS_ACKNOWLEDGE))
+        mem.store32(virtio_place(device), usize.from(VIRTIO_STATUS), u32.from(VIRTIO_STATUS_DRIVER))
+
+        mem.store32(virtio_place(device), usize.from(VIRTIO_DEVICE_FEATURES_SELECT), u32.from(1))
+        @features = num.from(mem.load32(virtio_place(device), usize.from(VIRTIO_DEVICE_FEATURES)))
+        (features < VIRTIO_VERSION_1) {
+            out no
+        }
+
+        mem.store32(virtio_place(device), usize.from(VIRTIO_DRIVER_FEATURES_SELECT), u32.from(0))
+        mem.store32(virtio_place(device), usize.from(VIRTIO_DRIVER_FEATURES), u32.from(0))
+        mem.store32(virtio_place(device), usize.from(VIRTIO_DRIVER_FEATURES_SELECT), u32.from(1))
+        mem.store32(virtio_place(device), usize.from(VIRTIO_DRIVER_FEATURES), u32.from(VIRTIO_VERSION_1))
+        mem.store32(virtio_place(device), usize.from(VIRTIO_STATUS), u32.from(VIRTIO_STATUS_FEATURES_OK))
+
+        @status = num.from(mem.load32(virtio_place(device), usize.from(VIRTIO_STATUS)))
+        (status < VIRTIO_STATUS_FEATURES_OK) {
+            out no
+        }
+        out yes
+    }
+
+    skill virtio_queue_address(memory_slot, offset) {
+        @total = memory_slot * VIRTIO_QUEUE_REGION_SIZE + offset
+        @carry = total / 65536
+        out [VIRTIO_QUEUE_MEMORY_HIGH + carry, total - carry * 65536]
+    }
+
+    skill virtio_descriptor_address(buffers, index) {
+        @total = group.get(buffers, 1) + index * 8
+        @carry = total / 65536
+        out [group.get(buffers, 0) + carry, total - carry * 65536]
+    }
+
+    skill virtio_initialize_empty_memory(descriptors, available, used) {
+        mem.store16(virtio_place(available), usize.from(0), u16.from(0))
+        mem.store16(virtio_place(available), usize.from(2), u16.from(0))
+        mem.store16(virtio_place(used), usize.from(0), u16.from(0))
+        mem.store16(virtio_place(used), usize.from(2), u16.from(0))
+
+        drum (VIRTIO_QUEUE_COUNT) {
+            @descriptor_offset = beat * 16
+            mem.store32(virtio_place(descriptors), usize.from(descriptor_offset), u32.from(0))
+            mem.store32(virtio_place(descriptors), usize.from(descriptor_offset + 4), u32.from(0))
+            mem.store32(virtio_place(descriptors), usize.from(descriptor_offset + 8), u32.from(0))
+            mem.store16(virtio_place(descriptors), usize.from(descriptor_offset + 12), u16.from(0))
+            mem.store16(virtio_place(descriptors), usize.from(descriptor_offset + 14), u16.from(0))
+            mem.store16(virtio_place(available), usize.from(4 + beat * 2), u16.from(0))
+            mem.store32(virtio_place(used), usize.from(4 + beat * 8), u32.from(0))
+            mem.store32(virtio_place(used), usize.from(8 + beat * 8), u32.from(0))
+        }
+        cpu.fence()
+        out none
+    }
+
+    skill virtio_open_empty_queue(device, queue_index, memory_slot) {
+        mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_SELECT), u32.from(queue_index))
+        @maximum = num.from(mem.load32(virtio_place(device), usize.from(VIRTIO_QUEUE_SIZE_MAX)))
+        (maximum < VIRTIO_QUEUE_COUNT) {
+            out VirtioQueue {
+                status = 3
+            }
+        }
+
+        @descriptors = virtio_queue_address(memory_slot, 0)
+        @available = virtio_queue_address(memory_slot, 4096)
+        @used = virtio_queue_address(memory_slot, 8192)
+        @buffers = virtio_queue_address(memory_slot, 12288)
+        virtio_initialize_empty_memory(descriptors, available, used)
+        mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_SIZE), u32.from(VIRTIO_QUEUE_COUNT))
+        mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_DESC_LOW), virtio_word(descriptors))
+        mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_DESC_HIGH), u32.from(0))
+        mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_DRIVER_LOW), virtio_word(available))
+        mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_DRIVER_HIGH), u32.from(0))
+        mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_DEVICE_LOW), virtio_word(used))
+        mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_DEVICE_HIGH), u32.from(0))
+        cpu.fence()
+        mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_READY), u32.from(1))
+
         out VirtioQueue {
-            status = 3
+            ready = yes,
+            status = 4,
+            index = queue_index,
+            device = device,
+            descriptors = descriptors,
+            available = available,
+            used = used,
+            buffers = buffers
         }
     }
 
-    @descriptors = virtio_queue_address(memory_slot, 0)
-    @available = virtio_queue_address(memory_slot, 4096)
-    @used = virtio_queue_address(memory_slot, 8192)
-    @buffers = virtio_queue_address(memory_slot, 12288)
-    virtio_initialize_empty_memory(descriptors, available, used)
-    mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_SIZE), u32.from(VIRTIO_QUEUE_COUNT))
-    mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_DESC_LOW), virtio_word(descriptors))
-    mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_DESC_HIGH), u32.from(0))
-    mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_DRIVER_LOW), virtio_word(available))
-    mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_DRIVER_HIGH), u32.from(0))
-    mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_DEVICE_LOW), virtio_word(used))
-    mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_DEVICE_HIGH), u32.from(0))
-    cpu.fence()
-    mem.store32(virtio_place(device), usize.from(VIRTIO_QUEUE_READY), u32.from(1))
-
-    out VirtioQueue {
-        ready = yes,
-        status = 4,
-        index = queue_index,
-        device = device,
-        descriptors = descriptors,
-        available = available,
-        used = used,
-        buffers = buffers
+    skill virtio_descriptor(queue, index, place, length, flags, next) {
+        @offset = index * 16
+        mem.store32(virtio_place(queue.descriptors), usize.from(offset), virtio_word(place))
+        mem.store32(virtio_place(queue.descriptors), usize.from(offset + 4), u32.from(0))
+        mem.store32(virtio_place(queue.descriptors), usize.from(offset + 8), u32.from(length))
+        mem.store16(virtio_place(queue.descriptors), usize.from(offset + 12), u16.from(flags))
+        mem.store16(virtio_place(queue.descriptors), usize.from(offset + 14), u16.from(next))
+        out none
     }
-}
 
-skill virtio_descriptor(queue, index, place, length, flags, next) {
-    @offset = index * 16
-    mem.store32(virtio_place(queue.descriptors), usize.from(offset), virtio_word(place))
-    mem.store32(virtio_place(queue.descriptors), usize.from(offset + 4), u32.from(0))
-    mem.store32(virtio_place(queue.descriptors), usize.from(offset + 8), u32.from(length))
-    mem.store16(virtio_place(queue.descriptors), usize.from(offset + 12), u16.from(flags))
-    mem.store16(virtio_place(queue.descriptors), usize.from(offset + 14), u16.from(next))
-    out none
-}
+    skill virtio_offer(queue, id) {
+        @slot = queue.available_index % queue.size
+        mem.store16(virtio_place(queue.available), usize.from(4 + slot * 2), u16.from(id))
+        cpu.fence()
+        queue.available_index = queue.available_index + 1
+        mem.store16(virtio_place(queue.available), usize.from(2), u16.from(queue.available_index))
+        cpu.fence()
+        out none
+    }
 
-skill virtio_offer(queue, id) {
-    @slot = queue.available_index % queue.size
-    mem.store16(virtio_place(queue.available), usize.from(4 + slot * 2), u16.from(id))
-    cpu.fence()
-    queue.available_index = queue.available_index + 1
-    mem.store16(virtio_place(queue.available), usize.from(2), u16.from(queue.available_index))
-    cpu.fence()
-    out none
-}
+    skill virtio_notify(queue) {
+        mem.store32(virtio_place(queue.device), usize.from(VIRTIO_QUEUE_NOTIFY), u32.from(queue.index))
+        out none
+    }
 
-skill virtio_notify(queue) {
-    mem.store32(virtio_place(queue.device), usize.from(VIRTIO_QUEUE_NOTIFY), u32.from(queue.index))
-    out none
-}
+    skill virtio_activate(device) {
+        cpu.fence()
+        mem.store32(virtio_place(device), usize.from(VIRTIO_STATUS), u32.from(VIRTIO_STATUS_DRIVER_OK))
+        out none
+    }
 
-skill virtio_activate(device) {
-    cpu.fence()
-    mem.store32(virtio_place(device), usize.from(VIRTIO_STATUS), u32.from(VIRTIO_STATUS_DRIVER_OK))
-    out none
-}
-
-skill virtio_open_queue_at(device, memory_slot) {
-    @prepared = virtio_prepare(device)
-    (prepared == no) {
-        out VirtioQueue {
-            status = 2
+    skill virtio_open_queue_at(device, memory_slot) {
+        @prepared = virtio_prepare(device)
+        (prepared == no) {
+            out VirtioQueue {
+                status = 2
+            }
         }
-    }
 
-    @queue = virtio_open_empty_queue(device, 0, memory_slot)
-    (queue.ready == no) {
+        @queue = virtio_open_empty_queue(device, 0, memory_slot)
+        (queue.ready == no) {
+            out queue
+        }
+
+        drum (VIRTIO_QUEUE_COUNT) {
+            @buffer = virtio_descriptor_address(queue.buffers, beat)
+            mem.store32(virtio_place(queue.buffers), usize.from(beat * 8), u32.from(0))
+            mem.store32(virtio_place(queue.buffers), usize.from(beat * 8 + 4), u32.from(0))
+            virtio_descriptor(queue, beat, buffer, 8, VIRTIO_DESCRIPTOR_WRITE, 0)
+            virtio_offer(queue, beat)
+        }
+        virtio_activate(device)
+        virtio_notify(queue)
         out queue
     }
 
-    drum (VIRTIO_QUEUE_COUNT) {
-        @buffer = virtio_descriptor_address(queue.buffers, beat)
-        mem.store32(virtio_place(queue.buffers), usize.from(beat * 8), u32.from(0))
-        mem.store32(virtio_place(queue.buffers), usize.from(beat * 8 + 4), u32.from(0))
-        virtio_descriptor(queue, beat, buffer, 8, VIRTIO_DESCRIPTOR_WRITE, 0)
-        virtio_offer(queue, beat)
-    }
-    virtio_activate(device)
-    virtio_notify(queue)
-    out queue
-}
-
-skill virtio_open_queue(device) {
-    out virtio_open_queue_at(device, 0)
-}
-
-skill virtio_next_used(queue) {
-    cpu.fence()
-    @device_index = num.from(mem.load16(virtio_place(queue.used), usize.from(2)))
-    (device_index == queue.used_index) {
-        out no
+    skill virtio_open_queue(device) {
+        out virtio_open_queue_at(device, 0)
     }
 
-    @slot = queue.used_index % queue.size
-    @offset = 4 + slot * 8
-    queue.used_id = num.from(mem.load32(virtio_place(queue.used), usize.from(offset)))
-    queue.used_length = num.from(mem.load32(virtio_place(queue.used), usize.from(offset + 4)))
-    queue.used_index = queue.used_index + 1
-    out yes
-}
+    skill virtio_next_used(queue) {
+        cpu.fence()
+        @device_index = num.from(mem.load16(virtio_place(queue.used), usize.from(2)))
+        (device_index == queue.used_index) {
+            out no
+        }
 
-skill virtio_recycle(queue, id) {
-    virtio_offer(queue, id)
-    virtio_notify(queue)
-    out none
+        @slot = queue.used_index % queue.size
+        @offset = 4 + slot * 8
+        queue.used_id = num.from(mem.load32(virtio_place(queue.used), usize.from(offset)))
+        queue.used_length = num.from(mem.load32(virtio_place(queue.used), usize.from(offset + 4)))
+        queue.used_index = queue.used_index + 1
+        out yes
+    }
+
+    skill virtio_recycle(queue, id) {
+        virtio_offer(queue, id)
+        virtio_notify(queue)
+        out none
+    }
 }

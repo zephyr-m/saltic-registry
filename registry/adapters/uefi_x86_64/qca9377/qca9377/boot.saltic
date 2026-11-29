@@ -4,9 +4,9 @@
 -- сегменты прошивки по таблице SEGMENTS. OTP отвечает 3 — это норма:
 -- у firmware-6 бит IGNORE_OTP_RESULT.
 --
--- settle(chip, data) -> текст — версия, настройки, плата, OTP
--- launch(chip, data) -> текст — прошивка, BMI_DONE, READY; запоминает начало писем
--- letter(chip, index) -> адрес буфера письма index в участке wifi_letters
+-- boot_settle(chip, data) -> текст — версия, настройки, плата, OTP
+-- boot_launch(chip, data) -> текст — прошивка, BMI_DONE, READY; запоминает начало писем
+-- boot_letter(chip, index) -> адрес буфера письма index в участке wifi_letters
 
 use registry.adapters.uefi_x86_64.firmware.firmware
 use registry.adapters.uefi_x86_64.qca9377.qca9377.card
@@ -34,91 +34,99 @@ APP_START = 656384
 SEGMENTS = [[9961472, 32768, 23624], [4277456, 56392, 10544], [4288000, 66936, 33704], [9985536, 100640, 565464], [683008, 666104, 67444], [656384, 733548, 26273]]
 LETTER_SLOTS = 4
 
-skill letter(chip, index) {
-    out firmware.add(rings.at(chip, "wifi_letters"), index * rings.BUFFER_BYTES)
-}
+Boot = Box {
+    bmi_ops = bmi.Bmi {},
+    diag_ops = diag.Diag {},
+    rings_ops = rings.Rings {},
+    card_ops = card.CardKit {},
+    firmware_ops = firmware.Firmware {}
 
-skill or16(a, b) {
-    @result = 0
-    @bit = 1
-    drum (16) {
-        (a / bit % 2 + b / bit % 2 > 0) {
-            result = result + bit
+    skill boot_letter(chip, index) {
+        out firmware_ops.add(rings_ops.ring_at(chip, "wifi_letters"), index * rings.BUFFER_BYTES)
+    }
+
+    skill or16(a, b) {
+        @result = 0
+        @bit = 1
+        drum (16) {
+            (a / bit % 2 + b / bit % 2 > 0) {
+                result = result + bit
+            }
+            bit = bit * 2
         }
-        bit = bit * 2
+        out result
     }
-    out result
-}
 
-skill settle(chip, data) {
-    @version = bmi.target_info(chip)
-    card.say(chip, "E. GET_TARGET_INFO: version {version} (05020001 = QCA9377 hw1.1)")
-    card.say(chip, "F. configure target: HTC version, mode, byte order, device id")
-    bmi.write32(chip, HI_APP, firmware.number(HTC_VERSION))
-    @option = bmi.read32(chip, HI_OPTION)
-    bmi.write32(chip, HI_OPTION, option - option % firmware.PAGE + or16(option % firmware.PAGE, OPTION_BITS))
-    bmi.write32(chip, HI_BE, 0)
-    bmi.write32(chip, HI_SWAP, 0)
-    bmi.write32(chip, HI_UART_EXT, firmware.number(DEVICE_ID))
-    @option_after = firmware.phys_text(bmi.read32(chip, HI_OPTION))
-    card.say(chip, "   option flag {option_after} (2208 = 1 device, AP mode, MAC from OTP)")
-    @extended = firmware.phys_text(bmi.read32(chip, HI_BOARD_EXT))
-    @board = bmi.read32(chip, HI_BOARD)
-    @board_text = firmware.phys_text(board)
-    card.say(chip, "G. board data: card wants it at {board_text}, ext area {extended} (0 = none)")
-    bmi.write_memory(chip, board, data, BOARD_BYTES, "board")
-    bmi.write32(chip, HI_BOARD_READY, firmware.number(1))
-    card.say(chip, "H. OTP: small helper program, tunes the radio for this board")
-    bmi.stream_start(chip, PATCH_ADDRESS)
-    bmi.stream_data(chip, firmware.add(data, OTP_AT), OTP_BYTES, "otp")
-    bmi.stream_start(chip, 0)
-    card.say(chip, "I. EXECUTE otp at 0x1234 ...")
-    @result = firmware.phys_text(bmi.execute(chip, PATCH_ADDRESS, 0))
-    card.say(chip, "   otp answered {result} (3 is fine: this firmware ignores the OTP result)")
-    out "версия {version}, option {option_after}, плата по {board_text}, ext {extended}, OTP ответил {result}"
-}
+    skill boot_settle(chip, data) {
+        @version = bmi_ops.target_info(chip)
+        card_ops.say(chip, "E. GET_TARGET_INFO: version {version} (05020001 = QCA9377 hw1.1)")
+        card_ops.say(chip, "F. configure target: HTC version, mode, byte order, device id")
+        bmi_ops.write32(chip, HI_APP, firmware_ops.number(HTC_VERSION))
+        @option = bmi_ops.bmi_read32(chip, HI_OPTION)
+        bmi_ops.write32(chip, HI_OPTION, option - option % firmware.PAGE + or16(option % firmware.PAGE, OPTION_BITS))
+        bmi_ops.write32(chip, HI_BE, 0)
+        bmi_ops.write32(chip, HI_SWAP, 0)
+        bmi_ops.write32(chip, HI_UART_EXT, firmware_ops.number(DEVICE_ID))
+        @option_after = firmware_ops.phys_text(bmi_ops.bmi_read32(chip, HI_OPTION))
+        card_ops.say(chip, "   option flag {option_after} (2208 = 1 device, AP mode, MAC from OTP)")
+        @extended = firmware_ops.phys_text(bmi_ops.bmi_read32(chip, HI_BOARD_EXT))
+        @board = bmi_ops.bmi_read32(chip, HI_BOARD)
+        @board_text = firmware_ops.phys_text(board)
+        card_ops.say(chip, "G. board data: card wants it at {board_text}, ext area {extended} (0 = none)")
+        bmi_ops.write_memory(chip, board, data, BOARD_BYTES, "board")
+        bmi_ops.write32(chip, HI_BOARD_READY, firmware_ops.number(1))
+        card_ops.say(chip, "H. OTP: small helper program, tunes the radio for this board")
+        bmi_ops.stream_start(chip, PATCH_ADDRESS)
+        bmi_ops.stream_data(chip, firmware_ops.add(data, OTP_AT), OTP_BYTES, "otp")
+        bmi_ops.stream_start(chip, 0)
+        card_ops.say(chip, "I. EXECUTE otp at 0x1234 ...")
+        @result = firmware_ops.phys_text(bmi_ops.execute(chip, PATCH_ADDRESS, 0))
+        card_ops.say(chip, "   otp answered {result} (3 is fine: this firmware ignores the OTP result)")
+        out "версия {version}, option {option_after}, плата по {board_text}, ext {extended}, OTP ответил {result}"
+    }
 
-skill launch(chip, data) {
-    card.say(chip, "J. firmware: 6 segments, 727 KB, the card pulls them by DMA through CE7")
-    @sent = 0
-    drum (SEGMENTS) {
-        @segment_2 = group.get(SEGMENTS, beat)
-        sent = sent + diag.segment(chip, data, segment_2, beat + 1, sent)
-    }
-    card.say(chip, "   firmware: {sent} bytes, done")
-    card.say(chip, "K. SET_APP_START 0xa0400: where the firmware begins")
-    bmi.command(chip, bmi.BMI_SET_APP_START, APP_START)
-    card.say(chip, "L. 4 empty buffers into CE1 for the firmware's letters")
-    chip.letters_from = chip.receive_at
-    drum (LETTER_SLOTS) {
-        @buffer = letter(chip, beat)
-        firmware.write_phys32(buffer, chip.base, 8, 0)
-        rings.expect(chip, buffer)
-    }
-    card.say(chip, "O. rings CE2 (WMI events to us) and CE3 (WMI commands to the card)")
-    rings.event_rings(chip)
-    card.say(chip, "M. BMI_DONE: the loader hands the card over to the firmware")
-    bmi.done(chip)
-    card.say(chip, "N. waiting up to 5 s for READY ...")
-    @got = 0
-    @waited = 0
-    drum (500) {
-        got = rings.arrived(chip, chip.letters_from)
-        (got > 0) {
-            leave
+    skill boot_launch(chip, data) {
+        card_ops.say(chip, "J. firmware: 6 segments, 727 KB, the card pulls them by DMA through CE7")
+        @sent = 0
+        drum (SEGMENTS) {
+            @segment_2 = group.get(SEGMENTS, beat)
+            sent = sent + diag_ops.diag_segment(chip, data, segment_2, beat + 1, sent)
         }
-        card.stall(chip, 10000)
-        waited = waited + 1
+        card_ops.say(chip, "   firmware: {sent} bytes, done")
+        card_ops.say(chip, "K. SET_APP_START 0xa0400: where the firmware begins")
+        bmi_ops.bmi_command(chip, bmi.BMI_SET_APP_START, APP_START)
+        card_ops.say(chip, "L. 4 empty buffers into CE1 for the firmware's letters")
+        chip.letters_from = chip.receive_at
+        drum (LETTER_SLOTS) {
+            @buffer = boot_letter(chip, beat)
+            firmware_ops.write_phys32(buffer, chip.base, 8, 0)
+            rings_ops.expect(chip, buffer)
+        }
+        card_ops.say(chip, "O. rings CE2 (WMI events to us) and CE3 (WMI commands to the card)")
+        rings_ops.event_rings(chip)
+        card_ops.say(chip, "M. BMI_DONE: the loader hands the card over to the firmware")
+        bmi_ops.done(chip)
+        card_ops.say(chip, "N. waiting up to 5 s for READY ...")
+        @got = 0
+        @waited = 0
+        drum (500) {
+            got = rings_ops.arrived(chip, chip.letters_from)
+            (got > 0) {
+                leave
+            }
+            card_ops.stall(chip, 10000)
+            waited = waited + 1
+        }
+        @indicator = card_ops.hex32(chip, card.FW_INDICATOR)
+        (got == 0) {
+            out card_ops.say(chip, "   nothing came; firmware indicator {indicator}")
+        }
+        @ready = boot_letter(chip, 0)
+        @message = firmware_ops.read16(ready, chip.base, 8)
+        @credits = firmware_ops.read16(ready, chip.base, 10)
+        @credit_size = firmware_ops.read16(ready, chip.base, 12)
+        @endpoints = firmware_ops.read8(ready, chip.base, 14)
+        card_ops.say(chip, "   letter after {waited}0 ms: message {message} (1 = READY), {credits} credits x {credit_size} bytes, {endpoints} endpoints")
+        out "READY за {waited}0 мс: сообщение {message}, кредитов {credits} по {credit_size}, endpoints {endpoints}"
     }
-    @indicator = card.hex32(chip, card.FW_INDICATOR)
-    (got == 0) {
-        out card.say(chip, "   nothing came; firmware indicator {indicator}")
-    }
-    @ready = letter(chip, 0)
-    @message = firmware.read16(ready, chip.base, 8)
-    @credits = firmware.read16(ready, chip.base, 10)
-    @credit_size = firmware.read16(ready, chip.base, 12)
-    @endpoints = firmware.read8(ready, chip.base, 14)
-    card.say(chip, "   letter after {waited}0 ms: message {message} (1 = READY), {credits} credits x {credit_size} bytes, {endpoints} endpoints")
-    out "READY за {waited}0 мс: сообщение {message}, кредитов {credits} по {credit_size}, endpoints {endpoints}"
 }

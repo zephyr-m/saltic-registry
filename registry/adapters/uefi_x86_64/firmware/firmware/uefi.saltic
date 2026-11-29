@@ -12,7 +12,7 @@
 -- wide_console(base) -> Console — выбирает самый большой текстовый режим
 -- start_image(base, image, size) -> Launched; текст выхода ребёнка — в output
 -- exit_output(base, services, size_at, data_at) -> [байты] после первого нуля
--- now(base) -> Clock
+-- uefi_now(base) -> Clock
 -- restart(base) — холодная перезагрузка
 -- pages_below_4g(base, pages) -> адрес; MemoryExhausted
 -- pages_at_address(base, place, pages) -> yes/no
@@ -93,230 +93,235 @@ Console = Box {
     rows = 0
 }
 
-skill con_out(base) {
-    out firmware.pointer(firmware.system_table(), base, SYSTEM_CON_OUT)
-}
+Uefi = Box {
+    keys_ops = keys.Keys {},
+    firmware_ops = firmware.Firmware {}
 
-skill boot_services(base) {
-    out firmware.pointer(firmware.system_table(), base, SYSTEM_BOOT_SERVICES)
-}
-
-skill query_mode(base, output, mode) {
-    @columns_at = firmware.scratch(base, 0)
-    @rows_at = firmware.scratch(base, 8)
-    @queried = firmware.call(base, firmware.pointer(output, base, TEXT_QUERY_MODE), [output, firmware.number(mode), columns_at, rows_at])
-    (queried.failed == yes) {
-        out Console {}
+    skill con_out(base) {
+        out firmware_ops.pointer(firmware_ops.system_table(), base, SYSTEM_CON_OUT)
     }
-    out Console {
-        columns = firmware.read16(columns_at, base, 0),
-        rows = firmware.read16(rows_at, base, 0)
-    }
-}
 
-skill wide_console(base) {
-    @output = con_out(base)
-    @modes = firmware.read16(firmware.pointer(output, base, TEXT_MODE), base, 0)
-    @best = 0
-    @area = 0
-    drum (modes) {
-        @size = query_mode(base, output, beat)
-        (size.columns * size.rows > area) {
-            area = size.columns * size.rows
-            best = beat
+    skill boot_services(base) {
+        out firmware_ops.pointer(firmware_ops.system_table(), base, SYSTEM_BOOT_SERVICES)
+    }
+
+    skill query_mode(base, output, mode) {
+        @columns_at = firmware_ops.scratch(base, 0)
+        @rows_at = firmware_ops.scratch(base, 8)
+        @queried = firmware_ops.fw_call(base, firmware_ops.pointer(output, base, TEXT_QUERY_MODE), [output, firmware_ops.number(mode), columns_at, rows_at])
+        (queried.failed == yes) {
+            out Console {}
+        }
+        out Console {
+            columns = firmware_ops.read16(columns_at, base, 0),
+            rows = firmware_ops.read16(rows_at, base, 0)
         }
     }
-    firmware.call(base, firmware.pointer(output, base, TEXT_SET_MODE), [output, firmware.number(best)])
-    out query_mode(base, output, best)
-}
 
-skill start_image(base, image, size) {
-    @services = boot_services(base)
-    @handle_at = firmware.scratch(base, 16)
-    @loaded = firmware.call(base, firmware.pointer(services, base, BOOT_LOAD_IMAGE), [firmware.number(0), firmware.image_handle(), firmware.number(0), image, firmware.number(size), handle_at])
-    (loaded.failed == yes) {
-        out Launched {
-            outcome = loaded
-        }
-    }
-    @child = firmware.pointer(handle_at, base, 0)
-    @size_at = firmware.scratch(base, EXIT_SIZE_AT)
-    @data_at = firmware.scratch(base, EXIT_DATA_AT)
-    firmware.write64(size_at, base, 0, 0)
-    firmware.write64(data_at, base, 0, 0)
-    @outcome = firmware.call(base, firmware.pointer(services, base, BOOT_START_IMAGE), [child, size_at, data_at])
-    out Launched {
-        outcome = outcome,
-        output = exit_output(base, services, size_at, data_at)
-    }
-}
-
-skill exit_output(base, services, size_at, data_at) {
-    @size = firmware.read16(size_at, base, 0)
-    (firmware.read16(size_at, base, 2) > 0) {
-        size = OUTPUT_LIMIT
-    }
-    (size == 0) {
-        out []
-    }
-    @data = firmware.pointer(data_at, base, 0)
-    @first = 0
-    drum (size / 2) {
-        (firmware.read16(data, base, beat * 2) == 0) {
-            first = beat * 2 + 2
-            leave
-        }
-    }
-    @count = size - first
-    (count > OUTPUT_LIMIT) {
-        count = OUTPUT_LIMIT
-    }
-    @bytes = []
-    drum (count) {
-        bytes = group.add(bytes, firmware.read8(data, base, first + beat))
-    }
-    firmware.call(base, firmware.pointer(services, base, BOOT_FREE_POOL), [data])
-    out bytes
-}
-
-skill now(base) {
-    @runtime = firmware.pointer(firmware.system_table(), base, SYSTEM_RUNTIME)
-    @at = firmware.scratch(base, TIME_BUFFER)
-    @asked = firmware.call(base, firmware.pointer(runtime, base, RUNTIME_GET_TIME), [at, firmware.number(0)])
-    (asked.failed == yes) {
-        out Clock {}
-    }
-    out Clock {
-        year = firmware.read16(at, base, 0),
-        month = firmware.read8(at, base, 2),
-        day = firmware.read8(at, base, 3),
-        hour = firmware.read8(at, base, 4),
-        minute = firmware.read8(at, base, 5),
-        second = firmware.read8(at, base, 6)
-    }
-}
-
-skill restart(base) {
-    @runtime = firmware.pointer(firmware.system_table(), base, SYSTEM_RUNTIME)
-    out firmware.call(base, firmware.pointer(runtime, base, RUNTIME_RESET), [firmware.number(RESET_COLD), firmware.number(0), firmware.number(0), firmware.number(0)])
-}
-
-skill pages_below_4g(base, pages) {
-    @services = boot_services(base)
-    @at = firmware.scratch(base, PAGE_AT)
-    firmware.write64(at, base, 0, 4294967295)
-    @got = firmware.call(base, firmware.pointer(services, base, BOOT_ALLOCATE_PAGES), [firmware.number(ALLOCATE_BELOW), firmware.number(LOADER_DATA), firmware.number(pages), at])
-    (got.failed == yes) {
-        out error.MemoryExhausted
-    }
-    @pages_at = firmware.pointer(at, base, 0)
-    firmware.guest(pages_at, base) rescue |err| {
-        firmware.call(base, firmware.pointer(services, base, BOOT_FREE_PAGES), [pages_at, firmware.number(pages)])
-        out err
-    }
-    out pages_at
-}
-
-skill same_guid(base, entry, guid) {
-    drum (16) {
-        ((firmware.read8(entry, base, beat) == group.get(guid, beat)) == no) {
-            out no
-        }
-    }
-    out yes
-}
-
-skill find_table(base, guid) {
-    @table = firmware.system_table()
-    @entries = firmware.pointer(table, base, SYSTEM_TABLE_ENTRIES)
-    drum (firmware.read16(table, base, SYSTEM_TABLE_COUNT)) {
-        @entry = firmware.add(entries, beat * TABLE_ENTRY)
-        (same_guid(base, entry, guid) == yes) {
-            @place = firmware.pointer(entry, base, TABLE_POINTER)
-            firmware.guest(place, base) rescue |err| {
-                out 0
+    skill wide_console(base) {
+        @output = con_out(base)
+        @modes = firmware_ops.read16(firmware_ops.pointer(output, base, TEXT_MODE), base, 0)
+        @best = 0
+        @area = 0
+        drum (modes) {
+            @size = query_mode(base, output, beat)
+            (size.columns * size.rows > area) {
+                area = size.columns * size.rows
+                best = beat
             }
-            out place
+        }
+        firmware_ops.fw_call(base, firmware_ops.pointer(output, base, TEXT_SET_MODE), [output, firmware_ops.number(best)])
+        out query_mode(base, output, best)
+    }
+
+    skill start_image(base, image, size) {
+        @services = boot_services(base)
+        @handle_at = firmware_ops.scratch(base, 16)
+        @loaded = firmware_ops.fw_call(base, firmware_ops.pointer(services, base, BOOT_LOAD_IMAGE), [firmware_ops.number(0), firmware_ops.image_handle(), firmware_ops.number(0), image, firmware_ops.number(size), handle_at])
+        (loaded.failed == yes) {
+            out Launched {
+                outcome = loaded
+            }
+        }
+        @child = firmware_ops.pointer(handle_at, base, 0)
+        @size_at = firmware_ops.scratch(base, EXIT_SIZE_AT)
+        @data_at = firmware_ops.scratch(base, EXIT_DATA_AT)
+        firmware_ops.write64(size_at, base, 0, 0)
+        firmware_ops.write64(data_at, base, 0, 0)
+        @outcome = firmware_ops.fw_call(base, firmware_ops.pointer(services, base, BOOT_START_IMAGE), [child, size_at, data_at])
+        out Launched {
+            outcome = outcome,
+            output = exit_output(base, services, size_at, data_at)
         }
     }
-    out 0
-}
 
-skill add_table(base, guid, place) {
-    @guid_at = firmware.scratch(base, SCRATCH_GUID)
-    drum (16) {
-        firmware.write8(guid_at, base, beat, group.get(guid, beat))
+    skill exit_output(base, services, size_at, data_at) {
+        @size = firmware_ops.read16(size_at, base, 0)
+        (firmware_ops.read16(size_at, base, 2) > 0) {
+            size = OUTPUT_LIMIT
+        }
+        (size == 0) {
+            out []
+        }
+        @data = firmware_ops.pointer(data_at, base, 0)
+        @first = 0
+        drum (size / 2) {
+            (firmware_ops.read16(data, base, beat * 2) == 0) {
+                first = beat * 2 + 2
+                leave
+            }
+        }
+        @count = size - first
+        (count > OUTPUT_LIMIT) {
+            count = OUTPUT_LIMIT
+        }
+        @bytes = []
+        drum (count) {
+            bytes = group.add(bytes, firmware_ops.read8(data, base, first + beat))
+        }
+        firmware_ops.fw_call(base, firmware_ops.pointer(services, base, BOOT_FREE_POOL), [data])
+        out bytes
     }
-    out firmware.call(base, firmware.pointer(boot_services(base), base, BOOT_INSTALL_CONFIGURATION_TABLE), [guid_at, place])
-}
 
-skill free_pages(base, place, pages) {
-    out firmware.call(base, firmware.pointer(boot_services(base), base, BOOT_FREE_PAGES), [place, firmware.number(pages)])
-}
-
-skill pages_at_address(base, place, pages) {
-    @at = firmware.scratch(base, PAGE_AT)
-    firmware.write64(at, base, 0, place)
-    @got = firmware.call(base, firmware.pointer(boot_services(base), base, BOOT_ALLOCATE_PAGES), [firmware.number(ALLOCATE_ADDRESS), firmware.number(LOADER_DATA), firmware.number(pages), at])
-    out (got.failed == no)
-}
-
-skill pages_in_window(base, pages) {
-    @anywhere = pages_below_4g(base, pages) rescue |err| { 0 }
-    (anywhere > 0) {
-        out anywhere
+    skill uefi_now(base) {
+        @runtime = firmware_ops.pointer(firmware_ops.system_table(), base, SYSTEM_RUNTIME)
+        @at = firmware_ops.scratch(base, TIME_BUFFER)
+        @asked = firmware_ops.fw_call(base, firmware_ops.pointer(runtime, base, RUNTIME_GET_TIME), [at, firmware_ops.number(0)])
+        (asked.failed == yes) {
+            out Clock {}
+        }
+        out Clock {
+            year = firmware_ops.read16(at, base, 0),
+            month = firmware_ops.read8(at, base, 2),
+            day = firmware_ops.read8(at, base, 3),
+            hour = firmware_ops.read8(at, base, 4),
+            minute = firmware_ops.read8(at, base, 5),
+            second = firmware_ops.read8(at, base, 6)
+        }
     }
-    @span = (pages * 4096 + 65535) / 65536
-    @high = (base / firmware.PAGE / WINDOW_STEP + 1) * WINDOW_STEP
-    drum ((TOP_HALF - high) / WINDOW_STEP) {
-        (high + span > TOP_HALF) {
+
+    skill restart(base) {
+        @runtime = firmware_ops.pointer(firmware_ops.system_table(), base, SYSTEM_RUNTIME)
+        out firmware_ops.fw_call(base, firmware_ops.pointer(runtime, base, RUNTIME_RESET), [firmware_ops.number(RESET_COLD), firmware_ops.number(0), firmware_ops.number(0), firmware_ops.number(0)])
+    }
+
+    skill pages_below_4g(base, pages) {
+        @services = boot_services(base)
+        @at = firmware_ops.scratch(base, PAGE_AT)
+        firmware_ops.write64(at, base, 0, 4294967295)
+        @got = firmware_ops.fw_call(base, firmware_ops.pointer(services, base, BOOT_ALLOCATE_PAGES), [firmware_ops.number(ALLOCATE_BELOW), firmware_ops.number(LOADER_DATA), firmware_ops.number(pages), at])
+        (got.failed == yes) {
             out error.MemoryExhausted
         }
-        @place = high * firmware.PAGE
-        (pages_at_address(base, place, pages) == yes) {
-            out place
+        @pages_at = firmware_ops.pointer(at, base, 0)
+        firmware_ops.guest(pages_at, base) rescue |err| {
+            firmware_ops.fw_call(base, firmware_ops.pointer(services, base, BOOT_FREE_PAGES), [pages_at, firmware_ops.number(pages)])
+            out err
         }
-        high = high + WINDOW_STEP
+        out pages_at
     }
-    out error.MemoryExhausted
-}
 
-skill forget_keys(base) {
-    @input = firmware.pointer(firmware.system_table(), base, SYSTEM_CON_IN)
-    out firmware.call(base, firmware.pointer(input, base, INPUT_RESET), [input, firmware.number(0)])
-}
+    skill same_guid(base, entry, guid) {
+        drum (16) {
+            ((firmware_ops.read8(entry, base, beat) == group.get(guid, beat)) == no) {
+                out no
+            }
+        }
+        out yes
+    }
 
-skill poll_key(base, pause) {
-    @sent = keys.pop(base)
-    (sent) |sent| {
-        out Key {
-            scan = group.get(sent, 0),
-            char = group.get(sent, 1),
-            ready = yes
+    skill find_table(base, guid) {
+        @table = firmware_ops.system_table()
+        @entries = firmware_ops.pointer(table, base, SYSTEM_TABLE_ENTRIES)
+        drum (firmware_ops.read16(table, base, SYSTEM_TABLE_COUNT)) {
+            @entry = firmware_ops.add(entries, beat * TABLE_ENTRY)
+            (same_guid(base, entry, guid) == yes) {
+                @place = firmware_ops.pointer(entry, base, TABLE_POINTER)
+                firmware_ops.guest(place, base) rescue |err| {
+                    out 0
+                }
+                out place
+            }
         }
+        out 0
     }
-    @input = firmware.pointer(firmware.system_table(), base, SYSTEM_CON_IN)
-    @at = firmware.scratch(base, KEY_AT)
-    @got = firmware.call(base, firmware.pointer(input, base, INPUT_READ), [input, at])
-    (got.failed == no) {
-        out Key {
-            scan = firmware.read16(at, base, 0),
-            char = firmware.read16(at, base, 2),
-            ready = yes
-        }
-    }
-    (pause > 0) {
-        firmware.call(base, firmware.pointer(boot_services(base), base, BOOT_STALL), [firmware.number(pause)])
-    }
-    out Key {}
-}
 
-skill wait_key(base) {
-    drum (POLLS) {
-        @key = poll_key(base, POLL_MICROSECONDS)
-        (key.ready == yes) {
-            out key
+    skill add_table(base, guid, place) {
+        @guid_at = firmware_ops.scratch(base, SCRATCH_GUID)
+        drum (16) {
+            firmware_ops.write8(guid_at, base, beat, group.get(guid, beat))
         }
+        out firmware_ops.fw_call(base, firmware_ops.pointer(boot_services(base), base, BOOT_INSTALL_CONFIGURATION_TABLE), [guid_at, place])
     }
-    out Key {}
+
+    skill free_pages(base, place, pages) {
+        out firmware_ops.fw_call(base, firmware_ops.pointer(boot_services(base), base, BOOT_FREE_PAGES), [place, firmware_ops.number(pages)])
+    }
+
+    skill pages_at_address(base, place, pages) {
+        @at = firmware_ops.scratch(base, PAGE_AT)
+        firmware_ops.write64(at, base, 0, place)
+        @got = firmware_ops.fw_call(base, firmware_ops.pointer(boot_services(base), base, BOOT_ALLOCATE_PAGES), [firmware_ops.number(ALLOCATE_ADDRESS), firmware_ops.number(LOADER_DATA), firmware_ops.number(pages), at])
+        out (got.failed == no)
+    }
+
+    skill pages_in_window(base, pages) {
+        @anywhere = pages_below_4g(base, pages) rescue |err| { 0 }
+        (anywhere > 0) {
+            out anywhere
+        }
+        @span = (pages * 4096 + 65535) / 65536
+        @high = (base / firmware.PAGE / WINDOW_STEP + 1) * WINDOW_STEP
+        drum ((TOP_HALF - high) / WINDOW_STEP) {
+            (high + span > TOP_HALF) {
+                out error.MemoryExhausted
+            }
+            @place = high * firmware.PAGE
+            (pages_at_address(base, place, pages) == yes) {
+                out place
+            }
+            high = high + WINDOW_STEP
+        }
+        out error.MemoryExhausted
+    }
+
+    skill forget_keys(base) {
+        @input = firmware_ops.pointer(firmware_ops.system_table(), base, SYSTEM_CON_IN)
+        out firmware_ops.fw_call(base, firmware_ops.pointer(input, base, INPUT_RESET), [input, firmware_ops.number(0)])
+    }
+
+    skill poll_key(base, pause) {
+        @sent = keys_ops.pop(base)
+        (sent) |sent| {
+            out Key {
+                scan = group.get(sent, 0),
+                char = group.get(sent, 1),
+                ready = yes
+            }
+        }
+        @input = firmware_ops.pointer(firmware_ops.system_table(), base, SYSTEM_CON_IN)
+        @at = firmware_ops.scratch(base, KEY_AT)
+        @got = firmware_ops.fw_call(base, firmware_ops.pointer(input, base, INPUT_READ), [input, at])
+        (got.failed == no) {
+            out Key {
+                scan = firmware_ops.read16(at, base, 0),
+                char = firmware_ops.read16(at, base, 2),
+                ready = yes
+            }
+        }
+        (pause > 0) {
+            firmware_ops.fw_call(base, firmware_ops.pointer(boot_services(base), base, BOOT_STALL), [firmware_ops.number(pause)])
+        }
+        out Key {}
+    }
+
+    skill wait_key(base) {
+        drum (POLLS) {
+            @key = poll_key(base, POLL_MICROSECONDS)
+            (key.ready == yes) {
+                out key
+            }
+        }
+        out Key {}
+    }
 }

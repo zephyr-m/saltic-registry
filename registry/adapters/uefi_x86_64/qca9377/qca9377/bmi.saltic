@@ -5,12 +5,12 @@
 --
 -- exchange(chip, length, answer) -> байт ответа; AnswerTimeout
 -- target_info(chip) -> текст версии (05020001 — QCA9377 hw1.1)
--- read32(chip, address) -> число
+-- bmi_read32(chip, address) -> число
 -- write32(chip, address, value) — value — 32-битное число
 -- write_memory(chip, address, data, length, label) — с прогрессом на экране
 -- stream_start(chip, address) / stream_data(chip, data, length, label) — LZ-поток (OTP)
 -- execute(chip, address, parameter) -> результат
--- command(chip, id, value) — команда из двух слов без ответа (SET_APP_START)
+-- bmi_command(chip, id, value) — команда из двух слов без ответа (SET_APP_START)
 -- done(chip) — BMI_DONE: загрузчик отдаёт карту прошивке
 
 use registry.adapters.uefi_x86_64.firmware.firmware
@@ -29,125 +29,131 @@ BMI_TARGET_INFO = 8
 BMI_LZ_START = 13
 BMI_LZ_DATA = 14
 
-skill word_at(chip, offset, value) {
-    out firmware.write_phys32(rings.at(chip, "wifi_request"), chip.base, offset, firmware.number(value))
-}
+Bmi = Box {
+    rings_ops = rings.Rings {},
+    card_ops = card.CardKit {},
+    firmware_ops = firmware.Firmware {}
 
-skill exchange(chip, length, answer) {
-    @slot = chip.receive_at
-    (answer > 0) {
-        rings.expect(chip, rings.at(chip, "wifi_response"))
+    skill word_at(chip, offset, value) {
+        out firmware_ops.write_phys32(rings_ops.ring_at(chip, "wifi_request"), chip.base, offset, firmware_ops.number(value))
     }
-    rings.send(chip, rings.at(chip, "wifi_request"), length, SEND_FLAGS)
-    (answer == 0) {
-        out 0
-    }
-    drum (20000) {
-        @got = rings.arrived(chip, slot)
-        (got > 0) {
-            out got
+
+    skill exchange(chip, length, answer) {
+        @slot = chip.receive_at
+        (answer > 0) {
+            rings_ops.expect(chip, rings_ops.ring_at(chip, "wifi_response"))
         }
-        card.stall(chip, 50)
-    }
-    out error.AnswerTimeout
-}
-
-skill target_info(chip) {
-    word_at(chip, 0, BMI_TARGET_INFO)
-    exchange(chip, 4, 12)
-    out firmware.phys_text(firmware.read32(rings.at(chip, "wifi_response"), chip.base, 4))
-}
-
-skill read32(chip, address) {
-    word_at(chip, 0, BMI_READ)
-    word_at(chip, 4, address)
-    word_at(chip, 8, 4)
-    exchange(chip, 12, 4)
-    out firmware.read32(rings.at(chip, "wifi_response"), chip.base, 0)
-}
-
-skill write32(chip, address, value) {
-    word_at(chip, 0, BMI_WRITE)
-    word_at(chip, 4, address)
-    word_at(chip, 8, 4)
-    firmware.write_phys32(rings.at(chip, "wifi_request"), chip.base, 12, value)
-    out exchange(chip, 16, 0)
-}
-
-skill copy_in(chip, from, offset, length) {
-    @request = rings.at(chip, "wifi_request")
-    drum ((length + 3) / 4) {
-        firmware.write_phys32(request, chip.base, offset + beat * 4, 0)
-    }
-    drum (length / 2) {
-        firmware.write16(request, chip.base, offset + beat * 2, firmware.read16(from, chip.base, beat * 2))
-    }
-    (length % 2 == 1) {
-        firmware.write8(request, chip.base, offset + length - 1, firmware.read8(from, chip.base, length - 1))
-    }
-    out (length + 3) / 4 * 4
-}
-
-skill write_memory(chip, address, data, length, label) {
-    @sent = 0
-    drum ((length + WRITE_CHUNK - 1) / WRITE_CHUNK) {
-        @size = length - sent
-        (size > WRITE_CHUNK) {
-            size = WRITE_CHUNK
+        rings_ops.ring_send(chip, rings_ops.ring_at(chip, "wifi_request"), length, SEND_FLAGS)
+        (answer == 0) {
+            out 0
         }
+        drum (20000) {
+            @got = rings_ops.arrived(chip, slot)
+            (got > 0) {
+                out got
+            }
+            card_ops.stall(chip, 50)
+        }
+        out error.AnswerTimeout
+    }
+
+    skill target_info(chip) {
+        word_at(chip, 0, BMI_TARGET_INFO)
+        exchange(chip, 4, 12)
+        out firmware_ops.phys_text(firmware_ops.fw_read32(rings_ops.ring_at(chip, "wifi_response"), chip.base, 4))
+    }
+
+    skill bmi_read32(chip, address) {
+        word_at(chip, 0, BMI_READ)
+        word_at(chip, 4, address)
+        word_at(chip, 8, 4)
+        exchange(chip, 12, 4)
+        out firmware_ops.fw_read32(rings_ops.ring_at(chip, "wifi_response"), chip.base, 0)
+    }
+
+    skill write32(chip, address, value) {
         word_at(chip, 0, BMI_WRITE)
-        word_at(chip, 4, address + sent)
-        @padded = copy_in(chip, firmware.add(data, sent), 12, size)
-        word_at(chip, 8, padded)
-        exchange(chip, 12 + padded, 0)
-        sent = sent + size
-        (beat % 8 == 7) {
-            card.say(chip, "   {label}: {sent} of {length} bytes")
-        }
+        word_at(chip, 4, address)
+        word_at(chip, 8, 4)
+        firmware_ops.write_phys32(rings_ops.ring_at(chip, "wifi_request"), chip.base, 12, value)
+        out exchange(chip, 16, 0)
     }
-    out card.say(chip, "   {label}: {sent} of {length} bytes, done")
-}
 
-skill stream_start(chip, address) {
-    word_at(chip, 0, BMI_LZ_START)
-    word_at(chip, 4, address)
-    out exchange(chip, 8, 0)
-}
-
-skill stream_data(chip, data, length, label) {
-    @sent = 0
-    drum ((length + LZ_CHUNK - 1) / LZ_CHUNK) {
-        @size = length - sent
-        (size > LZ_CHUNK) {
-            size = LZ_CHUNK
+    skill copy_in(chip, from, offset, length) {
+        @request = rings_ops.ring_at(chip, "wifi_request")
+        drum ((length + 3) / 4) {
+            firmware_ops.write_phys32(request, chip.base, offset + beat * 4, 0)
         }
-        word_at(chip, 0, BMI_LZ_DATA)
-        @padded = copy_in(chip, firmware.add(data, sent), 8, size)
-        word_at(chip, 4, padded)
-        exchange(chip, 8 + padded, 0)
-        sent = sent + size
-        (beat % 16 == 15) {
-            card.say(chip, "   {label}: {sent} of {length} bytes")
+        drum (length / 2) {
+            firmware_ops.write16(request, chip.base, offset + beat * 2, firmware_ops.read16(from, chip.base, beat * 2))
         }
+        (length % 2 == 1) {
+            firmware_ops.write8(request, chip.base, offset + length - 1, firmware_ops.read8(from, chip.base, length - 1))
+        }
+        out (length + 3) / 4 * 4
     }
-    out card.say(chip, "   {label}: {sent} of {length} bytes, done")
-}
 
-skill execute(chip, address, parameter) {
-    word_at(chip, 0, BMI_EXECUTE)
-    word_at(chip, 4, address)
-    word_at(chip, 8, parameter)
-    exchange(chip, 12, 4)
-    out firmware.read32(rings.at(chip, "wifi_response"), chip.base, 0)
-}
+    skill write_memory(chip, address, data, length, label) {
+        @sent = 0
+        drum ((length + WRITE_CHUNK - 1) / WRITE_CHUNK) {
+            @size = length - sent
+            (size > WRITE_CHUNK) {
+                size = WRITE_CHUNK
+            }
+            word_at(chip, 0, BMI_WRITE)
+            word_at(chip, 4, address + sent)
+            @padded = copy_in(chip, firmware_ops.add(data, sent), 12, size)
+            word_at(chip, 8, padded)
+            exchange(chip, 12 + padded, 0)
+            sent = sent + size
+            (beat % 8 == 7) {
+                card_ops.say(chip, "   {label}: {sent} of {length} bytes")
+            }
+        }
+        out card_ops.say(chip, "   {label}: {sent} of {length} bytes, done")
+    }
 
-skill command(chip, id, value) {
-    word_at(chip, 0, id)
-    word_at(chip, 4, value)
-    out exchange(chip, 8, 0)
-}
+    skill stream_start(chip, address) {
+        word_at(chip, 0, BMI_LZ_START)
+        word_at(chip, 4, address)
+        out exchange(chip, 8, 0)
+    }
 
-skill done(chip) {
-    word_at(chip, 0, BMI_DONE)
-    out exchange(chip, 4, 0)
+    skill stream_data(chip, data, length, label) {
+        @sent = 0
+        drum ((length + LZ_CHUNK - 1) / LZ_CHUNK) {
+            @size = length - sent
+            (size > LZ_CHUNK) {
+                size = LZ_CHUNK
+            }
+            word_at(chip, 0, BMI_LZ_DATA)
+            @padded = copy_in(chip, firmware_ops.add(data, sent), 8, size)
+            word_at(chip, 4, padded)
+            exchange(chip, 8 + padded, 0)
+            sent = sent + size
+            (beat % 16 == 15) {
+                card_ops.say(chip, "   {label}: {sent} of {length} bytes")
+            }
+        }
+        out card_ops.say(chip, "   {label}: {sent} of {length} bytes, done")
+    }
+
+    skill execute(chip, address, parameter) {
+        word_at(chip, 0, BMI_EXECUTE)
+        word_at(chip, 4, address)
+        word_at(chip, 8, parameter)
+        exchange(chip, 12, 4)
+        out firmware_ops.fw_read32(rings_ops.ring_at(chip, "wifi_response"), chip.base, 0)
+    }
+
+    skill bmi_command(chip, id, value) {
+        word_at(chip, 0, id)
+        word_at(chip, 4, value)
+        out exchange(chip, 8, 0)
+    }
+
+    skill done(chip) {
+        word_at(chip, 0, BMI_DONE)
+        out exchange(chip, 4, 0)
+    }
 }

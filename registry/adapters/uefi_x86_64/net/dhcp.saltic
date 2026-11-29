@@ -8,7 +8,7 @@
 -- сообщения (опция 53: 2 — OFFER, 5 — ACK, 6 — NAK)
 -- discover(mac, xid) -> тело DHCPDISCOVER
 -- request(mac, xid, offer) -> тело DHCPREQUEST: беру offer.address у offer.server
--- frame(mac, xid) -> кадр Ethernet с DISCOVER: широковещательный UDP 0.0.0.0:68 → :67
+-- dhcp_frame(mac, xid) -> кадр Ethernet с DISCOVER: широковещательный UDP 0.0.0.0:68 → :67
 -- request_frame(mac, xid, offer) -> так же с REQUEST
 -- offer(payload) -> Offer или none — тело ответа сервера
 
@@ -46,72 +46,76 @@ Offer = Box {
     kind = 0
 }
 
-skill zeros(bytes, count) {
-    drum (count) {
-        bytes = group.add(bytes, 0)
+Dhcp = Box {
+    net_ops = net.Net {}
+
+    skill dhcp_zeros(bytes, count) {
+        drum (count) {
+            bytes = group.add(bytes, 0)
+        }
+        out bytes
     }
-    out bytes
-}
 
-skill discover(mac, xid) {
-    out group.add(group.concat(header(mac, xid), [MESSAGE_TYPE, 1, DISCOVER]), END)
-}
-
-skill request(mac, xid, offer) {
-    @bytes = group.concat(header(mac, xid), [MESSAGE_TYPE, 1, REQUEST, REQUESTED, 4])
-    bytes = group.concat(group.concat(bytes, offer.address), [SERVER_ID, 4])
-    out group.add(group.concat(bytes, offer.server), END)
-}
-
-skill header(mac, xid) {
-    @bytes = [BOOT_REQUEST, ETHERNET, 6, 0]
-    bytes = group.concat(bytes, xid)
-    bytes = group.concat(bytes, [0, 0, BROADCAST, 0])
-    bytes = zeros(bytes, 16)
-    bytes = zeros(group.concat(bytes, mac), 10)
-    bytes = zeros(bytes, 192)
-    bytes = group.concat(bytes, COOKIE)
-    out group.concat(bytes, REQUEST_LIST)
-}
-
-skill frame(mac, xid) {
-    out net.udp_frame_bytes(mac, ANY, net.BROADCAST_MAC, EVERYONE, CLIENT_PORT, SERVER_PORT, discover(mac, xid))
-}
-
-skill request_frame(mac, xid, offer) {
-    out net.udp_frame_bytes(mac, ANY, net.BROADCAST_MAC, EVERYONE, CLIENT_PORT, SERVER_PORT, request(mac, xid, offer))
-}
-
-skill offer(payload) {
-    (group.count(payload) < OPTIONS + 3) {
-        out none
+    skill discover(mac, xid) {
+        out group.add(group.concat(dhcp_header(mac, xid), [MESSAGE_TYPE, 1, DISCOVER]), END)
     }
-    @found = Offer {
-        address = net.slice_bytes(payload, 16, 4)
+
+    skill request(mac, xid, offer) {
+        @bytes = group.concat(dhcp_header(mac, xid), [MESSAGE_TYPE, 1, REQUEST, REQUESTED, 4])
+        bytes = group.concat(group.concat(bytes, offer.address), [SERVER_ID, 4])
+        out group.add(group.concat(bytes, offer.server), END)
     }
-    @at = OPTIONS
-    drum (64) {
-        (at + 2 > group.count(payload)) {
-            leave
-        }
-        @code = group.get(payload, at)
-        (code == END) {
-            leave
-        }
-        @size = group.get(payload, at + 1)
-        (code == MESSAGE_TYPE) {
-            found.kind = group.get(payload, at + 2)
-        }
-        (code == SERVER_ID) {
-            found.server = net.slice_bytes(payload, at + 2, 4)
-        }
-        (code == ROUTER) {
-            found.router = net.slice_bytes(payload, at + 2, 4)
-        }
-        (code == MASK) {
-            found.mask = net.slice_bytes(payload, at + 2, 4)
-        }
-        at = at + 2 + size
+
+    skill dhcp_header(mac, xid) {
+        @bytes = [BOOT_REQUEST, ETHERNET, 6, 0]
+        bytes = group.concat(bytes, xid)
+        bytes = group.concat(bytes, [0, 0, BROADCAST, 0])
+        bytes = dhcp_zeros(bytes, 16)
+        bytes = dhcp_zeros(group.concat(bytes, mac), 10)
+        bytes = dhcp_zeros(bytes, 192)
+        bytes = group.concat(bytes, COOKIE)
+        out group.concat(bytes, REQUEST_LIST)
     }
-    out found
+
+    skill dhcp_frame(mac, xid) {
+        out net_ops.udp_frame_bytes(mac, ANY, net.BROADCAST_MAC, EVERYONE, CLIENT_PORT, SERVER_PORT, discover(mac, xid))
+    }
+
+    skill request_frame(mac, xid, offer) {
+        out net_ops.udp_frame_bytes(mac, ANY, net.BROADCAST_MAC, EVERYONE, CLIENT_PORT, SERVER_PORT, request(mac, xid, offer))
+    }
+
+    skill offer(payload) {
+        (group.count(payload) < OPTIONS + 3) {
+            out none
+        }
+        @found = Offer {
+            address = net_ops.slice_bytes(payload, 16, 4)
+        }
+        @at = OPTIONS
+        drum (64) {
+            (at + 2 > group.count(payload)) {
+                leave
+            }
+            @code = group.get(payload, at)
+            (code == END) {
+                leave
+            }
+            @size = group.get(payload, at + 1)
+            (code == MESSAGE_TYPE) {
+                found.kind = group.get(payload, at + 2)
+            }
+            (code == SERVER_ID) {
+                found.server = net_ops.slice_bytes(payload, at + 2, 4)
+            }
+            (code == ROUTER) {
+                found.router = net_ops.slice_bytes(payload, at + 2, 4)
+            }
+            (code == MASK) {
+                found.mask = net_ops.slice_bytes(payload, at + 2, 4)
+            }
+            at = at + 2 + size
+        }
+        out found
+    }
 }

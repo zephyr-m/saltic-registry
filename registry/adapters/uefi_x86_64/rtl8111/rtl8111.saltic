@@ -12,21 +12,21 @@
 -- read_mac(base, mmio) -> [6 байт]
 -- link_text(status) -> "down" или "up, скорость, дуплекс"
 -- delay(card, count) — пауза чтением регистра
--- open() -> Card; DeviceNotFound и ошибки registers
+-- rtl_open() -> Card; DeviceNotFound и ошибки registers
 -- reset(card); ResetTimeout
--- descriptor(card, slot, flags, length, buffer) — пишет дескриптор по адресу slot
+-- rtl_descriptor(card, slot, flags, length, buffer) — пишет дескриптор по адресу slot
 -- rx_flags(index) -> флаги / arm_rx(card, index) — отдаёт буфер карте
 -- write_ring(card, register, ring) — адрес кольца в регистр
 -- configure(card) — сброс, кольца, размеры, включение приёма и передачи
 -- wait_link(card) -> текст линка; NoLink после 60 попыток
--- send(card, bytes) / send_prepared(card, length) -> length; SendTimeout
+-- rtl_send(card, bytes) / send_prepared(card, length) -> length; SendTimeout
 -- received(card, index) -> yes/no — карта отдала дескриптор RX
--- read_frame(card, index) -> [байты] / release(card, index) — вернуть карте
--- link(card) -> текст / status(card) -> байт PHY
+-- read_frame(card, index) -> [байты] / rtl_release(card, index) — вернуть карте
+-- rtl_link(card) -> текст / status(card) -> байт PHY
 -- Tally { tx_ok, rx_ok, tx_errors, rx_errors, missed, align, broadcast, tx_aborted,
 --     tx_underrun } / tally(card) -> Tally — счётчики карты (дамп DMA в хвост
 --     кольца TX); TallyTimeout / interrupts(card) -> ISR, сброшенный записью
--- rings(card) -> "rx CCHC tx H" — чей дескриптор (C — карты, H — наш)
+-- rtl_rings(card) -> "rx CCHC tx H" — чей дескриптор (C — карты, H — наш)
 -- Внутри: rx_slot / rx_buffer(card, index) -> адрес дескриптора и буфера RX; owner
 
 use core.str
@@ -106,256 +106,260 @@ Tally = Box {
     tx_underrun = 0
 }
 
-skill has_bit(value, bit) {
-    out (value / bit % 2 == 1)
-}
+Rtl = Box {
+    firmware_ops = firmware.Firmware {}
 
-skill with_bit(value, bit) {
-    (has_bit(value, bit) == yes) {
-        out value
+    skill has_bit(value, bit) {
+        out (value / bit % 2 == 1)
     }
-    out value + bit
-}
 
-skill enable(base, config) {
-    @before = firmware.read16(config, base, PCI_COMMAND)
-    @after = with_bit(with_bit(before, COMMAND_MEMORY), COMMAND_BUS_MASTER)
-    firmware.write16(config, base, PCI_COMMAND, after)
-    out none
-}
+    skill with_bit(value, bit) {
+        (has_bit(value, bit) == yes) {
+            out value
+        }
+        out value + bit
+    }
 
-skill registers(base, config) {
-    @low = firmware.read32(config, base, PCI_BAR2)
-    (has_bit(low % 65536, 1) == yes) {
-        out error.Bar2IsNotMemory
+    skill enable(base, config) {
+        @before = firmware_ops.read16(config, base, PCI_COMMAND)
+        @after = with_bit(with_bit(before, COMMAND_MEMORY), COMMAND_BUS_MASTER)
+        firmware_ops.write16(config, base, PCI_COMMAND, after)
+        out none
     }
-    @high = firmware.read32(config, base, PCI_BAR2_HIGH)
-    out high * firmware.WORD + low - low % 16
-}
 
-skill read_mac(base, mmio) {
-    @bytes = []
-    drum (6) {
-        bytes = group.add(bytes, firmware.read8(mmio, base, beat))
+    skill registers(base, config) {
+        @low = firmware_ops.fw_read32(config, base, PCI_BAR2)
+        (has_bit(low % 65536, 1) == yes) {
+            out error.Bar2IsNotMemory
+        }
+        @high = firmware_ops.fw_read32(config, base, PCI_BAR2_HIGH)
+        out high * firmware.WORD + low - low % 16
     }
-    out bytes
-}
 
-skill link_text(status) {
-    (has_bit(status, PHY_LINK) == no) {
-        out "down"
+    skill read_mac(base, mmio) {
+        @bytes = []
+        drum (6) {
+            bytes = group.add(bytes, firmware_ops.read8(mmio, base, beat))
+        }
+        out bytes
     }
-    @speed = "?"
-    (has_bit(status, PHY_10) == yes) {
-        speed = "10"
-    }
-    (has_bit(status, PHY_100) == yes) {
-        speed = "100"
-    }
-    (has_bit(status, PHY_1000) == yes) {
-        speed = "1000"
-    }
-    @duplex = "half"
-    (has_bit(status, PHY_FULL_DUPLEX) == yes) {
-        duplex = "full"
-    }
-    out "up, {speed} Mbit/s, {duplex} duplex"
-}
 
-skill delay(card, count) {
-    drum (count) {
-        firmware.read8(card.mmio, card.base, REGISTER_PHY_STATUS)
+    skill link_text(status) {
+        (has_bit(status, PHY_LINK) == no) {
+            out "down"
+        }
+        @speed = "?"
+        (has_bit(status, PHY_10) == yes) {
+            speed = "10"
+        }
+        (has_bit(status, PHY_100) == yes) {
+            speed = "100"
+        }
+        (has_bit(status, PHY_1000) == yes) {
+            speed = "1000"
+        }
+        @duplex = "half"
+        (has_bit(status, PHY_FULL_DUPLEX) == yes) {
+            duplex = "full"
+        }
+        out "up, {speed} Mbit/s, {duplex} duplex"
     }
-    out none
-}
 
-skill open() {
-    @base = firmware.guest_base()
-    @config = firmware.find_device(base, firmware.ecam(base), VENDOR_REALTEK, MODEL_RTL8111)
-    enable(base, config)
-    @mmio = registers(base, config)
-    out Card {
-        base = base,
-        mmio = mmio,
-        mac = read_mac(base, mmio),
-        tx_ring = firmware.region(base, "rtl_tx_ring"),
-        rx_ring = firmware.region(base, "rtl_rx_ring"),
-        tx_buffer = firmware.region(base, "rtl_tx_buffer"),
-        rx_buffers = firmware.region(base, "rtl_rx_buffers")
+    skill delay(card, count) {
+        drum (count) {
+            firmware_ops.read8(card.mmio, card.base, REGISTER_PHY_STATUS)
+        }
+        out none
     }
-}
 
-skill reset(card) {
-    firmware.write8(card.mmio, card.base, REGISTER_CHIP_COMMAND, CHIP_RESET)
-    drum (100000) {
-        (has_bit(firmware.read8(card.mmio, card.base, REGISTER_CHIP_COMMAND), CHIP_RESET) == no) {
-            out none
+    skill rtl_open() {
+        @base = firmware_ops.guest_base()
+        @config = firmware_ops.find_device(base, firmware_ops.ecam(base), VENDOR_REALTEK, MODEL_RTL8111)
+        enable(base, config)
+        @mmio = registers(base, config)
+        out Card {
+            base = base,
+            mmio = mmio,
+            mac = read_mac(base, mmio),
+            tx_ring = firmware_ops.fw_region(base, "rtl_tx_ring"),
+            rx_ring = firmware_ops.fw_region(base, "rtl_rx_ring"),
+            tx_buffer = firmware_ops.fw_region(base, "rtl_tx_buffer"),
+            rx_buffers = firmware_ops.fw_region(base, "rtl_rx_buffers")
         }
     }
-    out error.ResetTimeout
-}
 
-skill descriptor(card, slot, flags, length, buffer) {
-    firmware.write16(slot, card.base, 0, length)
-    firmware.write16(slot, card.base, 4, 0)
-    firmware.write16(slot, card.base, 6, 0)
-    firmware.write_phys32(slot, card.base, 8, buffer)
-    firmware.write16(slot, card.base, 12, 0)
-    firmware.write16(slot, card.base, 14, 0)
-    firmware.write16(slot, card.base, 2, flags)
-    out none
-}
-
-skill rx_slot(card, index) {
-    out firmware.add(card.rx_ring, index * DESCRIPTOR_BYTES)
-}
-
-skill rx_buffer(card, index) {
-    out firmware.add(card.rx_buffers, index * BUFFER_BYTES)
-}
-
-skill rx_flags(index) {
-    (index == RX_COUNT - 1) {
-        out DESCRIPTOR_OWN + DESCRIPTOR_END
-    }
-    out DESCRIPTOR_OWN
-}
-
-skill arm_rx(card, index) {
-    out descriptor(card, rx_slot(card, index), rx_flags(index), BUFFER_BYTES, rx_buffer(card, index))
-}
-
-skill write_ring(card, register, ring) {
-    firmware.write_phys32(card.mmio, card.base, register, ring)
-    firmware.write16(card.mmio, card.base, register + 4, 0)
-    firmware.write16(card.mmio, card.base, register + 6, 0)
-    out none
-}
-
-skill configure(card) {
-    reset(card)
-    firmware.write8(card.mmio, card.base, REGISTER_CONFIG_LOCK, CONFIG_UNLOCK)
-    firmware.write16(card.mmio, card.base, REGISTER_INTERRUPT_MASK, 0)
-    firmware.write16(card.mmio, card.base, REGISTER_INTERRUPT_STATUS, 65535)
-    drum (RX_COUNT) {
-        arm_rx(card, beat)
-    }
-    write_ring(card, REGISTER_TX_RING, card.tx_ring)
-    write_ring(card, REGISTER_RX_RING, card.rx_ring)
-    firmware.write16(card.mmio, card.base, REGISTER_RX_MAX_SIZE, RX_MAX_SIZE)
-    firmware.write8(card.mmio, card.base, REGISTER_TX_MAX_SIZE, TX_MAX_SIZE)
-    firmware.write8(card.mmio, card.base, REGISTER_CHIP_COMMAND, CHIP_RX_TX)
-    firmware.write16(card.mmio, card.base, REGISTER_RX_CONFIG, RX_CONFIG_LOW)
-    firmware.write16(card.mmio, card.base, REGISTER_RX_CONFIG + 2, 0)
-    firmware.write16(card.mmio, card.base, REGISTER_TX_CONFIG, TX_CONFIG_LOW)
-    firmware.write16(card.mmio, card.base, REGISTER_TX_CONFIG + 2, TX_CONFIG_HIGH)
-    firmware.write8(card.mmio, card.base, REGISTER_CONFIG_LOCK, 0)
-    out none
-}
-
-skill wait_link(card) {
-    drum (60) {
-        @phy = firmware.read8(card.mmio, card.base, REGISTER_PHY_STATUS)
-        (has_bit(phy, PHY_LINK) == yes) {
-            out link_text(phy)
-        }
-        delay(card, 100000)
-    }
-    out error.NoLink
-}
-
-skill send(card, bytes) {
-    drum (bytes) {
-        firmware.write8(card.tx_buffer, card.base, beat, group.get(bytes, beat))
-    }
-    out send_prepared(card, group.count(bytes))
-}
-
-skill send_prepared(card, length) {
-    descriptor(card, card.tx_ring, DESCRIPTOR_OWN + DESCRIPTOR_END + DESCRIPTOR_FIRST_LAST, length, card.tx_buffer)
-    firmware.write8(card.mmio, card.base, REGISTER_TX_POLL, TX_POLL_NORMAL)
-    drum (100000) {
-        (firmware.read16(card.tx_ring, card.base, 2) < DESCRIPTOR_OWN) {
-            card.sent_bytes = card.sent_bytes + length
-            out length
-        }
-    }
-    out error.SendTimeout
-}
-
-skill received(card, index) {
-    out (firmware.read16(rx_slot(card, index), card.base, 2) < DESCRIPTOR_OWN)
-}
-
-skill read_frame(card, index) {
-    @buffer = rx_buffer(card, index)
-    @length = firmware.read16(rx_slot(card, index), card.base, 0) % 16384
-    (length > BUFFER_BYTES) {
-        length = BUFFER_BYTES
-    }
-    card.received_bytes = card.received_bytes + length
-    @bytes = []
-    drum (length) {
-        bytes = group.add(bytes, firmware.read8(buffer, card.base, beat))
-    }
-    out bytes
-}
-
-skill release(card, index) {
-    out arm_rx(card, index)
-}
-
-skill link(card) {
-    out link_text(firmware.read8(card.mmio, card.base, REGISTER_PHY_STATUS))
-}
-
-skill status(card) {
-    out firmware.read8(card.mmio, card.base, REGISTER_PHY_STATUS)
-}
-
-skill tally(card) {
-    @place = firmware.add(card.tx_ring, TALLY_OFFSET)
-    firmware.write_phys32(card.mmio, card.base, REGISTER_COUNTER_HIGH, place / firmware.WORD)
-    firmware.write_phys32(card.mmio, card.base, REGISTER_COUNTER, place % firmware.WORD)
-    firmware.write_phys32(card.mmio, card.base, REGISTER_COUNTER, place % firmware.WORD + COUNTER_DUMP)
-    drum (100000) {
-        (has_bit(firmware.read8(card.mmio, card.base, REGISTER_COUNTER), COUNTER_DUMP) == no) {
-            out Tally {
-                tx_ok = firmware.read32(place, card.base, 0),
-                rx_ok = firmware.read32(place, card.base, 8),
-                tx_errors = firmware.read32(place, card.base, 16),
-                rx_errors = firmware.read32(place, card.base, 24),
-                missed = firmware.read16(place, card.base, 28),
-                align = firmware.read16(place, card.base, 30),
-                broadcast = firmware.read32(place, card.base, 48),
-                tx_aborted = firmware.read16(place, card.base, 60),
-                tx_underrun = firmware.read16(place, card.base, 62)
+    skill reset(card) {
+        firmware_ops.write8(card.mmio, card.base, REGISTER_CHIP_COMMAND, CHIP_RESET)
+        drum (100000) {
+            (has_bit(firmware_ops.read8(card.mmio, card.base, REGISTER_CHIP_COMMAND), CHIP_RESET) == no) {
+                out none
             }
         }
+        out error.ResetTimeout
     }
-    out error.TallyTimeout
-}
 
-skill interrupts(card) {
-    @pending = firmware.read16(card.mmio, card.base, REGISTER_INTERRUPT_STATUS)
-    (pending > 0) {
-        firmware.write16(card.mmio, card.base, REGISTER_INTERRUPT_STATUS, pending)
+    skill rtl_descriptor(card, slot, flags, length, buffer) {
+        firmware_ops.write16(slot, card.base, 0, length)
+        firmware_ops.write16(slot, card.base, 4, 0)
+        firmware_ops.write16(slot, card.base, 6, 0)
+        firmware_ops.write_phys32(slot, card.base, 8, buffer)
+        firmware_ops.write16(slot, card.base, 12, 0)
+        firmware_ops.write16(slot, card.base, 14, 0)
+        firmware_ops.write16(slot, card.base, 2, flags)
+        out none
     }
-    out pending
-}
 
-skill owner(slot, base) {
-    (firmware.read16(slot, base, 2) < DESCRIPTOR_OWN) {
-        out "H"
+    skill rx_slot(card, index) {
+        out firmware_ops.add(card.rx_ring, index * DESCRIPTOR_BYTES)
     }
-    out "C"
-}
 
-skill rings(card) {
-    @text = "rx "
-    drum (RX_COUNT) {
-        text = str.concat(text, owner(rx_slot(card, beat), card.base))
+    skill rx_buffer(card, index) {
+        out firmware_ops.add(card.rx_buffers, index * BUFFER_BYTES)
     }
-    @tx = owner(card.tx_ring, card.base)
-    out "{text} tx {tx}"
+
+    skill rx_flags(index) {
+        (index == RX_COUNT - 1) {
+            out DESCRIPTOR_OWN + DESCRIPTOR_END
+        }
+        out DESCRIPTOR_OWN
+    }
+
+    skill arm_rx(card, index) {
+        out rtl_descriptor(card, rx_slot(card, index), rx_flags(index), BUFFER_BYTES, rx_buffer(card, index))
+    }
+
+    skill write_ring(card, register, ring) {
+        firmware_ops.write_phys32(card.mmio, card.base, register, ring)
+        firmware_ops.write16(card.mmio, card.base, register + 4, 0)
+        firmware_ops.write16(card.mmio, card.base, register + 6, 0)
+        out none
+    }
+
+    skill configure(card) {
+        reset(card)
+        firmware_ops.write8(card.mmio, card.base, REGISTER_CONFIG_LOCK, CONFIG_UNLOCK)
+        firmware_ops.write16(card.mmio, card.base, REGISTER_INTERRUPT_MASK, 0)
+        firmware_ops.write16(card.mmio, card.base, REGISTER_INTERRUPT_STATUS, 65535)
+        drum (RX_COUNT) {
+            arm_rx(card, beat)
+        }
+        write_ring(card, REGISTER_TX_RING, card.tx_ring)
+        write_ring(card, REGISTER_RX_RING, card.rx_ring)
+        firmware_ops.write16(card.mmio, card.base, REGISTER_RX_MAX_SIZE, RX_MAX_SIZE)
+        firmware_ops.write8(card.mmio, card.base, REGISTER_TX_MAX_SIZE, TX_MAX_SIZE)
+        firmware_ops.write8(card.mmio, card.base, REGISTER_CHIP_COMMAND, CHIP_RX_TX)
+        firmware_ops.write16(card.mmio, card.base, REGISTER_RX_CONFIG, RX_CONFIG_LOW)
+        firmware_ops.write16(card.mmio, card.base, REGISTER_RX_CONFIG + 2, 0)
+        firmware_ops.write16(card.mmio, card.base, REGISTER_TX_CONFIG, TX_CONFIG_LOW)
+        firmware_ops.write16(card.mmio, card.base, REGISTER_TX_CONFIG + 2, TX_CONFIG_HIGH)
+        firmware_ops.write8(card.mmio, card.base, REGISTER_CONFIG_LOCK, 0)
+        out none
+    }
+
+    skill wait_link(card) {
+        drum (60) {
+            @phy = firmware_ops.read8(card.mmio, card.base, REGISTER_PHY_STATUS)
+            (has_bit(phy, PHY_LINK) == yes) {
+                out link_text(phy)
+            }
+            delay(card, 100000)
+        }
+        out error.NoLink
+    }
+
+    skill rtl_send(card, bytes) {
+        drum (bytes) {
+            firmware_ops.write8(card.tx_buffer, card.base, beat, group.get(bytes, beat))
+        }
+        out send_prepared(card, group.count(bytes))
+    }
+
+    skill send_prepared(card, length) {
+        rtl_descriptor(card, card.tx_ring, DESCRIPTOR_OWN + DESCRIPTOR_END + DESCRIPTOR_FIRST_LAST, length, card.tx_buffer)
+        firmware_ops.write8(card.mmio, card.base, REGISTER_TX_POLL, TX_POLL_NORMAL)
+        drum (100000) {
+            (firmware_ops.read16(card.tx_ring, card.base, 2) < DESCRIPTOR_OWN) {
+                card.sent_bytes = card.sent_bytes + length
+                out length
+            }
+        }
+        out error.SendTimeout
+    }
+
+    skill received(card, index) {
+        out (firmware_ops.read16(rx_slot(card, index), card.base, 2) < DESCRIPTOR_OWN)
+    }
+
+    skill read_frame(card, index) {
+        @buffer = rx_buffer(card, index)
+        @length = firmware_ops.read16(rx_slot(card, index), card.base, 0) % 16384
+        (length > BUFFER_BYTES) {
+            length = BUFFER_BYTES
+        }
+        card.received_bytes = card.received_bytes + length
+        @bytes = []
+        drum (length) {
+            bytes = group.add(bytes, firmware_ops.read8(buffer, card.base, beat))
+        }
+        out bytes
+    }
+
+    skill rtl_release(card, index) {
+        out arm_rx(card, index)
+    }
+
+    skill rtl_link(card) {
+        out link_text(firmware_ops.read8(card.mmio, card.base, REGISTER_PHY_STATUS))
+    }
+
+    skill status(card) {
+        out firmware_ops.read8(card.mmio, card.base, REGISTER_PHY_STATUS)
+    }
+
+    skill tally(card) {
+        @place = firmware_ops.add(card.tx_ring, TALLY_OFFSET)
+        firmware_ops.write_phys32(card.mmio, card.base, REGISTER_COUNTER_HIGH, place / firmware.WORD)
+        firmware_ops.write_phys32(card.mmio, card.base, REGISTER_COUNTER, place % firmware.WORD)
+        firmware_ops.write_phys32(card.mmio, card.base, REGISTER_COUNTER, place % firmware.WORD + COUNTER_DUMP)
+        drum (100000) {
+            (has_bit(firmware_ops.read8(card.mmio, card.base, REGISTER_COUNTER), COUNTER_DUMP) == no) {
+                out Tally {
+                    tx_ok = firmware_ops.fw_read32(place, card.base, 0),
+                    rx_ok = firmware_ops.fw_read32(place, card.base, 8),
+                    tx_errors = firmware_ops.fw_read32(place, card.base, 16),
+                    rx_errors = firmware_ops.fw_read32(place, card.base, 24),
+                    missed = firmware_ops.read16(place, card.base, 28),
+                    align = firmware_ops.read16(place, card.base, 30),
+                    broadcast = firmware_ops.fw_read32(place, card.base, 48),
+                    tx_aborted = firmware_ops.read16(place, card.base, 60),
+                    tx_underrun = firmware_ops.read16(place, card.base, 62)
+                }
+            }
+        }
+        out error.TallyTimeout
+    }
+
+    skill interrupts(card) {
+        @pending = firmware_ops.read16(card.mmio, card.base, REGISTER_INTERRUPT_STATUS)
+        (pending > 0) {
+            firmware_ops.write16(card.mmio, card.base, REGISTER_INTERRUPT_STATUS, pending)
+        }
+        out pending
+    }
+
+    skill owner(slot, base) {
+        (firmware_ops.read16(slot, base, 2) < DESCRIPTOR_OWN) {
+            out "H"
+        }
+        out "C"
+    }
+
+    skill rtl_rings(card) {
+        @text = "rx "
+        drum (RX_COUNT) {
+            text = str.concat(text, owner(rx_slot(card, beat), card.base))
+        }
+        @tx = owner(card.tx_ring, card.base)
+        out "{text} tx {tx}"
+    }
 }

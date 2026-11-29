@@ -9,11 +9,11 @@
 -- say(chip, text) -> text — печать "wifi: …" на экран; с chip.quiet = yes
 --     молчит (агент поднимает Wi-Fi под своим графическим экраном)
 -- stall(chip, microseconds) — пауза через Stall прошивки
--- put(chip, offset, value) — 32 бита в регистр, value — обычное число
+-- card_put(chip, offset, value) — 32 бита в регистр, value — обычное число
 -- hex32(chip, offset) -> текст регистра, 8 цифр
 -- with_bit / without_bit(value, bit) -> число, bit — степень двойки
 -- change_low(chip, offset, low) — заменить младшие 16 бит регистра
--- wake(chip) -> опросов; WakeTimeout
+-- card_wake(chip) -> опросов; WakeTimeout
 -- interrupts_off / interrupts_on(chip) — погасить и очистить / включить INTx
 -- wait_loader(chip) -> текст индикатора; TargetNotReady
 -- quiet(chip) — прерывания и bus master выключить: карта больше не тронет память
@@ -74,79 +74,83 @@ Card = Box {
     services = []
 }
 
-skill say(chip, text) {
-    (chip.quiet == no) {
-        io.show("wifi: {text}")
-    }
-    out text
-}
+CardKit = Box {
+    firmware_ops = firmware.Firmware {}
 
-skill stall(chip, microseconds) {
-    @services = firmware.pointer(firmware.system_table(), chip.base, BOOT_SERVICES)
-    out firmware.call(chip.base, firmware.pointer(services, chip.base, BOOT_STALL), [firmware.number(microseconds)])
-}
-
-skill put(chip, offset, value) {
-    out firmware.write_phys32(chip.bar, chip.base, offset, firmware.number(value))
-}
-
-skill hex32(chip, offset) {
-    out firmware.phys_text(firmware.read32(chip.bar, chip.base, offset))
-}
-
-skill with_bit(value, bit) {
-    out value - value / bit % 2 * bit + bit
-}
-
-skill without_bit(value, bit) {
-    out value - value / bit % 2 * bit
-}
-
-skill change_low(chip, offset, low) {
-    @value = firmware.read32(chip.bar, chip.base, offset)
-    out firmware.write_phys32(chip.bar, chip.base, offset, value - value % firmware.PAGE + low)
-}
-
-skill wake(chip) {
-    put(chip, SOC_WAKE, 1)
-    @polls = 0
-    drum (100000) {
-        (firmware.read16(chip.bar, chip.base, RTC_STATE) % 8 == RTC_ON) {
-            out polls
+    skill say(chip, text) {
+        (chip.quiet == no) {
+            io.show("wifi: {text}")
         }
-        polls = polls + 1
+        out text
     }
-    out error.WakeTimeout
-}
 
-skill interrupts_off(chip) {
-    put(chip, INTR_ENABLE, 0)
-    put(chip, INTR_CLEAR, INTR_FIRMWARE + INTR_CE_ALL)
-    out firmware.read16(chip.bar, chip.base, INTR_ENABLE)
-}
+    skill stall(chip, microseconds) {
+        @services = firmware_ops.pointer(firmware_ops.system_table(), chip.base, BOOT_SERVICES)
+        out firmware_ops.fw_call(chip.base, firmware_ops.pointer(services, chip.base, BOOT_STALL), [firmware_ops.number(microseconds)])
+    }
 
-skill interrupts_on(chip) {
-    put(chip, INTR_ENABLE, INTR_FIRMWARE + INTR_CE_ALL)
-    out firmware.read16(chip.bar, chip.base, INTR_ENABLE)
-}
+    skill card_put(chip, offset, value) {
+        out firmware_ops.write_phys32(chip.bar, chip.base, offset, firmware_ops.number(value))
+    }
 
-skill wait_loader(chip) {
-    @indicator = firmware.read32(chip.bar, chip.base, FW_INDICATOR)
-    @waited = 0
-    drum (300) {
-        (indicator % 4 > 0) {
-            @shown = firmware.phys_text(indicator)
-            out "{shown} за {waited}0 мс"
+    skill hex32(chip, offset) {
+        out firmware_ops.phys_text(firmware_ops.fw_read32(chip.bar, chip.base, offset))
+    }
+
+    skill with_bit(value, bit) {
+        out value - value / bit % 2 * bit + bit
+    }
+
+    skill without_bit(value, bit) {
+        out value - value / bit % 2 * bit
+    }
+
+    skill change_low(chip, offset, low) {
+        @value = firmware_ops.fw_read32(chip.bar, chip.base, offset)
+        out firmware_ops.write_phys32(chip.bar, chip.base, offset, value - value % firmware.PAGE + low)
+    }
+
+    skill card_wake(chip) {
+        card_put(chip, SOC_WAKE, 1)
+        @polls = 0
+        drum (100000) {
+            (firmware_ops.read16(chip.bar, chip.base, RTC_STATE) % 8 == RTC_ON) {
+                out polls
+            }
+            polls = polls + 1
         }
-        interrupts_on(chip)
-        stall(chip, 10000)
-        waited = waited + 1
-        indicator = firmware.read32(chip.bar, chip.base, FW_INDICATOR)
+        out error.WakeTimeout
     }
-    out error.TargetNotReady
-}
 
-skill quiet(chip) {
-    interrupts_off(chip)
-    out firmware.write16(chip.config, chip.base, 4, COMMAND_MEMORY)
+    skill interrupts_off(chip) {
+        card_put(chip, INTR_ENABLE, 0)
+        card_put(chip, INTR_CLEAR, INTR_FIRMWARE + INTR_CE_ALL)
+        out firmware_ops.read16(chip.bar, chip.base, INTR_ENABLE)
+    }
+
+    skill interrupts_on(chip) {
+        card_put(chip, INTR_ENABLE, INTR_FIRMWARE + INTR_CE_ALL)
+        out firmware_ops.read16(chip.bar, chip.base, INTR_ENABLE)
+    }
+
+    skill wait_loader(chip) {
+        @indicator = firmware_ops.fw_read32(chip.bar, chip.base, FW_INDICATOR)
+        @waited = 0
+        drum (300) {
+            (indicator % 4 > 0) {
+                @shown = firmware_ops.phys_text(indicator)
+                out "{shown} за {waited}0 мс"
+            }
+            interrupts_on(chip)
+            stall(chip, 10000)
+            waited = waited + 1
+            indicator = firmware_ops.fw_read32(chip.bar, chip.base, FW_INDICATOR)
+        }
+        out error.TargetNotReady
+    }
+
+    skill quiet(chip) {
+        interrupts_off(chip)
+        out firmware_ops.write16(chip.config, chip.base, 4, COMMAND_MEMORY)
+    }
 }

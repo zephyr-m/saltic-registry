@@ -3,30 +3,30 @@
 -- рамка в точку. Края считаются в 1/SUB точки: крайние точки ряда смешаны с
 -- фоном по покрытию (graphics.blend).
 --
--- rounded(screen, x, y, w, h, radius, color, alpha) / shape(… color) /
---     shape_alpha(… color, alpha) — скруглённая заливка; ring(screen, x, y, w,
+-- shape_rounded(screen, x, y, w, h, radius, color, alpha) / shape(… color) /
+--     shape_alpha(… color, alpha) — скруглённая заливка; shape_ring(screen, x, y, w,
 --     h, radius, thick, color) — скруглённая рамка; partly(screen, [x, y, w,
 --     h], radius, color, corners) — скругление только с одной стороны (corners
---     у box: top, bottom, left, right); soft_shadow(screen, x, y, w, h,
+--     у box: top, bottom, left, right); shape_soft_shadow(screen, x, y, w, h,
 --     radius, blur, color) — тень слоями с прозрачностью SHADOW_ALPHA / blur,
 --     сдвиг вниз — треть; inner_shadow(screen, x, y, w, radius, depth, color) —
---     полосы сверху до INSET_ALPHA; frame(screen, x, y, w, h, color) — рамка в точку
+--     полосы сверху до INSET_ALPHA; shape_frame(screen, x, y, w, h, color) — рамка в точку
 -- sheen(screen, [x, y, w, h], radius, color) — свет сверху панели (язык вида):
 --     градиент от SHEEN_ALPHA к нулю на верхних 2/5 и блик LIGHT_ALPHA в
---     первой строке под рамкой; dots(screen, [x, y, w, h], color, center) — сетка
+--     первой строке под рамкой; shape_dots(screen, [x, y, w, h], color, center) — сетка
 --     точек 2×2 с шагом GRID_STEP внутри места, у соседних мест сходится в
 --     одну; center [] — свет из точки (60 %, 40 %) экрана, гаснет на 5/4 пути (решение автора 28.11.2026: ярче, дальше)
 --     до дальнего угла; center [x, y] — фонарик: свет из этой точки, гаснет
 --     на TORCH долях суммы сторон экрана; dots_from(…, whole) — то же на
 --     холсте-окне: whole [сдвиг x, сдвиг y, ширина, высота всего экрана]
--- circle(screen, [x, y, w, h], [border, start, sweep], fill, edge) — круг
+-- shape_circle(screen, [x, y, w, h], [border, start, sweep], fill, edge) — круг
 --     поперечником в меньшую сторону: заливка fill (сектор, если sweep < 360)
 --     и кольцо edge толщиной border; дуга — sweep градусов от start (−90 — 12
 --     часов, по часовой); цвет −1 — не рисовать; края по радиусу сглажены;
 --     места нет (сторона ≤ 0) — ничего
 -- Внутри: root — целый корень; sine(degrees) — синус × 1024 по таблице SINES
 --     (0…90 через 6°, между — по прямой); arc(dx, dy, start, sweep) -> yes,
---     если точка в дуге; cover(distance, edge) -> доля 0…SUB точки внутри
+--     если точка в дуге; shape_cover(distance, edge) -> доля 0…SUB точки внутри
 --     радиуса edge; corner(radius, row, height) — отступ ряда от
 --     края в скруглении в 1/SUB точки; span — отрезок строки с дробными краями
 
@@ -44,455 +44,459 @@ GRID_STEP = 24
 SINES = [0, 107, 213, 316, 416, 512, 602, 685, 761, 828, 887, 935, 974, 1002, 1018, 1024]
 TORCH = 4
 
-skill root(value) {
-    (value <= 0) {
-        out 0
-    }
-    @guess = value
-    @next = (guess + 1) / 2
-    drum (64) {
-        (next < guess) {
-            guess = next
-            next = (guess + value / guess) / 2
+Shapes = Box {
+    graphics_ops = graphics.Graphics {}
+
+    skill root(value) {
+        (value <= 0) {
+            out 0
         }
+        @guess = value
+        @next = (guess + 1) / 2
+        drum (64) {
+            (next < guess) {
+                guess = next
+                next = (guess + value / guess) / 2
+            }
+        }
+        out guess
     }
-    out guess
-}
 
-skill corner(radius, row, height) {
-    @k = row
-    (height - 1 - row < k) {
-        k = height - 1 - row
+    skill corner(radius, row, height) {
+        @k = row
+        (height - 1 - row < k) {
+            k = height - 1 - row
+        }
+        (k >= radius) {
+            out 0
+        }
+        @rise = radius * SUB - (k * SUB + SUB / 2)
+        out radius * SUB - root(radius * radius * SUB * SUB - rise * rise)
     }
-    (k >= radius) {
-        out 0
-    }
-    @rise = radius * SUB - (k * SUB + SUB / 2)
-    out radius * SUB - root(radius * radius * SUB * SUB - rise * rise)
-}
 
-skill span(screen, from, to, y, color, alpha) {
-    (to <= from) {
+    skill shape_span(screen, from, to, y, color, alpha) {
+        (to <= from) {
+            out none
+        }
+        @first = (from + SHIFT) / SUB - SHIFT / SUB
+        @last = (to - 1 + SHIFT) / SUB - SHIFT / SUB
+        (first == last) {
+            out graphics_ops.gfx_blend(screen, first, y, 1, 1, color, alpha * (to - from) / SUB)
+        }
+        graphics_ops.gfx_blend(screen, first, y, 1, 1, color, alpha * (first * SUB + SUB - from) / SUB)
+        graphics_ops.gfx_blend(screen, first + 1, y, last - first - 1, 1, color, alpha)
+        out graphics_ops.gfx_blend(screen, last, y, 1, 1, color, alpha * (to - last * SUB) / SUB)
+    }
+
+    skill shape_soft_shadow(screen, x, y, width, height, radius, blur, color) {
+        @drop = blur / 3
+        @step = SHADOW_ALPHA / blur
+        (step < 1) {
+            step = 1
+        }
+        drum (blur) {
+            @grow = blur - beat
+            shape_alpha(screen, x - grow, y - grow + drop, width + grow * 2, height + grow * 2, radius + grow, color, step)
+        }
         out none
     }
-    @first = (from + SHIFT) / SUB - SHIFT / SUB
-    @last = (to - 1 + SHIFT) / SUB - SHIFT / SUB
-    (first == last) {
-        out graphics.blend(screen, first, y, 1, 1, color, alpha * (to - from) / SUB)
-    }
-    graphics.blend(screen, first, y, 1, 1, color, alpha * (first * SUB + SUB - from) / SUB)
-    graphics.blend(screen, first + 1, y, last - first - 1, 1, color, alpha)
-    out graphics.blend(screen, last, y, 1, 1, color, alpha * (to - last * SUB) / SUB)
-}
 
-skill soft_shadow(screen, x, y, width, height, radius, blur, color) {
-    @drop = blur / 3
-    @step = SHADOW_ALPHA / blur
-    (step < 1) {
-        step = 1
+    skill inner_shadow(screen, x, y, width, radius, depth, color) {
+        drum (depth) {
+            graphics_ops.gfx_blend(screen, x + radius, y + beat, width - radius * 2, 1, color, INSET_ALPHA * (depth - beat) / depth)
+        }
+        out none
     }
-    drum (blur) {
-        @grow = blur - beat
-        shape_alpha(screen, x - grow, y - grow + drop, width + grow * 2, height + grow * 2, radius + grow, color, step)
-    }
-    out none
-}
 
-skill inner_shadow(screen, x, y, width, radius, depth, color) {
-    drum (depth) {
-        graphics.blend(screen, x + radius, y + beat, width - radius * 2, 1, color, INSET_ALPHA * (depth - beat) / depth)
-    }
-    out none
-}
-
-skill rounded(screen, x, y, width, height, radius, color, alpha) {
-    @round = radius
-    (round * 2 > width) {
-        round = width / 2
-    }
-    (round * 2 > height) {
-        round = height / 2
-    }
-    (round <= 0) {
-        out graphics.blend(screen, x, y, width, height, color, alpha)
-    }
-    @left = x * SUB
-    @right = (x + width) * SUB
-    drum (round) {
-        @inset = corner(round, beat, height)
-        span(screen, left + inset, right - inset, y + beat, color, alpha)
-        span(screen, left + inset, right - inset, y + height - 1 - beat, color, alpha)
-    }
-    out graphics.blend(screen, x, y + round, width, height - round * 2, color, alpha)
-}
-
-skill partly(screen, place, radius, color, corners) {
-    @x = group.get(place, 0)
-    @y = group.get(place, 1)
-    @width = group.get(place, 2)
-    @height = group.get(place, 3)
-    @round = radius
-    (round * 2 > width) {
-        round = width / 2
-    }
-    @top = (corners == "top")
-    (corners == "left") {
-        top = yes
-    }
-    (corners == "right") {
-        top = yes
-    }
-    @bottom = (corners == "bottom")
-    (corners == "left") {
-        bottom = yes
-    }
-    (corners == "right") {
-        bottom = yes
-    }
-    @rounds_left = (corners == "left")
-    @rounds_right = (corners == "right")
-    (top == yes) {
-        (bottom == no) {
-            rounds_left = yes
+    skill shape_rounded(screen, x, y, width, height, radius, color, alpha) {
+        @round = radius
+        (round * 2 > width) {
+            round = width / 2
         }
-    }
-    (top == yes) {
-        (bottom == no) {
-            rounds_right = yes
-        }
-    }
-    (bottom == yes) {
-        (top == no) {
-            rounds_left = yes
-        }
-    }
-    (bottom == yes) {
-        (top == no) {
-            rounds_right = yes
-        }
-    }
-    @both = (top == bottom)
-    ((both == yes) == no) {
-        (round > height) {
-            round = height
-        }
-    }
-    (both == yes) {
         (round * 2 > height) {
             round = height / 2
         }
-    }
-    (round <= 0) {
-        out graphics.fill(screen, x, y, width, height, color)
-    }
-    @left = x * SUB
-    @right = (x + width) * SUB
-    @first = 0
-    @rows = height
-    drum (round) {
-        @inset = corner(round, beat, round * 2)
-        @from = left
-        (rounds_left == yes) {
-            from = left + inset
+        (round <= 0) {
+            out graphics_ops.gfx_blend(screen, x, y, width, height, color, alpha)
         }
-        @to = right
-        (rounds_right == yes) {
-            to = right - inset
+        @left = x * SUB
+        @right = (x + width) * SUB
+        drum (round) {
+            @inset = corner(round, beat, height)
+            shape_span(screen, left + inset, right - inset, y + beat, color, alpha)
+            shape_span(screen, left + inset, right - inset, y + height - 1 - beat, color, alpha)
+        }
+        out graphics_ops.gfx_blend(screen, x, y + round, width, height - round * 2, color, alpha)
+    }
+
+    skill partly(screen, place, radius, color, corners) {
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        @width = group.get(place, 2)
+        @height = group.get(place, 3)
+        @round = radius
+        (round * 2 > width) {
+            round = width / 2
+        }
+        @top = (corners == "top")
+        (corners == "left") {
+            top = yes
+        }
+        (corners == "right") {
+            top = yes
+        }
+        @bottom = (corners == "bottom")
+        (corners == "left") {
+            bottom = yes
+        }
+        (corners == "right") {
+            bottom = yes
+        }
+        @rounds_left = (corners == "left")
+        @rounds_right = (corners == "right")
+        (top == yes) {
+            (bottom == no) {
+                rounds_left = yes
+            }
         }
         (top == yes) {
-            span(screen, from, to, y + beat, color, OPAQUE)
+            (bottom == no) {
+                rounds_right = yes
+            }
         }
         (bottom == yes) {
-            span(screen, from, to, y + height - 1 - beat, color, OPAQUE)
-        }
-    }
-    (top == yes) {
-        first = round
-    }
-    (top == yes) {
-        rows = rows - round
-    }
-    (bottom == yes) {
-        rows = rows - round
-    }
-    out graphics.fill(screen, x, y + first, width, rows, color)
-}
-
-skill shape_alpha(screen, x, y, width, height, radius, color, alpha) {
-    out rounded(screen, x, y, width, height, radius, color, alpha)
-}
-
-skill shape(screen, x, y, width, height, radius, color) {
-    out rounded(screen, x, y, width, height, radius, color, OPAQUE)
-}
-
-skill ring(screen, x, y, width, height, radius, thick, color) {
-    @round = radius
-    (round * 2 > width) {
-        round = width / 2
-    }
-    (round * 2 > height) {
-        round = height / 2
-    }
-    @inner = round - thick
-    (inner < 0) {
-        inner = 0
-    }
-    @band = round
-    (band < thick) {
-        band = thick
-    }
-    @left = x * SUB
-    @right = (x + width) * SUB
-    drum (band) {
-        @top = beat
-        drum (2) {
-            @row = top
-            (beat == 1) {
-                row = height - 1 - top
-            }
-            @outer = corner(round, row, height)
-            (top < thick) {
-                span(screen, left + outer, right - outer, y + row, color, OPAQUE)
-            }
-            (top >= thick) {
-                @edge = thick * SUB + corner(inner, row - thick, height - thick * 2)
-                span(screen, left + outer, left + edge, y + row, color, OPAQUE)
-                span(screen, right - edge, right - outer, y + row, color, OPAQUE)
+            (top == no) {
+                rounds_left = yes
             }
         }
-    }
-    graphics.fill(screen, x, y + band, thick, height - band * 2, color)
-    out graphics.fill(screen, x + width - thick, y + band, thick, height - band * 2, color)
-}
-
-skill frame(screen, x, y, width, height, color) {
-    graphics.fill(screen, x, y, width, 1, color)
-    graphics.fill(screen, x, y + height - 1, width, 1, color)
-    graphics.fill(screen, x, y, 1, height, color)
-    out graphics.fill(screen, x + width - 1, y, 1, height, color)
-}
-
-skill sheen(screen, place, radius, color) {
-    @x = group.get(place, 0)
-    @y = group.get(place, 1)
-    @width = group.get(place, 2)
-    @height = group.get(place, 3)
-    @round = radius
-    (round * 2 > width) {
-        round = width / 2
-    }
-    (round * 2 > height) {
-        round = height / 2
-    }
-    @deep = height * 2 / 5
-    (deep < 2) {
-        out none
-    }
-    @left = x * SUB
-    @right = (x + width) * SUB
-    drum (deep) {
-        @inset = corner(round, beat, height)
-        @alpha = SHEEN_ALPHA * (deep - beat) / deep
-        (beat == 1) {
-            alpha = alpha + LIGHT_ALPHA
+        (bottom == yes) {
+            (top == no) {
+                rounds_right = yes
+            }
         }
-        span(screen, left + inset, right - inset, y + beat, color, alpha)
+        @both = (top == bottom)
+        ((both == yes) == no) {
+            (round > height) {
+                round = height
+            }
+        }
+        (both == yes) {
+            (round * 2 > height) {
+                round = height / 2
+            }
+        }
+        (round <= 0) {
+            out graphics_ops.gfx_fill(screen, x, y, width, height, color)
+        }
+        @left = x * SUB
+        @right = (x + width) * SUB
+        @first = 0
+        @rows = height
+        drum (round) {
+            @inset = corner(round, beat, round * 2)
+            @from = left
+            (rounds_left == yes) {
+                from = left + inset
+            }
+            @to = right
+            (rounds_right == yes) {
+                to = right - inset
+            }
+            (top == yes) {
+                shape_span(screen, from, to, y + beat, color, OPAQUE)
+            }
+            (bottom == yes) {
+                shape_span(screen, from, to, y + height - 1 - beat, color, OPAQUE)
+            }
+        }
+        (top == yes) {
+            first = round
+        }
+        (top == yes) {
+            rows = rows - round
+        }
+        (bottom == yes) {
+            rows = rows - round
+        }
+        out graphics_ops.gfx_fill(screen, x, y + first, width, rows, color)
     }
-    out none
-}
 
-skill dots(screen, place, color, center) {
-    out dots_from(screen, place, color, center, [0, 0, screen.width, screen.height])
-}
+    skill shape_alpha(screen, x, y, width, height, radius, color, alpha) {
+        out shape_rounded(screen, x, y, width, height, radius, color, alpha)
+    }
 
-skill dots_from(screen, place, color, center, whole) {
-    @shift_x = group.get(whole, 0)
-    @shift_y = group.get(whole, 1)
-    @wide = group.get(whole, 2)
-    @high = group.get(whole, 3)
-    @left = group.get(place, 0) + shift_x
-    @top = group.get(place, 1) + shift_y
-    @right = left + group.get(place, 2)
-    @bottom = top + group.get(place, 3)
-    @middle_x = wide * 3 / 5
-    @middle_y = high * 2 / 5
-    @below = high - middle_y
-    @reach = root(middle_x * middle_x + below * below) * 5 / 4
-    (group.count(center) == 2) {
-        middle_x = group.get(center, 0)
-        middle_y = group.get(center, 1)
-        reach = (wide + high) / TORCH
+    skill shape(screen, x, y, width, height, radius, color) {
+        out shape_rounded(screen, x, y, width, height, radius, color, OPAQUE)
     }
-    (reach <= 0) {
-        out none
-    }
-    @first_row = top / GRID_STEP - 1
-    (first_row < 0) {
-        first_row = 0
-    }
-    @last_row = bottom / GRID_STEP + 1
-    (last_row > high / GRID_STEP) {
-        last_row = high / GRID_STEP
-    }
-    @first_column = left / GRID_STEP - 1
-    (first_column < 0) {
-        first_column = 0
-    }
-    @last_column = right / GRID_STEP + 1
-    (last_column > wide / GRID_STEP) {
-        last_column = wide / GRID_STEP
-    }
-    drum (last_row - first_row) {
-        @y = (first_row + beat) * GRID_STEP + GRID_STEP / 2
-        @rise = y - middle_y
-        drum (last_column - first_column) {
-            @x = (first_column + beat) * GRID_STEP + GRID_STEP / 2
-            @run = x - middle_x
-            @distance = root(run * run + rise * rise)
-            @inside = yes
-            (x - 1 < left) {
-                inside = no
-            }
-            (y - 1 < top) {
-                inside = no
-            }
-            (x + 1 > right) {
-                inside = no
-            }
-            (y + 1 > bottom) {
-                inside = no
-            }
-            (inside == yes) {
-                (distance < reach) {
-                    graphics.blend(screen, x - 1 - shift_x, y - 1 - shift_y, 2, 2, color, OPAQUE * (reach - distance) / reach)
+
+    skill shape_ring(screen, x, y, width, height, radius, thick, color) {
+        @round = radius
+        (round * 2 > width) {
+            round = width / 2
+        }
+        (round * 2 > height) {
+            round = height / 2
+        }
+        @inner = round - thick
+        (inner < 0) {
+            inner = 0
+        }
+        @band = round
+        (band < thick) {
+            band = thick
+        }
+        @left = x * SUB
+        @right = (x + width) * SUB
+        drum (band) {
+            @top = beat
+            drum (2) {
+                @row = top
+                (beat == 1) {
+                    row = height - 1 - top
+                }
+                @outer = corner(round, row, height)
+                (top < thick) {
+                    shape_span(screen, left + outer, right - outer, y + row, color, OPAQUE)
+                }
+                (top >= thick) {
+                    @edge = thick * SUB + corner(inner, row - thick, height - thick * 2)
+                    shape_span(screen, left + outer, left + edge, y + row, color, OPAQUE)
+                    shape_span(screen, right - edge, right - outer, y + row, color, OPAQUE)
                 }
             }
         }
+        graphics_ops.gfx_fill(screen, x, y + band, thick, height - band * 2, color)
+        out graphics_ops.gfx_fill(screen, x + width - thick, y + band, thick, height - band * 2, color)
     }
-    out none
-}
 
-skill sine(degrees) {
-    @turn = degrees % 360
-    (turn < 0) {
-        turn = turn + 360
+    skill shape_frame(screen, x, y, width, height, color) {
+        graphics_ops.gfx_fill(screen, x, y, width, 1, color)
+        graphics_ops.gfx_fill(screen, x, y + height - 1, width, 1, color)
+        graphics_ops.gfx_fill(screen, x, y, 1, height, color)
+        out graphics_ops.gfx_fill(screen, x + width - 1, y, 1, height, color)
     }
-    @sign = 1
-    (turn >= 180) {
-        sign = -1
-        turn = turn - 180
-    }
-    (turn > 90) {
-        turn = 180 - turn
-    }
-    @slot = turn / 6
-    @low = group.get(SINES, slot)
-    (slot >= 15) {
-        out sign * low
-    }
-    @high = group.get(SINES, slot + 1)
-    out sign * (low + (high - low) * (turn - slot * 6) / 6)
-}
 
-skill arc(dx, dy, start, sweep) {
-    (sweep >= 360) {
-        out yes
-    }
-    (sweep <= 0) {
-        out no
-    }
-    @first_x = sine(start + 90)
-    @first_y = sine(start)
-    @last_x = sine(start + sweep + 90)
-    @last_y = sine(start + sweep)
-    @after_first = (first_x * dy - first_y * dx >= 0)
-    @before_last = (dx * last_y - dy * last_x >= 0)
-    (sweep <= 180) {
-        (after_first == yes) {
-            out before_last
+    skill sheen(screen, place, radius, color) {
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        @width = group.get(place, 2)
+        @height = group.get(place, 3)
+        @round = radius
+        (round * 2 > width) {
+            round = width / 2
         }
-        out no
-    }
-    (after_first == yes) {
-        out yes
-    }
-    out before_last
-}
-
-skill cover(distance, edge) {
-    @inside = edge - distance + SUB / 2
-    (inside <= 0) {
-        out 0
-    }
-    (inside >= SUB) {
-        out SUB
-    }
-    out inside
-}
-
-skill circle(screen, place, line, fill, edge) {
-    @x = group.get(place, 0)
-    @y = group.get(place, 1)
-    @size = group.get(place, 2)
-    (group.get(place, 3) < size) {
-        size = group.get(place, 3)
-    }
-    (size <= 0) {
+        (round * 2 > height) {
+            round = height / 2
+        }
+        @deep = height * 2 / 5
+        (deep < 2) {
+            out none
+        }
+        @left = x * SUB
+        @right = (x + width) * SUB
+        drum (deep) {
+            @inset = corner(round, beat, height)
+            @alpha = SHEEN_ALPHA * (deep - beat) / deep
+            (beat == 1) {
+                alpha = alpha + LIGHT_ALPHA
+            }
+            shape_span(screen, left + inset, right - inset, y + beat, color, alpha)
+        }
         out none
     }
-    @border = group.get(line, 0)
-    @start = group.get(line, 1)
-    @sweep = group.get(line, 2)
-    @outer = size * SUB / 2
-    @inner = outer - border * SUB
-    @middle_x = x * SUB + group.get(place, 2) * SUB / 2
-    @middle_y = y * SUB + group.get(place, 3) * SUB / 2
-    @left = middle_x / SUB - size / 2 - 1
-    @top = middle_y / SUB - size / 2 - 1
-    drum (size + 2) {
-        @row = top + beat
-        @dy = row * SUB + SUB / 2 - middle_y
-        drum (size + 2) {
-            @column = left + beat
-            @dx = column * SUB + SUB / 2 - middle_x
-            @square = dx * dx + dy * dy
-            @far = outer + SUB
-            (square < far * far) {
-                (arc(dx, dy, start, sweep) == yes) {
-                    @body = SUB
-                    @hole = 0
-                    @near = outer - SUB
-                    (square >= near * near) {
-                        body = cover(root(square), outer)
+
+    skill shape_dots(screen, place, color, center) {
+        out dots_from(screen, place, color, center, [0, 0, screen.width, screen.height])
+    }
+
+    skill dots_from(screen, place, color, center, whole) {
+        @shift_x = group.get(whole, 0)
+        @shift_y = group.get(whole, 1)
+        @wide = group.get(whole, 2)
+        @high = group.get(whole, 3)
+        @left = group.get(place, 0) + shift_x
+        @top = group.get(place, 1) + shift_y
+        @right = left + group.get(place, 2)
+        @bottom = top + group.get(place, 3)
+        @middle_x = wide * 3 / 5
+        @middle_y = high * 2 / 5
+        @below = high - middle_y
+        @reach = root(middle_x * middle_x + below * below) * 5 / 4
+        (group.count(center) == 2) {
+            middle_x = group.get(center, 0)
+            middle_y = group.get(center, 1)
+            reach = (wide + high) / TORCH
+        }
+        (reach <= 0) {
+            out none
+        }
+        @first_row = top / GRID_STEP - 1
+        (first_row < 0) {
+            first_row = 0
+        }
+        @last_row = bottom / GRID_STEP + 1
+        (last_row > high / GRID_STEP) {
+            last_row = high / GRID_STEP
+        }
+        @first_column = left / GRID_STEP - 1
+        (first_column < 0) {
+            first_column = 0
+        }
+        @last_column = right / GRID_STEP + 1
+        (last_column > wide / GRID_STEP) {
+            last_column = wide / GRID_STEP
+        }
+        drum (last_row - first_row) {
+            @y = (first_row + beat) * GRID_STEP + GRID_STEP / 2
+            @rise = y - middle_y
+            drum (last_column - first_column) {
+                @x = (first_column + beat) * GRID_STEP + GRID_STEP / 2
+                @run = x - middle_x
+                @distance = root(run * run + rise * rise)
+                @inside = yes
+                (x - 1 < left) {
+                    inside = no
+                }
+                (y - 1 < top) {
+                    inside = no
+                }
+                (x + 1 > right) {
+                    inside = no
+                }
+                (y + 1 > bottom) {
+                    inside = no
+                }
+                (inside == yes) {
+                    (distance < reach) {
+                        graphics_ops.gfx_blend(screen, x - 1 - shift_x, y - 1 - shift_y, 2, 2, color, OPAQUE * (reach - distance) / reach)
                     }
-                    (inner > 0) {
-                        @deep = inner - SUB
-                        @shore = inner + SUB
-                        hole = SUB
-                        (deep < 0) {
-                            hole = cover(root(square), inner)
+                }
+            }
+        }
+        out none
+    }
+
+    skill sine(degrees) {
+        @turn = degrees % 360
+        (turn < 0) {
+            turn = turn + 360
+        }
+        @sign = 1
+        (turn >= 180) {
+            sign = -1
+            turn = turn - 180
+        }
+        (turn > 90) {
+            turn = 180 - turn
+        }
+        @slot = turn / 6
+        @low = group.get(SINES, slot)
+        (slot >= 15) {
+            out sign * low
+        }
+        @high = group.get(SINES, slot + 1)
+        out sign * (low + (high - low) * (turn - slot * 6) / 6)
+    }
+
+    skill arc(dx, dy, start, sweep) {
+        (sweep >= 360) {
+            out yes
+        }
+        (sweep <= 0) {
+            out no
+        }
+        @first_x = sine(start + 90)
+        @first_y = sine(start)
+        @last_x = sine(start + sweep + 90)
+        @last_y = sine(start + sweep)
+        @after_first = (first_x * dy - first_y * dx >= 0)
+        @before_last = (dx * last_y - dy * last_x >= 0)
+        (sweep <= 180) {
+            (after_first == yes) {
+                out before_last
+            }
+            out no
+        }
+        (after_first == yes) {
+            out yes
+        }
+        out before_last
+    }
+
+    skill shape_cover(distance, edge) {
+        @inside = edge - distance + SUB / 2
+        (inside <= 0) {
+            out 0
+        }
+        (inside >= SUB) {
+            out SUB
+        }
+        out inside
+    }
+
+    skill shape_circle(screen, place, line, fill, edge) {
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        @size = group.get(place, 2)
+        (group.get(place, 3) < size) {
+            size = group.get(place, 3)
+        }
+        (size <= 0) {
+            out none
+        }
+        @border = group.get(line, 0)
+        @start = group.get(line, 1)
+        @sweep = group.get(line, 2)
+        @outer = size * SUB / 2
+        @inner = outer - border * SUB
+        @middle_x = x * SUB + group.get(place, 2) * SUB / 2
+        @middle_y = y * SUB + group.get(place, 3) * SUB / 2
+        @left = middle_x / SUB - size / 2 - 1
+        @top = middle_y / SUB - size / 2 - 1
+        drum (size + 2) {
+            @row = top + beat
+            @dy = row * SUB + SUB / 2 - middle_y
+            drum (size + 2) {
+                @column = left + beat
+                @dx = column * SUB + SUB / 2 - middle_x
+                @square = dx * dx + dy * dy
+                @far = outer + SUB
+                (square < far * far) {
+                    (arc(dx, dy, start, sweep) == yes) {
+                        @body = SUB
+                        @hole = 0
+                        @near = outer - SUB
+                        (square >= near * near) {
+                            body = shape_cover(root(square), outer)
                         }
-                        (deep >= 0) {
-                            (square >= deep * deep) {
-                                hole = cover(root(square), inner)
+                        (inner > 0) {
+                            @deep = inner - SUB
+                            @shore = inner + SUB
+                            hole = SUB
+                            (deep < 0) {
+                                hole = shape_cover(root(square), inner)
+                            }
+                            (deep >= 0) {
+                                (square >= deep * deep) {
+                                    hole = shape_cover(root(square), inner)
+                                }
+                            }
+                            (square > shore * shore) {
+                                hole = 0
                             }
                         }
-                        (square > shore * shore) {
-                            hole = 0
+                        (fill >= 0) {
+                            graphics_ops.gfx_blend(screen, column, row, 1, 1, fill, OPAQUE * body / SUB)
                         }
-                    }
-                    (fill >= 0) {
-                        graphics.blend(screen, column, row, 1, 1, fill, OPAQUE * body / SUB)
-                    }
-                    (edge >= 0) {
-                        (border > 0) {
-                            graphics.blend(screen, column, row, 1, 1, edge, OPAQUE * (body - hole) / SUB)
+                        (edge >= 0) {
+                            (border > 0) {
+                                graphics_ops.gfx_blend(screen, column, row, 1, 1, edge, OPAQUE * (body - hole) / SUB)
+                            }
                         }
                     }
                 }
             }
         }
+        out none
     }
-    out none
 }

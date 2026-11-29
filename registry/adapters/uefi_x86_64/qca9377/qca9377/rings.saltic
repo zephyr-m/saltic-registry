@@ -5,19 +5,19 @@
 -- (chip.memory, MEMORY_PAGES страниц, раскладка MEMORY — [имя, смещение,
 -- байт]), а не в арене: их должна видеть и программа, которой агент отдаёт
 -- Wi-Fi (handoff), — она видит память только выше своего начала, а арена
--- агента ниже. at(chip, name) отдаёт место участка.
+-- агента ниже. ring_at(chip, name) отдаёт место участка.
 --
--- descriptor(ring, base, index, buffer, length, flags) — записать дескриптор
+-- ring_descriptor(ring, base, index, buffer, length, flags) — записать дескриптор
 -- prepare(chip) — CE0 (отправка), CE1 (приём), CE7 (память карты); -> индекс CE0
 -- event_rings(chip) — CE2 (события WMI) с 8 буферами и CE3 (команды WMI)
--- send(chip, buffer, length, flags) -> buffer; CE0, ждёт, пока карта заберёт; SendTimeout
--- command(chip, buffer, length, endpoint) -> buffer; CE3 (команды WMI), ждёт,
+-- ring_send(chip, buffer, length, flags) -> buffer; CE0, ждёт, пока карта заберёт; SendTimeout
+-- ring_command(chip, buffer, length, endpoint) -> buffer; CE3 (команды WMI), ждёт,
 --     пока карта заберёт; SendTimeout. Номер канала HTC — в метаданных
 --     дескриптора (флаги со 2-го бита, как transfer_id в ath10k): без него
 --     прошивка принимает письмо за канал 0 и молча выбрасывает
 -- expect(chip, buffer) — подложить буфер в CE1 под ответ
 -- arrived(chip, slot) -> байт в слоте CE1, 0 — пока пусто
--- at(chip, name) -> адрес участка wifi_* по имени в chip.memory; UnknownRegion
+-- ring_at(chip, name) -> адрес участка wifi_* по имени в chip.memory; UnknownRegion
 -- event_slot(chip, index) -> байт в слоте CE2, 0 — пока пусто
 -- letters_reset(chip, first) — CE1 после загрузки: LETTERS буферов писем по кругу с
 --     индекса first — сразу за письмами загрузки (letters_from + 4); пришедшее письмо — по ненулевой
@@ -29,7 +29,7 @@
 --     length, endpoint) -> buffer — как command, но через CE4; SendTimeout.
 --     Письма канала HTT в CE1 drain_letters отмечает в chip.htt_seen (тип)
 -- held(chip) -> байт в очередном событии CE2 по порядку (0 — пока нет);
---     held_buffer(chip) — его буфер; release(chip) — прочитано: буфер снова
+--     held_buffer(chip) — его буфер; ring_release(chip) — прочитано: буфер снова
 --     карте, кольцо событий бесконечно (EVENT_SLOTS буферов по кругу)
 -- event_buffer(chip, index) -> адрес буфера события index в участке wifi_events
 
@@ -77,195 +77,200 @@ DIAG_LARGEST = 2048
 EVENT_SLOTS = 8
 BUFFER_BYTES = 2048
 
-skill descriptor(ring, base, index, buffer, length, flags) {
-    @slot = firmware.add(ring, index * 8)
-    firmware.write_phys32(slot, base, 0, buffer)
-    firmware.write16(slot, base, 4, length)
-    out firmware.write16(slot, base, 6, flags)
-}
+Rings = Box {
+    card_ops = card.CardKit {},
+    firmware_ops = firmware.Firmware {}
 
-skill at(chip, name) {
-    drum (MEMORY) {
-        @entry = group.get(MEMORY, beat)
-        (group.get(entry, 0) == name) {
-            out firmware.add(chip.memory, group.get(entry, 1))
-        }
+    skill ring_descriptor(ring, base, index, buffer, length, flags) {
+        @slot = firmware_ops.add(ring, index * 8)
+        firmware_ops.write_phys32(slot, base, 0, buffer)
+        firmware_ops.write16(slot, base, 4, length)
+        out firmware_ops.write16(slot, base, 6, flags)
     }
-    out error.UnknownRegion
-}
 
-skill ring_out(chip, engine, ring, entries, largest) {
-    firmware.write_phys32(chip.bar, chip.base, engine, ring)
-    card.put(chip, engine + 4, entries)
-    @control = firmware.read32(chip.bar, chip.base, engine + 16)
-    firmware.write_phys32(chip.bar, chip.base, engine + 16, card.without_bit(control / firmware.PAGE, 1) * firmware.PAGE + largest)
-    card.put(chip, engine + 76, entries)
-    out firmware.read16(chip.bar, chip.base, engine + 60)
-}
-
-skill ring_in(chip, engine, ring, entries) {
-    firmware.write_phys32(chip.bar, chip.base, engine + 8, ring)
-    card.put(chip, engine + 12, entries)
-    @control = firmware.read32(chip.bar, chip.base, engine + 16)
-    firmware.write_phys32(chip.bar, chip.base, engine + 16, card.without_bit(control / firmware.PAGE, 2) * firmware.PAGE + control % firmware.PAGE)
-    card.put(chip, engine + 80, entries)
-    out firmware.read16(chip.bar, chip.base, engine + 64)
-}
-
-skill prepare(chip) {
-    @sending = ring_out(chip, CE0, at(chip, "wifi_source_ring"), ENTRIES, SEND_LARGEST)
-    chip.receive_at = ring_in(chip, CE1, at(chip, "wifi_destination_ring"), ENTRIES)
-    ring_out(chip, CE7, at(chip, "wifi_diag_source"), DIAG_ENTRIES, DIAG_LARGEST)
-    ring_in(chip, CE7, at(chip, "wifi_diag_destination"), DIAG_ENTRIES)
-    chip.send_at = sending
-    chip.diag_send = 0
-    chip.diag_receive = 0
-    out sending
-}
-
-skill event_rings(chip) {
-    ring_in(chip, CE2, at(chip, "wifi_event_ring"), ENTRIES)
-    chip.command_at = ring_out(chip, CE3, at(chip, "wifi_command_ring"), ENTRIES, DIAG_LARGEST)
-    drum (EVENT_SLOTS) {
-        @buffer = event_buffer(chip, beat)
-        firmware.write_phys32(buffer, chip.base, 0, 0)
-        descriptor(at(chip, "wifi_event_ring"), chip.base, beat, buffer, 0, 0)
-    }
-    out card.put(chip, CE2 + 64, EVENT_SLOTS)
-}
-
-skill send(chip, buffer, length, flags) {
-    descriptor(at(chip, "wifi_source_ring"), chip.base, chip.send_at % ENTRIES, buffer, length, flags)
-    chip.send_at = chip.send_at + 1
-    @target = chip.send_at % ENTRIES
-    card.put(chip, CE0 + 60, target)
-    drum (20000) {
-        (firmware.read16(chip.bar, chip.base, CE0 + 68) == target) {
-            out buffer
-        }
-        card.stall(chip, 50)
-    }
-    out error.SendTimeout
-}
-
-skill command(chip, buffer, length, endpoint) {
-    descriptor(at(chip, "wifi_command_ring"), chip.base, chip.command_at % ENTRIES, buffer, length, endpoint * META)
-    chip.command_at = chip.command_at + 1
-    @target = chip.command_at % ENTRIES
-    card.put(chip, CE3 + 60, target)
-    drum (20000) {
-        (firmware.read16(chip.bar, chip.base, CE3 + 68) == target) {
-            out buffer
-        }
-        card.stall(chip, 50)
-    }
-    out error.SendTimeout
-}
-
-skill htt_rings(chip) {
-    chip.htt_at = ring_out(chip, CE4, at(chip, "wifi_htt_ring"), ENTRIES, SEND_LARGEST)
-    out chip.htt_at
-}
-
-skill htt_send(chip, buffer, length, endpoint) {
-    descriptor(at(chip, "wifi_htt_ring"), chip.base, chip.htt_at % ENTRIES, buffer, length, endpoint * META)
-    chip.htt_at = chip.htt_at + 1
-    @target = chip.htt_at % ENTRIES
-    card.put(chip, CE4 + 60, target)
-    drum (20000) {
-        (firmware.read16(chip.bar, chip.base, CE4 + 68) == target) {
-            out buffer
-        }
-        card.stall(chip, 50)
-    }
-    out error.SendTimeout
-}
-
-skill expect(chip, buffer) {
-    descriptor(at(chip, "wifi_destination_ring"), chip.base, chip.receive_at % ENTRIES, buffer, 0, 0)
-    chip.receive_at = chip.receive_at + 1
-    out card.put(chip, CE1 + 64, chip.receive_at % ENTRIES)
-}
-
-skill arrived(chip, slot) {
-    out firmware.read16(at(chip, "wifi_destination_ring"), chip.base, slot % ENTRIES * 8 + 4)
-}
-
-skill event_slot(chip, index) {
-    out firmware.read16(at(chip, "wifi_event_ring"), chip.base, index * 8 + 4)
-}
-
-skill event_buffer(chip, index) {
-    out firmware.add(at(chip, "wifi_events"), index * BUFFER_BYTES)
-}
-
-skill letters_reset(chip, first) {
-    @ring = at(chip, "wifi_destination_ring")
-    chip.letter_read = first
-    drum (LETTERS) {
-        @index = chip.letter_read + beat
-        @buffer = firmware.add(at(chip, "wifi_letters"), index % LETTERS * BUFFER_BYTES)
-        descriptor(ring, chip.base, index % ENTRIES, buffer, 0, 0)
-    }
-    chip.receive_at = chip.letter_read + LETTERS
-    chip.letters_live = yes
-    out card.put(chip, CE1 + 64, chip.receive_at % ENTRIES)
-}
-
-skill drain_letters(chip) {
-    (chip.letters_live == no) {
-        out 0
-    }
-    @ring = at(chip, "wifi_destination_ring")
-    @drained = 0
-    drum (ENTRIES) {
-        (arrived(chip, chip.letter_read) == 0) {
-            leave
-        }
-        @buffer = firmware.add(at(chip, "wifi_letters"), chip.letter_read % LETTERS * BUFFER_BYTES)
-        @owner = firmware.read8(buffer, chip.base, 0)
-        @kind = firmware.read8(buffer, chip.base, 8)
-        @mark = ""
-        (kind == MGMT_TX_DONE) {
-            @status = firmware.read32(buffer, chip.base, 16)
-            mark = "={status}"
-        }
-        (str.bytes(chip.htt_seen) < 200) {
-            chip.htt_seen = "{chip.htt_seen} {owner}:{kind}{mark}"
-        }
-        (owner == HTT_ENDPOINT) {
-            (kind == 0) {
-                @major = firmware.read8(buffer, chip.base, 10)
-                @minor = firmware.read8(buffer, chip.base, 9)
-                chip.htt_version = " {major}.{minor}"
+    skill ring_at(chip, name) {
+        drum (MEMORY) {
+            @entry = group.get(MEMORY, beat)
+            (group.get(entry, 0) == name) {
+                out firmware_ops.add(chip.memory, group.get(entry, 1))
             }
         }
-        descriptor(ring, chip.base, chip.letter_read % ENTRIES, 0, 0, 0)
-        descriptor(ring, chip.base, chip.receive_at % ENTRIES, buffer, 0, 0)
-        chip.letter_read = chip.letter_read + 1
+        out error.UnknownRegion
+    }
+
+    skill ring_out(chip, engine, ring, entries, largest) {
+        firmware_ops.write_phys32(chip.bar, chip.base, engine, ring)
+        card_ops.card_put(chip, engine + 4, entries)
+        @control = firmware_ops.fw_read32(chip.bar, chip.base, engine + 16)
+        firmware_ops.write_phys32(chip.bar, chip.base, engine + 16, card_ops.without_bit(control / firmware.PAGE, 1) * firmware.PAGE + largest)
+        card_ops.card_put(chip, engine + 76, entries)
+        out firmware_ops.read16(chip.bar, chip.base, engine + 60)
+    }
+
+    skill ring_in(chip, engine, ring, entries) {
+        firmware_ops.write_phys32(chip.bar, chip.base, engine + 8, ring)
+        card_ops.card_put(chip, engine + 12, entries)
+        @control = firmware_ops.fw_read32(chip.bar, chip.base, engine + 16)
+        firmware_ops.write_phys32(chip.bar, chip.base, engine + 16, card_ops.without_bit(control / firmware.PAGE, 2) * firmware.PAGE + control % firmware.PAGE)
+        card_ops.card_put(chip, engine + 80, entries)
+        out firmware_ops.read16(chip.bar, chip.base, engine + 64)
+    }
+
+    skill prepare(chip) {
+        @sending = ring_out(chip, CE0, ring_at(chip, "wifi_source_ring"), ENTRIES, SEND_LARGEST)
+        chip.receive_at = ring_in(chip, CE1, ring_at(chip, "wifi_destination_ring"), ENTRIES)
+        ring_out(chip, CE7, ring_at(chip, "wifi_diag_source"), DIAG_ENTRIES, DIAG_LARGEST)
+        ring_in(chip, CE7, ring_at(chip, "wifi_diag_destination"), DIAG_ENTRIES)
+        chip.send_at = sending
+        chip.diag_send = 0
+        chip.diag_receive = 0
+        out sending
+    }
+
+    skill event_rings(chip) {
+        ring_in(chip, CE2, ring_at(chip, "wifi_event_ring"), ENTRIES)
+        chip.command_at = ring_out(chip, CE3, ring_at(chip, "wifi_command_ring"), ENTRIES, DIAG_LARGEST)
+        drum (EVENT_SLOTS) {
+            @buffer = event_buffer(chip, beat)
+            firmware_ops.write_phys32(buffer, chip.base, 0, 0)
+            ring_descriptor(ring_at(chip, "wifi_event_ring"), chip.base, beat, buffer, 0, 0)
+        }
+        out card_ops.card_put(chip, CE2 + 64, EVENT_SLOTS)
+    }
+
+    skill ring_send(chip, buffer, length, flags) {
+        ring_descriptor(ring_at(chip, "wifi_source_ring"), chip.base, chip.send_at % ENTRIES, buffer, length, flags)
+        chip.send_at = chip.send_at + 1
+        @target = chip.send_at % ENTRIES
+        card_ops.card_put(chip, CE0 + 60, target)
+        drum (20000) {
+            (firmware_ops.read16(chip.bar, chip.base, CE0 + 68) == target) {
+                out buffer
+            }
+            card_ops.stall(chip, 50)
+        }
+        out error.SendTimeout
+    }
+
+    skill ring_command(chip, buffer, length, endpoint) {
+        ring_descriptor(ring_at(chip, "wifi_command_ring"), chip.base, chip.command_at % ENTRIES, buffer, length, endpoint * META)
+        chip.command_at = chip.command_at + 1
+        @target = chip.command_at % ENTRIES
+        card_ops.card_put(chip, CE3 + 60, target)
+        drum (20000) {
+            (firmware_ops.read16(chip.bar, chip.base, CE3 + 68) == target) {
+                out buffer
+            }
+            card_ops.stall(chip, 50)
+        }
+        out error.SendTimeout
+    }
+
+    skill htt_rings(chip) {
+        chip.htt_at = ring_out(chip, CE4, ring_at(chip, "wifi_htt_ring"), ENTRIES, SEND_LARGEST)
+        out chip.htt_at
+    }
+
+    skill htt_send(chip, buffer, length, endpoint) {
+        ring_descriptor(ring_at(chip, "wifi_htt_ring"), chip.base, chip.htt_at % ENTRIES, buffer, length, endpoint * META)
+        chip.htt_at = chip.htt_at + 1
+        @target = chip.htt_at % ENTRIES
+        card_ops.card_put(chip, CE4 + 60, target)
+        drum (20000) {
+            (firmware_ops.read16(chip.bar, chip.base, CE4 + 68) == target) {
+                out buffer
+            }
+            card_ops.stall(chip, 50)
+        }
+        out error.SendTimeout
+    }
+
+    skill expect(chip, buffer) {
+        ring_descriptor(ring_at(chip, "wifi_destination_ring"), chip.base, chip.receive_at % ENTRIES, buffer, 0, 0)
         chip.receive_at = chip.receive_at + 1
-        drained = drained + 1
+        out card_ops.card_put(chip, CE1 + 64, chip.receive_at % ENTRIES)
     }
-    (drained > 0) {
-        card.put(chip, CE1 + 64, chip.receive_at % ENTRIES)
+
+    skill arrived(chip, slot) {
+        out firmware_ops.read16(ring_at(chip, "wifi_destination_ring"), chip.base, slot % ENTRIES * 8 + 4)
     }
-    chip.letters_seen = chip.letters_seen + drained
-    out drained
-}
 
-skill held(chip) {
-    out firmware.read16(at(chip, "wifi_event_ring"), chip.base, chip.event_read % ENTRIES * 8 + 4)
-}
+    skill event_slot(chip, index) {
+        out firmware_ops.read16(ring_at(chip, "wifi_event_ring"), chip.base, index * 8 + 4)
+    }
 
-skill held_buffer(chip) {
-    out event_buffer(chip, chip.event_read % EVENT_SLOTS)
-}
+    skill event_buffer(chip, index) {
+        out firmware_ops.add(ring_at(chip, "wifi_events"), index * BUFFER_BYTES)
+    }
 
-skill release(chip) {
-    @ring = at(chip, "wifi_event_ring")
-    firmware.write16(ring, chip.base, chip.event_read % ENTRIES * 8 + 4, 0)
-    descriptor(ring, chip.base, chip.event_write % ENTRIES, held_buffer(chip), 0, 0)
-    chip.event_read = chip.event_read + 1
-    chip.event_write = chip.event_write + 1
-    out card.put(chip, CE2 + 64, chip.event_write % ENTRIES)
+    skill letters_reset(chip, first) {
+        @ring = ring_at(chip, "wifi_destination_ring")
+        chip.letter_read = first
+        drum (LETTERS) {
+            @index = chip.letter_read + beat
+            @buffer = firmware_ops.add(ring_at(chip, "wifi_letters"), index % LETTERS * BUFFER_BYTES)
+            ring_descriptor(ring, chip.base, index % ENTRIES, buffer, 0, 0)
+        }
+        chip.receive_at = chip.letter_read + LETTERS
+        chip.letters_live = yes
+        out card_ops.card_put(chip, CE1 + 64, chip.receive_at % ENTRIES)
+    }
+
+    skill drain_letters(chip) {
+        (chip.letters_live == no) {
+            out 0
+        }
+        @ring = ring_at(chip, "wifi_destination_ring")
+        @drained = 0
+        drum (ENTRIES) {
+            (arrived(chip, chip.letter_read) == 0) {
+                leave
+            }
+            @buffer = firmware_ops.add(ring_at(chip, "wifi_letters"), chip.letter_read % LETTERS * BUFFER_BYTES)
+            @owner = firmware_ops.read8(buffer, chip.base, 0)
+            @kind = firmware_ops.read8(buffer, chip.base, 8)
+            @mark = ""
+            (kind == MGMT_TX_DONE) {
+                @status = firmware_ops.fw_read32(buffer, chip.base, 16)
+                mark = "={status}"
+            }
+            (str.bytes(chip.htt_seen) < 200) {
+                chip.htt_seen = "{chip.htt_seen} {owner}:{kind}{mark}"
+            }
+            (owner == HTT_ENDPOINT) {
+                (kind == 0) {
+                    @major = firmware_ops.read8(buffer, chip.base, 10)
+                    @minor = firmware_ops.read8(buffer, chip.base, 9)
+                    chip.htt_version = " {major}.{minor}"
+                }
+            }
+            ring_descriptor(ring, chip.base, chip.letter_read % ENTRIES, 0, 0, 0)
+            ring_descriptor(ring, chip.base, chip.receive_at % ENTRIES, buffer, 0, 0)
+            chip.letter_read = chip.letter_read + 1
+            chip.receive_at = chip.receive_at + 1
+            drained = drained + 1
+        }
+        (drained > 0) {
+            card_ops.card_put(chip, CE1 + 64, chip.receive_at % ENTRIES)
+        }
+        chip.letters_seen = chip.letters_seen + drained
+        out drained
+    }
+
+    skill held(chip) {
+        out firmware_ops.read16(ring_at(chip, "wifi_event_ring"), chip.base, chip.event_read % ENTRIES * 8 + 4)
+    }
+
+    skill held_buffer(chip) {
+        out event_buffer(chip, chip.event_read % EVENT_SLOTS)
+    }
+
+    skill ring_release(chip) {
+        @ring = ring_at(chip, "wifi_event_ring")
+        firmware_ops.write16(ring, chip.base, chip.event_read % ENTRIES * 8 + 4, 0)
+        ring_descriptor(ring, chip.base, chip.event_write % ENTRIES, held_buffer(chip), 0, 0)
+        chip.event_read = chip.event_read + 1
+        chip.event_write = chip.event_write + 1
+        out card_ops.card_put(chip, CE2 + 64, chip.event_write % ENTRIES)
+    }
 }

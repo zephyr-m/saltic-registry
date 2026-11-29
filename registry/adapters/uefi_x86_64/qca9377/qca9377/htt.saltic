@@ -7,12 +7,12 @@
 -- (300 байт) и следом кадр; готовность — бит MSDU_DONE в слове attention.
 -- Без кольца приёма железу некуда класть кадры — ни маяков, ни данных.
 --
--- send(chip, length) — письмо HTT из участка wifi_htt_command (тело с 8)
+-- htt_deliver(chip, length) — письмо HTT из участка wifi_htt_command (тело с 8)
 -- version(chip) -> текст — VERSION_REQ, ждём VERSION_CONF в CE1
 -- rx_ring(chip) — заполнить кольцо приёма и отдать RX_RING_CFG
 -- setup(chip) -> текст — version, rx_ring
 -- ring_state(chip) -> текст — x готов, o тронут, . пуст; указатели
--- next_frame(chip) -> [адрес кадра, длина, RSSI, целый] или none — любой
+-- htt_next_frame(chip) -> [адрес кадра, длина, RSSI, целый] или none — любой
 --     готовый буфер (карта берёт их не строго по порядку), начиная с последнего
 --     прочитанного; recycle(chip) — вернуть его в хвост кольца
 -- intact(attention) -> yes/no — нет флагов ошибок слова attention (как
@@ -45,119 +45,125 @@ PAYLOAD = 300
 WAITS = 200
 PAUSE = 10000
 
-skill letter(chip) {
-    out rings.at(chip, "wifi_htt_command")
-}
+Htt = Box {
+    rings_ops = rings.Rings {},
+    card_ops = card.CardKit {},
+    firmware_ops = firmware.Firmware {}
 
-skill send(chip, length) {
-    firmware.write_phys32(letter(chip), chip.base, 0, length * firmware.PAGE + ENDPOINT)
-    firmware.write_phys32(letter(chip), chip.base, 4, 0)
-    out rings.htt_send(chip, letter(chip), 8 + length, ENDPOINT)
-}
+    skill htt_letter(chip) {
+        out rings_ops.ring_at(chip, "wifi_htt_command")
+    }
 
-skill version(chip) {
-    card.say(chip, "V1. HTT VERSION_REQ through CE4, waiting for VERSION_CONF in CE1 ...")
-    firmware.write_phys32(letter(chip), chip.base, 8, VERSION_REQ)
-    send(chip, 4)
-    drum (WAITS) {
-        rings.drain_letters(chip)
-        (str.contains(chip.htt_seen, " 1:0") == yes) {
-            card.say(chip, "   VERSION_CONF came")
-            out "версия HTT{chip.htt_version}"
+    skill htt_deliver(chip, length) {
+        firmware_ops.write_phys32(htt_letter(chip), chip.base, 0, length * firmware.PAGE + ENDPOINT)
+        firmware_ops.write_phys32(htt_letter(chip), chip.base, 4, 0)
+        out rings_ops.htt_send(chip, htt_letter(chip), 8 + length, ENDPOINT)
+    }
+
+    skill version(chip) {
+        card_ops.say(chip, "V1. HTT VERSION_REQ through CE4, waiting for VERSION_CONF in CE1 ...")
+        firmware_ops.write_phys32(htt_letter(chip), chip.base, 8, VERSION_REQ)
+        htt_deliver(chip, 4)
+        drum (WAITS) {
+            rings_ops.drain_letters(chip)
+            (str.contains(chip.htt_seen, " 1:0") == yes) {
+                card_ops.say(chip, "   VERSION_CONF came")
+                out "версия HTT{chip.htt_version}"
+            }
+            card_ops.stall(chip, PAUSE)
         }
-        card.stall(chip, PAUSE)
+        @seen = chip.htt_seen
+        out "VERSION_CONF не пришёл (HTT в CE1:{seen})"
     }
-    @seen = chip.htt_seen
-    out "VERSION_CONF не пришёл (HTT в CE1:{seen})"
-}
 
-skill buffer(chip, index) {
-    out firmware.add(rings.at(chip, "wifi_rx_buffers"), index % RX_SLOTS * BUFFER)
-}
-
-skill post(chip, index) {
-    @place = buffer(chip, index)
-    firmware.write_phys32(place, chip.base, ATTENTION, 0)
-    out firmware.write_phys32(rings.at(chip, "wifi_rx_ring"), chip.base, index % RX_SLOTS * 4, place)
-}
-
-skill rx_ring(chip) {
-    card.say(chip, "V2. HTT RX_RING_CFG: {RX_SLOTS} buffers of {BUFFER} bytes, all frame kinds incl. management")
-    @ring = rings.at(chip, "wifi_rx_ring")
-    drum (RX_SLOTS - 1) {
-        post(chip, beat)
+    skill buffer(chip, index) {
+        out firmware_ops.add(rings_ops.ring_at(chip, "wifi_rx_buffers"), index % RX_SLOTS * BUFFER)
     }
-    chip.rx_read = 0
-    chip.rx_fill = RX_SLOTS - 1
-    firmware.write_phys32(ring, chip.base, INDEX, chip.rx_fill)
-    @at = letter(chip)
-    firmware.write_phys32(at, chip.base, 8, RX_RING_CFG + 256)
-    firmware.write_phys32(at, chip.base, 12, firmware.add(ring, INDEX))
-    firmware.write_phys32(at, chip.base, 16, ring)
-    firmware.write_phys32(at, chip.base, 20, RX_SLOTS + BUFFER * firmware.PAGE)
-    firmware.write_phys32(at, chip.base, 24, ALL_FRAMES + chip.rx_fill * firmware.PAGE)
-    drum (5) {
-        firmware.write_phys32(at, chip.base, 28 + beat * 4, group.get(OFFSETS, beat * 2) + group.get(OFFSETS, beat * 2 + 1) * firmware.PAGE)
+
+    skill htt_post(chip, index) {
+        @place = buffer(chip, index)
+        firmware_ops.write_phys32(place, chip.base, ATTENTION, 0)
+        out firmware_ops.write_phys32(rings_ops.ring_at(chip, "wifi_rx_ring"), chip.base, index % RX_SLOTS * 4, place)
     }
-    out send(chip, 40)
-}
 
-skill setup(chip) {
-    rings.htt_rings(chip)
-    @told = version(chip)
-    rx_ring(chip)
-    out "{told}; кольцо приёма HTT: {RX_SLOTS} буферов"
-}
-
-skill next_frame(chip) {
-    drum (RX_SLOTS) {
-        @slot = (chip.rx_read + beat) % RX_SLOTS
-        @place = buffer(chip, slot)
-        (firmware.read32(place, chip.base, ATTENTION) >= MSDU_DONE) {
-            chip.rx_read = slot
-            @length = firmware.read32(place, chip.base, MSDU_START) % LENGTH_MASK
-            @rssi = firmware.read8(place, chip.base, RSSI_COMB)
-            @whole = intact(firmware.read32(place, chip.base, ATTENTION))
-            out [firmware.add(place, PAYLOAD), length, rssi, whole]
+    skill rx_ring(chip) {
+        card_ops.say(chip, "V2. HTT RX_RING_CFG: {RX_SLOTS} buffers of {BUFFER} bytes, all frame kinds incl. management")
+        @ring = rings_ops.ring_at(chip, "wifi_rx_ring")
+        drum (RX_SLOTS - 1) {
+            htt_post(chip, beat)
         }
-    }
-    out none
-}
-
-skill intact(attention) {
-    drum (DAMAGE_BITS) {
-        @damage_bit = group.get(DAMAGE_BITS, beat)
-        (attention / num.power2(damage_bit) % 2 == 1) {
-            out no
+        chip.rx_read = 0
+        chip.rx_fill = RX_SLOTS - 1
+        firmware_ops.write_phys32(ring, chip.base, INDEX, chip.rx_fill)
+        @at = htt_letter(chip)
+        firmware_ops.write_phys32(at, chip.base, 8, RX_RING_CFG + 256)
+        firmware_ops.write_phys32(at, chip.base, 12, firmware_ops.add(ring, INDEX))
+        firmware_ops.write_phys32(at, chip.base, 16, ring)
+        firmware_ops.write_phys32(at, chip.base, 20, RX_SLOTS + BUFFER * firmware.PAGE)
+        firmware_ops.write_phys32(at, chip.base, 24, ALL_FRAMES + chip.rx_fill * firmware.PAGE)
+        drum (5) {
+            firmware_ops.write_phys32(at, chip.base, 28 + beat * 4, group.get(OFFSETS, beat * 2) + group.get(OFFSETS, beat * 2 + 1) * firmware.PAGE)
         }
+        out htt_deliver(chip, 40)
     }
-    out yes
-}
 
-skill ring_state(chip) {
-    @done = ""
-    drum (RX_SLOTS) {
-        @mark = "."
-        (firmware.read32(buffer(chip, beat), chip.base, ATTENTION) >= MSDU_DONE) {
-            mark = "x"
-        }
-        (firmware.read32(buffer(chip, beat), chip.base, ATTENTION) > 0) {
-            (mark == ".") {
-                mark = "o"
+    skill setup(chip) {
+        rings_ops.htt_rings(chip)
+        @told = version(chip)
+        rx_ring(chip)
+        out "{told}; кольцо приёма HTT: {RX_SLOTS} буферов"
+    }
+
+    skill htt_next_frame(chip) {
+        drum (RX_SLOTS) {
+            @slot = (chip.rx_read + beat) % RX_SLOTS
+            @place = buffer(chip, slot)
+            (firmware_ops.fw_read32(place, chip.base, ATTENTION) >= MSDU_DONE) {
+                chip.rx_read = slot
+                @length = firmware_ops.fw_read32(place, chip.base, MSDU_START) % LENGTH_MASK
+                @rssi = firmware_ops.read8(place, chip.base, RSSI_COMB)
+                @whole = intact(firmware_ops.fw_read32(place, chip.base, ATTENTION))
+                out [firmware_ops.add(place, PAYLOAD), length, rssi, whole]
             }
         }
-        done = "{done}{mark}"
+        out none
     }
-    @index = firmware.read32(rings.at(chip, "wifi_rx_ring"), chip.base, INDEX)
-    out "буферы [{done}], читаем {chip.rx_read}, заполнено до {chip.rx_fill}, индекс {index}"
-}
 
-skill recycle(chip) {
-    @place = buffer(chip, chip.rx_read)
-    firmware.write_phys32(place, chip.base, ATTENTION, 0)
-    @ring = rings.at(chip, "wifi_rx_ring")
-    firmware.write_phys32(ring, chip.base, chip.rx_fill % RX_SLOTS * 4, place)
-    chip.rx_fill = chip.rx_fill + 1
-    chip.rx_read = chip.rx_read + 1
-    out firmware.write_phys32(ring, chip.base, INDEX, chip.rx_fill % RX_SLOTS)
+    skill intact(attention) {
+        drum (DAMAGE_BITS) {
+            @damage_bit = group.get(DAMAGE_BITS, beat)
+            (attention / num.power2(damage_bit) % 2 == 1) {
+                out no
+            }
+        }
+        out yes
+    }
+
+    skill ring_state(chip) {
+        @done = ""
+        drum (RX_SLOTS) {
+            @mark = "."
+            (firmware_ops.fw_read32(buffer(chip, beat), chip.base, ATTENTION) >= MSDU_DONE) {
+                mark = "x"
+            }
+            (firmware_ops.fw_read32(buffer(chip, beat), chip.base, ATTENTION) > 0) {
+                (mark == ".") {
+                    mark = "o"
+                }
+            }
+            done = "{done}{mark}"
+        }
+        @index = firmware_ops.fw_read32(rings_ops.ring_at(chip, "wifi_rx_ring"), chip.base, INDEX)
+        out "буферы [{done}], читаем {chip.rx_read}, заполнено до {chip.rx_fill}, индекс {index}"
+    }
+
+    skill recycle(chip) {
+        @place = buffer(chip, chip.rx_read)
+        firmware_ops.write_phys32(place, chip.base, ATTENTION, 0)
+        @ring = rings_ops.ring_at(chip, "wifi_rx_ring")
+        firmware_ops.write_phys32(ring, chip.base, chip.rx_fill % RX_SLOTS * 4, place)
+        chip.rx_fill = chip.rx_fill + 1
+        chip.rx_read = chip.rx_read + 1
+        out firmware_ops.write_phys32(ring, chip.base, INDEX, chip.rx_fill % RX_SLOTS)
+    }
 }

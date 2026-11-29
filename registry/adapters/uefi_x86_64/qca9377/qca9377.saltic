@@ -7,9 +7,9 @@
 -- tools/wifi_pack.py, приложенная к программе (snippet.py, SNIPPET_DATA).
 --
 -- Card — состояние карты (из card)
--- open() -> Card; DeviceNotFound; страницы колец — ниже 4 ГБ (rings.MEMORY_PAGES)
+-- wifi_open() -> Card; DeviceNotFound; страницы колец — ниже 4 ГБ (rings.MEMORY_PAGES)
 -- start(chip) -> текст — холодный и тёплый сброс, init_config, BMI открыт
--- load(chip, data) -> текст — настройки, плата, OTP, прошивка, READY
+-- wifi_load(chip, data) -> текст — настройки, плата, OTP, прошивка, READY
 -- talk(chip) -> текст — канал WMI, события, разбор SERVICE_READY
 -- ready(chip) -> текст — WMI_INIT, событие READY, MAC карты (wmi)
 -- look(chip) -> текст — пассивный поиск сетей 2,4 ГГц, список (scan)
@@ -21,7 +21,7 @@
 --     подключение, адрес; не вышло — ошибка (NetworkNotFound, NotAssociated,
 --     NoAddress). Шагами агент рисует ход на панели системы
 -- alive(chip) -> yes/no — прошивка отвечает на барьер WMI (карту не сбросили)
--- join(chip, name) -> текст — поиск и подключение к открытой сети name (join),
+-- wifi_join(chip, name) -> текст — поиск и подключение к открытой сети name (join),
 --     затем пробный DHCPDISCOVER (traffic)
 -- quiet(chip) — прерывания и bus master карты выключить
 --
@@ -51,125 +51,141 @@ MODEL_QCA9377 = 66
 CORE_CTRL = 237568
 CPU_INTR = 8192
 
-skill open() {
-    @base = firmware.guest_base()
-    @config = firmware.find_device(base, firmware.ecam(base), VENDOR_QUALCOMM, MODEL_QCA9377)
-    @bar = firmware.read32(config, base, 16)
-    bar = bar - bar % 16
-    @memory = uefi.pages_below_4g(base, rings.MEMORY_PAGES)
-    out card.Card {
-        base = base,
-        config = config,
-        bar = bar,
-        memory = memory
-    }
-}
+Qca = Box {
+    htc_ops = htc.Htc {},
+    passport_ops = passport.Passport {},
+    reset_ops = reset.Reset {},
+    traffic_ops = traffic.Traffic {},
+    join_ops = join.Join {},
+    scan_ops = scan.Scan {},
+    wmi_ops = wmi.Wmi {},
+    boot_ops = boot.Boot {},
+    diag_ops = diag.Diag {},
+    uefi_ops = uefi.Uefi {},
+    rings_ops = rings.Rings {},
+    card_ops = card.CardKit {},
+    firmware_ops = firmware.Firmware {}
 
-skill start(chip) {
-    card.say(chip, "A. cold reset: the card restarts, its ROM loader wakes up")
-    @loader = reset.cold(chip)
-    card.say(chip, "   loader ready, indicator {loader}")
-    card.say(chip, "B. warm reset + rings: CE0 sends to the card, CE1 receives, CE7 reaches its memory")
-    @warm = reset.warm(chip)
-    card.say(chip, "   {warm}")
-    card.say(chip, "C. init_config: tell the loader our ring layout, set EARLY_CFG_DONE")
-    @configured = diag.configure(chip)
-    card.say(chip, "   {configured}")
-    rings.prepare(chip)
-    @control = firmware.read32(chip.bar, chip.base, CORE_CTRL)
-    card.change_low(chip, CORE_CTRL, card.with_bit(control % firmware.PAGE, CPU_INTR))
-    card.say(chip, "D. poke the card CPU: BMI is open")
-    out "сброс: {loader}; тёплый: {warm}; {configured}"
-}
-
-skill load(chip, data) {
-    @settled = boot.settle(chip, data)
-    @launched = boot.launch(chip, data)
-    out "{settled}\n{launched}"
-}
-
-skill talk(chip) {
-    @channel = htc.connect(chip)
-    @listed = htc.events(chip)
-    @told = ""
-    drum (rings.EVENT_SLOTS) {
-        @event = htc.event_at(chip, beat)
-        (firmware.read16(event, chip.base, 8) == 1) {
-            card.say(chip, "S. reading SERVICE_READY field by field")
-            told = passport.describe(chip, event, htc.event_bytes(chip, beat))
+    skill wifi_open() {
+        @base = firmware_ops.guest_base()
+        @config = firmware_ops.find_device(base, firmware_ops.ecam(base), VENDOR_QUALCOMM, MODEL_QCA9377)
+        @bar = firmware_ops.fw_read32(config, base, 16)
+        bar = bar - bar % 16
+        @memory = uefi_ops.pages_below_4g(base, rings.MEMORY_PAGES)
+        out card.Card {
+            base = base,
+            config = config,
+            bar = bar,
+            memory = memory
         }
     }
-    out "{channel}\n{listed}\nSERVICE_READY:{told}"
-}
 
-skill ready(chip) {
-    out wmi.init(chip)
-}
+    skill start(chip) {
+        card_ops.say(chip, "A. cold reset: the card restarts, its ROM loader wakes up")
+        @loader = reset_ops.cold(chip)
+        card_ops.say(chip, "   loader ready, indicator {loader}")
+        card_ops.say(chip, "B. warm reset + rings: CE0 sends to the card, CE1 receives, CE7 reaches its memory")
+        @warm = reset_ops.warm(chip)
+        card_ops.say(chip, "   {warm}")
+        card_ops.say(chip, "C. init_config: tell the loader our ring layout, set EARLY_CFG_DONE")
+        @configured = diag_ops.configure(chip)
+        card_ops.say(chip, "   {configured}")
+        rings_ops.prepare(chip)
+        @control = firmware_ops.fw_read32(chip.bar, chip.base, CORE_CTRL)
+        card_ops.change_low(chip, CORE_CTRL, card_ops.with_bit(control % firmware.PAGE, CPU_INTR))
+        card_ops.say(chip, "D. poke the card CPU: BMI is open")
+        out "сброс: {loader}; тёплый: {warm}; {configured}"
+    }
 
-skill look(chip) {
-    out scan.run(chip)
-}
+    skill wifi_load(chip, data) {
+        @settled = boot_ops.boot_settle(chip, data)
+        @launched = boot_ops.boot_launch(chip, data)
+        out "{settled}\n{launched}"
+    }
 
-skill bring_up(chip, data, name) {
-    @told = ""
-    drum (STEPS) {
-        told = bring_step(chip, data, name, beat)
+    skill talk(chip) {
+        @channel = htc_ops.connect(chip)
+        @listed = htc_ops.events(chip)
+        @told = ""
+        drum (rings.EVENT_SLOTS) {
+            @event = htc_ops.event_at(chip, beat)
+            (firmware_ops.read16(event, chip.base, 8) == 1) {
+                card_ops.say(chip, "S. reading SERVICE_READY field by field")
+                told = passport_ops.describe(chip, event, htc_ops.event_bytes(chip, beat))
+            }
+        }
+        out "{channel}\n{listed}\nSERVICE_READY:{told}"
     }
-    out told
-}
 
-skill bring_step(chip, data, name, step) {
-    (step == 0) {
-        out start(chip)
+    skill ready(chip) {
+        out wmi_ops.init(chip)
     }
-    (step == 1) {
-        out load(chip, data)
+
+    skill look(chip) {
+        out scan_ops.scan_run(chip)
     }
-    (step == 2) {
-        talk(chip)
-        out ready(chip)
+
+    skill bring_up(chip, data, name) {
+        @told = ""
+        drum (STEPS) {
+            told = bring_step(chip, data, name, beat)
+        }
+        out told
     }
-    (step == 3) {
-        @tally = scan.search(chip)
-        @network = join.named(tally.networks, name)
+
+    skill bring_step(chip, data, name, step) {
+        (step == 0) {
+            out start(chip)
+        }
+        (step == 1) {
+            out wifi_load(chip, data)
+        }
+        (step == 2) {
+            talk(chip)
+            out ready(chip)
+        }
+        (step == 3) {
+            @tally = scan_ops.search(chip)
+            @network = join_ops.join_named(tally.networks, name)
+            (network == none) {
+                out error.NetworkNotFound
+            }
+            chip.point = network
+            out "нашла «{name}»"
+        }
+        (step == 4) {
+            @network = chip.point
+            @joined = join_ops.enter(chip, network)
+            (chip.station == 0) {
+                out error.NotAssociated
+            }
+            out joined
+        }
+        @leased = traffic_ops.lease(chip, chip.point)
+        (group.count(chip.ip) == 0) {
+            out error.NoAddress
+        }
+        out leased
+    }
+
+    skill alive(chip) {
+        wmi_ops.barrier(chip) rescue |err| {
+            out no
+        }
+        out yes
+    }
+
+    skill wifi_join(chip, name) {
+        @network = join_ops.join_run(chip, name)
         (network == none) {
-            out error.NetworkNotFound
+            out chip.journal
         }
-        chip.point = network
-        out "нашла «{name}»"
+        @probed = traffic_ops.probe(chip, network)
+        out "{chip.journal}\n{probed}"
     }
-    (step == 4) {
-        @network = chip.point
-        @joined = join.enter(chip, network)
-        (chip.station == 0) {
-            out error.NotAssociated
-        }
-        out joined
-    }
-    @leased = traffic.lease(chip, chip.point)
-    (group.count(chip.ip) == 0) {
-        out error.NoAddress
-    }
-    out leased
-}
 
-skill alive(chip) {
-    wmi.barrier(chip) rescue |err| {
-        out no
+    skill quiet(chip) {
+        card_ops.quiet(chip)
+        out card_ops.say(chip, "card is quiet again (interrupts off, bus master off)")
     }
-    out yes
-}
-
-skill join(chip, name) {
-    @network = join.run(chip, name)
-    (network == none) {
-        out chip.journal
-    }
-    @probed = traffic.probe(chip, network)
-    out "{chip.journal}\n{probed}"
-}
-
-skill quiet(chip) {
-    card.quiet(chip)
-    out card.say(chip, "card is quiet again (interrupts off, bus master off)")
 }

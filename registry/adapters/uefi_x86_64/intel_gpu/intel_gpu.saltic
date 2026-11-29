@@ -30,14 +30,14 @@
 --     память (блиттер — MI_FLUSH_DW, рендер — PIPE_CONTROL после сброса
 --     цели), и wait ждёт этот номер (как fence в i915). Слово отметки — на
 --     странице за кольцом, по FENCE; номер растёт и между программами.
--- open(base) -> Gpu или none — нет видеокарты Intel / не проснулась
+-- gpu_open(base) -> Gpu или none — нет видеокарты Intel / не проснулась
 -- map(gpu, slot, place, pages) -> адрес GGTT — свои страницы place на
 --     участке данных с номера slot (страницы по 4 КБ)
 -- map_identity(gpu, place, pages) -> place — разметить «один в один»
 -- screen_at(gpu, frame) -> адрес GGTT точки экрана GOP по её адресу в окне
--- fill(gpu, at, pitch, x, y, width, height, color) — залить прямоугольник
+-- gpu_fill(gpu, at, pitch, x, y, width, height, color) — залить прямоугольник
 --     поверхности at (шаг строки pitch байт, 32 бита на пиксель)
--- copy(gpu, from, to, pitch, x, y, width, height) — скопировать прямоугольник
+-- gpu_copy(gpu, from, to, pitch, x, y, width, height) — скопировать прямоугольник
 --     (те же x, y и шаг строки в обеих поверхностях: задний буфер и экран)
 -- submit(gpu, words) — порция команд блиттеру (сброс TLB впереди)
 -- submit_render(gpu, words) — порция команд рендеру, в конце — отметка
@@ -51,7 +51,7 @@
 --     (не дольше WAITS опросов, рендер — RENDER_WAITS: большой кадр
 --     треугольников рисуется дольше); drained — дочитал ли кольцо (в HEAD выше
 --     HEAD_OFFSET — счётчик оборотов, ниже — смещение)
--- Внутри: wake(…) — пробуждение (forcewake); start_ring / push / drained —
+-- Внутри: gpu_wake(…) — пробуждение (forcewake); start_ring / push / drained —
 --     общее для обоих колец; ENGINE + TAIL/HEAD/START/CONTROL — регистры
 -- SCREEN — адрес GGTT экрана GOP; DATA — первый слот участка данных
 
@@ -126,235 +126,240 @@ Gpu = Box {
     render_seq = 0
 }
 
-skill wake(mmio, base, register, ack) {
-    firmware.write_phys32(mmio, base, register, WAKE)
-    drum (1000) {
-        (firmware.read32(mmio, base, ack) % 2 == 1) {
-            out yes
+GpuKit = Box {
+    uefi_ops = uefi.Uefi {},
+    firmware_ops = firmware.Firmware {}
+
+    skill gpu_wake(mmio, base, register, ack) {
+        firmware_ops.write_phys32(mmio, base, register, WAKE)
+        drum (1000) {
+            (firmware_ops.fw_read32(mmio, base, ack) % 2 == 1) {
+                out yes
+            }
+            uefi_ops.poll_key(base, 10)
         }
-        uefi.poll_key(base, 10)
-    }
-    out no
-}
-
-skill open(base) {
-    @config = firmware.find_device(base, firmware.ecam(base), VENDOR_INTEL, MODEL_HD620) rescue |err| {
-        out none
-    }
-    @bar = firmware.read32(config, base, 16)
-    @mmio = bar - bar % 16
-    (wake(mmio, base, WAKE_BLITTER, ACK_BLITTER) == no) {
-        out none
-    }
-    (wake(mmio, base, WAKE_RENDER, ACK_RENDER) == no) {
-        out none
-    }
-    @window = firmware.read32(config, base, 24)
-    @gpu = Gpu {
-        base = base,
-        mmio = mmio,
-        aperture = window - window % 16
-    }
-    @kept = uefi.find_table(base, GUID)
-    (kept == 0) {
-        kept = uefi.pages_below_4g(base, 1)
-        drum (PAGE / 4) {
-            firmware.write_phys32(kept, base, beat * 4, 0)
-        }
-        uefi.add_table(base, GUID, kept)
-    }
-    gpu.ring = firmware.read32(kept, base, 0)
-    (gpu.ring == 0) {
-        gpu.ring = start_ring(gpu, BLITTER, REGION)
-        firmware.write_phys32(kept, base, 0, gpu.ring)
-    }
-    ((firmware.read32(kept, base, MAGIC_KEPT) == MAGIC) == no) {
-        firmware.write_phys32(kept, base, RENDER_KEPT, 0)
-        firmware.write_phys32(kept, base, BLIT_SEQ_KEPT, firmware.read32(gpu.ring, base, RING_PAGES * PAGE + FENCE))
-        firmware.write_phys32(kept, base, RENDER_SEQ_KEPT, 0)
-        firmware.write_phys32(kept, base, MAGIC_KEPT, MAGIC)
-    }
-    gpu.render = firmware.read32(kept, base, RENDER_KEPT)
-    (gpu.render == 0) {
-        gpu.render = start_ring(gpu, RENDER, REGION + RENDER_SLOTS)
-        firmware.write_phys32(kept, base, RENDER_KEPT, gpu.render)
-    }
-    gpu.kept = kept
-    gpu.blit_seq = firmware.read32(gpu.ring, base, RING_PAGES * PAGE + FENCE)
-    gpu.render_seq = firmware.read32(gpu.render, base, RING_PAGES * PAGE + FENCE)
-    out gpu
-}
-
-skill start_ring(gpu, engine, slot) {
-    @base = gpu.base
-    @ring = uefi.pages_below_4g(base, RING_PAGES + 1)
-    drum ((RING_PAGES + 1) * PAGE / 4) {
-        firmware.write_phys32(ring, base, beat * 4, NOOP)
-    }
-    map_slots(gpu, slot, ring, RING_PAGES + 1)
-    @mmio = gpu.mmio
-    firmware.write_phys32(mmio, base, engine + GFX_MODE, NO_EXECLISTS)
-    firmware.write_phys32(mmio, base, engine + CONTROL, 0)
-    firmware.write_phys32(mmio, base, engine + HEAD, 0)
-    firmware.write_phys32(mmio, base, engine + TAIL, 0)
-    firmware.write_phys32(mmio, base, engine + START, slot * PAGE)
-    firmware.write_phys32(mmio, base, engine + CONTROL, RING_ON)
-    out ring
-}
-
-skill map_slots(gpu, slot, place, pages) {
-    @gtt = firmware.add(gpu.mmio, GTT)
-    drum (pages) {
-        firmware.write64(gtt, gpu.base, (slot + beat) * 8, firmware.number(firmware.add(place, beat * PAGE) + 1))
-    }
-    firmware.write_phys32(gpu.mmio, gpu.base, FLUSH_GTT, 1)
-    firmware.read32(gpu.mmio, gpu.base, FLUSH_GTT)
-    out slot * PAGE
-}
-
-skill map_identity(gpu, place, pages) {
-    @slot = place / PAGE
-    (slot < LOWEST) {
-        out error.BufferTooLow
-    }
-    (slot + pages > REGION) {
-        out error.BufferTooHigh
-    }
-    map_slots(gpu, slot, place, pages)
-    out place
-}
-
-skill screen_at(gpu, frame) {
-    out frame - gpu.aperture
-}
-
-skill map(gpu, slot, place, pages) {
-    out map_slots(gpu, DATA + slot, place, pages)
-}
-
-skill drained(gpu, engine) {
-    @tail = firmware.read32(gpu.mmio, gpu.base, engine + TAIL)
-    drum (WAITS) {
-        @head = firmware.read32(gpu.mmio, gpu.base, engine + HEAD) % HEAD_OFFSET
-        (head - head % 4 == tail) {
-            out yes
-        }
-    }
-    out no
-}
-
-skill fenced(gpu, ring, seq, limit) {
-    drum (limit) {
-        (firmware.read32(ring, gpu.base, RING_PAGES * PAGE + FENCE) == seq) {
-            out yes
-        }
-    }
-    out no
-}
-
-skill wait(gpu) {
-    out fenced(gpu, gpu.ring, gpu.blit_seq, WAITS)
-}
-
-skill wait_render(gpu) {
-    out fenced(gpu, gpu.render, gpu.render_seq, RENDER_WAITS)
-}
-
-skill push(gpu, engine, ring, words) {
-    @all = words
-    (group.count(all) % 2 == 1) {
-        all = group.add(all, NOOP)
-    }
-    drained(gpu, engine)
-    @base = gpu.base
-    @tail = firmware.read32(gpu.mmio, base, engine + TAIL)
-    (tail + group.count(all) * 4 >= RING_BYTES) {
-        drum ((RING_BYTES - tail) / 4) {
-            firmware.write_phys32(ring, base, tail + beat * 4, NOOP)
-        }
-        firmware.write_phys32(gpu.mmio, base, engine + TAIL, 0)
-        drained(gpu, engine)
-        tail = 0
-    }
-    drum (all) {
-        firmware.write_phys32(ring, base, tail + beat * 4, group.get(all, beat))
-    }
-    out firmware.write_phys32(gpu.mmio, base, engine + TAIL, tail + group.count(all) * 4)
-}
-
-skill next_seq(gpu, at) {
-    @seq = (firmware.read32(gpu.kept, gpu.base, at) + 1) % SEQ_LIMIT
-    firmware.write_phys32(gpu.kept, gpu.base, at, seq)
-    out seq
-}
-
-skill submit(gpu, words) {
-    @mark = (REGION + RING_PAGES) * PAGE
-    gpu.blit_seq = next_seq(gpu, BLIT_SEQ_KEPT)
-    @fence = [FLUSH_FENCE, mark + FENCE + USE_GTT, 0, gpu.blit_seq, 0]
-    out push(gpu, BLITTER, gpu.ring, group.concat(group.concat([FLUSH_TLB, mark + USE_GTT, 0, 0], words), fence))
-}
-
-skill tails(gpu) {
-    out [firmware.read32(gpu.mmio, gpu.base, RENDER + TAIL), firmware.read32(gpu.mmio, gpu.base, BLITTER + TAIL)]
-}
-
-skill frames(gpu) {
-    out firmware.read32(gpu.mmio, gpu.base, FRAME_COUNT)
-}
-
-skill wait_vblank(gpu) {
-    @start = firmware.read32(gpu.mmio, gpu.base, FRAME_COUNT)
-    drum (VBLANK_WAITS) {
-        ((firmware.read32(gpu.mmio, gpu.base, FRAME_COUNT) == start) == no) {
-            out yes
-        }
-    }
-    out no
-}
-
-skill reset_render(gpu) {
-    @mmio = gpu.mmio
-    @base = gpu.base
-    firmware.write_phys32(mmio, base, RENDER + RESET_CONTROL, REQUEST_RESET)
-    drum (1000) {
-        (firmware.read32(mmio, base, RENDER + RESET_CONTROL) / READY_TO_RESET % 2 == 1) {
-            leave
-        }
-        uefi.poll_key(base, 10)
-    }
-    firmware.write_phys32(mmio, base, GDRST, RESET_RENDER)
-    @cleared = no
-    drum (1000) {
-        (cleared == no) {
-            cleared = (firmware.read32(mmio, base, GDRST) / RESET_RENDER % 2 == 0)
-            uefi.poll_key(base, 10)
-        }
-    }
-    (cleared == no) {
         out no
     }
-    wake(mmio, base, WAKE_RENDER, ACK_RENDER)
-    firmware.write_phys32(mmio, base, RENDER + GFX_MODE, NO_EXECLISTS)
-    firmware.write_phys32(mmio, base, RENDER + CONTROL, 0)
-    firmware.write_phys32(mmio, base, RENDER + HEAD, 0)
-    firmware.write_phys32(mmio, base, RENDER + TAIL, 0)
-    firmware.write_phys32(mmio, base, RENDER + START, (REGION + RENDER_SLOTS) * PAGE)
-    firmware.write_phys32(mmio, base, RENDER + CONTROL, RING_ON)
-    out yes
-}
 
-skill submit_render(gpu, words) {
-    @mark = (REGION + RENDER_SLOTS + RING_PAGES) * PAGE
-    gpu.render_seq = next_seq(gpu, RENDER_SEQ_KEPT)
-    @fence = [RENDER_FENCE, RENDER_FENCE_FLAGS, mark + FENCE, 0, gpu.render_seq, 0]
-    out push(gpu, RENDER, gpu.render, group.concat(words, fence))
-}
+    skill gpu_open(base) {
+        @config = firmware_ops.find_device(base, firmware_ops.ecam(base), VENDOR_INTEL, MODEL_HD620) rescue |err| {
+            out none
+        }
+        @bar = firmware_ops.fw_read32(config, base, 16)
+        @mmio = bar - bar % 16
+        (gpu_wake(mmio, base, WAKE_BLITTER, ACK_BLITTER) == no) {
+            out none
+        }
+        (gpu_wake(mmio, base, WAKE_RENDER, ACK_RENDER) == no) {
+            out none
+        }
+        @window = firmware_ops.fw_read32(config, base, 24)
+        @gpu = Gpu {
+            base = base,
+            mmio = mmio,
+            aperture = window - window % 16
+        }
+        @kept = uefi_ops.find_table(base, GUID)
+        (kept == 0) {
+            kept = uefi_ops.pages_below_4g(base, 1)
+            drum (PAGE / 4) {
+                firmware_ops.write_phys32(kept, base, beat * 4, 0)
+            }
+            uefi_ops.add_table(base, GUID, kept)
+        }
+        gpu.ring = firmware_ops.fw_read32(kept, base, 0)
+        (gpu.ring == 0) {
+            gpu.ring = start_ring(gpu, BLITTER, REGION)
+            firmware_ops.write_phys32(kept, base, 0, gpu.ring)
+        }
+        ((firmware_ops.fw_read32(kept, base, MAGIC_KEPT) == MAGIC) == no) {
+            firmware_ops.write_phys32(kept, base, RENDER_KEPT, 0)
+            firmware_ops.write_phys32(kept, base, BLIT_SEQ_KEPT, firmware_ops.fw_read32(gpu.ring, base, RING_PAGES * PAGE + FENCE))
+            firmware_ops.write_phys32(kept, base, RENDER_SEQ_KEPT, 0)
+            firmware_ops.write_phys32(kept, base, MAGIC_KEPT, MAGIC)
+        }
+        gpu.render = firmware_ops.fw_read32(kept, base, RENDER_KEPT)
+        (gpu.render == 0) {
+            gpu.render = start_ring(gpu, RENDER, REGION + RENDER_SLOTS)
+            firmware_ops.write_phys32(kept, base, RENDER_KEPT, gpu.render)
+        }
+        gpu.kept = kept
+        gpu.blit_seq = firmware_ops.fw_read32(gpu.ring, base, RING_PAGES * PAGE + FENCE)
+        gpu.render_seq = firmware_ops.fw_read32(gpu.render, base, RING_PAGES * PAGE + FENCE)
+        out gpu
+    }
 
-skill fill(gpu, at, pitch, x, y, width, height, color) {
-    out submit(gpu, [COLOR_BLT, DEPTH_32 + ROP_FILL + pitch, y * 65536 + x, (y + height) * 65536 + x + width, at, 0, color])
-}
+    skill start_ring(gpu, engine, slot) {
+        @base = gpu.base
+        @ring = uefi_ops.pages_below_4g(base, RING_PAGES + 1)
+        drum ((RING_PAGES + 1) * PAGE / 4) {
+            firmware_ops.write_phys32(ring, base, beat * 4, NOOP)
+        }
+        map_slots(gpu, slot, ring, RING_PAGES + 1)
+        @mmio = gpu.mmio
+        firmware_ops.write_phys32(mmio, base, engine + GFX_MODE, NO_EXECLISTS)
+        firmware_ops.write_phys32(mmio, base, engine + CONTROL, 0)
+        firmware_ops.write_phys32(mmio, base, engine + HEAD, 0)
+        firmware_ops.write_phys32(mmio, base, engine + TAIL, 0)
+        firmware_ops.write_phys32(mmio, base, engine + START, slot * PAGE)
+        firmware_ops.write_phys32(mmio, base, engine + CONTROL, RING_ON)
+        out ring
+    }
 
-skill copy(gpu, from, to, pitch, x, y, width, height) {
-    out submit(gpu, [COPY_BLT, DEPTH_32 + ROP_COPY + pitch, y * 65536 + x, (y + height) * 65536 + x + width, to, 0, y * 65536 + x, pitch, from, 0])
+    skill map_slots(gpu, slot, place, pages) {
+        @gtt = firmware_ops.add(gpu.mmio, GTT)
+        drum (pages) {
+            firmware_ops.write64(gtt, gpu.base, (slot + beat) * 8, firmware_ops.number(firmware_ops.add(place, beat * PAGE) + 1))
+        }
+        firmware_ops.write_phys32(gpu.mmio, gpu.base, FLUSH_GTT, 1)
+        firmware_ops.fw_read32(gpu.mmio, gpu.base, FLUSH_GTT)
+        out slot * PAGE
+    }
+
+    skill map_identity(gpu, place, pages) {
+        @slot = place / PAGE
+        (slot < LOWEST) {
+            out error.BufferTooLow
+        }
+        (slot + pages > REGION) {
+            out error.BufferTooHigh
+        }
+        map_slots(gpu, slot, place, pages)
+        out place
+    }
+
+    skill screen_at(gpu, frame) {
+        out frame - gpu.aperture
+    }
+
+    skill map(gpu, slot, place, pages) {
+        out map_slots(gpu, DATA + slot, place, pages)
+    }
+
+    skill drained(gpu, engine) {
+        @tail = firmware_ops.fw_read32(gpu.mmio, gpu.base, engine + TAIL)
+        drum (WAITS) {
+            @head = firmware_ops.fw_read32(gpu.mmio, gpu.base, engine + HEAD) % HEAD_OFFSET
+            (head - head % 4 == tail) {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill fenced(gpu, ring, seq, limit) {
+        drum (limit) {
+            (firmware_ops.fw_read32(ring, gpu.base, RING_PAGES * PAGE + FENCE) == seq) {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill wait(gpu) {
+        out fenced(gpu, gpu.ring, gpu.blit_seq, WAITS)
+    }
+
+    skill wait_render(gpu) {
+        out fenced(gpu, gpu.render, gpu.render_seq, RENDER_WAITS)
+    }
+
+    skill gpu_push(gpu, engine, ring, words) {
+        @all = words
+        (group.count(all) % 2 == 1) {
+            all = group.add(all, NOOP)
+        }
+        drained(gpu, engine)
+        @base = gpu.base
+        @tail = firmware_ops.fw_read32(gpu.mmio, base, engine + TAIL)
+        (tail + group.count(all) * 4 >= RING_BYTES) {
+            drum ((RING_BYTES - tail) / 4) {
+                firmware_ops.write_phys32(ring, base, tail + beat * 4, NOOP)
+            }
+            firmware_ops.write_phys32(gpu.mmio, base, engine + TAIL, 0)
+            drained(gpu, engine)
+            tail = 0
+        }
+        drum (all) {
+            firmware_ops.write_phys32(ring, base, tail + beat * 4, group.get(all, beat))
+        }
+        out firmware_ops.write_phys32(gpu.mmio, base, engine + TAIL, tail + group.count(all) * 4)
+    }
+
+    skill next_seq(gpu, at) {
+        @seq = (firmware_ops.fw_read32(gpu.kept, gpu.base, at) + 1) % SEQ_LIMIT
+        firmware_ops.write_phys32(gpu.kept, gpu.base, at, seq)
+        out seq
+    }
+
+    skill submit(gpu, words) {
+        @mark = (REGION + RING_PAGES) * PAGE
+        gpu.blit_seq = next_seq(gpu, BLIT_SEQ_KEPT)
+        @fence = [FLUSH_FENCE, mark + FENCE + USE_GTT, 0, gpu.blit_seq, 0]
+        out gpu_push(gpu, BLITTER, gpu.ring, group.concat(group.concat([FLUSH_TLB, mark + USE_GTT, 0, 0], words), fence))
+    }
+
+    skill tails(gpu) {
+        out [firmware_ops.fw_read32(gpu.mmio, gpu.base, RENDER + TAIL), firmware_ops.fw_read32(gpu.mmio, gpu.base, BLITTER + TAIL)]
+    }
+
+    skill frames(gpu) {
+        out firmware_ops.fw_read32(gpu.mmio, gpu.base, FRAME_COUNT)
+    }
+
+    skill wait_vblank(gpu) {
+        @start = firmware_ops.fw_read32(gpu.mmio, gpu.base, FRAME_COUNT)
+        drum (VBLANK_WAITS) {
+            ((firmware_ops.fw_read32(gpu.mmio, gpu.base, FRAME_COUNT) == start) == no) {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill reset_render(gpu) {
+        @mmio = gpu.mmio
+        @base = gpu.base
+        firmware_ops.write_phys32(mmio, base, RENDER + RESET_CONTROL, REQUEST_RESET)
+        drum (1000) {
+            (firmware_ops.fw_read32(mmio, base, RENDER + RESET_CONTROL) / READY_TO_RESET % 2 == 1) {
+                leave
+            }
+            uefi_ops.poll_key(base, 10)
+        }
+        firmware_ops.write_phys32(mmio, base, GDRST, RESET_RENDER)
+        @cleared = no
+        drum (1000) {
+            (cleared == no) {
+                cleared = (firmware_ops.fw_read32(mmio, base, GDRST) / RESET_RENDER % 2 == 0)
+                uefi_ops.poll_key(base, 10)
+            }
+        }
+        (cleared == no) {
+            out no
+        }
+        gpu_wake(mmio, base, WAKE_RENDER, ACK_RENDER)
+        firmware_ops.write_phys32(mmio, base, RENDER + GFX_MODE, NO_EXECLISTS)
+        firmware_ops.write_phys32(mmio, base, RENDER + CONTROL, 0)
+        firmware_ops.write_phys32(mmio, base, RENDER + HEAD, 0)
+        firmware_ops.write_phys32(mmio, base, RENDER + TAIL, 0)
+        firmware_ops.write_phys32(mmio, base, RENDER + START, (REGION + RENDER_SLOTS) * PAGE)
+        firmware_ops.write_phys32(mmio, base, RENDER + CONTROL, RING_ON)
+        out yes
+    }
+
+    skill submit_render(gpu, words) {
+        @mark = (REGION + RENDER_SLOTS + RING_PAGES) * PAGE
+        gpu.render_seq = next_seq(gpu, RENDER_SEQ_KEPT)
+        @fence = [RENDER_FENCE, RENDER_FENCE_FLAGS, mark + FENCE, 0, gpu.render_seq, 0]
+        out gpu_push(gpu, RENDER, gpu.render, group.concat(words, fence))
+    }
+
+    skill gpu_fill(gpu, at, pitch, x, y, width, height, color) {
+        out submit(gpu, [COLOR_BLT, DEPTH_32 + ROP_FILL + pitch, y * 65536 + x, (y + height) * 65536 + x + width, at, 0, color])
+    }
+
+    skill gpu_copy(gpu, from, to, pitch, x, y, width, height) {
+        out submit(gpu, [COPY_BLT, DEPTH_32 + ROP_COPY + pitch, y * 65536 + x, (y + height) * 65536 + x + width, to, 0, y * 65536 + x, pitch, from, 0])
+    }
 }
