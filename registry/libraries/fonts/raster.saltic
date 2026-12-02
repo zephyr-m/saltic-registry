@@ -1,33 +1,43 @@
 -- raster — буква TTF (os/fonts/ttf) в маску покрытия со сглаживанием: каждая
 -- точка маски — 0…255, насколько пиксель закрыт буквой. Координаты — целые в
--- FINE долях пикселя; квадратичная кривая режется на STEPS отрезков; в каждом
--- пикселе ROWS строк выборки, по каждой — пересечения с краями, заливка по
--- правилу ненулевой обмотки (так велит TrueType), покрытие копится в долях
--- пикселя по горизонтали: максимум FINE × ROWS частей — яркость 255.
+-- FINE долях пикселя; квадратичная кривая режется на STEPS отрезков. Покрытие —
+-- точная площадь (решение автора 03.12.2026, вместо строк выборки), как у
+-- растеризатора FreeType: каждый край в строке пикселей режется по клеткам, клетка
+-- получает площадь справа от куска (area) и полную высоту куска для клеток
+-- правее (cover) — со знаком направления края; проход по строке слева направо
+-- копит cover; яркость — модуль суммы (ненулевая обмотка для непересекающихся
+-- контуров), 2 × FINE × FINE — 255.
 --
 -- Glyph { width, height, left, top, advance, mask } — маска width × height
 --     (core.bytes, построчно сверху), left — сдвиг от пера вправо, top — сколько
 --     над базовой линией, advance — шаг пера, всё в пикселях
 -- raster_render(font, code, size) -> Glyph — буква кода Unicode размером size пикселей
---     на кегль (em)
+--     на кегль (em); лёгкий хинтинг по вертикали (03.12.2026): высота строчных
+--     (верх «x») и заглавных (верх «H») — на целый пиксель при этом размере,
+--     между ними и ниже — растяжка по кускам, выше заглавных — сдвиг; линия
+--     строки на месте; по горизонтали буква не трогается
 -- raster_filled(edges) -> Glyph без шага пера — маска любых краёв [x0, y0, x1, y1] в
 --     FINE долях пикселя, y вверх (так рисуются и значки, os/icons)
 -- Image { width, height, pixels } / line_image(font, text, size) -> Image —
 --     строка текста серым (255 — чернила), для проверки и картинок
 -- code_of(letter) -> код Unicode одной буквы UTF-8
 -- Внутри: below / above — деление вниз и вверх; scaled — точка в долях
---     пикселя; flat(contour, size, units) -> края [x0, y0, x1, y1] (y вверх);
---     curve — кривая отрезками; crossings — пересечения строки выборки с
---     краями, отсортированные по x; cover — добавить отрезок покрытия
+--     пикселя; flat(contour, size, units, zones) -> края [x0, y0, x1, y1] (y вверх);
+--     height_of(font, code) -> верх буквы в единицах шрифта; zones(font, size) ->
+--     [строчные, на пиксель, заглавные, на пиксель] в FINE долях ([] — нет «x» и
+--     «H»); hinted(y, zones) -> высота после подтяжки;
+--     curve — кривая отрезками; band(edges, low, high, shift, width) -> [areas,
+--     covers] клеток строки пикселей между высотами low…high; stretch — кусок края
+--     в строке, порезанный по клеткам; piece — кусок в одной клетке (площадь
+--     удвоена, чтобы делить на 2 не пришлось)
 
 use core.str
 use core.group
 use core.bytes
 use registry.libraries.fonts.ttf
 
-FINE = 8
-ROWS = 4
-STEPS = 6
+FINE = 64
+STEPS = 8
 
 Glyph = Box {
     width = 0,
@@ -88,7 +98,56 @@ Raster = Box {
         out made
     }
 
-    skill flat(contour, size, units) {
+    skill height_of(font, code) {
+        @highest = 0
+        @contours = ttf_ops.outline(font, ttf_ops.ttf_glyph_of(font, code))
+        drum (contours) {
+            @contour = group.get(contours, beat)
+            drum (contour) {
+                @y = group.get(group.get(contour, beat), 1)
+                (y > highest) {
+                    highest = y
+                }
+            }
+        }
+        out highest
+    }
+
+    skill zones(font, size) {
+        @low = raster_below(height_of(font, 120) * size * FINE, font.units)
+        @high = raster_below(height_of(font, 72) * size * FINE, font.units)
+        ((low <= 0) ○○ (high <= low)) {
+            out []
+        }
+        @low_snap = raster_below(low + FINE / 2, FINE) * FINE
+        @high_snap = raster_below(high + FINE / 2, FINE) * FINE
+        (low_snap < FINE) {
+            low_snap = FINE
+        }
+        (high_snap <= low_snap) {
+            high_snap = low_snap + FINE
+        }
+        out [low, low_snap, high, high_snap]
+    }
+
+    skill hinted(y, zones) {
+        (group.count(zones) == 0) {
+            out y
+        }
+        @low = group.get(zones, 0)
+        @low_snap = group.get(zones, 1)
+        @high = group.get(zones, 2)
+        @high_snap = group.get(zones, 3)
+        (y <= low) {
+            out raster_below(y * low_snap, low)
+        }
+        (y <= high) {
+            out low_snap + raster_below((y - low) * (high_snap - low_snap), high - low)
+        }
+        out y + high_snap - high
+    }
+
+    skill flat(contour, size, units, zones) {
         @count = group.count(contour)
         (count < 2) {
             out []
@@ -97,7 +156,8 @@ Raster = Box {
         @kinds = []
         drum (contour) {
             @entry = group.get(contour, beat)
-            points = group.add(points, raster_scaled(entry, size, units))
+            @spot = raster_scaled(entry, size, units)
+            points = group.add(points, [group.get(spot, 0), hinted(group.get(spot, 1), zones)])
             kinds = group.add(kinds, group.get(entry, 2))
         }
         @start = group.get(points, 0)
@@ -148,77 +208,100 @@ Raster = Box {
         out edges
     }
 
-    skill crossings(edges, level) {
-        @found = []
-        drum (edges) {
-            @edge = group.get(edges, beat)
-            @y0 = group.get(edge, 1)
-            @y1 = group.get(edge, 3)
-            @inside = no
-            ((y0 <= level) ○ (level < y1)) {
-                inside = yes
-            }
-            ((y1 <= level) ○ (level < y0)) {
-                inside = yes
-            }
-            (inside == yes) {
-                @x0 = group.get(edge, 0)
-                @x = x0 + (level - y0) * (group.get(edge, 2) - x0) / (y1 - y0)
-                @turn = 1
-                (y1 < y0) {
-                    turn = -1
-                }
-                @at = group.count(found)
-                drum (found) {
-                    @other = group.get(found, group.count(found) - 1 - beat)
-                    (group.get(other, 0) > x) {
-                        at = group.count(found) - 1 - beat
-                    }
-                }
-                found = group.concat(group.add(group.slice(found, 0, at), [x, turn]), group.slice(found, at, group.count(found)))
-            }
+    skill piece(row, cell, from_x, from_y, to_x, to_y, turn) {
+        @rise = to_y - from_y
+        (rise == 0) {
+            out row
         }
-        out found
+        (rise < 0) {
+            rise = 0 - rise
+        }
+        @at = cell
+        (at < 0) {
+            at = 0
+        }
+        (at >= group.count(group.get(row, 0))) {
+            at = group.count(group.get(row, 0)) - 1
+        }
+        @area = turn * rise * (2 * (cell + 1) * FINE - from_x - to_x)
+        @areas = group.get(row, 0)
+        @covers = group.get(row, 1)
+        out [group.replaced(areas, at, group.get(areas, at) + area), group.replaced(covers, at, group.get(covers, at) + turn * rise * 2 * FINE)]
     }
 
-    skill raster_cover(mask, row, width, from, to) {
-        @a = from
-        @b = to
-        (a < 0) {
-            a = 0
+    skill stretch(row, from_x, from_y, to_x, to_y, turn) {
+        @made = row
+        @cell = raster_below(from_x, FINE)
+        @last = raster_below(to_x, FINE)
+        (cell == last) {
+            out piece(made, cell, from_x, from_y, to_x, to_y, turn)
         }
-        (b > width * FINE) {
-            b = width * FINE
+        @x = from_x
+        @y = from_y
+        @step = 1
+        (last < cell) {
+            step = -1
         }
-        (b <= a) {
-            out none
+        drum (step * (last - cell)) {
+            @border = (cell + 1) * FINE
+            (step < 0) {
+                border = cell * FINE
+            }
+            @border_y = from_y + (border - from_x) * (to_y - from_y) / (to_x - from_x)
+            made = piece(made, cell, x, y, border, border_y, turn)
+            x = border
+            y = border_y
+            cell = cell + step
         }
-        @first = a / FINE
-        @last = b / FINE
-        @base = row * width
-        (first == last) {
-            bytes.set(mask, base + first, bytes.get(mask, base + first) + b - a)
-            out none
+        out piece(made, cell, x, y, to_x, to_y, turn)
+    }
+
+    skill band(edges, low, high, shift, width) {
+        @zeros = []
+        drum (width + 1) {
+            zeros = group.add(zeros, 0)
         }
-        bytes.set(mask, base + first, bytes.get(mask, base + first) + FINE - a % FINE)
-        drum (last - first - 1) {
-            @spot = base + first + 1 + beat
-            bytes.set(mask, spot, bytes.get(mask, spot) + FINE)
+        @row = [zeros, zeros]
+        drum (edges) {
+            @edge = group.get(edges, beat)
+            @x0 = group.get(edge, 0) - shift
+            @y0 = group.get(edge, 1)
+            @x1 = group.get(edge, 2) - shift
+            @y1 = group.get(edge, 3)
+            @turn = 1
+            (y1 < y0) {
+                turn = -1
+                x0 = group.get(edge, 2) - shift
+                y0 = group.get(edge, 3)
+                x1 = group.get(edge, 0) - shift
+                y1 = group.get(edge, 1)
+            }
+            ((y1 > low) ○ (y0 < high)) {
+                @from_y = y0
+                (from_y < low) {
+                    from_y = low
+                }
+                @to_y = y1
+                (to_y > high) {
+                    to_y = high
+                }
+                @from_x = x0 + (from_y - y0) * (x1 - x0) / (y1 - y0)
+                @to_x = x0 + (to_y - y0) * (x1 - x0) / (y1 - y0)
+                row = stretch(row, from_x, from_y, to_x, to_y, turn)
+            }
         }
-        (last < width) {
-            bytes.set(mask, base + last, bytes.get(mask, base + last) + b % FINE)
-        }
-        out none
+        out row
     }
 
     skill raster_render(font, code, size) {
         @glyph = ttf_ops.ttf_glyph_of(font, code)
         @advance = raster_below(ttf_ops.advance(font, glyph) * size, font.units)
         @edges = []
+        @levels = zones(font, size)
         @entrys = ttf_ops.outline(font, glyph)
         drum (entrys) {
             @entry = group.get(entrys, beat)
-            edges = group.concat(edges, flat(entry, size, font.units))
+            edges = group.concat(edges, flat(entry, size, font.units, levels))
         }
         (group.count(edges) == 0) {
             out Glyph {
@@ -265,29 +348,25 @@ Raster = Box {
         @height = top - raster_below(low_y, FINE)
         @mask = bytes.new(width * height)
         @shift = left * FINE
+        @full = 2 * FINE * FINE
         drum (height) {
-            @row = beat
-            drum (ROWS) {
-                @level = top * FINE - row * FINE - beat * FINE / ROWS - FINE / ROWS / 2
-                @found = crossings(edges, level)
-                @winding = 0
-                drum (found) {
-                    @here = group.get(found, beat)
-                    winding = winding + group.get(here, 1)
-                    (((winding == 0) == no) ○ (beat + 1 < group.count(found))) {
-                        @next = group.get(found, beat + 1)
-                        raster_cover(mask, row, width, group.get(here, 0) - shift, group.get(next, 0) - shift)
-                    }
+            @line = beat
+            @high = (top - line) * FINE
+            @cells = band(edges, high - FINE, high, shift, width)
+            @areas = group.get(cells, 0)
+            @covers = group.get(cells, 1)
+            @running = 0
+            drum (width) {
+                @value = running + group.get(areas, beat)
+                running = running + group.get(covers, beat)
+                (value < 0) {
+                    value = 0 - value
                 }
+                (value > full) {
+                    value = full
+                }
+                bytes.set(mask, line * width + beat, value * 255 / full)
             }
-        }
-        @full = FINE * ROWS
-        drum (width * height) {
-            @value = bytes.get(mask, beat)
-            (value > full) {
-                value = full
-            }
-            bytes.set(mask, beat, value * 255 / full)
         }
         out Glyph {
             width = width,
