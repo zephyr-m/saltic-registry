@@ -1,0 +1,129 @@
+-- motion — движение светлячка: дорожки «ключ → от, до, начало, длительность» и
+-- кривая cubic-bezier. Всё в целых: время — миллисекунды, доли — тысячные
+-- (0…1000), кривая считается по шагам с делением после каждого умножения, чтобы
+-- на 32-битных целях (обычное число — 29 бит) ничего не переполнилось.
+-- Токены — из языка вида (saltic/docs/design/LANGUAGE.md, «Движение»).
+--
+-- SPRING — пружина cubic-bezier(.34, 1.56, .64, 1) в тысячных: [x1, y1, x2, y2];
+--     y1 > 1000 — перелёт за цель и возврат
+-- QUICK / CALM / SLOW — длительности 200 / 350 / 550 мс
+-- QUIET — тема «Тихо»: ничего не движется само (yes — сразу конечное значение)
+-- Track { key, from, to, start, length } — дорожка; start — time.now() начала
+-- Motion { tracks, quiet } — хозяин: sail(key, from, to, now, length) — пустить
+--     дорожку (у ключа — одна, новая заменяет старую; quiet или from == to — нет
+--     дорожки); riding(key, now, fallback) -> значение на сейчас (дорожки нет —
+--     fallback; доехала — to, дорожка уходит); moving(now) -> yes, если хоть одна
+--     ещё едет; destined(key, fallback) -> куда едет дорожка (нет — fallback);
+--     eased(share) -> доля пути по кривой SPRING для доли времени share
+-- Внутри: bezier(t, a, b) -> координата кривой при t (тысячные) с опорами a, b
+
+use core.group
+use core.time
+
+SPRING = [340, 1560, 640, 1000]
+QUICK = 200
+CALM = 350
+SLOW = 550
+QUIET = no
+WHOLE = 1000
+SEARCH = 12
+
+Track = Box {
+    key = "",
+    from = 0,
+    to = 0,
+    start = 0,
+    length = 1
+}
+
+Motion = Box {
+    tracks = [],
+    quiet = QUIET
+
+    skill bezier(t, a, b) {
+        @u = WHOLE - t
+        @first = u * u / WHOLE * t / WHOLE * a / WHOLE * 3
+        @second = u * t / WHOLE * t / WHOLE * b / WHOLE * 3
+        @third = t * t / WHOLE * t / WHOLE
+        out first + second + third
+    }
+
+    skill eased(share) {
+        (share <= 0) {
+            out 0
+        }
+        (share >= WHOLE) {
+            out WHOLE
+        }
+        @low = 0
+        @high = WHOLE
+        drum (SEARCH) {
+            @middle = (low + high) / 2
+            (bezier(middle, group.get(SPRING, 0), group.get(SPRING, 2)) < share) {
+                low = middle
+            }
+            (bezier(middle, group.get(SPRING, 0), group.get(SPRING, 2)) >= share) {
+                high = middle
+            }
+        }
+        out bezier((low + high) / 2, group.get(SPRING, 1), group.get(SPRING, 3))
+    }
+
+    skill sail(key, from, to, now, length) {
+        @left = []
+        drum (tracks) {
+            @track = group.get(tracks, beat)
+            ((track.key == key) == no) {
+                left = group.add(left, track)
+            }
+        }
+        tracks = left
+        ((quiet == yes) ○○ (from == to) ○○ (length <= 0)) {
+            out none
+        }
+        tracks = group.add(tracks, Track {
+            key = key,
+            from = from,
+            to = to,
+            start = now,
+            length = length
+        })
+        out none
+    }
+
+    skill riding(key, now, fallback) {
+        drum (tracks) {
+            @track = group.get(tracks, beat)
+            (track.key == key) {
+                @spent = time.elapsed(track.start, now)
+                (spent >= track.length) {
+                    sail(key, track.to, track.to, now, 0)
+                    out track.to
+                }
+                @share = spent * WHOLE / track.length
+                out track.from + (track.to - track.from) * eased(share) / WHOLE
+            }
+        }
+        out fallback
+    }
+
+    skill destined(key, fallback) {
+        drum (tracks) {
+            @track = group.get(tracks, beat)
+            (track.key == key) {
+                out track.to
+            }
+        }
+        out fallback
+    }
+
+    skill moving(now) {
+        drum (tracks) {
+            @track = group.get(tracks, beat)
+            (time.elapsed(track.start, now) < track.length) {
+                out yes
+            }
+        }
+        out no
+    }
+}
