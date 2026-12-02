@@ -1,0 +1,133 @@
+-- pad — логический слой протокола «геймпад» (saltic/docs/protocols/GAMEPAD.md):
+-- кнопки шага для ИИ, голоса, сети. Программа на каждом шаге кладёт свои кнопки
+-- (expose), набор режется на страницы: за раз — не больше 8 кнопок вместе с
+-- «previous» / «next» (§3: до 8 действий на шаг). Ответ — JSON как у команды `pad`
+-- (§8): {"buttons": […], "page": n, "pages": m, "note": "…"}.
+--
+-- Button { id, role, name, state } — кнопка: роль по ARIA (button, tab, switch,
+--     textbox, listitem, link), state — "", "selected", "expanded"…
+-- NEXT / PREVIOUS — id кнопок страниц; ROOM — кнопок на странице без них
+-- Pad { buttons, page } — хозяин: clear() — забыть кнопки шага (страница остаётся,
+--     если влезает); expose(id, role, name, state) — положить кнопку; turn(id) ->
+--     yes, если id — кнопка страницы (страница сменилась); known(id) -> yes, если
+--     кнопка есть на текущей странице; described(note) -> JSON шага
+-- Внутри: pages() -> сколько страниц; shown() -> кнопки текущей страницы с кнопками
+--     страниц; item(button) -> json.Value кнопки
+
+use core.group
+use craft.protocols.data.json
+use craft.protocols.data.json.value
+use craft.protocols.data.json.writer
+
+NEXT = "next"
+PREVIOUS = "previous"
+ROOM = 6
+
+Button = Box {
+    id = "",
+    role = "button",
+    name = "",
+    state = ""
+}
+
+Pad = Box {
+    buttons = [],
+    page = 0,
+    value_ops = Value {},
+    writer_ops = Writer {}
+
+    skill clear() {
+        buttons = []
+        out none
+    }
+
+    skill expose(id, role, name, state) {
+        buttons = group.add(buttons, Button {
+            id = id,
+            role = role,
+            name = name,
+            state = state
+        })
+        out none
+    }
+
+    skill pages() {
+        @count = group.count(buttons)
+        (count <= ROOM + 2) {
+            out 1
+        }
+        out (count + ROOM - 1) / ROOM
+    }
+
+    skill shown() {
+        @all = pages()
+        (page >= all) {
+            page = all - 1
+        }
+        (all == 1) {
+            out buttons
+        }
+        @start = page * ROOM
+        @finish = start + ROOM
+        (finish > group.count(buttons)) {
+            finish = group.count(buttons)
+        }
+        @made = group.slice(buttons, start, finish)
+        (page > 0) {
+            made = group.add(made, Button {
+                id = PREVIOUS,
+                name = "предыдущая страница кнопок"
+            })
+        }
+        (page < all - 1) {
+            made = group.add(made, Button {
+                id = NEXT,
+                name = "следующая страница кнопок"
+            })
+        }
+        out made
+    }
+
+    skill turn(id) {
+        (id == NEXT) {
+            page = page + 1
+            out yes
+        }
+        (id == PREVIOUS) {
+            (page > 0) {
+                page = page - 1
+            }
+            out yes
+        }
+        out no
+    }
+
+    skill known(id) {
+        @now = shown()
+        drum (now) {
+            @button = group.get(now, beat)
+            (button.id == id) {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill item(button) {
+        @fields = [value_ops.field("id", value_ops.string(button.id)), value_ops.field("role", value_ops.string(button.role)), value_ops.field("name", value_ops.string(button.name))]
+        ((button.state == "") == no) {
+            fields = group.add(fields, value_ops.field("state", value_ops.array([value_ops.string(button.state)])))
+        }
+        out value_ops.object(fields)
+    }
+
+    skill described(note) {
+        @items = []
+        @now = shown()
+        drum (now) {
+            items = group.add(items, item(group.get(now, beat)))
+        }
+        @all = pages()
+        out writer_ops.encode(value_ops.object([value_ops.field("buttons", value_ops.array(items)), value_ops.field("page", value_ops.number(page + 1)), value_ops.field("pages", value_ops.number(all)), value_ops.field("note", value_ops.string(note))]))
+    }
+}
