@@ -7,8 +7,13 @@
 -- рисунок мешает цвет чернил с тем, что уже на экране, по маске покрытия —
 -- каждый канал точки отдельно, поэтому порядок RGB или BGR не важен.
 --
--- Typeface { font, keys, glyphs, place, pages } — разобранный шрифт, кэш букв и
---     страницы прошивки, где лежит файл
+-- Typeface { font, keys, glyphs, place, pages, lcd } — разобранный шрифт, кэш букв и
+--     страницы прошивки, где лежит файл; lcd — субпиксельные буквы (raster_lcd,
+--     03.12.2026): каждый канал точки мешается со своим покрытием полоски —
+--     для экранов с полосками RGB слева направо (ноутбук); включает программа
+-- Внутри: tint(look, column) — цвет чернил в столбце (переливание); gray /
+--     lcd_paint(screen, made, pen, base_line, look) — буква серая / по полоскам;
+--     look — [x, ширина строки, ink, fade]
 -- face_load(base, name) -> Typeface; ReadFailed (agent/programs), NotTrueType
 -- from_bytes(buffer) -> Typeface из буфера core.bytes (файл, прочитанный хостом)
 -- Sheet { set, place, pages } / load_icons(base) -> Sheet — значки os/icons из
@@ -56,7 +61,8 @@ Typeface = Box {
     keys = [],
     glyphs = [],
     place = 0,
-    pages = 0
+    pages = 0,
+    lcd = no
 }
 
 
@@ -113,6 +119,9 @@ Typefaces = Box {
             }
         }
         @made = raster_ops.raster_render(face.font, code, size)
+        (face.lcd == yes) {
+            made = raster_ops.raster_lcd(face.font, code, size)
+        }
         face.keys = group.add(face.keys, key)
         face.glyphs = group.add(face.glyphs, made)
         out made
@@ -152,29 +161,78 @@ Typefaces = Box {
         drum (letters_2) {
             @letter = group.get(letters_2, beat)
             @made = face_glyph(face, raster_ops.code_of(letter), size)
-            drum (made.height) {
-                @row = base_line - made.top + beat
-                ((row >= 0) ○ (row < screen.height)) {
-                    @line = beat * made.width
-                    drum (made.width) {
-                        @column = pen + made.left + beat
-                        @alpha = bytes.get(made.mask, line + beat)
-                        ((alpha > 0) ○ (column >= 0) ○ (column < screen.width)) {
-                            @at = usize.from((row * screen.stride + column) * graphics.PIXEL_BYTES)
-                            @value = ink
-                            ((fade == ink) == no) {
-                                value = graphics_ops.gfx_mix(ink, fade, (column - x) * 255 / wide)
-                            }
-                            (alpha < 255) {
-                                value = graphics_ops.gfx_mix(num.from(mem.load32(address.from(screen.memory), at)), value, alpha)
-                            }
-                            mem.store32(address.from(screen.memory), at, u32.from(value))
-                        }
-                    }
+            @look = [x, wide, ink, fade]
+            pick {
+                (made.lcd == yes) {
+                    lcd_paint(screen, made, pen, base_line, look)
+                }
+                {
+                    gray(screen, made, pen, base_line, look)
                 }
             }
             pen = pen + made.advance + spacing
         }
         out pen
+    }
+
+    skill tint(look, column) {
+        @ink = group.get(look, 2)
+        @fade = group.get(look, 3)
+        (fade == ink) {
+            out ink
+        }
+        out graphics_ops.gfx_mix(ink, fade, (column - group.get(look, 0)) * 255 / group.get(look, 1))
+    }
+
+    skill gray(screen, made, pen, base_line, look) {
+        drum (made.height) {
+            @row = base_line - made.top + beat
+            ((row >= 0) ○ (row < screen.height)) {
+                @line = beat * made.width
+                drum (made.width) {
+                    @column = pen + made.left + beat
+                    @alpha = bytes.get(made.mask, line + beat)
+                    ((alpha > 0) ○ (column >= 0) ○ (column < screen.width)) {
+                        @at = usize.from((row * screen.stride + column) * graphics.PIXEL_BYTES)
+                        @value = tint(look, column)
+                        (alpha < 255) {
+                            value = graphics_ops.gfx_mix(num.from(mem.load32(address.from(screen.memory), at)), value, alpha)
+                        }
+                        mem.store32(address.from(screen.memory), at, u32.from(value))
+                    }
+                }
+            }
+        }
+        out none
+    }
+
+    skill lcd_paint(screen, made, pen, base_line, look) {
+        @row_bytes = made.width * 3
+        drum (made.height) {
+            @row = base_line - made.top + beat
+            ((row >= 0) ○ (row < screen.height)) {
+                @line = beat * row_bytes
+                drum (made.width) {
+                    @column = pen + made.left + beat
+                    @first = bytes.get(made.mask, line + beat * 3)
+                    @second = bytes.get(made.mask, line + beat * 3 + 1)
+                    @third = bytes.get(made.mask, line + beat * 3 + 2)
+                    ((first + second + third > 0) ○ (column >= 0) ○ (column < screen.width)) {
+                        @at = usize.from((row * screen.stride + column) * graphics.PIXEL_BYTES)
+                        @over = tint(look, column)
+                        @under = num.from(mem.load32(address.from(screen.memory), at))
+                        @high = (over / 65536 % 256 * first + under / 65536 % 256 * (255 - first)) / 255
+                        @middle = (over / 256 % 256 * second + under / 256 % 256 * (255 - second)) / 255
+                        @low = (over % 256 * third + under % 256 * (255 - third)) / 255
+                        (screen.format == graphics.FORMAT_RGB) {
+                            high = (over / 65536 % 256 * third + under / 65536 % 256 * (255 - third)) / 255
+                            low = (over % 256 * first + under % 256 * (255 - first)) / 255
+                        }
+                        mem.store32(address.from(screen.memory), at, u32.from(high * 65536 + middle * 256 + low))
+                    }
+                }
+            }
+        }
+        out none
     }
 }

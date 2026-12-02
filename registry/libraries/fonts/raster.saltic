@@ -8,9 +8,15 @@
 -- копит cover; яркость — модуль суммы (ненулевая обмотка для непересекающихся
 -- контуров), 2 × FINE × FINE — 255.
 --
--- Glyph { width, height, left, top, advance, mask } — маска width × height
+-- Glyph { width, height, left, top, advance, mask, lcd } — маска width × height
 --     (core.bytes, построчно сверху), left — сдвиг от пера вправо, top — сколько
---     над базовой линией, advance — шаг пера, всё в пикселях
+--     над базовой линией, advance — шаг пера, всё в пикселях; lcd — маска
+--     субпиксельная: в строке width × 3 байт, покрытие полосок точки слева
+--     направо (красная, зелёная, синяя у экрана RGB)
+-- raster_lcd(font, code, size) -> Glyph с lcd (03.12.2026): та же буква с тем же
+--     хинтингом, растр втрое точнее по горизонтали, потом фильтр FILTER (как
+--     LCD-фильтр FreeType: без него край буквы цветной); outline_edges(font,
+--     glyph, size) -> края буквы после хинтинга — общее у обоих
 -- raster_render(font, code, size) -> Glyph — буква кода Unicode размером size пикселей
 --     на кегль (em); лёгкий хинтинг по вертикали (03.12.2026): высота строчных
 --     (верх «x») и заглавных (верх «H») — на целый пиксель при этом размере,
@@ -45,6 +51,7 @@ use registry.libraries.fonts.ttf
 
 FINE = 64
 STEPS = 8
+FILTER = [8, 77, 86, 77, 8]
 
 Glyph = Box {
     width = 0,
@@ -52,7 +59,8 @@ Glyph = Box {
     left = 0,
     top = 0,
     advance = 0,
-    mask = bytes.new(0)
+    mask = bytes.new(0),
+    lcd = no
 }
 
 Image = Box {
@@ -429,9 +437,7 @@ Raster = Box {
         out row
     }
 
-    skill raster_render(font, code, size) {
-        @glyph = ttf_ops.ttf_glyph_of(font, code)
-        @advance = raster_below(ttf_ops.advance(font, glyph) * size, font.units)
+    skill outline_edges(font, glyph, size) {
         @edges = []
         @levels = zones(font, size)
         @entrys = ttf_ops.outline(font, glyph)
@@ -439,17 +445,69 @@ Raster = Box {
             @entry = group.get(entrys, beat)
             edges = group.concat(edges, flat(entry, size, font.units, levels))
         }
+        ((group.count(edges) > 0) ○ (proportional(font) == yes)) {
+            edges = straightened(edges, levels)
+        }
+        out edges
+    }
+
+    skill raster_render(font, code, size) {
+        @glyph = ttf_ops.ttf_glyph_of(font, code)
+        @advance = raster_below(ttf_ops.advance(font, glyph) * size, font.units)
+        @edges = outline_edges(font, glyph, size)
         (group.count(edges) == 0) {
             out Glyph {
                 advance = advance
             }
         }
-        (proportional(font) == yes) {
-            edges = straightened(edges, levels)
-        }
         @made = raster_filled(edges)
         made.advance = advance
         out made
+    }
+
+    skill raster_lcd(font, code, size) {
+        @glyph = ttf_ops.ttf_glyph_of(font, code)
+        @advance = raster_below(ttf_ops.advance(font, glyph) * size, font.units)
+        @edges = outline_edges(font, glyph, size)
+        (group.count(edges) == 0) {
+            out Glyph {
+                advance = advance,
+                lcd = yes
+            }
+        }
+        @wide = []
+        drum (edges) {
+            @edge = group.get(edges, beat)
+            wide = group.add(wide, [group.get(edge, 0) * 3, group.get(edge, 1), group.get(edge, 2) * 3, group.get(edge, 3)])
+        }
+        @fine = raster_filled(wide)
+        @first = raster_below(fine.left - 2, 3)
+        @width = above(fine.left + fine.width + 2, 3) - first
+        @row_bytes = width * 3
+        @mask = bytes.new(row_bytes * fine.height)
+        drum (fine.height) {
+            @line = beat
+            drum (row_bytes) {
+                @center = first * 3 + beat - fine.left
+                @sum = 0
+                drum (5) {
+                    @at = center + beat - 2
+                    ((at >= 0) ○ (at < fine.width)) {
+                        sum = sum + group.get(FILTER, beat) * bytes.get(fine.mask, line * fine.width + at)
+                    }
+                }
+                bytes.set(mask, line * row_bytes + beat, sum / 256)
+            }
+        }
+        out Glyph {
+            width = width,
+            height = fine.height,
+            left = first,
+            top = fine.top,
+            advance = advance,
+            mask = mask,
+            lcd = yes
+        }
     }
 
     skill raster_filled(edges) {
