@@ -2,7 +2,10 @@
 -- Flow — хозяин: layers_layout — слои поверх друг друга; children_layout(node, x, y,
 --     width, height) — дети узла по оси row/column с gap, padding и align;
 --     layout_node — один узел и его дети; mount(screen, root) -> Runtime с раскладкой
---     и слотами полей и ползунков. В jtml — переходники mount и children_layout
+--     и слотами полей и ползунков. В jtml — переходники mount и children_layout.
+--     Окно прокрутки (scroll, atom): дети — во всю ширину/высоту содержимого
+--     (measure.natural_*), сдвинуты на offset (reined — от 0 до лишнего), их цели
+--     срезаны краями окна (framed)
 
 use core.str
 use core.group
@@ -33,6 +36,49 @@ Flow = Box {
         out items
     }
 
+    skill reined(value, most) {
+        (value > most) {
+            out most
+        }
+        (value < 0) {
+            out 0
+        }
+        out value
+    }
+
+    skill framed(targets, from, x, y, width, height) {
+        @kept = group.slice(targets, 0, from)
+        drum (group.count(targets) - from) {
+            @slot = group.get(targets, from + beat)
+            @left = slot.x
+            (left < x) {
+                left = x
+            }
+            @top = slot.y
+            (top < y) {
+                top = y
+            }
+            @right = slot.x + slot.width
+            (right > x + width) {
+                right = x + width
+            }
+            @bottom = slot.y + slot.height
+            (bottom > y + height) {
+                bottom = y + height
+            }
+            ((right > left) ○ (bottom > top)) {
+                kept = group.add(kept, jtml.TargetSlot {
+                    id = slot.id,
+                    x = left,
+                    y = top,
+                    width = right - left,
+                    height = bottom - top
+                })
+            }
+        }
+        out kept
+    }
+
     skill children_layout(node, x, y, width, height) {
         (group.count(node.layers) > 0) {
             out layers_layout(node, x, y, width, height)
@@ -41,6 +87,22 @@ Flow = Box {
         @inner_y = y + measure_ops.measure_side(node, 0)
         @inner_width = width - measure_ops.measure_side(node, 1) - measure_ops.measure_side(node, 3)
         @inner_height = height - measure_ops.measure_side(node, 0) - measure_ops.measure_side(node, 2)
+        (str.contains(node.scroll, "x") == yes) {
+            @room_x = inner_width
+            @wide = measure_ops.natural_width(node) - measure_ops.measure_side(node, 1) - measure_ops.measure_side(node, 3)
+            (wide > inner_width) {
+                inner_width = wide
+            }
+            inner_x = inner_x - reined(node.offset_x, inner_width - room_x)
+        }
+        (str.contains(node.scroll, "y") == yes) {
+            @room_y = inner_height
+            @tall = measure_ops.natural_height(node) - measure_ops.measure_side(node, 0) - measure_ops.measure_side(node, 2)
+            (tall > inner_height) {
+                inner_height = tall
+            }
+            inner_y = inner_y - reined(node.offset_y, inner_height - room_y)
+        }
         @children = measure_ops.flowing(node)
         @count = group.count(children)
         @gap_space = 0
@@ -205,6 +267,7 @@ Flow = Box {
         }
         (atom_ops.atom_holds(node) == yes) {
             @next = layout
+            @before = group.count(layout.targets)
             @placements = children_layout(node, x, y, width, height)
             @index = 0
             @count = group.count(placements)
@@ -222,6 +285,9 @@ Flow = Box {
                     next.targets = group.slice(next.targets, 0, group.count(next.targets) - 1)
                 }
                 index = index + 1
+            }
+            ((node.scroll == "") == no) {
+                next.targets = framed(next.targets, before, x, y, width, height)
             }
             (str.bytes(node.id) > 0) {
                 out jtml.LayoutState {
