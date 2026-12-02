@@ -15,7 +15,11 @@
 --     на кегль (em); лёгкий хинтинг по вертикали (03.12.2026): высота строчных
 --     (верх «x») и заглавных (верх «H») — на целый пиксель при этом размере,
 --     между ними и ниже — растяжка по кускам, выше заглавных — сдвиг; линия
---     строки на месте; по горизонтали буква не трогается
+--     строки на месте; по горизонтали (03.12.2026) — у пропорционального шрифта
+--     палочки (пары длинных встречных почти вертикальных краёв ближе 2,5 пикселя):
+--     левый край — на целый пиксель, толщина — целая, не меньше 1, между ними —
+--     растяжка по кускам; моноширинный (у «i» и «m» один шаг) — не трогается,
+--     иначе колонки кода заплясали бы
 -- raster_filled(edges) -> Glyph без шага пера — маска любых краёв [x0, y0, x1, y1] в
 --     FINE долях пикселя, y вверх (так рисуются и значки, os/icons)
 -- Image { width, height, pixels } / line_image(font, text, size) -> Image —
@@ -25,7 +29,10 @@
 --     пикселя; flat(contour, size, units, zones) -> края [x0, y0, x1, y1] (y вверх);
 --     glyph_top(font, code) -> верх буквы в единицах шрифта; zones(font, size) ->
 --     [строчные, на пиксель, заглавные, на пиксель] в FINE долях ([] — нет «x» и
---     «H»); hinted(y, zones) -> высота после подтяжки;
+--     «H»); hinted(y, zones) -> высота после подтяжки; proportional(font) -> yes,
+--     если шаги «i» и «m» разные; upright / stems(edges, least) -> палочки [левый,
+--     правый]; knots -> узлы [было, стало] слева направо; shifted(x, knots);
+--     straightened(edges, levels) -> края с палочками на сетке; snapped — к пикселю;
 --     curve — кривая отрезками; coverage_row(edges, low, high, shift, width) -> [areas,
 --     covers] клеток строки пикселей между высотами low…high; stretch — кусок края
 --     в строке, порезанный по клеткам; slab — кусок в одной клетке (площадь
@@ -145,6 +152,135 @@ Raster = Box {
             out low_snap + raster_below((y - low) * (high_snap - low_snap), high - low)
         }
         out y + high_snap - high
+    }
+
+    skill snapped(value) {
+        out raster_below(value + FINE / 2, FINE) * FINE
+    }
+
+    skill proportional(font) {
+        @thin = ttf_ops.advance(font, ttf_ops.ttf_glyph_of(font, 105))
+        @wide = ttf_ops.advance(font, ttf_ops.ttf_glyph_of(font, 109))
+        out ((thin == wide) == no)
+    }
+
+    skill upright(edge, least) {
+        @dx = group.get(edge, 2) - group.get(edge, 0)
+        @dy = group.get(edge, 3) - group.get(edge, 1)
+        (dx < 0) {
+            dx = 0 - dx
+        }
+        (dy < 0) {
+            dy = 0 - dy
+        }
+        out (dy >= least) ○ (dx * 8 <= dy)
+    }
+
+    skill stems(edges, least) {
+        @standing = []
+        drum (edges) {
+            @edge = group.get(edges, beat)
+            (upright(edge, least) == yes) {
+                standing = group.add(standing, edge)
+            }
+        }
+        @found = []
+        drum (standing) {
+            @left = group.get(standing, beat)
+            @left_x = (group.get(left, 0) + group.get(left, 2)) / 2
+            @left_up = (group.get(left, 3) > group.get(left, 1))
+            @best = -1
+            @gap = FINE * 5 / 2
+            drum (standing) {
+                @right = group.get(standing, beat)
+                @right_x = (group.get(right, 0) + group.get(right, 2)) / 2
+                @apart = right_x - left_x
+                @right_up = (group.get(right, 3) > group.get(right, 1))
+                (((right_up == left_up) == no) ○ (apart > FINE / 4) ○ (apart <= gap)) {
+                    best = right_x
+                    gap = apart
+                }
+            }
+            (best >= 0) {
+                found = group.add(found, [left_x, best])
+            }
+        }
+        out found
+    }
+
+    skill knots(found) {
+        @made = []
+        @last = -1000000
+        @last_target = -1000000
+        @sorted = []
+        drum (found) {
+            @stem = group.get(found, beat)
+            @at = group.count(sorted)
+            drum (sorted) {
+                @other = group.get(sorted, group.count(sorted) - 1 - beat)
+                (group.get(other, 0) > group.get(stem, 0)) {
+                    at = group.count(sorted) - 1 - beat
+                }
+            }
+            sorted = group.concat(group.add(group.slice(sorted, 0, at), stem), group.slice(sorted, at, group.count(sorted)))
+        }
+        drum (sorted) {
+            @stem = group.get(sorted, beat)
+            @left = group.get(stem, 0)
+            @right = group.get(stem, 1)
+            @width = snapped(right - left)
+            (width < FINE) {
+                width = FINE
+            }
+            @target = snapped(left)
+            ((left > last) ○ (target > last_target)) {
+                made = group.add(made, [left, target])
+                made = group.add(made, [right, target + width])
+                last = right
+                last_target = target + width
+            }
+        }
+        out made
+    }
+
+    skill shifted(x, made) {
+        (group.count(made) == 0) {
+            out x
+        }
+        @first = group.get(made, 0)
+        (x <= group.get(first, 0)) {
+            out x + group.get(first, 1) - group.get(first, 0)
+        }
+        drum (group.count(made) - 1) {
+            @from = group.get(made, beat)
+            @to = group.get(made, beat + 1)
+            ((x > group.get(from, 0)) ○ (x <= group.get(to, 0))) {
+                @span = group.get(to, 0) - group.get(from, 0)
+                (span <= 0) {
+                    out x + group.get(to, 1) - group.get(to, 0)
+                }
+                out group.get(from, 1) + raster_below((x - group.get(from, 0)) * (group.get(to, 1) - group.get(from, 1)), span)
+            }
+        }
+        @final = group.get(made, group.count(made) - 1)
+        out x + group.get(final, 1) - group.get(final, 0)
+    }
+
+    skill straightened(edges, levels) {
+        @least = FINE * 3
+        (group.count(levels) == 4) {
+            least = group.get(levels, 1) / 3
+        }
+        @made = knots(stems(edges, least))
+        (group.count(made) == 0) {
+            out edges
+        }
+        @moved = []
+        drum (edges) {
+            @edge = group.get(edges, beat)
+            moved = group.add(moved, [shifted(group.get(edge, 0), made), group.get(edge, 1), shifted(group.get(edge, 2), made), group.get(edge, 3)])
+        }
+        out moved
     }
 
     skill flat(contour, size, units, zones) {
@@ -307,6 +443,9 @@ Raster = Box {
             out Glyph {
                 advance = advance
             }
+        }
+        (proportional(font) == yes) {
+            edges = straightened(edges, levels)
         }
         @made = raster_filled(edges)
         made.advance = advance
