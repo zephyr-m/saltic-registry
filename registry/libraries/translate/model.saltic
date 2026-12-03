@@ -1,0 +1,96 @@
+-- model — файл модели перевода формата Marian (бинарный, как у Firefox Translations):
+-- u64 версия (1), u64 число массивов, на каждый — описание из четырёх u64 {длина
+-- имени с нулём в конце, тип, число измерений, длина данных}; потом все имена,
+-- потом формы (int32 на измерение), u64 выравнивание и столько пустых байт, потом
+-- данные массивов подряд. Числа — младшим байтом вперёд. Файл читается целиком в
+-- память; массивы — места в нём, не копии.
+--
+-- Tensor { name, kind, shape, at, size } — массив: имя, тип (у Firefox int8 весов —
+--     0x4101, float32 — 0x0404), форма, где данные в файле, длина данных в байтах
+-- Model { data, tensors } — байты файла и массивы по порядку
+-- load(path) — прочитать; UnknownVersion — версия не 1; BrokenModel — описания не
+--     сходятся с длиной файла
+-- tensor(name) -> Tensor; MissingTensor — нет такого
+-- Внутри: word(at) -> u64 с места at; quarter(at) -> u32 с места at
+
+use io.file
+use core.str
+use core.group
+use core.bytes
+
+Tensor = Box {
+    name = "",
+    kind = 0,
+    shape = [],
+    at = 0,
+    size = 0
+}
+
+Model = Box {
+    data = bytes.new(0),
+    tensors = []
+
+    skill quarter(at) {
+        out bytes.get(data, at) + bytes.get(data, at + 1) * 256 + bytes.get(data, at + 2) * 65536 + bytes.get(data, at + 3) * 16777216
+    }
+
+    skill word(at) {
+        out quarter(at) + quarter(at + 4) * 4294967296
+    }
+
+    skill load(path) {
+        data = file.read_bytes(path)
+        ((word(0) == 1) == no) {
+            out error.UnknownVersion
+        }
+        @count = word(8)
+        @at = 16
+        @heads = []
+        drum (count) {
+            heads = group.add(heads, [word(at), word(at + 8), word(at + 16), word(at + 24)])
+            at = at + 32
+        }
+        @names = []
+        drum (heads) {
+            @length = group.get(group.get(heads, beat), 0)
+            names = group.add(names, str.from_bytes(bytes.slice(data, at, at + length - 1)))
+            at = at + length
+        }
+        @shapes = []
+        drum (heads) {
+            @shape = []
+            drum (group.get(group.get(heads, beat), 2)) {
+                shape = group.add(shape, quarter(at))
+                at = at + 4
+            }
+            shapes = group.add(shapes, shape)
+        }
+        at = at + 8 + word(at)
+        tensors = []
+        drum (heads) {
+            @head = group.get(heads, beat)
+            tensors = group.add(tensors, Tensor {
+                name = group.get(names, beat),
+                kind = group.get(head, 1),
+                shape = group.get(shapes, beat),
+                at = at,
+                size = group.get(head, 3)
+            })
+            at = at + group.get(head, 3)
+        }
+        ((at == bytes.count(data)) == no) {
+            out error.BrokenModel
+        }
+        out none
+    }
+
+    skill tensor(name) {
+        drum (tensors) {
+            @found = group.get(tensors, beat)
+            (found.name == name) {
+                out found
+            }
+        }
+        out error.MissingTensor
+    }
+}
