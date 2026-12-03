@@ -1,0 +1,282 @@
+-- pieces — резка текста на кусочки SentencePiece (unigram) по словарю модели
+-- (vocab.*.spm — protobuf ModelProto: поле 1 — кусочки {1 текст, 2 вес float32, 3
+-- вид}, 2 — настройки обучения {3 тип модели}, 3 — нормализация). Пробел — «▁»
+-- (U+2581), перед текстом — тоже «▁» (add_dummy_prefix, как у Marian). Резка —
+-- путь с наибольшей суммой весов (Витерби): в каждой букве — лучший конец
+-- кусочка до LONGEST букв; буквы без кусочка — <unk>. Веса — целые: вес × SCALE.
+-- Нормализация nmt_nfkc (таблица precompiled_charsmap) пока не применяется:
+-- для имён из кода (латиница, цифры, «_») она ничего не меняет — костыль до
+-- первого текста, где поменяет.
+--
+-- Pieces { words, weights, kinds, index, longest, kind_of_model } — тексты, веса и
+--     виды кусочков по номеру, словарь текст → номер, длина самого длинного в
+--     буквах, тип модели (1 — unigram)
+-- load(path) — прочитать словарь; NotUnigram — тип не unigram
+-- cut(text) -> [номера]; glue(numbers) -> текст (служебные кусочки пропускаются)
+-- END — номер «</s>», UNKNOWN — номер «<unk>»; NORMAL / UNKNOWN_KIND / CONTROL — виды
+-- Внутри: varint(data, at) -> [число, следующее место] (байты старше 2⁵⁶ не
+--     складываются: так в protobuf пишутся отрицательные числа настроек, нам ненужных); piece(data, from, to) —
+--     один кусочек; settings(data, from, to) — тип модели; real(bits) -> float32 × SCALE
+
+use io.file
+use core.str
+use core.group
+use core.bytes
+use core.dict
+
+SCALE = 10000
+SPACE = "▁"
+END = 0
+UNKNOWN = 1
+NORMAL = 1
+UNKNOWN_KIND = 2
+CONTROL = 3
+MISSING = -100000000
+WIDEST = 72057594037927936
+
+Pieces = Box {
+    words = [],
+    weights = [],
+    kinds = [],
+    index = dict.new(),
+    longest = 1,
+    kind_of_model = 1
+
+    skill varint(data, at) {
+        @value = 0
+        @step = 1
+        @place = at
+        always {
+            @byte = bytes.get(data, place)
+            (step < WIDEST) {
+                value = value + byte % 128 * step
+                step = step * 128
+            }
+            place = place + 1
+            (byte < 128) {
+                leave
+            }
+        }
+        out [value, place]
+    }
+
+    skill real(bits) {
+        @sign = bits / 2147483648
+        @power = bits / 8388608 % 256
+        @whole = bits % 8388608 + 8388608
+        (power == 0) {
+            out 0
+        }
+        @value = whole * SCALE
+        @shift = power - 150
+        (shift >= 0) {
+            drum (shift) {
+                value = value * 2
+            }
+        }
+        (shift < 0) {
+            drum (0 - shift) {
+                value = value / 2
+            }
+        }
+        (sign == 1) {
+            out 0 - value
+        }
+        out value
+    }
+
+    skill piece(data, from, to) {
+        @text = ""
+        @weight = 0
+        @kind = NORMAL
+        @at = from
+        drum (to - from) {
+            (at < to) {
+            @key = varint(data, at)
+            @field = group.get(key, 0) / 8
+            @wire = group.get(key, 0) % 8
+            at = group.get(key, 1)
+            pick {
+                (wire == 2) {
+                    @length = varint(data, at)
+                    at = group.get(length, 1)
+                    (field == 1) {
+                        text = str.from_bytes(bytes.slice(data, at, at + group.get(length, 0)))
+                    }
+                    at = at + group.get(length, 0)
+                }
+                (wire == 5) {
+                    (field == 2) {
+                        weight = real(bytes.get(data, at) + bytes.get(data, at + 1) * 256 + bytes.get(data, at + 2) * 65536 + bytes.get(data, at + 3) * 16777216)
+                    }
+                    at = at + 4
+                }
+                (wire == 0) {
+                    @number = varint(data, at)
+                    (field == 3) {
+                        kind = group.get(number, 0)
+                    }
+                    at = group.get(number, 1)
+                }
+                (wire == 1) {
+                    at = at + 8
+                }
+            }
+            }
+        }
+        @place = group.count(words)
+        words = group.add(words, text)
+        weights = group.add(weights, weight)
+        kinds = group.add(kinds, kind)
+        dict.set(index, text, place)
+        @size = str.count(text)
+        ((kind == NORMAL) ○ (size > longest)) {
+            longest = size
+        }
+        out none
+    }
+
+    skill settings(data, from, to) {
+        @at = from
+        always {
+            (at >= to) {
+                leave
+            }
+            @key = varint(data, at)
+            @field = group.get(key, 0) / 8
+            @wire = group.get(key, 0) % 8
+            at = group.get(key, 1)
+            pick {
+                (wire == 0) {
+                    @number = varint(data, at)
+                    (field == 3) {
+                        kind_of_model = group.get(number, 0)
+                    }
+                    at = group.get(number, 1)
+                }
+                (wire == 2) {
+                    @length = varint(data, at)
+                    at = group.get(length, 1) + group.get(length, 0)
+                }
+                (wire == 5) {
+                    at = at + 4
+                }
+                (wire == 1) {
+                    at = at + 8
+                }
+            }
+        }
+        out none
+    }
+
+    skill load(path) {
+        @data = file.read_bytes(path)
+        @at = 0
+        always {
+            (at >= bytes.count(data)) {
+                leave
+            }
+            @key = varint(data, at)
+            @field = group.get(key, 0) / 8
+            @wire = group.get(key, 0) % 8
+            at = group.get(key, 1)
+            pick {
+                (wire == 2) {
+                    @length = varint(data, at)
+                    @start = group.get(length, 1)
+                    @finish = start + group.get(length, 0)
+                    (field == 1) {
+                        piece(data, start, finish)
+                    }
+                    (field == 2) {
+                        settings(data, start, finish)
+                    }
+                    at = finish
+                }
+                (wire == 0) {
+                    at = group.get(varint(data, at), 1)
+                }
+                (wire == 5) {
+                    at = at + 4
+                }
+                (wire == 1) {
+                    at = at + 8
+                }
+            }
+        }
+        ((kind_of_model == 1) == no) {
+            out error.NotUnigram
+        }
+        out none
+    }
+
+    skill cut(text) {
+        @spaced = str.join(str.split(text, " "), SPACE)
+        @letters = str.letters("{SPACE}{spaced}")
+        @count = group.count(letters)
+        @best = [0]
+        @from = [0]
+        @chosen = [0]
+        drum (count) {
+            @finish = beat + 1
+            @top = MISSING
+            @start = beat
+            @number = UNKNOWN
+            drum (longest) {
+                @begin = finish - 1 - beat
+                (begin >= 0) {
+                    @word = str.join(group.slice(letters, begin, finish), "")
+                    (dict.has(index, word) == yes) {
+                        @place = dict.get(index, word)
+                        ((group.get(kinds, place) == NORMAL) ○ (group.get(best, begin) > MISSING)) {
+                            @total = group.get(best, begin) + group.get(weights, place)
+                            (total > top) {
+                                top = total
+                                start = begin
+                                number = place
+                            }
+                        }
+                    }
+                }
+            }
+            (top == MISSING) {
+                top = group.get(best, beat) - 10 * SCALE
+                start = beat
+                number = UNKNOWN
+            }
+            best = group.add(best, top)
+            from = group.add(from, start)
+            chosen = group.add(chosen, number)
+        }
+        @reversed = []
+        @at = count
+        drum (count) {
+            (at > 0) {
+                reversed = group.add(reversed, group.get(chosen, at))
+                at = group.get(from, at)
+            }
+        }
+        @made = []
+        @back = group.count(reversed)
+        drum (back) {
+            made = group.add(made, group.get(reversed, back - 1 - beat))
+        }
+        out made
+    }
+
+    skill glue(numbers) {
+        @text = ""
+        drum (numbers) {
+            @number = group.get(numbers, beat)
+            ((group.get(kinds, number) == CONTROL) == no) {
+                @word = group.get(words, number)
+                text = "{text}{word}"
+            }
+        }
+        @spaced = str.join(str.split(text, SPACE), " ")
+        (str.starts_with(spaced, " ") == yes) {
+            out str.slice(spaced, 1, str.bytes(spaced))
+        }
+        out spaced
+    }
+}
