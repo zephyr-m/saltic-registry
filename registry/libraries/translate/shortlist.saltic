@@ -1,0 +1,74 @@
+-- shortlist — короткий список слов Marian (lex.*.s2t.bin): для каждого входного
+-- кусочка — вероятные переводы, чтобы декодер считал очки сотням слов, а не всему
+-- словарю. Файл: шапка из шести u64 {метка F11A48D5013417F5, контрольная сумма,
+-- first, best, число смещений, число номеров}, смещения u64 (кусочек i — номера
+-- с offsets[i] по offsets[i + 1]), номера u32. Метка и сумма больше 2⁶⁰ — метка
+-- сверяется побайтно, сумма не читается.
+--
+-- Shortlist { data, first, count } — байты файла, сколько первых (частых) слов
+--     всегда в списке, смещений
+-- load(path) — прочитать; NotShortlist — метка не та
+-- candidates(numbers) -> номера слов по возрастанию: первые first, </s> и переводы
+--     каждого кусочка входа
+-- Внутри: quarter(at) / word(at) — u32 / u64 с места at; MARK — байты метки
+--     младшим вперёд
+
+use io.file
+use core.group
+use core.bytes
+
+MARK = [245, 23, 52, 1, 213, 72, 26, 241]
+HEAD = 48
+
+Shortlist = Box {
+    data = bytes.new(0),
+    first = 0,
+    count = 0
+
+    skill quarter(at) {
+        out bytes.get(data, at) + bytes.get(data, at + 1) * 256 + bytes.get(data, at + 2) * 65536 + bytes.get(data, at + 3) * 16777216
+    }
+
+    skill word(at) {
+        out quarter(at) + quarter(at + 4) * 4294967296
+    }
+
+    skill load(path) {
+        data = file.read_bytes(path)
+        drum (MARK) {
+            ((bytes.get(data, beat) == group.get(MARK, beat)) == no) {
+                out error.NotShortlist
+            }
+        }
+        first = word(16)
+        count = word(32)
+        out none
+    }
+
+    skill candidates(numbers) {
+        @size = count - 1
+        @marks = bytes.new(size)
+        drum (first) {
+            bytes.set(marks, beat, 1)
+        }
+        bytes.set(marks, 0, 1)
+        @lists = HEAD + count * 8
+        drum (numbers) {
+            @number = group.get(numbers, beat)
+            (number < size) {
+                @from = word(HEAD + number * 8)
+                @to = word(HEAD + number * 8 + 8)
+                drum (to - from) {
+                    bytes.set(marks, quarter(lists + (from + beat) * 4), 1)
+                }
+            }
+        }
+        @made = []
+        drum (size) {
+            (bytes.get(marks, beat) == 1) {
+                made = group.add(made, beat)
+            }
+        }
+        out made
+    }
+}
