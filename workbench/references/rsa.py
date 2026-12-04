@@ -9,23 +9,35 @@
 #                    VERIFIES [ключ, «pkcs1»|«pss», сообщение, подпись, длина соли, ответ]
 #                    ответ — «yes» или имя ошибки Saltic; SIGN_ERRORS [ключ, вид, соль, ошибка]
 #   vectors.saltic — Wycheproof: KEYS [n, e], ROWS [ключ, «pkcs1»|«pss»,
-#                    сообщение, подпись, длина соли, ответ, tcId]
-# Wycheproof (C2SP) скачать в папку и отдать её первым словом:
-#   curl -# -fL -o <папка>/rsa_signature_2048_sha256_test.json \
-#     https://raw.githubusercontent.com/C2SP/wycheproof/main/testvectors_v1/rsa_signature_2048_sha256_test.json
-#   curl -# -fL -o <папка>/rsa_pss_2048_sha256_mgf1_32_test.json \
-#     https://raw.githubusercontent.com/C2SP/wycheproof/main/testvectors_v1/rsa_pss_2048_sha256_mgf1_32_test.json
+#                    сообщение, подпись, длина соли, ответ, tcId, байт хеша]
+# Wycheproof (C2SP) скачать в папку и отдать её первым словом — шесть файлов
+# (с rsa 16 — ещё SHA-384 и SHA-512):
+#   rsa_signature_2048_sha256_test.json, rsa_pss_2048_sha256_mgf1_32_test.json,
+#   rsa_signature_2048_sha384_test.json, rsa_signature_2048_sha512_test.json,
+#   rsa_pss_2048_sha384_mgf1_48_test.json, rsa_pss_4096_sha512_mgf1_64_test.json:
+#   curl -# -fL -o <папка>/<имя> \
+#     https://raw.githubusercontent.com/C2SP/wycheproof/main/testvectors_v1/<имя>
 #   python3 -I workbench/references/rsa.py <папка>
 import hashlib, json, os, random, sys
 
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "rsa", "checks")
-PREFIX = bytes([48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32])
+PREFIXES = {"sha256": bytes([48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]),
+            "sha384": bytes([48, 65, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 4, 48]),
+            "sha512": bytes([48, 81, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 3, 5, 0, 4, 64])}
+NAME = "sha256"
+PREFIX = PREFIXES[NAME]
 H = 32
 rng = random.Random(2026_11_24)
 
 
+def choose(name):
+    """Хеш для всего эталона (с rsa 16: SHA-384 и SHA-512 у Wycheproof)."""
+    global NAME, PREFIX, H
+    NAME, PREFIX, H = name, PREFIXES[name], hashlib.new(name).digest_size
+
+
 def sha(data):
-    return hashlib.sha256(data).digest()
+    return hashlib.new(NAME, data).digest()
 
 
 def i2osp(x, size):
@@ -198,9 +210,12 @@ def own():
 
 
 def wycheproof(folder):
-    files = [("pkcs1", "rsa_signature_2048_sha256_test.json"), ("pss", "rsa_pss_2048_sha256_mgf1_32_test.json")]
+    files = [("pkcs1", "sha256", "rsa_signature_2048_sha256_test.json"), ("pss", "sha256", "rsa_pss_2048_sha256_mgf1_32_test.json"),
+             ("pkcs1", "sha384", "rsa_signature_2048_sha384_test.json"), ("pkcs1", "sha512", "rsa_signature_2048_sha512_test.json"),
+             ("pss", "sha384", "rsa_pss_2048_sha384_mgf1_48_test.json"), ("pss", "sha512", "rsa_pss_4096_sha512_mgf1_64_test.json")]
     keys, rows = [], []
-    for kind, name in files:
+    for kind, hashed, name in files:
+        choose(hashed)
         path = os.path.join(folder, name)
         if not os.path.exists(path):
             raise SystemExit("эталон: нет " + path + " — команды curl в шапке")
@@ -215,8 +230,9 @@ def wycheproof(folder):
                 answer = verify(n, e, kind, message, signature, salt_size)
                 if (answer == "yes") != (test["result"] == "valid"):
                     raise SystemExit("эталон расходится с Wycheproof: %s tcId %d" % (kind, test["tcId"]))
-                rows.append([len(keys) - 1, kind, test["msg"], test["sig"], salt_size, answer, test["tcId"]])
-    write("vectors.saltic", "тест-векторы Wycheproof (C2SP) rsa_signature_2048_sha256 и rsa_pss_2048_sha256_mgf1_32", [("KEYS", keys), ("ROWS", rows)])
+                rows.append([len(keys) - 1, kind, test["msg"], test["sig"], salt_size, answer, test["tcId"], H])
+    choose("sha256")
+    write("vectors.saltic", "тест-векторы Wycheproof (C2SP) rsa_signature_2048 sha256 / sha384 / sha512, rsa_pss_2048_sha256_mgf1_32, rsa_pss_2048_sha384_mgf1_48, rsa_pss_4096_sha512_mgf1_64", [("KEYS", keys), ("ROWS", rows)])
     return len(rows)
 
 

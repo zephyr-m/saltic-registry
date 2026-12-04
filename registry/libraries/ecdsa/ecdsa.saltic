@@ -1,24 +1,35 @@
--- ecdsa — подпись ECDSA на кривой P-256 (secp256r1; FIPS 186-5, SEC 1) с
--- SHA-256 и детерминированным nonce по RFC 6979 — та же рука, что у ed25519:
--- public_of / sign / verify. Секрет — 32 байта d (1 ≤ d < n) старшим вперёд;
--- открытый ключ — 65 байт 04 ‖ X ‖ Y (несжатая точка SEC 1); подпись — 64
--- байта r ‖ s (как IEEE P1363), без нормализации s. Не за постоянное время:
--- от атак по времени не защищён.
+-- ecdsa — подпись ECDSA на кривых P-256 и P-384 (secp256r1, secp384r1;
+-- FIPS 186-5, SEC 1) и обмен ключами ECDH на них же (SEC 1, 3.3.1) — та же
+-- рука, что у ed25519 и x25519: public_of / sign / verify / shared. Кривая —
+-- points.size (curve.Curve: 32 — P-256 по умолчанию, 48 — P-384, с ecdsa 17):
+-- @p384 = ecdsa.Ecdsa { points = curve.Curve { size = 48 } }. Подпись — с
+-- SHA-256 и детерминированным nonce по RFC 6979; проверка — по готовому хешу
+-- любой длины (verify_digest: SHA-256, SHA-384, SHA-512 — bits2int берёт
+-- первые size байт) или по сообщению с SHA-256 (verify). Секрет — size байт d
+-- (1 ≤ d < n) старшим вперёд; открытый ключ — 1 + 2·size байт 04 ‖ X ‖ Y
+-- (несжатая точка SEC 1); подпись — 2·size байт r ‖ s (как IEEE P1363), без
+-- нормализации s. Не за постоянное время: от атак по времени не защищён.
 --
 -- Ecdsa { points, generator, hash, math, der } — points — curve.Curve, generator —
 --     nonce.Nonce, hash — sha256.Sha256, math — magnitude.Magnitude, der — asn1.Asn1
 --     public_of(secret) -> открытый ключ; BadSecret
---     sign(secret, message) -> подпись; BadSecret
---     verify(public, message, signature) -> yes, если подпись верна; плохая
---         точка или подпись — no (их ошибки — у point_from и signature_parts)
---     point_from(buffer) -> [x, y]; BadPoint — не 65 байт, не 04 впереди,
---         координата ≥ p или точка не на кривой
---     point_bytes(point) -> 65 байт 04 ‖ X ‖ Y
+--     sign(secret, message) -> подпись (SHA-256); BadSecret
+--     verify(public, message, signature) -> verify_digest с SHA-256 сообщения
+--     verify_digest(public, digest, signature) -> yes, если подпись хеша верна;
+--         плохая точка или подпись — no (их ошибки — у point_from и signature_parts)
+--     shared(secret, peer) -> общий секрет ECDH — X точки d·Q, size байт;
+--         BadSecret, BadPoint
+--     point_from(buffer) -> [x, y]; BadPoint — не 1 + 2·size байт, не 04
+--         впереди, координата ≥ p или точка не на кривой
+--     point_bytes(point) -> 04 ‖ X ‖ Y
 --     verify_der(public, message, signature) -> verify с подписью в DER
---         (SEQUENCE { r, s } — TLS, X.509); не DER или r, s длиннее 32 байт — no
---     signature_parts(signature) -> [r, s]; BadSignature — не 64 байта, r или s
+--         (SEQUENCE { r, s } — TLS, X.509); не DER или r, s длиннее size — no
+--     signature_from_der(signature) -> r ‖ s; BadSignature — не DER, не два
+--         числа или число длиннее size байт
+--     signature_parts(signature) -> [r, s]; BadSignature — не 2·size байт, r или s
 --         ноль или ≥ n
--- Внутри: secret_number(secret) -> d; BadSecret; digest_number(message) -> H(m) mod n
+-- Внутри: secret_number(secret) -> d; BadSecret; digest_number(digest) ->
+--     bits2int(H) mod n
 
 use core.bytes
 use core.group
@@ -29,8 +40,6 @@ use curve
 use nonce
 use modulus
 
-HALF = 32
-
 Ecdsa = Box {
     points = curve.Curve {},
     generator = nonce.Nonce {},
@@ -39,40 +48,46 @@ Ecdsa = Box {
     der = asn1.Asn1 {}
 
     skill secret_number(secret) {
-        ((bytes.count(secret) == 32) == no) {
+        points.ready()
+        ((bytes.count(secret) == points.size) == no) {
             out error.BadSecret
         }
-        points.ready()
         @scalars = points.scalars
-        @d = math.bytes_number(secret, 0, 32, yes)
+        @d = math.bytes_number(secret, 0, points.size, yes)
         ((group.count(d) == 0) ○○ ((math.order(d, scalars.value) < 0) == no)) {
             out error.BadSecret
         }
         out d
     }
 
-    skill digest_number(message) {
+    skill digest_number(digest) {
+        points.ready()
         @scalars = points.scalars
-        out scalars.reduced(math.bytes_number(hash.digest(message), 0, 32, yes))
+        @taken = bytes.count(digest)
+        (taken > points.size) {
+            taken = points.size
+        }
+        out scalars.reduced(math.bytes_number(digest, 0, taken, yes))
     }
 
     skill point_bytes(point) {
-        @space = points.space
+        @size = points.size
         @head = bytes.new(1)
         bytes.set(head, 0, 4)
-        out bytes.joined([head, math.number_bytes(group.get(point, 0), 32, yes), math.number_bytes(group.get(point, 1), 32, yes)])
+        out bytes.joined([head, math.number_bytes(group.get(point, 0), size, yes), math.number_bytes(group.get(point, 1), size, yes)])
     }
 
     skill point_from(buffer) {
-        ((bytes.count(buffer) == 65) == no) {
+        points.ready()
+        @size = points.size
+        ((bytes.count(buffer) == 1 + size * 2) == no) {
             out error.BadPoint
         }
         ((bytes.get(buffer, 0) == 4) == no) {
             out error.BadPoint
         }
-        points.ready()
         @space = points.space
-        @point = [math.bytes_number(buffer, 1, 32, yes), math.bytes_number(buffer, 33, 32, yes)]
+        @point = [math.bytes_number(buffer, 1, size, yes), math.bytes_number(buffer, 1 + size, size, yes)]
         drum (point) {
             @entry = group.get(point, beat)
             ((math.order(entry, space.value) < 0) == no) {
@@ -86,12 +101,13 @@ Ecdsa = Box {
     }
 
     skill signature_parts(signature) {
-        ((bytes.count(signature) == 64) == no) {
+        points.ready()
+        @size = points.size
+        ((bytes.count(signature) == size * 2) == no) {
             out error.BadSignature
         }
-        points.ready()
         @scalars = points.scalars
-        @parts = [math.bytes_number(signature, 0, 32, yes), math.bytes_number(signature, 32, 32, yes)]
+        @parts = [math.bytes_number(signature, 0, size, yes), math.bytes_number(signature, size, size, yes)]
         drum (parts) {
             @part = group.get(parts, beat)
             ((group.count(part) == 0) ○○ ((math.order(part, scalars.value) < 0) == no)) {
@@ -107,29 +123,40 @@ Ecdsa = Box {
         out point_bytes(points.affine(points.combined(d, g, [], g)))
     }
 
+    skill shared(secret, peer) {
+        @d = secret_number(secret)
+        @q = point_from(peer)
+        @point = points.affine(points.combined(d, q, [], q)) rescue |err| {
+            out error.BadPoint
+        }
+        out math.number_bytes(group.get(point, 0), points.size, yes)
+    }
+
     skill sign(secret, message) {
         @d = secret_number(secret)
         @scalars = points.scalars
-        @e = digest_number(message)
+        @size = points.size
+        @digest = hash.digest(message)
+        @e = digest_number(digest)
         @g = points.base()
         generator = nonce.Nonce {
             scalars = modulus.Modulus {
                 value = scalars.value
             }
         }
-        generator.started(math.number_bytes(d, 32, yes), hash.digest(message))
+        generator.started(math.number_bytes(d, size, yes), digest)
         always {
             @k = generator.drawn()
             @point = points.affine(points.combined(k, g, [], g))
             @r = scalars.reduced(group.get(point, 0))
             @s = scalars.mul(scalars.inverse(k), scalars.add(e, scalars.mul(r, d)))
             ((group.count(r) > 0) ○ (group.count(s) > 0)) {
-                out bytes.joined([math.number_bytes(r, 32, yes), math.number_bytes(s, 32, yes)])
+                out bytes.joined([math.number_bytes(r, size, yes), math.number_bytes(s, size, yes)])
             }
         }
     }
 
-    skill verify(public, message, signature) {
+    skill verify_digest(public, digest, signature) {
         @point = point_from(public) rescue |err| {
             out no
         }
@@ -139,33 +166,46 @@ Ecdsa = Box {
         @scalars = points.scalars
         @r = group.get(parts, 0)
         @back = scalars.inverse(group.get(parts, 1))
-        @total = points.combined(scalars.mul(digest_number(message), back), points.base(), scalars.mul(r, back), point)
+        @total = points.combined(scalars.mul(digest_number(digest), back), points.base(), scalars.mul(r, back), point)
         @flat = points.affine(total) rescue |err| {
             out no
         }
         out (math.order(scalars.reduced(group.get(flat, 0)), r) == 0)
     }
 
-    skill verify_der(public, message, signature) {
+    skill verify(public, message, signature) {
+        out verify_digest(public, hash.digest(message), signature)
+    }
+
+    skill signature_from_der(signature) {
+        points.ready()
+        @size = points.size
         @top = der.element(signature, 0) rescue |err| {
-            out no
+            out error.BadSignature
         }
         @parts = der.children(signature, top) rescue |err| {
-            out no
+            out error.BadSignature
         }
         ((group.count(parts) == 2) == no) {
-            out no
+            out error.BadSignature
         }
         @halves = []
         drum (parts) {
             @half = der.unsigned(signature, group.get(parts, beat)) rescue |err| {
-                out no
+                out error.BadSignature
             }
-            (bytes.count(half) > HALF) {
-                out no
+            (bytes.count(half) > size) {
+                out error.BadSignature
             }
-            halves = group.add(halves, bytes.joined([bytes.new(HALF - bytes.count(half)), half]))
+            halves = group.add(halves, bytes.joined([bytes.new(size - bytes.count(half)), half]))
         }
-        out verify(public, message, bytes.joined(halves))
+        out bytes.joined(halves)
+    }
+
+    skill verify_der(public, message, signature) {
+        @raw = signature_from_der(signature) rescue |err| {
+            out no
+        }
+        out verify(public, message, raw)
     }
 }

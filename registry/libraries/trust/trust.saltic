@@ -1,27 +1,31 @@
 -- trust — удостоверение сервера TLS (решение автора 04.12.2026): подпись
 -- CertificateVerify TLS 1.3 (RFC 8446 §4.4.3) ключом сертификата сервера и
 -- цепочка до корня из хранилища системы (RFC 5280, упрощённо): имя хоста,
--- сроки у всех, каждый подписан следующим (CA), последний — корнем. Подписи:
--- ECDSA P-256 + SHA-256 (ecdsa.verify_der) и RSA PKCS1 / PSS + SHA-256
--- (rsa.public_from_der); ECDSA-SHA384 и P-384 — пока Unsupported. Сертификаты —
--- DER (x509), корни — PEM (base64). «Сейчас» — по часам (core.time).
+-- сроки у всех, каждый подписан следующим (CA), последний — корнем. Подписи
+-- (с trust 7, 05.12.2026): ECDSA на P-256 и P-384 (кривая — из ключа
+-- сертификата) и RSA PKCS1 v1.5 с SHA-256, SHA-384, SHA-512 (хеш — из OID
+-- подписи); CertificateVerify — ECDSA и RSA-PSS (соль — длина хеша) с SHA-256,
+-- SHA-384, SHA-512. Хеш по ширине — rsa.hasher (выбор хеша в одном месте).
+-- Сертификаты — DER (x509), корни — PEM (base64). «Сейчас» — по часам (core.time).
 --
 -- Trust { roots, missing } — разобранные корни, OID или схема, которые не поддержаны
 --     load(path) -> сколько корней прочитано из PEM (ca-certificates.crt)
 --     anchored(der) — добавить свой корень (проверки, локальный сервер)
 --     spoken(der, scheme, signature, digest) -> yes — CertificateVerify верна
---         (scheme 1027 — ECDSA P-256 SHA-256, 2052 — RSA-PSS SHA-256);
---         BadServerSignature, Unsupported
+--         (scheme: 1027 / 1283 / 1539 — ECDSA SHA-256 / 384 / 512, 2052 / 2053 /
+--         2054 — RSA-PSS SHA-256 / 384 / 512); BadServerSignature, Unsupported
 --     vouched(chain, host, now) -> yes — цепочка DER (первым — сервер) ведёт к
 --         корню, хост подходит, сроки идут (now — «ГГГГММДДЧЧММССZ»); WrongHost,
 --         Expired, BadChain, UntrustedRoot, Unsupported
 --     instant() -> «сейчас» UTC «ГГГГММДДЧЧММССZ» (core.time: today, now, civil)
 -- Внутри: signs(issuer, cert) -> yes, если подпись cert сходится ключом issuer;
---     checked(holder, kind, message, signature) -> yes / no по виду подписи;
+--     checked(holder, kind, digest, signature) -> yes / no по виду подписи
+--         («ecdsa», «rsa», «pss») над готовым хешем;
+--     method_of(table, wanted) -> [вид, байт хеша] из SIGNATURES или SCHEMES; [] — нет;
 --     later(a, b) -> yes, если срок a позже b; spoken_text(digest) -> что подписано
--- OID_* — ключи, кривая, подписи; ECDSA_SCHEME, PSS_SCHEME — схемы TLS; SALT —
---     соль PSS; PAD — 64 пробела; LABEL — «TLS 1.3, server CertificateVerify»;
---     DEPTH — длина цепочки
+-- OID_* — ключи и кривые; SIGNATURES — [OID подписи сертификата, вид, байт
+--     хеша]; SCHEMES — [схема TLS, вид, байт хеша]; PAD — 64 пробела;
+--     LABEL — «TLS 1.3, server CertificateVerify»; DEPTH — длина цепочки
 
 use core.str
 use core.time
@@ -31,16 +35,30 @@ use io.file
 use tarantul.x509.x509
 use tarantul.base64.base64
 use tarantul.ecdsa.ecdsa
+use tarantul.ecdsa.curve
 use tarantul.rsa.rsa
+use tarantul.rsa.hasher
 
 OID_RSA = "1.2.840.113549.1.1.1"
 OID_EC = "1.2.840.10045.2.1"
 OID_P256 = "1.2.840.10045.3.1.7"
-OID_RSA_SHA256 = "1.2.840.113549.1.1.11"
-OID_ECDSA_SHA256 = "1.2.840.10045.4.3.2"
-ECDSA_SCHEME = 1027
-PSS_SCHEME = 2052
-SALT = 32
+OID_P384 = "1.3.132.0.34"
+SIGNATURES = [
+    ["1.2.840.113549.1.1.11", "rsa", 32],
+    ["1.2.840.113549.1.1.12", "rsa", 48],
+    ["1.2.840.113549.1.1.13", "rsa", 64],
+    ["1.2.840.10045.4.3.2", "ecdsa", 32],
+    ["1.2.840.10045.4.3.3", "ecdsa", 48],
+    ["1.2.840.10045.4.3.4", "ecdsa", 64]
+]
+SCHEMES = [
+    [1027, "ecdsa", 32],
+    [1283, "ecdsa", 48],
+    [1539, "ecdsa", 64],
+    [2052, "pss", 32],
+    [2053, "pss", 48],
+    [2054, "pss", 64]
+]
 PAD = 64
 LABEL = "TLS 1.3, server CertificateVerify"
 DEPTH = 8
@@ -50,7 +68,13 @@ Trust = Box {
     missing = "",
     parser = x509.X509 {},
     text = base64.Base64 {},
-    curve = ecdsa.Ecdsa {},
+    narrow = ecdsa.Ecdsa {},
+    wide = ecdsa.Ecdsa {
+        points = curve.Curve {
+            size = 48
+        }
+    },
+    hash = hasher.Hasher {},
     keys = rsa.Rsa {}
 
     skill load(path) {
@@ -74,13 +98,28 @@ Trust = Box {
         roots = group.add(roots, parser.certificate(der))
     }
 
-    skill checked(holder, kind, message, signature) {
+    skill checked(holder, kind, digest, signature) {
         (kind == "ecdsa") {
-            (((holder.key_kind == OID_EC) ○ (holder.key_curve == OID_P256)) == no) {
-                missing = holder.key_curve
+            ((holder.key_kind == OID_EC) == no) {
+                missing = holder.key_kind
                 out error.Unsupported
             }
-            out curve.verify_der(holder.key, message, signature)
+            pick {
+                (holder.key_curve == OID_P256) {
+                    @raw = narrow.signature_from_der(signature) rescue |err| {
+                        out no
+                    }
+                    out narrow.verify_digest(holder.key, digest, raw)
+                }
+                (holder.key_curve == OID_P384) {
+                    @raw = wide.signature_from_der(signature) rescue |err| {
+                        out no
+                    }
+                    out wide.verify_digest(holder.key, digest, raw)
+                }
+            }
+            missing = holder.key_curve
+            out error.Unsupported
         }
         ((holder.key_kind == OID_RSA) == no) {
             missing = holder.key_kind
@@ -88,32 +127,37 @@ Trust = Box {
         }
         @key = keys.public_from_der(holder.key)
         (kind == "rsa") {
-            key.verified(message, signature) rescue |err| {
+            key.verified_digest(digest, signature) rescue |err| {
                 out no
             }
             out yes
         }
-        key.verified_pss(message, signature, SALT) rescue |err| {
+        key.verified_pss_digest(digest, signature, bytes.count(digest)) rescue |err| {
             out no
         }
         out yes
     }
 
-    skill signs(issuer, cert) {
-        @kind = ""
-        pick {
-            (cert.signed_with == OID_RSA_SHA256) {
-                kind = "rsa"
-            }
-            (cert.signed_with == OID_ECDSA_SHA256) {
-                kind = "ecdsa"
+    skill method_of(table, wanted) {
+        drum (table) {
+            @row = group.get(table, beat)
+            (group.get(row, 0) == wanted) {
+                out [group.get(row, 1), group.get(row, 2)]
             }
         }
-        (kind == "") {
+        out []
+    }
+
+    skill signs(issuer, cert) {
+        @method = method_of(SIGNATURES, cert.signed_with)
+        (group.count(method) == 0) {
             missing = cert.signed_with
             out error.Unsupported
         }
-        out checked(issuer, kind, cert.tbs, cert.signature)
+        hash = hasher.Hasher {
+            width = group.get(method, 1)
+        }
+        out checked(issuer, group.get(method, 0), hash.digest(cert.tbs), cert.signature)
     }
 
     skill spoken_text(digest) {
@@ -126,20 +170,15 @@ Trust = Box {
 
     skill spoken(der, scheme, signature, digest) {
         @holder = parser.certificate(der)
-        @kind = ""
-        pick {
-            (scheme == ECDSA_SCHEME) {
-                kind = "ecdsa"
-            }
-            (scheme == PSS_SCHEME) {
-                kind = "pss"
-            }
-        }
-        (kind == "") {
+        @method = method_of(SCHEMES, scheme)
+        (group.count(method) == 0) {
             missing = "схема {scheme}"
             out error.Unsupported
         }
-        (checked(holder, kind, spoken_text(digest), signature) == no) {
+        hash = hasher.Hasher {
+            width = group.get(method, 1)
+        }
+        (checked(holder, group.get(method, 0), hash.digest(spoken_text(digest)), signature) == no) {
             out error.BadServerSignature
         }
         out yes

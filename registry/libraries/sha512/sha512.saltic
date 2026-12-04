@@ -2,12 +2,16 @@
 -- 32-битных обычных чисел (наши числа — 61 бит): сложение с переносом,
 -- сдвиги и вращения через половинки. 64-битные цели.
 --
--- Sha512 {} — digest(message) -> 64 байта хеша
---     sum64(a, b) / xor3(a, b, c) / rotr(x, n) / shr(x, n) / choose(e, f, g) / half /
+-- Sha512 { size } — size — байт ответа: 64 — SHA-512, 48 — SHA-384 (то же
+--     сжатие, свои начальные слова, ответ обрезан; FIPS 180-4, 5.3.4, 6.5;
+--     с sha512 7, 05.12.2026): Sha512 { size = 48 } — это SHA-384
+--     digest(message) -> size байт хеша
+--     hmac(key, message) -> size байт HMAC (RFC 2104, блок 128 байт)
+--     sum64(a, b) / xor3(a, b, c) / rotr(x, n) / shr(x, n) / ch64(e, f, g) / half /
 --     major(a, b, c) / padded(message) / words(block, at) /
 --     compress(state, block, at) — внутри
--- K — константы раундов; START — начальное состояние; MASK — 32 бита;
--- BLOCK — байт в блоке
+-- K — константы раундов; START, START384 — начальные состояния SHA-512 и
+-- SHA-384; MASK — 32 бита; BLOCK — байт в блоке
 
 use core.num
 use core.bytes
@@ -16,6 +20,7 @@ use core.group
 MASK = 4294967295
 BLOCK = 128
 START = [[1779033703, 4089235720], [3144134277, 2227873595], [1013904242, 4271175723], [2773480762, 1595750129], [1359893119, 2917565137], [2600822924, 725511199], [528734635, 4215389547], [1541459225, 327033209]]
+START384 = [[3418070365, 3238371032], [1654270250, 914150663], [2438529370, 812702999], [355462360, 4144912697], [1731405415, 4290775857], [2394180231, 1750603025], [3675008525, 1694076839], [1203062813, 3204075428]]
 K = [
     [1116352408, 3609767458], [1899447441, 602891725], [3049323471, 3964484399], [3921009573, 2173295548],
     [961987163, 4081628472], [1508970993, 3053834265], [2453635748, 2937671579], [2870763221, 3664609560],
@@ -40,6 +45,8 @@ K = [
 ]
 
 Sha512 = Box {
+    size = 64
+
     skill sum64(a, b) {
         @low = group.get(a, 1) + group.get(b, 1)
         @high = group.get(a, 0) + group.get(b, 0) + num.shift_right(low, 32)
@@ -75,7 +82,7 @@ Sha512 = Box {
         out [top, bottom]
     }
 
-    skill choose(e, f, g) {
+    skill ch64(e, f, g) {
         @high = num.xor(num.and(group.get(e, 0), group.get(f, 0)), num.and(num.xor(group.get(e, 0), MASK), group.get(g, 0)))
         @low = num.xor(num.and(group.get(e, 1), group.get(f, 1)), num.and(num.xor(group.get(e, 1), MASK), group.get(g, 1)))
         out [high, low]
@@ -88,14 +95,14 @@ Sha512 = Box {
     }
 
     skill padded(message) {
-        @size = bytes.count(message)
-        @total = (size + 17 + BLOCK - 1) / BLOCK * BLOCK
+        @length = bytes.count(message)
+        @total = (length + 17 + BLOCK - 1) / BLOCK * BLOCK
         @made = bytes.new(total)
-        drum (size) {
+        drum (length) {
             bytes.set(made, beat, bytes.get(message, beat))
         }
-        bytes.set(made, size, 128)
-        @bits = size * 8
+        bytes.set(made, length, 128)
+        @bits = length * 8
         drum (8) {
             bytes.set(made, total - 1 - beat, bits % 256)
             bits = bits / 256
@@ -136,7 +143,7 @@ Sha512 = Box {
         @h = group.get(state, 7)
         drum (80) {
             @big_e = xor3(rotr(e, 14), rotr(e, 18), rotr(e, 41))
-            @first = sum64(sum64(sum64(h, big_e), sum64(choose(e, f, g), group.get(K, beat))), group.get(w, beat))
+            @first = sum64(sum64(sum64(h, big_e), sum64(ch64(e, f, g), group.get(K, beat))), group.get(w, beat))
             @second = sum64(xor3(rotr(a, 28), rotr(a, 34), rotr(a, 39)), major(a, b, c))
             h = g
             g = f
@@ -153,6 +160,9 @@ Sha512 = Box {
     skill digest(message) {
         @data = padded(message)
         @state = START
+        (size == 48) {
+            state = START384
+        }
         drum (bytes.count(data) / BLOCK) {
             state = compress(state, data, beat * BLOCK)
         }
@@ -169,6 +179,31 @@ Sha512 = Box {
                 low = num.shift_right(low, 8)
             }
         }
-        out made
+        out bytes.slice(made, 0, size)
+    }
+
+    skill hmac(key, message) {
+        @secret = key
+        (bytes.count(key) > BLOCK) {
+            secret = digest(key)
+        }
+        @inner = bytes.new(BLOCK + bytes.count(message))
+        @outer = bytes.new(BLOCK + size)
+        drum (BLOCK) {
+            @value = 0
+            (beat < bytes.count(secret)) {
+                value = bytes.get(secret, beat)
+            }
+            bytes.set(inner, beat, num.xor(value, 54))
+            bytes.set(outer, beat, num.xor(value, 92))
+        }
+        drum (bytes.count(message)) {
+            bytes.set(inner, BLOCK + beat, bytes.get(message, beat))
+        }
+        @middle = digest(inner)
+        drum (size) {
+            bytes.set(outer, BLOCK + beat, bytes.get(middle, beat))
+        }
+        out digest(outer)
     }
 }

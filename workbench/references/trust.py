@@ -2,8 +2,10 @@
 # сделанные openssl (корень → промежуточный → сервер; EC P-256 и RSA 2048 с
 # SHA-256) — openssl же и подтверждает каждую верную цепочку (openssl verify) и
 # подпись (openssl dgst -verify); отказы: чужой хост, просрочен, ещё не начался,
-# испорченная подпись, нет промежуточного, чужой корень, ECDSA-SHA384 (пока
-# Unsupported). Пишет cases.saltic — группу CASES:
+# испорченная подпись, нет промежуточного, чужой корень, схема rsa_pkcs1_sha256
+# в CertificateVerify и ключ P-521 (Unsupported). С trust 7 — цепочки на P-384
+# и смешанные с ECDSA-SHA384 / SHA512 и RSA-SHA384 / SHA512, CertificateVerify
+# ECDSA P-384 SHA-384 и RSA-PSS SHA-384 / SHA-512. Пишет cases.saltic — группу CASES:
 #   [«chain», хост, сейчас ГГГГММДДЧЧММССZ, hex корня, hex цепочки через «,»,
 #    yes или имя ошибки]
 #   [«spoken», hex сертификата, схема, hex подписи, hex хеша переписки, yes или ошибка]
@@ -93,9 +95,41 @@ with tempfile.TemporaryDirectory() as work:
         run("openssl", "dgst", "-sha256", "-verify", pub, *sign, "-signature", sigfile, message)
         rows.append(["spoken", der(leaf[1]).hex(), scheme, signature.hex(), digest.hex(), "yes"])
         rows.append(["spoken", der(leaf[1]).hex(), scheme, signature.hex(), os.urandom(32).hex(), "BadServerSignature"])
-        rows.append(["spoken", der(leaf[1]).hex(), "1283", signature.hex(), digest.hex(), "Unsupported"])
-    top = root(work, "root-384", "secp384r1", "sha384")
-    leaf = issued(work, "leaf-384", "prime256v1", top, LEAF, digest="sha384")
+        rows.append(["spoken", der(leaf[1]).hex(), "1025", signature.hex(), digest.hex(), "Unsupported"])
+    # с trust 7: P-384 и SHA-384 / SHA-512 — цепочки (кривая — из ключа, хеш — из OID подписи)
+    for name, kinds, digests in [("ec384", ["secp384r1", "secp384r1", "prime256v1"], ["sha384", "sha384", "sha384"]),
+                                 ("ec512", ["secp384r1", "prime256v1", "secp384r1"], ["sha512", "sha256", "sha512"]),
+                                 ("rsa384", ["rsa", "rsa", "rsa"], ["sha512", "sha384", "sha384"])]:
+        top = root(work, "root-" + name, kinds[0], digests[0])
+        middle = issued(work, "middle-" + name, kinds[1], top, CA, digest=digests[1])
+        leaf = issued(work, "leaf-" + name, kinds[2], middle, LEAF, digest=digests[2])
+        run("openssl", "verify", "-CAfile", top[1], "-untrusted", middle[1], leaf[1])
+        chain = [der(leaf[1]).hex(), der(middle[1]).hex()]
+        rows.append(["chain", "shop.test", NOW, der(top[1]).hex(), ",".join(chain), "yes"])
+        broken = bytearray(der(leaf[1]))
+        broken[-5] ^= 1
+        rows.append(["chain", "shop.test", NOW, der(top[1]).hex(), ",".join([bytes(broken).hex(), chain[1]]), "BadChain"])
+    # CertificateVerify с SHA-384 / SHA-512: ECDSA P-384 (1283), RSA-PSS (2053 — соль 48, 2054 — соль 64)
+    rsa_leaf = leaf
+    ec_top = root(work, "root-spoken", "secp384r1", "sha384")
+    ec_leaf = issued(work, "leaf-spoken", "secp384r1", ec_top, LEAF, digest="sha384")
+    for holder, scheme, hashed, sign in [(ec_leaf, "1283", "sha384", []),
+                                          (rsa_leaf, "2053", "sha384", ["-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:48"]),
+                                          (rsa_leaf, "2054", "sha512", ["-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:64"])]:
+        digest = os.urandom(48)
+        message = os.path.join(work, "spoken-" + scheme)
+        open(message, "wb").write(SPOKEN + digest)
+        signature = run("openssl", "dgst", "-" + hashed, "-sign", holder[0], *sign, message)
+        pub = os.path.join(work, "pub-" + scheme)
+        run("openssl", "pkey", "-in", holder[0], "-pubout", "-out", pub)
+        sigfile = os.path.join(work, "sig-" + scheme)
+        open(sigfile, "wb").write(signature)
+        run("openssl", "dgst", "-" + hashed, "-verify", pub, *sign, "-signature", sigfile, message)
+        rows.append(["spoken", der(holder[1]).hex(), scheme, signature.hex(), digest.hex(), "yes"])
+        rows.append(["spoken", der(holder[1]).hex(), scheme, signature.hex(), os.urandom(48).hex(), "BadServerSignature"])
+    # не поддержано: ключ P-521 у корня (кривая)
+    top = root(work, "root-521", "secp521r1", "sha512")
+    leaf = issued(work, "leaf-521", "prime256v1", top, LEAF, digest="sha512")
     rows.append(["chain", "shop.test", NOW, der(top[1]).hex(), der(leaf[1]).hex(), "Unsupported"])
 
 lines = ["-- cases — эталоны для trust (делает workbench/references/trust.py, руками не править).", "", "CASES = ["]

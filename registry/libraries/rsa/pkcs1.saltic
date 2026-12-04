@@ -1,22 +1,44 @@
--- pkcs1 — кодирование EMSA-PKCS1-v1_5 для SHA-256 (RFC 8017, 9.2):
--- EM = 00 01 FF…FF 00 ‖ DigestInfo(SHA-256) ‖ хеш, ровно size байт. Проверка
+-- pkcs1 — кодирование EMSA-PKCS1-v1_5 (RFC 8017, 9.2) для SHA-256, SHA-384 и
+-- SHA-512 (хеш — по длине digest: 32, 48, 64 байта; SHA-384 и SHA-512 — с
+-- rsa 16): EM = 00 01 FF…FF 00 ‖ DigestInfo ‖ хеш, ровно size байт. Проверка
 -- подписи строит EM заново и сравнивает байт в байт (RFC 8017, 8.2.2), поэтому
 -- другие записи DigestInfo (без NULL, BER, лишние байты) не принимаются.
 --
 -- Pkcs1 {} — wrapped(digest, size) -> size байт EM; ModulusTooShort, если
---     size < 11 + DigestInfo с хешем (51 байт), то есть модуль короче 62 байт
--- PREFIX — DigestInfo SHA-256 до самого хеша (RFC 8017, 9.2, примечание 1);
--- PADDING_LEAST — наименьшая длина EM сверх DigestInfo (00 01, 8 × FF, 00)
+--     size < 11 + DigestInfo с хешем; UnknownHash — хеш не 32, 48, 64 байта
+--     prefix_of(digest) -> DigestInfo до самого хеша
+-- PREFIX, PREFIX384, PREFIX512 — DigestInfo SHA-256, SHA-384, SHA-512 до самого
+-- хеша (RFC 8017, 9.2, примечание 1); PADDING_LEAST — наименьшая длина EM сверх
+-- DigestInfo (00 01, 8 × FF, 00)
 
 use core.bytes
 use core.group
 
 PREFIX = [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]
+PREFIX384 = [48, 65, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 4, 48]
+PREFIX512 = [48, 81, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 3, 5, 0, 4, 64]
 PADDING_LEAST = 11
 
 Pkcs1 = Box {
+    skill prefix_of(digest) {
+        @length = bytes.count(digest)
+        pick {
+            (length == 32) {
+                out PREFIX
+            }
+            (length == 48) {
+                out PREFIX384
+            }
+            (length == 64) {
+                out PREFIX512
+            }
+        }
+        out error.UnknownHash
+    }
+
     skill wrapped(digest, size) {
-        @info = group.count(PREFIX) + bytes.count(digest)
+        @prefix = prefix_of(digest)
+        @info = group.count(prefix) + bytes.count(digest)
         (size < info + PADDING_LEAST) {
             out error.ModulusTooShort
         }
@@ -26,8 +48,8 @@ Pkcs1 = Box {
             bytes.set(made, 2 + beat, 255)
         }
         @at = size - info
-        drum (PREFIX) {
-            bytes.set(made, at + beat, group.get(PREFIX, beat))
+        drum (prefix) {
+            bytes.set(made, at + beat, group.get(prefix, beat))
         }
         @tail = size - bytes.count(digest)
         drum (bytes.count(digest)) {

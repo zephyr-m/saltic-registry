@@ -1,0 +1,183 @@
+-- p384 — проверка ecdsa на P-384, готовых хешей и ECDH (cases.saltic, делает
+-- workbench/references/ecdsa.py; с ecdsa 17): RFC 6979 A.2.6 и случайные
+-- ключи — открытый ключ, k и подпись бит в бит (SHA-256), своя подпись
+-- проходит, испорченная — нет; RFC 6979 A.2.5 и A.2.6 — r, s готовых хешей
+-- SHA-384 и SHA-512 у P-256 и P-384 (verify_digest; хеш с испорченным байтом —
+-- no); Wycheproof ecdsa_secp384r1_sha384_p1363 — вердикт как у эталона (хеш —
+-- sha512 { size = 48 }); ECDH — RFC 5903 и Wycheproof ecpoint: общий секрет
+-- или BadPoint; DER-подпись P-384 туда и обратно.
+--
+-- Checks { wide, narrow, nonces, text, math, short } — wide — Ecdsa на P-384,
+--     narrow — на P-256, short — sha512 { size = 48 }
+--     signed(row) -> yes, если ключ, k, подпись и проверка сошлись
+--     verified(row) -> yes, если вердикт как у эталона
+--     digested(row) -> yes, если verify_digest как у эталона
+--     exchanged(row) -> yes, если общий секрет или BadPoint как у эталона
+--     curve_of(size) -> Ecdsa нужной кривой
+-- program() -> none; TestsFailed
+
+use io
+use core.num
+use core.bytes
+use core.group
+use craft.mantis
+use ecdsa
+use curve
+use nonce
+use modulus
+use checks.cases
+use tarantul.bignum.magnitude
+use tarantul.hex.hex
+use tarantul.sha512.sha512
+
+Checks = Box {
+    wide = ecdsa.Ecdsa {
+        points = curve.Curve {
+            size = 48
+        }
+    },
+    narrow = ecdsa.Ecdsa {},
+    nonces = nonce.Nonce {},
+    text = hex.Hex {},
+    math = magnitude.Magnitude {},
+    short = sha512.Sha512 {
+        size = 48
+    }
+
+    skill signed(row) {
+        @secret = text.decode(group.get(row, 0))
+        @message = text.decode(group.get(row, 2))
+        ((text.encode(wide.public_of(secret)) == group.get(row, 1)) == no) {
+            out no
+        }
+        @points = wide.points
+        @scalars = points.scalars
+        @hash = wide.hash
+        nonces = nonce.Nonce {
+            scalars = modulus.Modulus {
+                value = scalars.value
+            }
+        }
+        nonces.started(secret, hash.digest(message))
+        @k = nonces.drawn()
+        ((text.encode(math.number_bytes(k, 48, yes)) == group.get(row, 3)) == no) {
+            out no
+        }
+        @signature = wide.sign(secret, message)
+        ((text.encode(signature) == group.get(row, 4)) == no) {
+            out no
+        }
+        (wide.verify(text.decode(group.get(row, 1)), message, signature) == no) {
+            out no
+        }
+        bytes.set(signature, 95, num.xor(bytes.get(signature, 95), 1))
+        out (wide.verify(text.decode(group.get(row, 1)), message, signature) == no)
+    }
+
+    skill verified(row) {
+        @verdict = group.get(row, 4)
+        @digest = short.digest(text.decode(group.get(row, 2)))
+        @answer = wide.verify_digest(text.decode(group.get(row, 1)), digest, text.decode(group.get(row, 3)))
+        (verdict == "BadSignature") {
+            @hit = no
+            @parts = wide.signature_parts(text.decode(group.get(row, 3))) rescue |err| {
+                hit = (err == error.BadSignature)
+                none
+            }
+            out ((hit == yes) ○ (answer == no))
+        }
+        out (answer == (verdict == "yes"))
+    }
+
+    skill digested(row) {
+        @public = text.decode(group.get(row, 1))
+        @digest = text.decode(group.get(row, 2))
+        @signature = text.decode(group.get(row, 3))
+        @answer = no
+        (group.get(row, 0) == "48") {
+            answer = wide.verify_digest(public, digest, signature)
+        }
+        (group.get(row, 0) == "32") {
+            answer = narrow.verify_digest(public, digest, signature)
+        }
+        out (answer == (group.get(row, 4) == "yes"))
+    }
+
+    skill exchanged(row) {
+        @secret = text.decode(group.get(row, 1))
+        @peer = text.decode(group.get(row, 2))
+        @got = ""
+        (group.get(row, 0) == "48") {
+            got = text.encode(wide.shared(secret, peer)) rescue |err| {
+                "BadPoint"
+            }
+        }
+        (group.get(row, 0) == "32") {
+            got = text.encode(narrow.shared(secret, peer)) rescue |err| {
+                "BadPoint"
+            }
+        }
+        out (got == group.get(row, 3))
+    }
+}
+
+program() {
+    @exam = mantis.Mantis {}
+    @probe = Checks {}
+    @text = hex.Hex {}
+    @wrong = 0
+    drum (cases.SIGNED384) {
+        (probe.signed(group.get(cases.SIGNED384, beat)) == no) {
+            wrong = wrong + 1
+            io.show("  расхождение подписи P-384: случай {beat}")
+        }
+    }
+    @count = group.count(cases.SIGNED384)
+    io.show("p384: подписей {count}, расхождений {wrong}")
+    exam.equal("RFC 6979 A.2.6 и Python: ключ, k и подпись P-384 бит в бит, проверка проходит", wrong, 0)
+
+    wrong = 0
+    drum (cases.DIGESTS) {
+        (probe.digested(group.get(cases.DIGESTS, beat)) == no) {
+            wrong = wrong + 1
+            io.show("  расхождение хеша: случай {beat}")
+        }
+    }
+    count = group.count(cases.DIGESTS)
+    io.show("p384: готовых хешей {count}, расхождений {wrong}")
+    exam.equal("RFC 6979: SHA-384 и SHA-512 у P-256 и P-384 — verify_digest как у эталона", wrong, 0)
+
+    wrong = 0
+    drum (cases.VERIFIED384) {
+        @entry = group.get(cases.VERIFIED384, beat)
+        (probe.verified(entry) == no) {
+            wrong = wrong + 1
+            @number = group.get(entry, 0)
+            io.show("  расхождение Wycheproof P-384: случай {number}")
+        }
+    }
+    count = group.count(cases.VERIFIED384)
+    io.show("p384: Wycheproof {count}, расхождений {wrong}")
+    exam.equal("Wycheproof secp384r1 sha384 p1363: вердикты как у эталона", wrong, 0)
+
+    wrong = 0
+    drum (cases.SHARED) {
+        (probe.exchanged(group.get(cases.SHARED, beat)) == no) {
+            wrong = wrong + 1
+            io.show("  расхождение ECDH: случай {beat}")
+        }
+    }
+    count = group.count(cases.SHARED)
+    io.show("ecdh: случаев {count}, расхождений {wrong}")
+    exam.equal("ECDH P-256 и P-384: RFC 5903 и Wycheproof — секрет или BadPoint как у эталона", wrong, 0)
+
+    @row = group.get(cases.DIGESTS, 8)
+    @wide = probe.wide
+    @raw = text.decode(group.get(row, 3))
+    @half = bytes.slice(raw, 0, 48)
+    @other = bytes.slice(raw, 48, 96)
+    @der = bytes.joined([bytes.from_group([48, 102, 2, 49, 0]), half, bytes.from_group([2, 49, 0]), other])
+    @back = wide.signature_from_der(der)
+    exam.confirms("DER-подпись P-384 → r ‖ s", bytes.same(back, raw))
+    out exam.done()
+}

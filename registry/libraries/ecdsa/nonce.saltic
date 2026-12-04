@@ -1,15 +1,19 @@
 -- nonce — детерминированный k для ECDSA по RFC 6979 (3.2) на HMAC-SHA256:
--- qlen = hlen = 256, поэтому bits2int — просто число из 32 байт, а
--- bits2octets(h) — (h mod n) в 32 байта. Порядок: started(…), потом drawn()
--- столько раз, сколько k нужно (второй и дальше — если подпись вышла с r = 0
--- или s = 0, по 3.4). Не за постоянное время.
+-- hlen = 256, qlen — бит в n (256 у P-256, 384 у P-384; оба кратны 8, поэтому
+-- bits2int — число из первых qlen / 8 байт, а bits2octets(h) — (bits2int(h)
+-- mod n) в qlen / 8 байт); T копится из V, пока не наберёт qlen бит (у P-384 —
+-- два HMAC). Порядок: started(…), потом drawn() столько раз, сколько k нужно
+-- (второй и дальше — если подпись вышла с r = 0 или s = 0, по 3.4). Не за
+-- постоянное время.
 --
 -- Nonce { scalars, hash, key, chain, used, math } — scalars —
 --     modulus.Modulus по n, hash — sha256.Sha256; key и chain — K и V из RFC 6979; used — k уже
 --     выдавался; math — magnitude.Magnitude
---     started(secret, digest) — шаги b–f: secret — 32 байта x, digest — H(m)
+--     started(secret, digest) — шаги b–f: secret — x в qlen / 8 байт, digest — H(m)
 --     drawn() -> k, 1 ≤ k < n (магнитуда): шаг h, со второго раза — сначала
 --     refreshed() (K = HMAC_K(V ‖ 0), V = HMAC_K(V))
+--     scalar_bytes() -> qlen / 8 — байт в n
+-- Внутри: bits_number(data) -> bits2int — число из первых qlen / 8 байт data
 
 use core.bytes
 use core.group
@@ -25,8 +29,21 @@ Nonce = Box {
     used = no,
     math = magnitude.Magnitude {}
 
+    skill scalar_bytes() {
+        out (math.bits(scalars.value) + 7) / 8
+    }
+
+    skill bits_number(data) {
+        @size = scalar_bytes()
+        @taken = bytes.count(data)
+        (taken > size) {
+            taken = size
+        }
+        out math.bytes_number(data, 0, taken, yes)
+    }
+
     skill started(secret, digest) {
-        @material = bytes.joined([secret, math.number_bytes(scalars.reduced(math.bytes_number(digest, 0, 32, yes)), 32, yes)])
+        @material = bytes.joined([secret, math.number_bytes(scalars.reduced(bits_number(digest)), scalar_bytes(), yes)])
         key = bytes.new(32)
         chain = bytes.new(32)
         drum (32) {
@@ -52,9 +69,14 @@ Nonce = Box {
             refreshed()
         }
         used = yes
+        @size = scalar_bytes()
         always {
-            chain = hash.hmac(key, chain)
-            @k = math.bytes_number(chain, 0, 32, yes)
+            @pieces = []
+            drum ((size + 31) / 32) {
+                chain = hash.hmac(key, chain)
+                pieces = group.add(pieces, chain)
+            }
+            @k = bits_number(bytes.joined(pieces))
             ((group.count(k) > 0) ○ (math.order(k, scalars.value) < 0)) {
                 out k
             }
