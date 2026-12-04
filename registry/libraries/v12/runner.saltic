@@ -18,8 +18,8 @@
 --     executed(code) -> datum.Value — исполнить программу
 -- Внутри: stacked(v) — положить копию; unstacked() -> снять; peeked(depth)
 --     -> значение под вершиной; key_of(v) -> strand.Strand ключа (ToString);
---     named_value(name) / property(o, key) / property_set(o, key, v) — над
---     scoping (имена и свойства; отказ → fault с причиной); fault(kind,
+--     named_value(name) / property(o, key) / property_set(o, key, v, strict) — над
+--     scoping (отказ → fault с причиной); name_set(name, v, strict); fault(kind,
 --     reason) — ошибка;
 --     current_code(); gathered(n) -> аргументы; called(f, this, args,
 --     constructing, made) — кадр и вход по ответу calling; returned(v) — назад
@@ -116,12 +116,19 @@ Runner = Box {
         out found
     }
 
-    skill property_set(o, key, v) {
-        names.member_set(room, o, key, v) rescue |err| {
+    skill property_set(o, key, v, strict) {
+        names.member_set(room, o, key, v, strict) rescue |err| {
             (err == error.NeedsCall) {
                 invoked(kinds.handle_of(names.pending), o, [v])
                 out none
             }
+            out fault(err, names.problem)
+        }
+        out none
+    }
+
+    skill name_set(name, v, strict) {
+        names.assigned_name(room, scope, global, name, v, strict) rescue |err| {
             out fault(err, names.problem)
         }
         out none
@@ -299,7 +306,7 @@ Runner = Box {
                 stacked(named_value(code_now.name_at(step.a)))
             }
             (op == opcode.Op.STORE) {
-                names.assigned_name(room, scope, global, code_now.name_at(step.a), peeked(0))
+                name_set(code_now.name_at(step.a), peeked(0), code_now.strict)
             }
             (op == opcode.Op.DECLARE) {
                 @name = code_now.name_at(step.a)
@@ -346,7 +353,7 @@ Runner = Box {
                 @v = unstacked()
                 @k = unstacked()
                 @o = unstacked()
-                property_set(o, key_of(k), v)
+                property_set(o, key_of(k), v, code_now.strict)
                 stacked(v)
             }
             (op == opcode.Op.DELETE) {
@@ -355,6 +362,9 @@ Runner = Box {
                 @gone = yes
                 (o.kind == datum.Kind.OBJECT) {
                     gone = room.erased(o.handle, key_of(k))
+                }
+                (((gone == no) ○ (code_now.strict == yes)) == yes) {
+                    out fault(error.TypeError, "строгий режим: свойство не удаляется")
                 }
                 stacked(kinds.truth_of(gone))
             }
@@ -372,7 +382,7 @@ Runner = Box {
             (op == opcode.Op.UPDATE_NAME) {
                 @name = code_now.name_at(step.a)
                 @pair = names.updated(kinds.as_number(primitive(named_value(name), "number")), step.b)
-                names.assigned_name(room, scope, global, name, group.get(pair, 1))
+                name_set(name, group.get(pair, 1), code_now.strict)
                 stacked(group.get(pair, 0))
             }
             (op == opcode.Op.UPDATE_MEMBER) {
@@ -380,7 +390,7 @@ Runner = Box {
                 @o = unstacked()
                 @key = key_of(k)
                 @pair = names.updated(kinds.as_number(primitive(property(o, key), "number")), step.b)
-                property_set(o, key, group.get(pair, 1))
+                property_set(o, key, group.get(pair, 1), code_now.strict)
                 stacked(group.get(pair, 0))
             }
             (op == opcode.Op.JUMP) {

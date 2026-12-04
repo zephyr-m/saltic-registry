@@ -7,10 +7,11 @@
 -- o); new — NEW. get / set в литерале — ACCESSOR; регулярки — шаг 11 (сейчас —
 -- Unsupported).
 --
--- Expressing { kinds, js, weaving } — datum.Values, numeric.Numbers,
---     strand.Strands
+-- Expressing { kinds, js, weaving, strict, problem } — datum.Values, numeric.Numbers,
+--     strand.Strands; строгий ли код сейчас; причина BadSyntax
 --     compiled(code, tree) — команды выражения: на стеке остаётся его значение
 -- Внутри: child(tree, i) -> ребёнок i; name_in(code, text) -> номер имени;
+--     syntax_fault(reason) — BadSyntax; strict_name(name) — eval / arguments;
 --     text_constant(code, s) — CONSTANT строки; simple(code, op) — команда без
 --     аргументов; key_of(field) -> strand.Strand ключа литерала объекта;
 --     binary_op(text) -> opcode.Op; unary_of / update_of / assign_of /
@@ -28,10 +29,24 @@ use strand
 Expressing = Box {
     kinds = datum.Values {},
     js = numeric.Numbers {},
-    weaving = strand.Strands {}
+    weaving = strand.Strands {},
+    strict = no,
+    problem = ""
 
     skill child(tree, i) {
         out group.get(tree.items, i)
+    }
+
+    skill syntax_fault(reason) {
+        problem = reason
+        out error.BadSyntax
+    }
+
+    skill strict_name(name) {
+        (((strict == yes) ○ ((name == "eval") ○○ (name == "arguments"))) == yes) {
+            out syntax_fault("строгий режим: {name} нельзя менять")
+        }
+        out none
     }
 
     skill name_in(code, text) {
@@ -52,6 +67,10 @@ Expressing = Box {
         @kind = tree.kind
         pick {
             (kind == "number") {
+                @legacy = ((str.bytes(tree.text) > 1) ○ ((str.starts_with(tree.text, "0") == yes) ○ (str.contains("0123456789", str.slice(tree.text, 1, 2)) == yes)))
+                ((strict == yes) ○ (legacy == yes)) {
+                    out syntax_fault("строгий режим: восьмеричное число {tree.text}")
+                }
                 code.emitted(opcode.Op.CONSTANT, code.constant(kinds.figure_of(js.literal(tree.text))), 0)
                 out none
             }
@@ -288,6 +307,9 @@ Expressing = Box {
                         out simple(code, opcode.Op.DELETE)
                     }
                     (target.kind == "name") {
+                        (strict == yes) {
+                            out syntax_fault("строгий режим: delete имени")
+                        }
                         out simple(code, opcode.Op.FALSE)
                     }
                 }
@@ -325,6 +347,7 @@ Expressing = Box {
         @target = child(tree, 0)
         pick {
             (target.kind == "name") {
+                strict_name(target.text)
                 code.emitted(opcode.Op.UPDATE_NAME, name_in(code, target.text), mode)
                 out none
             }
@@ -353,6 +376,7 @@ Expressing = Box {
             op = binary_op(str.slice(tree.text, 0, str.bytes(tree.text) - 1))
         }
         (target.kind == "name") {
+            strict_name(target.text)
             @name = name_in(code, target.text)
             (plain == no) {
                 code.emitted(opcode.Op.LOAD, name, 0)

@@ -5,12 +5,15 @@
 -- инструкции компилирует stating. У каждого тела свои циклы и стражи try —
 -- снаружи их прячем и возвращаем.
 --
--- Programming { rules, weaving, bodies } — stating.Stating, strand.Strands,
+-- Строгий режим: директива "use strict" в начале программы или тела (directed),
+-- вложенные наследуют (strict_now); у строгого тела проверка параметров.
+-- Programming { rules, weaving, bodies, strict_now } — stating.Stating, strand.Strands,
 --     тела функций программы
 --     programmed(tree) -> bytecode.Code — вся программа (с bodies)
 -- Внутри: prepared(code, items) — функции, всплытие, инструкции;
 --     functions_in(code, items) — тела всех функций внутри; body_of(tree) ->
---     номер тела; hoisted(items, found) -> имена var
+--     номер тела; hoisted(items, found) -> имена var; directed(items) -> yes,
+--     если "use strict"; params_checked(body, tree) — BadSyntax; reason() -> причина
 
 use core.group
 use opcode
@@ -21,10 +24,12 @@ use strand
 Programming = Box {
     rules = stating.Stating {},
     weaving = strand.Strands {},
-    bodies = []
+    bodies = [],
+    strict_now = no
 
     skill programmed(tree) {
         @code = bytecode.Code {}
+        strict_now = no
         rules.loops = []
         rules.guards = []
         bodies = []
@@ -36,6 +41,9 @@ Programming = Box {
     }
 
     skill prepared(code, items) {
+        code.strict = (strict_now ○○ directed(items))
+        strict_now = code.strict
+        rules.strictly(code.strict)
         functions_in(code, items)
         @names = hoisted(items, [])
         drum (names) {
@@ -85,6 +93,7 @@ Programming = Box {
         }
         @saved_loops = rules.loops
         @saved_guards = rules.guards
+        @saved_strict = strict_now
         rules.loops = []
         rules.guards = []
         @block = group.get(tree.items, 1)
@@ -93,10 +102,58 @@ Programming = Box {
         body.emitted(opcode.Op.RETURN, 0, 0)
         rules.loops = saved_loops
         rules.guards = saved_guards
+        params_checked(body, tree)
+        strict_now = saved_strict
+        rules.strictly(saved_strict)
         bodies = group.add(bodies, body)
         out group.count(bodies) - 1
     }
 
+
+    skill directed(items) {
+        drum (items) {
+            @item = group.get(items, beat)
+            ((item.kind == "expression") == no) {
+                out no
+            }
+            @inner = group.get(item.items, 0)
+            ((inner.kind == "string") == no) {
+                out no
+            }
+            (((inner.text == "'use strict'") ○○ (inner.text == "\"use strict\"")) == yes) {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill params_checked(body, tree) {
+        (body.strict == no) {
+            out none
+        }
+        @seen = []
+        @names = group.add([], tree.text)
+        @params = group.get(tree.items, 0)
+        drum (params.items) {
+            @param = group.get(params.items, beat)
+            (group.contains(seen, param.text) == yes) {
+                out rules.syntax_said("строгий режим: параметр {param.text} дважды")
+            }
+            seen = group.add(seen, param.text)
+            names = group.add(names, param.text)
+        }
+        drum (names) {
+            @name = group.get(names, beat)
+            (((name == "eval") ○○ (name == "arguments")) == yes) {
+                out rules.syntax_said("строгий режим: имя {name} запрещено")
+            }
+        }
+        out none
+    }
+
+    skill reason() {
+        out rules.reason()
+    }
     skill hoisted(items, found) {
         @names = found
         drum (items) {
