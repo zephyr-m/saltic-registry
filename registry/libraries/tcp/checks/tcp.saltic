@@ -5,8 +5,8 @@
 -- 30 000 обратно; потеря каждого четвёртого пакета; закрытие с обеих сторон и
 -- TIME-WAIT; закрытый порт — ConnectionRefused; оборванный провод — ConnectionTimedOut.
 --
--- Checks — хозяин проверки (закон 22): pattern(size, seed) -> буфер; joined(left,
---     right) -> склейка; same(a, b) -> yes/no; pair(drop_every) -> Duo с открытым
+-- Checks — хозяин проверки (закон 22): pattern(size, seed) -> буфер;
+--     (склейка и сравнение — core.bytes) pair(drop_every) -> Duo с открытым
 --     соединением; text — hex.Hex (tarantul.hex)
 -- Checks.Duo { left, right, now, count, drop_every } — вложенный: два соединения
 --     tcp.Connection и провод между ними:
@@ -60,8 +60,8 @@ Checks = Box {
         skill step() {
             @moved = carry(left.packets(), right, LEFT_IP)
             moved = moved + carry(right.packets(), left, RIGHT_IP)
-            got_left = kit.joined(got_left, left.take())
-            got_right = kit.joined(got_right, right.take())
+            got_left = bytes.joined([got_left, left.take()])
+            got_right = bytes.joined([got_right, right.take()])
             (moved == 0) {
                 now = now + STEP
                 left.tick(now)
@@ -76,29 +76,6 @@ Checks = Box {
             }
             out none
         }
-    }
-
-    skill joined(left, right) {
-        @made = bytes.new(bytes.count(left) + bytes.count(right))
-        drum (bytes.count(left)) {
-            bytes.set(made, beat, bytes.get(left, beat))
-        }
-        drum (bytes.count(right)) {
-            bytes.set(made, bytes.count(left) + beat, bytes.get(right, beat))
-        }
-        out made
-    }
-
-    skill same(left, right) {
-        ((bytes.count(left) == bytes.count(right)) == no) {
-            out no
-        }
-        drum (bytes.count(left)) {
-            ((bytes.get(left, beat) == bytes.get(right, beat)) == no) {
-                out no
-            }
-        }
-        out yes
     }
 
     skill pattern(size, seed) {
@@ -154,8 +131,8 @@ program() {
         @made = wire.pack(item, group.get(row, 1), group.get(row, 2))
         @back = wire.unpack(packet, group.get(row, 1), group.get(row, 2))
         @fields = ((back.sequence == item.sequence) ○ (back.acknowledgment == item.acknowledgment) ○ (back.flags == item.flags))
-        fields = ((fields == yes) ○ (back.window == item.window) ○ (back.mss == item.mss) ○ (kit.same(back.payload, item.payload) == yes))
-        ((kit.same(made, packet) == no) ○○ (fields == no)) {
+        fields = ((fields == yes) ○ (back.window == item.window) ○ (back.mss == item.mss) ○ (bytes.same(back.payload, item.payload) == yes))
+        ((bytes.same(made, packet) == no) ○○ (fields == no)) {
             wrong = wrong + 1
             @shown = group.get(row, 0)
             io.show("  расхождение: {shown}")
@@ -187,8 +164,8 @@ program() {
     client.write(there, duo.now)
     server.write(back_data, duo.now)
     duo.run(2000)
-    exam.confirms("100 000 байтов к серверу", kit.same(duo.got_right, there))
-    exam.confirms("30 000 байтов к клиенту", kit.same(duo.got_left, back_data))
+    exam.confirms("100 000 байтов к серверу", bytes.same(duo.got_right, there))
+    exam.confirms("30 000 байтов к клиенту", bytes.same(duo.got_left, back_data))
 
     client.close(duo.now)
     duo.run(20)
@@ -213,7 +190,7 @@ program() {
         }
         lossy.step()
     }
-    exam.confirms("потеря каждого 4-го: 50 000 байтов целы", kit.same(lossy.got_right, lossy_data))
+    exam.confirms("потеря каждого 4-го: 50 000 байтов целы", bytes.same(lossy.got_right, lossy_data))
     @sent_count = lossy.count
     @spent = lossy.now - started
     io.show("tcp: с потерями — пакетов {sent_count}, доставка за {spent} мс времени провода")
