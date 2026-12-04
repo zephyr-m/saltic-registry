@@ -334,11 +334,7 @@ Runner = Box {
                 @f = unstacked()
                 @k = unstacked()
                 @o = peeked(0)
-                @which = "get"
-                (step.b == 1) {
-                    which = "set"
-                }
-                room.accessor_put(o.handle, key_of(k), which, f.handle)
+                room.accessor_put(o.handle, key_of(k), group.get(["get", "set"], step.b), f.handle)
             }
             (op == opcode.Op.DEFINE) {
                 @v = unstacked()
@@ -361,14 +357,10 @@ Runner = Box {
             (op == opcode.Op.DELETE) {
                 @k = unstacked()
                 @o = unstacked()
-                @gone = yes
-                (o.kind == datum.Kind.OBJECT) {
-                    gone = room.erased(o.handle, key_of(k))
+                @gone = names.removed(room, o, key_of(k), code_now.strict) rescue |err| {
+                    out fault(err, names.problem)
                 }
-                (((gone == no) ○ (code_now.strict == yes)) == yes) {
-                    out fault(error.TypeError, "строгий режим: свойство не удаляется")
-                }
-                stacked(kinds.truth_of(gone))
+                stacked(gone)
             }
             (op == opcode.Op.KEYS) {
                 stacked(names.listed(room, unstacked(), -1))
@@ -423,15 +415,9 @@ Runner = Box {
             (op == opcode.Op.NEW) {
                 @args = gathered(step.a)
                 @callee = kinds.copied(unstacked())
-                ((callee.kind == datum.Kind.OBJECT) == no) {
-                    out fault(error.TypeError, "new — не у функции")
+                @made = calls.instance_made(room, callee, object_shape) rescue |err| {
+                    out fault(err, calls.problem)
                 }
-                @shape = room.looked(callee.handle, weaving.woven("prototype"))
-                @parent = object_shape
-                (shape.kind == datum.Kind.OBJECT) {
-                    parent = shape.handle
-                }
-                @made = room.created(parent)
                 called(callee, kinds.handle_of(made), args, yes, made)
             }
             (op == opcode.Op.RETURN) {
@@ -454,14 +440,7 @@ Runner = Box {
                 thrown(kinds.copied(unstacked()))
             }
             (op == opcode.Op.TRY_ENTER) {
-                handlers = group.add(handlers, calling.Handler {
-                    pc = step.a,
-                    top = top,
-                    depth = group.count(frames),
-                    body = body,
-                    scope = scope,
-                    this_value = kinds.copied(this_now)
-                })
+                handlers = group.add(handlers, calls.trap(step.a, top, group.count(frames), body, scope, this_now))
             }
             (op == opcode.Op.TRY_EXIT) {
                 handlers = group.slice(handlers, 0, group.count(handlers) - 1)
@@ -472,12 +451,10 @@ Runner = Box {
                 room.put(scope, code_now.name_at(step.a), caught_value)
             }
             (op == opcode.Op.WITH_ENTER) {
-                @target = unstacked()
-                ((target.kind == datum.Kind.OBJECT) == no) {
-                    out fault(error.TypeError, "with: нужен объект (обёртки простых значений — шаг 10)")
+                @inner = names.with_scope(room, scope, unstacked()) rescue |err| {
+                    out fault(err, names.problem)
                 }
-                scope = room.created(scope)
-                room.bound_made(scope, target.handle)
+                scope = inner
             }
             (op == opcode.Op.THIS_OF_NAME) {
                 stacked(names.implicit_this(room, scope, code_now.name_at(step.a)))
@@ -516,13 +493,6 @@ Runner = Box {
 
     skill executed(code) {
         global = room.created(-1)
-        room.put(global, weaving.woven("undefined"), kinds.undefined_of())
-        room.put(global, weaving.woven("NaN"), kinds.figure_of(js.nan()))
-        room.put(global, weaving.woven("Infinity"), kinds.figure_of(js.infinite(no)))
-        @constants = ["undefined", "NaN", "Infinity"]
-        drum (constants) {
-            room.marked(global, weaving.woven(group.get(constants, beat)), no, no, no)
-        }
         object_shape = natives_ops.founded(room, global)
         scope = global
         result = kinds.undefined_of()
