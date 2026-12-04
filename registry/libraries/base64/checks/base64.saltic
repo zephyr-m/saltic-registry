@@ -1,0 +1,105 @@
+-- base64 — проверка encode / decode / url и PEM против эталона на Python base64
+-- (cases.saltic, делает workbench/references/base64.py): векторы RFC 4648 §10,
+-- длины 0…70 (все остатки mod 3), url с «=» и без, плохие строки — BadBase64,
+-- PEM: первые 3 сертификата из /etc/ssl/certs/ca-certificates.crt, LF и CRLF,
+-- чужая метка — пусто. Hex для буферов — через tarantul.
+--
+-- Checks { b64, code } — check(row) -> yes, если сошлось
+-- program() -> none; TestsFailed
+
+use io
+use core.str
+use core.group
+use base64
+use checks.cases
+use tarantul.hex.hex
+
+Checks = Box {
+    b64 = base64.Base64 {},
+    code = hex.Hex {}
+
+    skill refused(text, url) {
+        @caught = no
+        (url == no) {
+            @plain = b64.decode(text) rescue |err| {
+                (err == error.BadBase64) {
+                    caught = yes
+                }
+                none
+            }
+        }
+        (url == yes) {
+            @plain = b64.url_decode(text) rescue |err| {
+                (err == error.BadBase64) {
+                    caught = yes
+                }
+                none
+            }
+        }
+        out caught
+    }
+
+    skill pem_ok(row) {
+        @sep = "\n"
+        (group.get(row, 2) == "crlf") {
+            sep = str.concat(str.from_byte(13), "\n")
+        }
+        @text = str.join(group.get(row, 3), sep)
+        @blocks = b64.pem_blocks(text, group.get(row, 1))
+        @want = group.get(row, 4)
+        ((group.count(blocks) == group.count(want)) == no) {
+            out no
+        }
+        drum (group.count(want)) {
+            ((code.encode(group.get(blocks, beat)) == group.get(want, beat)) == no) {
+                out no
+            }
+        }
+        out yes
+    }
+
+    skill check(row) {
+        @kind = group.get(row, 0)
+        pick {
+            (kind == "encode") {
+                out (b64.encode(code.decode(group.get(row, 1))) == group.get(row, 2))
+            }
+            (kind == "url") {
+                out (b64.url_encode(code.decode(group.get(row, 1))) == group.get(row, 2))
+            }
+            (kind == "decode") {
+                out (code.encode(b64.decode(group.get(row, 1))) == group.get(row, 2))
+            }
+            (kind == "url_decode") {
+                out (code.encode(b64.url_decode(group.get(row, 1))) == group.get(row, 2))
+            }
+            (kind == "refused") {
+                out refused(group.get(row, 2), (group.get(row, 1) == "url"))
+            }
+            (kind == "pem") {
+                out pem_ok(row)
+            }
+        }
+        out no
+    }
+}
+
+program() {
+    @probe = Checks {}
+    @wrong = 0
+    @total = group.count(cases.CASES)
+    drum (total) {
+        @case = group.get(cases.CASES, beat)
+        (probe.check(case) == no) {
+            wrong = wrong + 1
+            @kind = group.get(case, 0)
+            io.show("base64: не сошлось — случай {beat}: {kind}")
+        }
+    }
+    (wrong > 0) {
+        io.show("base64: не сошлось {wrong} из {total}")
+        out error.TestsFailed
+    }
+    io.show("base64: {total} случаев сошлись")
+    out none
+}

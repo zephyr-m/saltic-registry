@@ -1,0 +1,233 @@
+-- base64 — кодирование и разбор base64 (RFC 4648): стандартный алфавит с «=»
+-- (§4), base64url без «=» или с ним (§5) и блоки PEM — тела между
+-- «-----BEGIN <метка>-----» и «-----END <метка>-----» (сертификаты TLS 1.3,
+-- /etc/ssl/certs/ca-certificates.crt). Кирпич для PEM и позже WebSocket.
+-- Данные — буферы core.bytes; текст base64 — строка (ASCII).
+--
+-- Base64 {} — без полей
+--     encode(data) -> текст base64 с «=» на конце
+--     decode(text) -> буфер; длина не кратна 4, чужой знак, «=» не в конце — BadBase64
+--     url_encode(data) -> текст base64url (- и _), без «=»
+--     url_decode(text) -> буфер; принимает и с «=», и без; плохое — BadBase64
+--     pem_blocks(text, label) -> группа буферов: тела всех блоков с меткой label;
+--         переводы строк \n и \r пропускаются; пустая группа, если блоков нет
+-- Внутри: pack(data, url) — общий кодер; unpack(text, url) — общий разбор;
+--     sextet(code, url) — значение знака 0…63, 64 (BAD) — чужой знак;
+--     bare(piece) — убирает хвостовой \r; ALPHABET, URL_ALPHABET — 64 знака
+--     по порядку; PAD — код «=»; BAD — признак чужого знака
+
+use core.str
+use core.bytes
+use core.group
+
+ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+PAD = 61
+BAD = 64
+
+Base64 = Box {
+    skill encode(data) {
+        out pack(data, no)
+    }
+
+    skill url_encode(data) {
+        out pack(data, yes)
+    }
+
+    skill decode(text) {
+        out unpack(text, no)
+    }
+
+    skill url_decode(text) {
+        out unpack(text, yes)
+    }
+
+    skill pem_blocks(text, label) {
+        @opening = str.concat(str.concat("-----BEGIN ", label), "-----")
+        @closing = str.concat(str.concat("-----END ", label), "-----")
+        @lines = str.lines(text)
+        @blocks = []
+        @body = []
+        @inside = no
+        drum (group.count(lines)) {
+            @row = bare(group.get(lines, beat))
+            pick {
+                (row == opening) {
+                    inside = yes
+                    body = []
+                }
+                (row == closing) {
+                    (inside == yes) {
+                        blocks = group.add(blocks, unpack(str.join(body, ""), no))
+                    }
+                    inside = no
+                }
+                ((inside == yes) ○ ((row == "") == no)) {
+                    body = group.add(body, row)
+                }
+            }
+        }
+        out blocks
+    }
+
+    skill pack(data, url) {
+        @alpha = ALPHABET
+        (url == yes) {
+            alpha = URL_ALPHABET
+        }
+        @size = bytes.count(data)
+        @full = size / 3
+        @rest = size % 3
+        @tail = 0
+        (rest == 1) {
+            tail = 2
+        }
+        (rest == 2) {
+            tail = 3
+        }
+        (url == no) {
+            (rest > 0) {
+                tail = 4
+            }
+        }
+        @made = bytes.new(full * 4 + tail)
+        drum (full) {
+            @b0 = bytes.get(data, beat * 3)
+            @b1 = bytes.get(data, beat * 3 + 1)
+            @b2 = bytes.get(data, beat * 3 + 2)
+            @at = beat * 4
+            bytes.set(made, at, str.byte(alpha, b0 / 4))
+            bytes.set(made, at + 1, str.byte(alpha, (b0 % 4) * 16 + b1 / 16))
+            bytes.set(made, at + 2, str.byte(alpha, (b1 % 16) * 4 + b2 / 64))
+            bytes.set(made, at + 3, str.byte(alpha, b2 % 64))
+        }
+        (rest > 0) {
+            @at = full * 4
+            @c0 = bytes.get(data, full * 3)
+            @c1 = 0
+            (rest == 2) {
+                c1 = bytes.get(data, full * 3 + 1)
+            }
+            bytes.set(made, at, str.byte(alpha, c0 / 4))
+            bytes.set(made, at + 1, str.byte(alpha, (c0 % 4) * 16 + c1 / 16))
+            (rest == 2) {
+                bytes.set(made, at + 2, str.byte(alpha, (c1 % 16) * 4))
+            }
+            (url == no) {
+                (rest == 1) {
+                    bytes.set(made, at + 2, PAD)
+                    bytes.set(made, at + 3, PAD)
+                }
+                (rest == 2) {
+                    bytes.set(made, at + 3, PAD)
+                }
+            }
+        }
+        out str.from_bytes(made)
+    }
+
+    skill unpack(text, url) {
+        @size = str.bytes(text)
+        @body = text
+        @pad = 0
+        (str.ends_with(body, "=") == yes) {
+            body = str.slice(body, 0, str.bytes(body) - 1)
+            pad = pad + 1
+        }
+        (str.ends_with(body, "=") == yes) {
+            body = str.slice(body, 0, str.bytes(body) - 1)
+            pad = pad + 1
+        }
+        @count = str.bytes(body)
+        (url == no) {
+            ((size % 4) > 0) {
+                out error.BadBase64
+            }
+        }
+        (url == yes) {
+            ((count % 4) == 1) {
+                out error.BadBase64
+            }
+            (pad > 0) {
+                ((size % 4) > 0) {
+                    out error.BadBase64
+                }
+            }
+        }
+        @vals = bytes.new(count)
+        drum (count) {
+            @six = sextet(str.byte(body, beat), url)
+            (six == BAD) {
+                out error.BadBase64
+            }
+            bytes.set(vals, beat, six)
+        }
+        @full = count / 4
+        @rest = count % 4
+        @tail = 0
+        (rest == 2) {
+            tail = 1
+        }
+        (rest == 3) {
+            tail = 2
+        }
+        @made = bytes.new(full * 3 + tail)
+        drum (full) {
+            @at = beat * 4
+            @slot = beat * 3
+            bytes.set(made, slot, bytes.get(vals, at) * 4 + bytes.get(vals, at + 1) / 16)
+            bytes.set(made, slot + 1, (bytes.get(vals, at + 1) % 16) * 16 + bytes.get(vals, at + 2) / 4)
+            bytes.set(made, slot + 2, (bytes.get(vals, at + 2) % 4) * 64 + bytes.get(vals, at + 3))
+        }
+        @last = full * 4
+        (rest >= 2) {
+            bytes.set(made, full * 3, bytes.get(vals, last) * 4 + bytes.get(vals, last + 1) / 16)
+        }
+        (rest == 3) {
+            bytes.set(made, full * 3 + 1, (bytes.get(vals, last + 1) % 16) * 16 + bytes.get(vals, last + 2) / 4)
+        }
+        out made
+    }
+
+    skill sextet(code, url) {
+        (code >= 65) {
+            (code <= 90) {
+                out code - 65
+            }
+        }
+        (code >= 97) {
+            (code <= 122) {
+                out code - 71
+            }
+        }
+        (code >= 48) {
+            (code <= 57) {
+                out code + 4
+            }
+        }
+        (url == no) {
+            (code == 43) {
+                out 62
+            }
+            (code == 47) {
+                out 63
+            }
+        }
+        (url == yes) {
+            (code == 45) {
+                out 62
+            }
+            (code == 95) {
+                out 63
+            }
+        }
+        out BAD
+    }
+
+    skill bare(piece) {
+        (str.ends_with(piece, str.from_byte(13)) == yes) {
+            out str.slice(piece, 0, str.bytes(piece) - 1)
+        }
+        out piece
+    }
+}
