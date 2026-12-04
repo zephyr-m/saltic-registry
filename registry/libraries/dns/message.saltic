@@ -1,0 +1,145 @@
+-- message — сообщения DNS (RFC 1035 §4), ребёнок dns: запрос адреса IPv4
+-- (тип A, класс IN, рекурсия RD) и разбор ответа — адреса A по порядку.
+-- Имена в ответе не разворачиваются: пропуск имени останавливается на
+-- указателе сжатия (0xC0…), поэтому петля указателей не страшна; CNAME, AAAA,
+-- MX и прочее — пропускаются. Буферы — core.bytes.
+--
+-- Message — хозяин, без полей:
+--     query(name, id) -> буфер запроса; точка в конце имени можно; пустое имя,
+--         пустая метка, метка длиннее 63, имя длиннее 255 байт — BadName
+--     answers(data, id) -> группа адресов «a.b.c.d»; чужой id или не ответ
+--         (QR 0) — WrongAnswer; TC — Truncated; RCODE 3 — NoSuchName, прочие
+--         ненулевые — ServerFailed; обрыв — BadMessage
+-- Внутри: word(data, at) -> 16 бит старшим вперёд; skipped(data, at) -> место
+--     после имени; HEADER — байт заголовка; LABEL_MOST, NAME_MOST — пределы
+--     имени; POINTER — метка-указатель от 192; TYPE_A, CLASS_IN, RD — запрос
+
+use core.str
+use core.bytes
+use core.group
+
+HEADER = 12
+LABEL_MOST = 63
+NAME_MOST = 255
+POINTER = 192
+TYPE_A = 1
+CLASS_IN = 1
+RD = 256
+
+Message = Box {
+    skill word(data, at) {
+        out bytes.get(data, at) * 256 + bytes.get(data, at + 1)
+    }
+
+    skill query(name, id) {
+        @plain = name
+        (str.ends_with(name, ".") == yes) {
+            plain = str.slice(name, 0, str.bytes(name) - 1)
+        }
+        @labels = str.split(plain, ".")
+        @size = 1
+        drum (labels) {
+            @label = group.get(labels, beat)
+            @length = str.bytes(label)
+            ((length == 0) ○○ (length > LABEL_MOST)) {
+                out error.BadName
+            }
+            size = size + length + 1
+        }
+        (size > NAME_MOST) {
+            out error.BadName
+        }
+        @made = bytes.new(HEADER + size + 4)
+        bytes.set(made, 0, id / 256)
+        bytes.set(made, 1, id % 256)
+        bytes.set(made, 2, RD / 256)
+        bytes.set(made, 5, 1)
+        @at = HEADER
+        drum (labels) {
+            @label = group.get(labels, beat)
+            bytes.set(made, at, str.bytes(label))
+            drum (str.bytes(label)) {
+                bytes.set(made, at + 1 + beat, str.byte(label, beat))
+            }
+            at = at + 1 + str.bytes(label)
+        }
+        bytes.set(made, at + 2, TYPE_A)
+        bytes.set(made, at + 4, CLASS_IN)
+        out made
+    }
+
+    skill skipped(data, at) {
+        @place = at
+        @total = bytes.count(data)
+        drum (total) {
+            (place >= total) {
+                out error.BadMessage
+            }
+            @length = bytes.get(data, place)
+            pick {
+                (length == 0) {
+                    out place + 1
+                }
+                (length >= POINTER) {
+                    out place + 2
+                }
+                (length > LABEL_MOST) {
+                    out error.BadMessage
+                }
+            }
+            place = place + 1 + length
+        }
+        out error.BadMessage
+    }
+
+    skill answers(data, id) {
+        @total = bytes.count(data)
+        (total < HEADER) {
+            out error.BadMessage
+        }
+        ((word(data, 0) == id) == no) {
+            out error.WrongAnswer
+        }
+        @flags = word(data, 2)
+        (flags / 32768 == 0) {
+            out error.WrongAnswer
+        }
+        ((flags / 512) % 2 == 1) {
+            out error.Truncated
+        }
+        @code = flags % 16
+        (code == 3) {
+            out error.NoSuchName
+        }
+        (code > 0) {
+            out error.ServerFailed
+        }
+        @at = HEADER
+        drum (word(data, 4)) {
+            at = skipped(data, at) + 4
+        }
+        @found = []
+        drum (word(data, 6)) {
+            at = skipped(data, at)
+            (at + 10 > total) {
+                out error.BadMessage
+            }
+            @kind = word(data, at)
+            @class = word(data, at + 2)
+            @length = word(data, at + 8)
+            at = at + 10
+            (at + length > total) {
+                out error.BadMessage
+            }
+            (((kind == TYPE_A) ○ (class == CLASS_IN)) ○ (length == 4)) {
+                @a = bytes.get(data, at)
+                @b = bytes.get(data, at + 1)
+                @c = bytes.get(data, at + 2)
+                @d = bytes.get(data, at + 3)
+                found = group.add(found, "{a}.{b}.{c}.{d}")
+            }
+            at = at + length
+        }
+        out found
+    }
+}

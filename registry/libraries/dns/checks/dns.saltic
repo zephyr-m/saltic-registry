@@ -1,0 +1,101 @@
+-- dns — проверка без сети: запросы A байт в байт, разбор ответов (сжатие
+-- имён, CNAME перед A, AAAA и MX пропускаются, NXDOMAIN, SERVFAIL, чужой id,
+-- не ответ, обрезанный, оборванный) и плохие имена — против эталона на struct
+-- (cases.saltic, делает workbench/references/dns.py); резолвер из текста
+-- resolv.conf и sockaddr на порт 53. Живой запрос к резолверу — не здесь
+-- (проверка не зависит от сети).
+--
+-- Checks { codec, look, code, numbers } — check(row) -> yes, если сошлось;
+--     failure(row) -> имя ошибки разбора или «»
+-- program() -> none; TestsFailed
+
+use io
+use core.str
+use core.group
+use craft.text.parse
+use dns
+use message
+use checks.cases
+use tarantul.hex.hex
+
+Checks = Box {
+    codec = message.Message {},
+    look = dns.Dns {},
+    code = hex.Hex {},
+    numbers = parse.Parse {}
+
+    skill failure(row) {
+        @found = codec.answers(code.decode(group.get(row, 1)), numbers.parse_size(group.get(row, 2))) rescue |err| {
+            out "{err}"
+        }
+        @listed = str.join(found, ",")
+        (listed == group.get(row, 3)) {
+            out ""
+        }
+        out "не те адреса: {listed}"
+    }
+
+    skill check(row) {
+        @kind = group.get(row, 0)
+        pick {
+            (kind == "query") {
+                out (code.encode(codec.query(group.get(row, 1), numbers.parse_size(group.get(row, 2)))) == group.get(row, 3))
+            }
+            (kind == "answers") {
+                out (failure(row) == group.get(row, 4))
+            }
+        }
+        @made = "прошло"
+        codec.query(group.get(row, 1), 1) rescue |err| {
+            made = "{err}"
+        }
+        out (made == "BadName")
+    }
+}
+
+program() {
+    @probe = Checks {}
+    @look = dns.Dns {}
+    @code = hex.Hex {}
+    @wrong = 0
+    drum (cases.CASES) {
+        @case = group.get(cases.CASES, beat)
+        (probe.check(case) == no) {
+            wrong = wrong + 1
+            @kind = group.get(case, 0)
+            io.show("dns: не сошлось — {beat}: {kind}")
+        }
+    }
+    @first = look.resolver("# комментарий\nsearch home\nnameserver 100.100.100.100\nnameserver 1.1.1.1\n")
+    ((first == "100.100.100.100") == no) {
+        wrong = wrong + 1
+        io.show("dns: resolver не взял первый nameserver")
+    }
+    @empty = "прошло"
+    look.resolver("search home\n") rescue |err| {
+        empty = "{err}"
+    }
+    ((empty == "NoResolver") == no) {
+        wrong = wrong + 1
+        io.show("dns: без nameserver — {empty}, ждали NoResolver")
+    }
+    ((code.encode(look.sockaddr("100.100.100.100")) == "02000035646464640000000000000000") == no) {
+        wrong = wrong + 1
+        io.show("dns: sockaddr не тот")
+    }
+    @bad = "прошло"
+    look.sockaddr("1.2.3.256") rescue |err| {
+        bad = "{err}"
+    }
+    ((bad == "BadAddress") == no) {
+        wrong = wrong + 1
+        io.show("dns: адрес 1.2.3.256 — {bad}, ждали BadAddress")
+    }
+    (wrong > 0) {
+        io.show("dns: не сошлось {wrong}")
+        out error.TestsFailed
+    }
+    @total = group.count(cases.CASES) + 4
+    io.show("dns: {total} случаев сошлись")
+    out none
+}
