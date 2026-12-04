@@ -1,0 +1,63 @@
+-- hkdf — проверка HKDF-SHA256 и HKDF-Expand-Label: векторы RFC 5869 A.1–A.3,
+-- RFC 8448 (early secret, Derive-Secret «derived»), длины у границ блока
+-- (0, 1, 31, 32, 33, 64, 65, 8160) и случайные — против эталона на Python hmac
+-- (cases.saltic, делает workbench/references/hkdf.py); длина больше 8160 — TooLong.
+--
+-- Checks { kdf, code, numbers } — check(row) -> yes, если сошлось
+-- program() -> none; TestsFailed
+
+use io
+use core.group
+use craft.text.parse
+use hkdf
+use checks.cases
+use tarantul.hex.hex
+
+Checks = Box {
+    kdf = hkdf.Hkdf {},
+    code = hex.Hex {},
+    numbers = parse.Parse {}
+
+    skill check(row) {
+        @kind = group.get(row, 0)
+        pick {
+            (kind == "extract") {
+                out (code.encode(kdf.extract(code.decode(group.get(row, 1)), code.decode(group.get(row, 2)))) == group.get(row, 3))
+            }
+            (kind == "expand") {
+                out (code.encode(kdf.expand(code.decode(group.get(row, 1)), code.decode(group.get(row, 2)), numbers.parse_size(group.get(row, 3)))) == group.get(row, 4))
+            }
+        }
+        out (code.encode(kdf.expand_label(code.decode(group.get(row, 1)), group.get(row, 2), code.decode(group.get(row, 3)), numbers.parse_size(group.get(row, 4)))) == group.get(row, 5))
+    }
+}
+
+program() {
+    @probe = Checks {}
+    @kdf = hkdf.Hkdf {}
+    @code = hex.Hex {}
+    @wrong = 0
+    drum (cases.CASES) {
+        @case = group.get(cases.CASES, beat)
+        (probe.check(case) == no) {
+            wrong = wrong + 1
+            @kind = group.get(case, 0)
+            io.show("hkdf: не сошлось — {beat}: {kind}")
+        }
+    }
+    @long = "нет"
+    kdf.expand(code.decode("00"), code.decode(""), 8161) rescue |err| {
+        long = "{err}"
+    }
+    (long == "нет") {
+        wrong = wrong + 1
+        io.show("hkdf: длина 8161 прошла без TooLong")
+    }
+    (wrong > 0) {
+        io.show("hkdf: не сошлось {wrong}")
+        out error.TestsFailed
+    }
+    @total = group.count(cases.CASES)
+    io.show("hkdf: {total} случаев сошлись, TooLong — {long}")
+    out none
+}
