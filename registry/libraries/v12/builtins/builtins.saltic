@@ -1,0 +1,82 @@
+-- builtins — встроенные объекты V12 (шаг 10; решение автора 05.12.2026: только
+-- на Saltic, без JS внутри движка). Родная функция — объект комнаты с
+-- callable = -2 и именем в Room.builtin; это имя ведёт к модулю: object —
+-- Object и Object.prototype, errors — ошибки как объекты JS; дальше —
+-- function, array, string, number, math, json, date, globals. Глобальный eval
+-- — родной, исполняет машина (runner.eval_run).
+--
+-- Builtins { kinds, weaving, js, problem, shape, objects, failures } —
+--     datum.Values, strand.Strands, numeric.Numbers, причина отказа,
+--     Object.prototype, модули object и errors
+--     founded(room, global) -> Object.prototype: глобальные undefined, NaN,
+--         Infinity (только чтение, не перечисляются), Object с методами, eval
+--     native_called(room, name, receiver, args) -> datum.Value; TypeError,
+--         незнакомое имя — Unsupported
+--     error_made(room, err, reason) -> объект ошибки; uncaught_text(room, v)
+-- Внутри: planted(room, holder, key, name) -> родная функция неперечисляемым
+--     свойством holder
+
+use core.str
+use core.group
+use datum
+use strand
+use numeric
+use builtins.object
+use builtins.errors
+
+Builtins = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    problem = "",
+    shape = -1,
+    objects = object.Objects {},
+    failures = errors.Errors {}
+
+    skill planted(room, holder, key, name) {
+        @made = room.created(-1)
+        room.made_native(made, name)
+        room.put_hidden(holder, weaving.woven(key), kinds.handle_of(made))
+        out made
+    }
+
+    skill founded(room, global) {
+        room.put(global, weaving.woven("undefined"), kinds.undefined_of())
+        room.put(global, weaving.woven("NaN"), kinds.figure_of(js.nan()))
+        room.put(global, weaving.woven("Infinity"), kinds.figure_of(js.infinite(no)))
+        @constants = ["undefined", "NaN", "Infinity"]
+        drum (constants) {
+            room.marked(global, weaving.woven(group.get(constants, beat)), no, no, no)
+        }
+        shape = room.created(-1)
+        planted(room, shape, "valueOf", "Object.prototype.valueOf")
+        planted(room, shape, "toString", "Object.prototype.toString")
+        @maker = planted(room, global, "Object", "Object")
+        room.put_hidden(maker, weaving.woven("prototype"), kinds.handle_of(shape))
+        room.put_hidden(shape, weaving.woven("constructor"), kinds.handle_of(maker))
+        planted(room, maker, "defineProperty", "Object.defineProperty")
+        planted(room, maker, "getOwnPropertyDescriptor", "Object.getOwnPropertyDescriptor")
+        planted(room, global, "eval", "eval")
+        out shape
+    }
+
+    skill native_called(room, name, receiver, args) {
+        (str.starts_with(name, "Object") == yes) {
+            @made = objects.object_called(room, name, receiver, args, shape) rescue |err| {
+                problem = objects.problem
+                out err
+            }
+            out made
+        }
+        problem = "нет родной функции {name}"
+        out error.Unsupported
+    }
+
+    skill error_made(room, err, reason) {
+        out failures.error_object(room, shape, err, reason)
+    }
+
+    skill uncaught_text(room, v) {
+        out failures.uncaught_text(room, v)
+    }
+}

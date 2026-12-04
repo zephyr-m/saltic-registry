@@ -1,70 +1,26 @@
--- natives — родные функции V12: встроенные методы JS, написанные на Saltic
--- (у функции-объекта callable = -2 и имя в Room.builtin). Сейчас: Object (без
--- обёрток простых значений) с Object.prototype — valueOf и toString (ES5.1
--- §15.2.4.2: «[object Object]», у функции — Function, у undefined и null —
--- Undefined и Null), Object.defineProperty и getOwnPropertyDescriptor (§8.12.9:
--- свойства-данные и get / set, writable, enumerable, configurable; у
--- неизменяемого — TypeError на попытку поменять). Ошибки движка как объекты JS
--- (name, message; SyntaxError — у eval) и текст непойманного — тоже здесь;
--- глобальный eval — родной, исполняет машина (runner.eval_run). Остальное — шаг 10.
+-- object — Object и Object.prototype V12 (ES5.1 §15.2): Object(v) (без
+-- обёрток простых значений — дальше в шаге 10), Object.prototype.valueOf и
+-- toString («[object Object]», у функции — Function, у undefined и null —
+-- Undefined и Null, §15.2.4.2), Object.defineProperty и
+-- getOwnPropertyDescriptor (§8.12.9: данные и get / set, writable,
+-- enumerable, configurable; у неизменяемого — TypeError).
 --
--- Natives { kinds, weaving, js, problem, shape } — datum.Values, strand.Strands,
---     numeric.Numbers, причина отказа, Object.prototype
---     founded(room, global) -> Object.prototype: прототип, Object и методы;
---         undefined, NaN, Infinity — только чтение, не перечисляются
---     native_called(room, name, receiver, args) -> datum.Value; TypeError,
---         незнакомое имя — Unsupported
---     error_made(room, err, reason) -> объект ошибки; uncaught_text(room, v)
--- Внутри: planted(room, holder, key, name) — родная функция неперечисляемым
---     свойством; argument(args, n) -> аргумент или undefined; object_defined /
---     descriptor_made(room, args); flag(room, h, name, now) -> поле-булево
---     описания или now; same_kept(a, b) -> SameValue
+-- Objects { kinds, weaving, js, problem } — datum.Values, strand.Strands,
+--     numeric.Numbers, причина отказа
+--     object_called(room, name, receiver, args, shape) -> datum.Value; TypeError,
+--         незнакомое имя — Unsupported (shape — Object.prototype)
+-- Внутри: object_defined(room, args) / descriptor_made(room, args, shape); flag(room, h,
+--     name, now) -> поле-булево описания или now; same_kept(a, b) -> SameValue
 
-use core.group
 use datum
 use strand
 use numeric
 
-Natives = Box {
+Objects = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
     js = numeric.Numbers {},
-    problem = "",
-    shape = -1
-
-    skill planted(room, holder, key, name) {
-        @made = room.created(-1)
-        room.made_native(made, name)
-        room.put_hidden(holder, weaving.woven(key), kinds.handle_of(made))
-        out made
-    }
-
-    skill founded(room, global) {
-        room.put(global, weaving.woven("undefined"), kinds.undefined_of())
-        room.put(global, weaving.woven("NaN"), kinds.figure_of(js.nan()))
-        room.put(global, weaving.woven("Infinity"), kinds.figure_of(js.infinite(no)))
-        @constants = ["undefined", "NaN", "Infinity"]
-        drum (constants) {
-            room.marked(global, weaving.woven(group.get(constants, beat)), no, no, no)
-        }
-        shape = room.created(-1)
-        planted(room, shape, "valueOf", "Object.prototype.valueOf")
-        planted(room, shape, "toString", "Object.prototype.toString")
-        @maker = planted(room, global, "Object", "Object")
-        room.put_hidden(maker, weaving.woven("prototype"), kinds.handle_of(shape))
-        room.put_hidden(shape, weaving.woven("constructor"), kinds.handle_of(maker))
-        planted(room, maker, "defineProperty", "Object.defineProperty")
-        planted(room, maker, "getOwnPropertyDescriptor", "Object.getOwnPropertyDescriptor")
-        planted(room, global, "eval", "eval")
-        out shape
-    }
-
-    skill argument(args, n) {
-        (n < group.count(args)) {
-            out kinds.copied(group.get(args, n))
-        }
-        out kinds.undefined_of()
-    }
+    problem = ""
 
     skill same_kept(a, b) {
         (((a.kind == datum.Kind.NUMBER) ○ (b.kind == datum.Kind.NUMBER)) == yes) {
@@ -83,7 +39,7 @@ Natives = Box {
         out kinds.truthy(room.looked(h, key))
     }
 
-    skill native_called(room, name, receiver, args) {
+    skill object_called(room, name, receiver, args, shape) {
         (name == "Object.prototype.valueOf") {
             out kinds.copied(receiver)
         }
@@ -105,7 +61,7 @@ Natives = Box {
             out kinds.words_of(weaving.woven("[object {kind}]"))
         }
         (name == "Object") {
-            @given = argument(args, 0)
+            @given = kinds.argument_at(args, 0)
             (given.kind == datum.Kind.OBJECT) {
                 out given
             }
@@ -119,20 +75,20 @@ Natives = Box {
             out object_defined(room, args)
         }
         (name == "Object.getOwnPropertyDescriptor") {
-            out descriptor_made(room, args)
+            out descriptor_made(room, args, shape)
         }
         problem = "нет родной функции {name}"
         out error.Unsupported
     }
 
     skill object_defined(room, args) {
-        @o = argument(args, 0)
-        @desc = argument(args, 2)
+        @o = kinds.argument_at(args, 0)
+        @desc = kinds.argument_at(args, 2)
         (((o.kind == datum.Kind.OBJECT) ○ (desc.kind == datum.Kind.OBJECT)) == no) {
             problem = "defineProperty: нужен объект и описание-объект"
             out error.TypeError
         }
-        @key = kinds.as_words(argument(args, 1))
+        @key = kinds.as_words(kinds.argument_at(args, 1))
         @d = desc.handle
         @wants_get = room.reaches(d, weaving.woven("get"))
         @wants_set = room.reaches(d, weaving.woven("set"))
@@ -210,13 +166,13 @@ Natives = Box {
         out o
     }
 
-    skill descriptor_made(room, args) {
-        @o = argument(args, 0)
+    skill descriptor_made(room, args, shape) {
+        @o = kinds.argument_at(args, 0)
         ((o.kind == datum.Kind.OBJECT) == no) {
             problem = "getOwnPropertyDescriptor: не объект"
             out error.TypeError
         }
-        @key = kinds.as_words(argument(args, 1))
+        @key = kinds.as_words(kinds.argument_at(args, 1))
         @h = o.handle
         (room.has_own(h, key) == no) {
             out kinds.undefined_of()
@@ -243,36 +199,5 @@ Natives = Box {
         room.put(made, weaving.woven("enumerable"), kinds.truth_of(room.enumerable(h, key)))
         room.put(made, weaving.woven("configurable"), kinds.truth_of(room.configurable(h, key)))
         out kinds.handle_of(made)
-    }
-
-    skill error_made(room, err, reason) {
-        @name = "TypeError"
-        (err == error.ReferenceError) {
-            name = "ReferenceError"
-        }
-        (err == error.RangeError) {
-            name = "RangeError"
-        }
-        (err == error.SyntaxError) {
-            name = "SyntaxError"
-        }
-        @made = room.created(shape)
-        room.put_hidden(made, weaving.woven("name"), kinds.words_of(weaving.woven(name)))
-        room.put_hidden(made, weaving.woven("message"), kinds.words_of(weaving.woven(reason)))
-        out kinds.handle_of(made)
-    }
-
-    skill uncaught_text(room, v) {
-        (v.kind == datum.Kind.OBJECT) {
-            @name = room.looked(v.handle, weaving.woven("name"))
-            @message = room.looked(v.handle, weaving.woven("message"))
-            ((name.kind == datum.Kind.STRING) ○ (message.kind == datum.Kind.STRING)) {
-                @left = weaving.unwoven(name.words)
-                @right = weaving.unwoven(message.words)
-                out "{left}: {right}"
-            }
-            out "[object]"
-        }
-        out weaving.unwoven(kinds.as_words(v))
     }
 }
