@@ -1,0 +1,103 @@
+-- x509 — проверка разбора сертификатов: 21 корневой из системы и 4 своих от
+-- openssl (EC P-256 с именами и звёздочкой, RSA без имён, CA с pathlen и
+-- GeneralizedTime, P-384) — каждое поле против эталона, сверенного со
+-- стандартной библиотекой ssl (cases.saltic, делает workbench/references/x509.py);
+-- совпадение хоста (RFC 6125); не сертификаты — ошибка.
+--
+-- Checks { kit, code, numbers } — cert(row) -> «» или имя первого несошедшегося
+--     поля; host(row) -> yes, если совпадение как в эталоне; bad(row) -> yes,
+--     если разбор упал
+-- program() -> none; TestsFailed
+
+use io
+use core.str
+use core.bytes
+use core.group
+use craft.text.parse
+use x509
+use checks.cases
+use tarantul.hex.hex
+
+Checks = Box {
+    kit = x509.X509 {},
+    code = hex.Hex {},
+    numbers = parse.Parse {}
+
+    skill cert(row) {
+        @made = kit.certificate(code.decode(group.get(row, 1))) rescue |err| {
+            out "разбор: {err}"
+        }
+        @size = bytes.count(made.tbs)
+        @wanted = [["версия", "{made.version}", 2], ["серийный", code.encode(made.serial), 3], ["подпись", made.signed_with, 4], ["выдавший", made.issuer_name, 5], ["владелец", made.subject_name, 6], ["с", made.since, 7], ["по", made.until, 8], ["ключ", made.key_kind, 9], ["кривая", made.key_curve, 10], ["байты ключа", code.encode(made.key), 11], ["имена", str.join(made.names, ","), 12], ["pathlen", "{made.path_most}", 14], ["начало TBS", "{made.tbs_start}", 15], ["длина TBS", "{size}", 16], ["байты подписи", code.encode(made.signature), 17]]
+        drum (wanted) {
+            @check = group.get(wanted, beat)
+            ((group.get(check, 1) == group.get(row, group.get(check, 2))) == no) {
+                out group.get(check, 0)
+            }
+        }
+        @authority = "no"
+        (made.authority == yes) {
+            authority = "yes"
+        }
+        ((authority == group.get(row, 13)) == no) {
+            out "CA"
+        }
+        out ""
+    }
+
+    skill host(row) {
+        @made = x509.Certificate {
+            names = group.without(str.split(group.get(row, 1), ","), "")
+        }
+        @answer = "no"
+        (kit.matches(made, group.get(row, 2)) == yes) {
+            answer = "yes"
+        }
+        out (answer == group.get(row, 3))
+    }
+
+    skill bad(row) {
+        @failed = no
+        kit.certificate(code.decode(group.get(row, 1))) rescue |err| {
+            failed = yes
+        }
+        out failed
+    }
+}
+
+program() {
+    @probe = Checks {}
+    @wrong = 0
+    drum (cases.CASES) {
+        @case = group.get(cases.CASES, beat)
+        @kind = group.get(case, 0)
+        pick {
+            (kind == "cert") {
+                @missed = probe.cert(case)
+                ((missed == "") == no) {
+                    wrong = wrong + 1
+                    io.show("x509: сертификат {beat} — не сошлось: {missed}")
+                }
+            }
+            (kind == "host") {
+                (probe.host(case) == no) {
+                    wrong = wrong + 1
+                    io.show("x509: хост {beat} — не сошлось")
+                }
+            }
+            (kind == "bad") {
+                (probe.bad(case) == no) {
+                    wrong = wrong + 1
+                    io.show("x509: не сертификат {beat} — прошёл без ошибки")
+                }
+            }
+        }
+    }
+    (wrong > 0) {
+        io.show("x509: не сошлось {wrong}")
+        out error.TestsFailed
+    }
+    @total = group.count(cases.CASES)
+    io.show("x509: {total} случаев сошлись")
+    out none
+}

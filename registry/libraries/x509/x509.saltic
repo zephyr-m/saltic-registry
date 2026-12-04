@@ -1,0 +1,217 @@
+-- x509 — разбор сертификата X.509 (RFC 5280) из DER поверх asn1: кому выдан и
+-- кем (CN и сырые имена — для цепочки), сроки, ключ (алгоритм, кривая, байты),
+-- имена DNS (subjectAltName), CA ли (basicConstraints), подпись и подписанная
+-- часть TBS — для проверки подписи (пакет trust). Совпадение имени хоста по
+-- RFC 6125: только subjectAltName (CN не смотрим), звёздочка — одна левая
+-- метка. Кирпич TLS 1.3 (решение автора 04.12.2026). Подпись НЕ проверяет.
+--
+-- Certificate { version, serial, signed_with, issuer, subject, issuer_name,
+--     subject_name, since, until, key_kind, key_curve, key, names, authority,
+--     path_most, tbs, tbs_start, signature } — версия (1…3), серийный номер
+--     (байты как есть), OID подписи, выдавший и владелец (сырой DER Name),
+--     их CN, сроки «ГГГГММДДЧЧММССZ», OID ключа и кривой («» у RSA), байты
+--     ключа, имена DNS, CA ли, pathlen (−1 — нет), байты TBS и где они
+--     начинаются, байты подписи
+-- X509 { reader, digits } — reader — asn1.Asn1, digits — craft.text.parse
+--     certificate(data) -> Certificate; BadCertificate, BadDer (asn1)
+--     matches(certificate, host) -> yes, если хост подходит под имена DNS
+-- Внутри: part(items, index) -> элемент или BadCertificate; moment(data, node)
+--     -> срок; common(data, name) -> CN или «»; extended(data, holder, made) —
+--     имена и CA из расширений; fits(name, host) -> yes, если одно имя подходит;
+--     OID_* — расширения и CN; SEQUENCE, OID, BOOLEAN, INTEGER — теги
+
+use core.str
+use core.bytes
+use core.group
+use craft.text.parse
+use tarantul.asn1.asn1
+
+SEQUENCE = 16
+OID = 6
+BOOLEAN = 1
+INTEGER = 2
+UTC_TIME = 23
+OID_NAME = "2.5.4.3"
+OID_NAMES = "2.5.29.17"
+OID_CONSTRAINTS = "2.5.29.19"
+
+Certificate = Box {
+    version = 1,
+    serial = bytes.new(0),
+    signed_with = "",
+    issuer = bytes.new(0),
+    subject = bytes.new(0),
+    issuer_name = "",
+    subject_name = "",
+    since = "",
+    until = "",
+    key_kind = "",
+    key_curve = "",
+    key = bytes.new(0),
+    names = [],
+    authority = no,
+    path_most = -1,
+    tbs = bytes.new(0),
+    tbs_start = 0,
+    signature = bytes.new(0)
+}
+
+X509 = Box {
+    reader = asn1.Asn1 {},
+    digits = parse.Parse {}
+
+    skill part(items, index) {
+        (index >= group.count(items)) {
+            out error.BadCertificate
+        }
+        out group.get(items, index)
+    }
+
+    skill moment(data, node) {
+        @text = str.from_bytes(reader.words(data, node))
+        (node.tag == UTC_TIME) {
+            (digits.parse_number(str.slice(text, 0, 2)) < 50) {
+                out str.concat("20", text)
+            }
+            out str.concat("19", text)
+        }
+        out text
+    }
+
+    skill common(data, name) {
+        @sets = reader.children(data, name)
+        drum (sets) {
+            @pieces = reader.children(data, group.get(sets, beat))
+            drum (pieces) {
+                @pair = reader.children(data, group.get(pieces, beat))
+                (group.count(pair) == 2) {
+                    (reader.oid(data, group.get(pair, 0)) == OID_NAME) {
+                        out str.from_bytes(reader.octets(data, group.get(pair, 1)))
+                    }
+                }
+            }
+        }
+        out ""
+    }
+
+    skill extended(data, holder, made) {
+        @list = reader.element(data, holder.start)
+        @items = reader.children(data, list)
+        drum (items) {
+            @bits = reader.children(data, group.get(items, beat))
+            @ident = reader.oid(data, part(bits, 0))
+            @value = group.get(bits, group.count(bits) - 1)
+            @inside = reader.element(data, value.start)
+            (ident == OID_NAMES) {
+                @general = reader.children(data, inside)
+                drum (general) {
+                    @one = group.get(general, beat)
+                    ((one.kind == 2) ○ (one.tag == 2)) {
+                        made.names = group.add(made.names, str.from_bytes(reader.octets(data, one)))
+                    }
+                }
+            }
+            (ident == OID_CONSTRAINTS) {
+                @rules = reader.children(data, inside)
+                drum (rules) {
+                    @rule = group.get(rules, beat)
+                    (((rule.kind == 0) ○ (rule.tag == BOOLEAN)) ○ (rule.length == 1)) {
+                        made.authority = (bytes.get(data, rule.start) > 0)
+                    }
+                    ((rule.kind == 0) ○ (rule.tag == INTEGER)) {
+                        made.path_most = reader.small(data, rule)
+                    }
+                }
+            }
+        }
+        out made
+    }
+
+    skill certificate(data) {
+        @top = reader.element(data, 0)
+        ((((top.kind == 0) ○ (top.tag == SEQUENCE)) ○ (top.end == bytes.count(data))) == no) {
+            out error.BadCertificate
+        }
+        @parts = reader.children(data, top)
+        ((group.count(parts) == 3) == no) {
+            out error.BadCertificate
+        }
+        @signed = part(parts, 0)
+        (signed.built == no) {
+            out error.BadCertificate
+        }
+        @fields = reader.children(data, signed)
+        @made = Certificate {}
+        @at = 0
+        @first = part(fields, 0)
+        ((first.kind == 2) ○ (first.tag == 0)) {
+            made.version = reader.small(data, reader.element(data, first.start)) + 1
+            at = 1
+        }
+        @serial = part(fields, at)
+        ((serial.tag == INTEGER) == no) {
+            out error.BadCertificate
+        }
+        made.serial = reader.octets(data, serial)
+        @issuer = part(fields, at + 2)
+        @subject = part(fields, at + 4)
+        made.issuer = bytes.slice(data, issuer.head, issuer.end)
+        made.subject = bytes.slice(data, subject.head, subject.end)
+        made.issuer_name = common(data, issuer)
+        made.subject_name = common(data, subject)
+        @times = reader.children(data, part(fields, at + 3))
+        made.since = moment(data, part(times, 0))
+        made.until = moment(data, part(times, 1))
+        @info = reader.children(data, part(fields, at + 5))
+        @method = reader.children(data, part(info, 0))
+        made.key_kind = reader.oid(data, part(method, 0))
+        (group.count(method) > 1) {
+            @curve = group.get(method, 1)
+            ((curve.kind == 0) ○ (curve.tag == OID)) {
+                made.key_curve = reader.oid(data, curve)
+            }
+        }
+        made.key = reader.bits(data, part(info, 1))
+        drum (group.count(fields) - at - 6) {
+            @extra = group.get(fields, at + 6 + beat)
+            ((extra.kind == 2) ○ (extra.tag == 3)) {
+                made = extended(data, extra, made)
+            }
+        }
+        @scheme = reader.children(data, part(parts, 1))
+        made.signed_with = reader.oid(data, part(scheme, 0))
+        made.signature = reader.bits(data, part(parts, 2))
+        made.tbs = bytes.slice(data, signed.head, signed.end)
+        made.tbs_start = signed.head
+        out made
+    }
+
+    skill fits(name, host) {
+        @wanted = str.lower(name)
+        (wanted == host) {
+            out yes
+        }
+        (str.starts_with(wanted, "*.") == no) {
+            out no
+        }
+        @labels = str.split(host, ".")
+        ((group.count(labels) < 2) ○○ (str.bytes(group.get(labels, 0)) == 0)) {
+            out no
+        }
+        @rest = str.join(group.slice(labels, 1, group.count(labels)), ".")
+        out (rest == str.slice(wanted, 2, str.bytes(wanted)))
+    }
+
+    skill matches(certificate, host) {
+        @plain = str.lower(host)
+        (str.ends_with(plain, ".") == yes) {
+            plain = str.slice(plain, 0, str.bytes(plain) - 1)
+        }
+        drum (certificate.names) {
+            (fits(group.get(certificate.names, beat), plain) == yes) {
+                out yes
+            }
+        }
+        out no
+    }
+}
