@@ -3,19 +3,25 @@
 -- тел функций; потом инструкции по порядку. Циклы, switch и метки держат свои
 -- прыжки break / continue (Loop) и вписывают адреса, когда конец известен.
 -- for-in — через скрытые имена «%keys…» и «%i…» (в JS таких имён не бывает).
--- Итог программы — значение последней инструкции-выражения (RESULT). function,
--- return, throw, try, with — шаги 6б и 6в (сейчас — Unsupported).
+-- Итог программы — значение последней инструкции-выражения (RESULT). Тело
+-- каждой функции — свой bytecode.Code в общем списке bodies программы: сначала
+-- functions_in компилирует все функции тела и пишет «место → номер» в код
+-- (у Box один хозяин — узлы не храним), потом CLOSURE берёт номер по месту.
+-- Объявления function всплывают раньше инструкций. with, throw, try —
+-- 6в (сейчас — Unsupported).
 --
 -- Loop { label, switching, breaks, continues } — метка, это switch (continue
 --     идёт мимо), адреса прыжков break и continue
--- Stating { forms, weaving, js, kinds, loops, hidden, pending } — выражения
+-- Stating { forms, weaving, js, kinds, loops, hidden, pending, bodies } — выражения
 --     (expressing), строки, числа, значения; открытые циклы; счётчик скрытых
---     имён; метка для следующего цикла
---     programmed(tree) -> bytecode.Code — вся программа
--- Внутри: stated(code, tree) — одна инструкция; hoisted(items, found) ->
+--     имён; метка для следующего цикла; тела функций программы
+--     programmed(tree) -> bytecode.Code — вся программа (с bodies)
+-- Внутри: prepared(code, items) — всплытие и инструкции; declared_function;
+--     functions_in(code, items); body_of(tree) -> номер тела; stated(code, tree) —
+--     одна инструкция; hoisted(items, found) ->
 --     имена var; opened(switching) / closed(code, resume) — цикл; leapt(code,
 --     tree, breaking) — break / continue; looped_for / looped_in / looped_while
---     / looped_do / switched / labelled / branched / declared(code, tree)
+--     / looped_do / forked / labelled / branched / declared(code, tree)
 
 use core.str
 use core.group
@@ -40,20 +46,84 @@ Stating = Box {
     kinds = datum.Values {},
     loops = [],
     hidden = 0,
-    pending = ""
+    pending = "",
+    bodies = []
 
     skill programmed(tree) {
         @code = bytecode.Code {}
         loops = []
-        @names = hoisted(tree.items, [])
+        bodies = []
+        prepared(code, tree.items)
+        code.emitted(opcode.Op.HALT, 0, 0)
+        code.bodies = bodies
+        bodies = []
+        out code
+    }
+
+    skill prepared(code, items) {
+        functions_in(code, items)
+        @names = hoisted(items, [])
         drum (names) {
             code.emitted(opcode.Op.DECLARE, forms.name_in(code, group.get(names, beat)), 0)
         }
-        drum (tree.items) {
-            stated(code, group.get(tree.items, beat))
+        drum (items) {
+            @item = group.get(items, beat)
+            (item.kind == "function") {
+                declared_function(code, item)
+            }
         }
-        code.emitted(opcode.Op.HALT, 0, 0)
-        out code
+        drum (items) {
+            @item = group.get(items, beat)
+            ((item.kind == "function") == no) {
+                stated(code, item)
+            }
+        }
+        out none
+    }
+
+    skill declared_function(code, tree) {
+        code.emitted(opcode.Op.CLOSURE, code.closure_index(tree.place), 0)
+        code.emitted(opcode.Op.STORE, forms.name_in(code, tree.text), 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        out none
+    }
+
+    skill functions_in(code, items) {
+        drum (items) {
+            @item = group.get(items, beat)
+            pick {
+                ((item.kind == "function") ○○ (item.kind == "lambda")) {
+                    code.closure_noted(item.place, body_of(item))
+                }
+                {
+                    functions_in(code, item.items)
+                }
+            }
+        }
+        out none
+    }
+
+    skill body_of(tree) {
+        @body = bytecode.Code {
+            label = tree.text
+        }
+        (tree.kind == "function") {
+            body.label = ""
+        }
+        @params = group.get(tree.items, 0)
+        drum (params.items) {
+            @param = group.get(params.items, beat)
+            body.params = group.add(body.params, weaving.woven(param.text))
+        }
+        @saved = loops
+        loops = []
+        @block = group.get(tree.items, 1)
+        prepared(body, block.items)
+        body.emitted(opcode.Op.UNDEFINED, 0, 0)
+        body.emitted(opcode.Op.RETURN, 0, 0)
+        loops = saved
+        bodies = group.add(bodies, body)
+        out group.count(bodies) - 1
     }
 
     skill hoisted(items, found) {
@@ -169,6 +239,18 @@ Stating = Box {
             }
             (kind == "label") {
                 labelled(code, tree)
+            }
+            (kind == "function") {
+                declared_function(code, tree)
+            }
+            (kind == "return") {
+                (group.count(tree.items) > 0) {
+                    forms.compiled(code, group.get(tree.items, 0))
+                }
+                (group.count(tree.items) == 0) {
+                    code.emitted(opcode.Op.UNDEFINED, 0, 0)
+                }
+                code.emitted(opcode.Op.RETURN, 0, 0)
             }
             (kind == "switch") {
                 forked(code, tree)

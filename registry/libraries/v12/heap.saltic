@@ -6,16 +6,22 @@
 -- в конец), поиск по ключу — словарь;
 -- значение кладётся копией. Прототип — номер другого объекта или -1 (§8.6.2).
 --
--- Room { prototype, keys, cells, places, alive } — объект: прототип; ключи
+-- Room { prototype, callable, closure, keys, cells, places, alive, hidden } — объект:
+--     прототип; у функции — номер тела (callable, иначе -1) и окружение, где её
+--     создали (closure); ключи
 --     (strand.Strand) по порядку; значения (datum.Value) на тех же местах;
---     places — словарь «ключ текстом → место»; alive — живо ли свойство
+--     places — словарь «ключ текстом → место»; alive — живо ли свойство;
+--     hidden — не перечисляется в for-in (DontEnum: prototype, constructor…)
 -- Heap { rooms, kinds, weaving } — все объекты запуска; datum.Values, strand.Strands
 --     created(prototype) -> номер нового объекта
 --     own(h, key) -> datum.Value или undefined; has_own(h, key) -> yes/no
 --     looked(h, key) -> значение по цепочке прототипов ([[Get]], §8.12.3)
 --     reaches(h, key) -> yes/no — in (§8.12.6); put(h, key, v) — своё
 --         свойство (копия v); erased(h, key) -> yes (delete); own_keys(h) ->
---         группа ключей по порядку; prototype_of(h) -> номер или -1
+--         группа ключей по порядку; shown_keys(h) — только перечисляемые;
+--         put_hidden(h, key, v) — неперечисляемое; prototype_of(h) -> номер или -1;
+--         made_callable(h, body, closure_scope) — сделать функцией;
+--         callable_of(h) / closure_of(h) -> номер тела / окружение (-1 — нет)
 -- Внутри: spot(h, key) -> место свойства или -1; ключ для словаря —
 --     strand.keyed
 
@@ -27,9 +33,12 @@ use datum
 
 Room = Box {
     prototype = -1,
+    callable = -1,
+    closure = -1,
     keys = [],
     cells = [],
     alive = [],
+    hidden = [],
     places = dict.new()
 }
 
@@ -48,6 +57,23 @@ Heap = Box {
     skill prototype_of(h) {
         @room = group.get(rooms, h)
         out room.prototype
+    }
+
+    skill made_callable(h, body, closure_scope) {
+        @room = group.get(rooms, h)
+        room.callable = body
+        room.closure = closure_scope
+        out none
+    }
+
+    skill callable_of(h) {
+        @room = group.get(rooms, h)
+        out room.callable
+    }
+
+    skill closure_of(h) {
+        @room = group.get(rooms, h)
+        out room.closure
     }
 
     skill spot(h, key) {
@@ -118,6 +144,7 @@ Heap = Box {
         })
         room.cells = group.add(room.cells, kept)
         room.alive = group.add(room.alive, yes)
+        room.hidden = group.add(room.hidden, no)
         out none
     }
 
@@ -135,6 +162,27 @@ Heap = Box {
         @made = []
         drum (room.keys) {
             (group.get(room.alive, beat) == yes) {
+                @key = group.get(room.keys, beat)
+                made = group.add(made, strand.Strand {
+                    units = key.units
+                })
+            }
+        }
+        out made
+    }
+
+    skill put_hidden(h, key, v) {
+        put(h, key, v)
+        @room = group.get(rooms, h)
+        room.hidden = group.replaced(room.hidden, spot(h, key), yes)
+        out none
+    }
+
+    skill shown_keys(h) {
+        @room = group.get(rooms, h)
+        @made = []
+        drum (room.keys) {
+            ((group.get(room.alive, beat) == yes) ○ (group.get(room.hidden, beat) == no)) {
                 @key = group.get(room.keys, beat)
                 made = group.add(made, strand.Strand {
                     units = key.units

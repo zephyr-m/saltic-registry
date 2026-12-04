@@ -2,8 +2,9 @@
 -- (opcode) в код (bytecode.Code). Литералы — константы; имена — LOAD/STORE;
 -- && и || — с прыжком, значение остаётся; ?: — два прыжка; составное
 -- присваивание поля — DUPLICATE_PAIR, GET, действие, SET; литерал массива —
--- объект с ключами «0», «1»… (дыра — ключа нет) и length. Функции, this, get /
--- set, вызовы, new и instanceof — шаг 6б; регулярки — шаг 11 (сейчас —
+-- объект с ключами «0», «1»… (дыра — ключа нет) и length. Функция — CLOSURE,
+-- тело докомпилирует stating; вызов — this, f, аргументы, CALL (у o.f() this —
+-- o); new — NEW. get / set — со свойствами-описаниями; регулярки — шаг 11 (сейчас —
 -- Unsupported).
 --
 -- Expressing { kinds, js, weaving } — datum.Values, numeric.Numbers,
@@ -13,7 +14,8 @@
 --     text_constant(code, s) — CONSTANT строки; simple(code, op) — команда без
 --     аргументов; key_of(field) -> strand.Strand ключа литерала объекта;
 --     binary_op(text) -> opcode.Op; unary_of / update_of / assign_of /
---     logical_of / chosen_of / array_of / object_of / sequence_of(code, tree)
+--     logical_of / chosen_of / listing / furnished / sequence_of /
+--     called_of(code, tree)
 
 use core.str
 use core.group
@@ -111,6 +113,25 @@ Expressing = Box {
             (kind == "object") {
                 out furnished(code, tree)
             }
+            (kind == "this") {
+                out simple(code, opcode.Op.THIS)
+            }
+            (kind == "lambda") {
+                code.emitted(opcode.Op.CLOSURE, code.closure_index(tree.place), 0)
+                out none
+            }
+            (kind == "call") {
+                out called_of(code, tree)
+            }
+            (kind == "new") {
+                compiled(code, child(tree, 0))
+                @count = group.count(tree.items) - 1
+                drum (count) {
+                    compiled(code, child(tree, beat + 1))
+                }
+                code.emitted(opcode.Op.NEW, count, 0)
+                out none
+            }
         }
         out error.Unsupported
     }
@@ -174,11 +195,42 @@ Expressing = Box {
             (text == ">=") {
                 out opcode.Op.GREATER_EQUAL
             }
+            (text == "instanceof") {
+                out opcode.Op.INSTANCEOF
+            }
             (text == "in") {
                 out opcode.Op.IN
             }
         }
         out error.Unsupported
+    }
+
+    skill called_of(code, tree) {
+        @callee = child(tree, 0)
+        pick {
+            (callee.kind == "member") {
+                compiled(code, child(callee, 0))
+                simple(code, opcode.Op.DUPLICATE)
+                text_constant(code, weaving.woven(callee.text))
+                simple(code, opcode.Op.GET)
+            }
+            (callee.kind == "index") {
+                compiled(code, child(callee, 0))
+                simple(code, opcode.Op.DUPLICATE)
+                compiled(code, child(callee, 1))
+                simple(code, opcode.Op.GET)
+            }
+            {
+                simple(code, opcode.Op.UNDEFINED)
+                compiled(code, callee)
+            }
+        }
+        @count = group.count(tree.items) - 1
+        drum (count) {
+            compiled(code, child(tree, beat + 1))
+        }
+        code.emitted(opcode.Op.CALL, count, 0)
+        out none
     }
 
     skill logical_of(code, tree) {
