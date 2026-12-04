@@ -9,11 +9,15 @@
 --     assembler.Assembler, handshake.Handshake, открыт ли
 --     entered(host, port, path) — соединение, вход, сервер подтвердил ключ;
 --         ошибки http и tls13, BadUpgrade, BadAccept
---     message() -> тело следующего сообщения (буфер core.bytes; вид —
+--     awaited(ms) -> yes, если целое сообщение пришло (оно в gather.message,
+--         вид — gather.kind); всё пришедшее дочитывает, PING отвечает, новых байт
+--         ждёт не дольше ms (ms = 0 — не ждать: окно не замирает); с websocket 3
+--     message() -> тело следующего сообщения, ждёт сколько нужно (буфер core.bytes; вид —
 --         gather.kind); сервер закрыл — Closed; ошибки кадров — BadFrame
 --     say(text) — текстовое сообщение; sent(opcode, payload) — любой кадр
 --     hang_up() — CLOSE и закрыть канал
--- Внутри: noise(count) -> случайные байты; LIMIT — кадров и записей на одно
+-- Внутри: noise(count) -> случайные байты; PATIENCE — мс одного ожидания в
+--     message; LIMIT — кадров и записей на одно
 --     сообщение
 
 use core.str
@@ -26,6 +30,7 @@ use handshake
 use tarantul.http.http
 
 LIMIT = 100000
+PATIENCE = 1000
 
 WebSocket = Box {
     client = http.Http {},
@@ -47,13 +52,23 @@ WebSocket = Box {
     }
 
     skill message() {
+        drum (LIMIT) {
+            (awaited(PATIENCE) == yes) {
+                out gather.message
+            }
+        }
+        out error.Closed
+    }
+
+    skill awaited(ms) {
         @link = client.link
+        @wait = ms
         drum (LIMIT) {
             (flow.ready() == yes) {
                 @what = gather.took(flow.taken())
                 pick {
                     (what == "message") {
-                        out gather.message
+                        out yes
                     }
                     (what == "ping") {
                         sent(frame.PONG, gather.reply)
@@ -65,10 +80,14 @@ WebSocket = Box {
                 }
             }
             (flow.ready() == no) {
+                (link.waiting(wait) == no) {
+                    out no
+                }
                 flow.feed(link.incoming())
+                wait = 0
             }
         }
-        out error.Closed
+        out no
     }
 
     skill say(text) {

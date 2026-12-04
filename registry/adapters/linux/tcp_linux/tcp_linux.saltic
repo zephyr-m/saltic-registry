@@ -2,14 +2,16 @@
 -- сокеты хоста (core.socket), всю работу TCP (номера, подтверждения, повторы)
 -- делает Linux. Свой TCP на Saltic — библиотека tcp. Причина сбоя — в имени
 -- ошибки (ConnectionRefused, NetworkUnreachable, ConnectionReset…).
--- Пока ждёт без предела: у сокетов языка нет таймаутов (нужен родной poll или
--- setsockopt в core.socket); запись в закрытое собеседником соединение роняет
--- программу сигналом SIGPIPE (нужен send с MSG_NOSIGNAL) — оба пункта в паспорте.
+-- Ждать можно с пределом: waiting(ms) — родной core.socket.poll (с tcp_linux 10,
+-- 05.12.2026); запись в закрытое собеседником соединение роняет
+-- программу сигналом SIGPIPE (нужен send с MSG_NOSIGNAL) — в паспорте.
 --
 -- Link { fd, open } — соединение, хозяин модуля (закон 22; фабрика connect и помощники
 --     адреса — его навыки): tcp_linux.Link {}, потом connect(…) -> открытый Link
 --     send(data) — отправить буфер core.bytes целиком (дописывает, пока не уйдёт всё)
 --     receive(limit) -> буфер до limit байтов; собеседник закрыл — ConnectionClosed
+--     waiting(ms) -> yes, если есть что читать (или собеседник закрыл — receive
+--         скажет), за ms мс; ms = 0 — не ждать
 --     close() — закрыть; дальше send / receive — SocketClosed
 --     Сбои связи — ошибками core.socket с причиной: ConnectionReset,
 --     ConnectionClosed, ConnectionTimedOut, прочее — Socket
@@ -61,6 +63,13 @@ Link = Box {
         @buffer = bytes.new(limit)
         @got = socket.read(fd, buffer)
         out bytes.slice(buffer, 0, got)
+    }
+
+    skill waiting(ms) {
+        (open == no) {
+            out error.SocketClosed
+        }
+        out socket.poll(fd, ms)
     }
 
     skill close() {
