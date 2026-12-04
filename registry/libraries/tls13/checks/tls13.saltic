@@ -1,0 +1,125 @@
+-- tls13 — проверка слоёв без сети: ключевое расписание (6 случайных
+-- переписок — секреты, ключи, векторы, Finished), ClientHello байт в байт (3
+-- хоста), ServerHello (обычный и 4 отказа), nonce записи (номера до 2^40) —
+-- против эталона на Python hmac и struct (cases.saltic, делает
+-- workbench/references/tls13.py); запись туда и обратно (sealed → opened) и
+-- подделка — Forged. Живое рукопожатие — проба с openssl s_server (паспорт).
+--
+-- Checks { plan, greet, wire, code, numbers } — check(row) -> «» или что не сошлось
+-- program() -> none; TestsFailed
+
+use io
+use core.str
+use core.bytes
+use core.group
+use craft.text.parse
+use schedule
+use hello
+use record
+use checks.cases
+use tarantul.hex.hex
+
+Checks = Box {
+    plan = schedule.Schedule {},
+    greet = hello.Hello {},
+    wire = record.Record {},
+    code = hex.Hex {},
+    numbers = parse.Parse {}
+
+    skill planned(row) {
+        @secret = plan.handshake(code.decode(group.get(row, 1)))
+        @first = code.decode(group.get(row, 2))
+        @second = code.decode(group.get(row, 3))
+        @c_hs = plan.traffic(secret, "c hs traffic", first)
+        @s_hs = plan.traffic(secret, "s hs traffic", first)
+        @top = plan.master(secret)
+        @c_ap = plan.traffic(top, "c ap traffic", second)
+        @s_ap = plan.traffic(top, "s ap traffic", second)
+        @made = [c_hs, s_hs, c_ap, s_ap]
+        drum ([c_hs, s_hs, c_ap, s_ap]) {
+            @pair = plan.keys(group.get([c_hs, s_hs, c_ap, s_ap], beat))
+            made = group.add(made, group.get(pair, 0))
+            made = group.add(made, group.get(pair, 1))
+        }
+        made = group.add(made, plan.finished(c_hs, second))
+        drum (made) {
+            ((code.encode(group.get(made, beat)) == group.get(row, 4 + beat)) == no) {
+                out "расписание, поле {beat}"
+            }
+        }
+        out ""
+    }
+
+    skill check(row) {
+        @kind = group.get(row, 0)
+        pick {
+            (kind == "schedule") {
+                out planned(row)
+            }
+            (kind == "client") {
+                @made = greet.client(code.decode(group.get(row, 1)), code.decode(group.get(row, 2)), code.decode(group.get(row, 3)), group.get(row, 4))
+                (code.encode(made) == group.get(row, 5)) {
+                    out ""
+                }
+                out "ClientHello"
+            }
+            (kind == "server") {
+                @answer = ""
+                @key = greet.server(code.decode(group.get(row, 1))) rescue |err| {
+                    answer = "{err}"
+                    bytes.new(0)
+                }
+                ((answer == group.get(row, 3)) == no) {
+                    out "ServerHello: {answer}"
+                }
+                ((code.encode(key) == group.get(row, 2)) == no) {
+                    out "ServerHello: ключ"
+                }
+                out ""
+            }
+        }
+        @nonce = wire.nonce(code.decode(group.get(row, 1)), numbers.parse_number(group.get(row, 2)))
+        (code.encode(nonce) == group.get(row, 3)) {
+            out ""
+        }
+        out "nonce"
+    }
+}
+
+program() {
+    @probe = Checks {}
+    @wire = record.Record {}
+    @code = hex.Hex {}
+    @wrong = 0
+    drum (cases.CASES) {
+        @case = group.get(cases.CASES, beat)
+        @missed = probe.check(case)
+        ((missed == "") == no) {
+            wrong = wrong + 1
+            io.show("tls13: случай {beat} — не сошлось: {missed}")
+        }
+    }
+    @keys = [code.decode("000102030405060708090a0b0c0d0e0f"), code.decode("a0a1a2a3a4a5a6a7a8a9aaab")]
+    @message = code.decode("474554202f20485454502f312e310d0a")
+    @sealed = wire.sealed(keys, 7, 23, message)
+    @back = wire.opened(keys, 7, bytes.slice(sealed, 0, 5), bytes.slice(sealed, 5, bytes.count(sealed)))
+    (((group.get(back, 0) == 23) ○ (code.encode(group.get(back, 1)) == code.encode(message))) == no) {
+        wrong = wrong + 1
+        io.show("tls13: запись туда и обратно не сошлась")
+    }
+    @forged = "прошло"
+    wire.opened(keys, 8, bytes.slice(sealed, 0, 5), bytes.slice(sealed, 5, bytes.count(sealed))) rescue |err| {
+        forged = "{err}"
+    }
+    ((forged == "Forged") == no) {
+        wrong = wrong + 1
+        io.show("tls13: чужой номер записи — {forged}, ждали Forged")
+    }
+    (wrong > 0) {
+        io.show("tls13: не сошлось {wrong}")
+        out error.TestsFailed
+    }
+    @total = group.count(cases.CASES) + 2
+    io.show("tls13: {total} случаев сошлись")
+    out none
+}

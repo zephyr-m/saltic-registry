@@ -1,0 +1,52 @@
+-- schedule — ключевое расписание TLS 1.3 (RFC 8446 §7.1) для набора
+-- TLS_AES_128_GCM_SHA256, ребёнок tls13: из общего секрета X25519 и хешей
+-- переписки — секреты рукопожатия и приложения, ключи и векторы записей,
+-- проверка Finished. Ключи — буферы core.bytes.
+--
+-- Schedule { kdf, hash } — hkdf.Hkdf и sha256.Sha256
+--     handshake(shared) -> секрет рукопожатия (early → derived → Extract с shared)
+--     master(secret) -> главный секрет из секрета рукопожатия
+--     traffic(secret, label, digest) -> секрет потока: Derive-Secret
+--         («c hs traffic», «s hs traffic», «c ap traffic», «s ap traffic»)
+--     keys(secret) -> [ключ 16 байт, вектор 12 байт] записей потока
+--     finished(secret, digest) -> verify_data Finished (HMAC ключом «finished»)
+-- Внутри: derived(secret) -> Derive-Secret «derived» от пустой переписки;
+--     HASH — байт хеша; KEY, VECTOR — байт ключа и вектора AES-128-GCM
+
+use core.bytes
+use tarantul.hkdf.hkdf
+use tarantul.sha256.sha256
+
+HASH = 32
+KEY = 16
+VECTOR = 12
+
+Schedule = Box {
+    kdf = hkdf.Hkdf {},
+    hash = sha256.Sha256 {}
+
+    skill derived(secret) {
+        out kdf.expand_label(secret, "derived", hash.digest(bytes.new(0)), HASH)
+    }
+
+    skill handshake(shared) {
+        @early = kdf.extract(bytes.new(0), bytes.new(HASH))
+        out kdf.extract(derived(early), shared)
+    }
+
+    skill master(secret) {
+        out kdf.extract(derived(secret), bytes.new(HASH))
+    }
+
+    skill traffic(secret, label, digest) {
+        out kdf.expand_label(secret, label, digest, HASH)
+    }
+
+    skill keys(secret) {
+        out [kdf.expand_label(secret, "key", bytes.new(0), KEY), kdf.expand_label(secret, "iv", bytes.new(0), VECTOR)]
+    }
+
+    skill finished(secret, digest) {
+        out hash.hmac(kdf.expand_label(secret, "finished", bytes.new(0), HASH), digest)
+    }
+}

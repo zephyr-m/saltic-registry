@@ -1,0 +1,115 @@
+-- hello — приветствия TLS 1.3 (RFC 8446 §4.1), ребёнок tls13: ClientHello с
+-- одним набором TLS_AES_128_GCM_SHA256, группой X25519, подписями ECDSA P-256,
+-- RSA-PSS и PKCS1 (SHA-256), версией 1.3 и именем сервера (SNI); разбор
+-- ServerHello — открытый ключ сервера. Сообщения — с заголовком рукопожатия
+-- (тип, 3 байта длины), без заголовка записи.
+--
+-- Hello { record, net } — record — tls13 record.Record (склейка буферов), net —
+--     wire.Wire (16 бит старшим вперёд)
+--     client(random, session, public, host) -> ClientHello
+--     server(message) -> открытый ключ X25519 сервера; Retry (HelloRetryRequest —
+--         пока не поддержан), NotTls13, UnsupportedSuite, UnsupportedGroup, BadHello
+-- Внутри: short(n) -> 2 байта (wire.put_word); extension(kind, data) ->
+--     расширение; RETRY — random у HelloRetryRequest; SUITE, GROUP, VERSION —
+--     TLS_AES_128_GCM_SHA256, X25519, TLS 1.3; KEY_SHARE, VERSIONS — номера расширений
+
+use core.str
+use core.bytes
+use core.group
+use record
+use tarantul.wire.wire
+
+SUITE = 4865
+GROUP = 29
+VERSION = 772
+KEY_SHARE = 51
+VERSIONS = 43
+RETRY = [207, 33, 173, 116, 229, 154, 97, 17, 190, 29, 140, 2, 30, 101, 184, 145, 194, 162, 17, 22, 122, 187, 140, 94, 7, 158, 9, 226, 200, 168, 51, 156]
+
+Hello = Box {
+    record = record.Record {},
+    net = wire.Wire {}
+
+    skill short(n) {
+        @made = bytes.new(2)
+        net.put_word(made, 0, n)
+        out made
+    }
+
+    skill extension(kind, data) {
+        out record.glued([short(kind), short(bytes.count(data)), data])
+    }
+
+    skill client(random, session, public, host) {
+        @size = str.bytes(host)
+        @name = bytes.new(size)
+        drum (size) {
+            bytes.set(name, beat, str.byte(host, beat))
+        }
+        @named = extension(0, record.glued([short(size + 3), bytes.from_group([0]), short(size), name]))
+        @groups = extension(10, bytes.from_group([0, 2, 0, GROUP]))
+        @signatures = extension(13, bytes.from_group([0, 6, 4, 3, 8, 4, 4, 1]))
+        @versions = extension(VERSIONS, bytes.from_group([2, VERSION / 256, VERSION % 256]))
+        @shares = extension(KEY_SHARE, record.glued([short(36), short(GROUP), short(32), public]))
+        @extensions = record.glued([named, groups, signatures, versions, shares])
+        @body = record.glued([bytes.from_group([3, 3]), random, bytes.from_group([bytes.count(session)]), session, bytes.from_group([0, 2, SUITE / 256, SUITE % 256, 1, 0]), short(bytes.count(extensions)), extensions])
+        @length = bytes.count(body)
+        out record.glued([bytes.from_group([1, length / 65536, (length / 256) % 256, length % 256]), body])
+    }
+
+    skill server(message) {
+        @total = bytes.count(message)
+        ((total < 44) ○○ ((bytes.get(message, 0) == 2) == no)) {
+            out error.BadHello
+        }
+        @same = 0
+        drum (RETRY) {
+            (bytes.get(message, 6 + beat) == group.get(RETRY, beat)) {
+                same = same + 1
+            }
+        }
+        (same == group.count(RETRY)) {
+            out error.Retry
+        }
+        @at = 39 + bytes.get(message, 38)
+        (at + 5 > total) {
+            out error.BadHello
+        }
+        ((net.word(message, at) == SUITE) == no) {
+            out error.UnsupportedSuite
+        }
+        @end = at + 5 + net.word(message, at + 3)
+        at = at + 5
+        @version = 0
+        @shared = bytes.new(0)
+        @group_seen = 0
+        drum (total) {
+            (at + 4 > end) {
+                leave
+            }
+            @kind = net.word(message, at)
+            @size = net.word(message, at + 2)
+            (at + 4 + size > end) {
+                out error.BadHello
+            }
+            (kind == VERSIONS) {
+                version = net.word(message, at + 4)
+            }
+            (kind == KEY_SHARE) {
+                group_seen = net.word(message, at + 4)
+                shared = bytes.slice(message, at + 8, at + 8 + net.word(message, at + 6))
+            }
+            at = at + 4 + size
+        }
+        ((version == VERSION) == no) {
+            out error.NotTls13
+        }
+        ((group_seen == GROUP) == no) {
+            out error.UnsupportedGroup
+        }
+        ((bytes.count(shared) == 32) == no) {
+            out error.BadHello
+        }
+        out shared
+    }
+}

@@ -1,0 +1,248 @@
+-- tls13 — клиент TLS 1.3 (RFC 8446) на своих кирпичах (решение автора
+-- 04.12.2026: «Saltic всё сам», путь к бирже): имя → адрес (dns), TCP хоста
+-- (tcp_linux), рукопожатие 1-RTT — X25519, TLS_AES_128_GCM_SHA256, SNI;
+-- ключевое расписание (schedule), записи (record), приветствия (hello);
+-- Finished сервера проверяется. Сертификаты сервера складываются в
+-- certificates (DER, первым — его собственный) для проверки цепочки — пакет
+-- trust; CertificateVerify пока НЕ проверяется: до trust сервер не
+-- удостоверен — подмену посредником это не ловит.
+-- Случайные байты — /dev/urandom через od (костыль: нужен getrandom в ядре языка).
+--
+-- Tls13 { link, pending, inbox, transcript, sending, receiving, sent, got,
+--     certificates } — соединение TCP, непрочитанные байты, недочитанные
+--     сообщения рукопожатия, переписка, ключи потоков, номера записей, цепочка
+--     connect(host, port) — открыть и пожать руки; ошибки dns, tcp_linux,
+--         hello, BadFinished, Alert, UnexpectedRecord
+--     send(data) — данные приложения; incoming() -> следующий кусок данных
+--         приложения; сервер закрыл — Closed; close() — close_notify и закрыть
+-- Внутри: fresh(count) -> случайные байты; pull(count) — дочитать до count;
+--     take(count) -> первые count байт; next_record() -> [тип, заголовок, тело];
+--     message() -> следующее сообщение рукопожатия; heard() -> хеш переписки;
+--     chain(message) -> сертификаты из Certificate; three(data, at) -> 24 бита;
+--     handshake(host) — рукопожатие
+-- CHUNK — байт чтения TCP; PIECE — данных в одной записи; HANDSHAKE, CHANGE,
+--     ALERT, APPLICATION — типы записей; FINISHED, CERTIFICATE — типы сообщений
+
+use core.str
+use core.bytes
+use core.group
+use core.process
+use schedule
+use hello
+use record
+use tarantul.hex.hex
+use tarantul.dns.dns
+use tarantul.sha256.sha256
+use tarantul.x25519.x25519
+use tarantul.tcp_linux.tcp_linux
+
+CHUNK = 16384
+PIECE = 16384
+HANDSHAKE = 22
+CHANGE = 20
+ALERT = 21
+APPLICATION = 23
+FINISHED = 20
+CERTIFICATE = 11
+
+Tls13 = Box {
+    link = tcp_linux.Link {},
+    pending = bytes.new(0),
+    inbox = bytes.new(0),
+    transcript = [],
+    sending = [],
+    receiving = [],
+    sent = 0,
+    got = 0,
+    certificates = [],
+    plan = schedule.Schedule {},
+    greet = hello.Hello {},
+    wire = record.Record {},
+    curve = x25519.X25519 {},
+    hash = sha256.Sha256 {},
+    code = hex.Hex {},
+    names = dns.Dns {}
+
+    skill fresh(count) {
+        @done = process.capture(["od", "-An", "-tx1", "-N", "{count}", "/dev/urandom"], "", [])
+        @plain = str.join(group.without(str.split(str.join(str.lines(done.output), " "), " "), ""), "")
+        out code.decode(plain)
+    }
+
+    skill pull(count) {
+        drum (count + 1) {
+            (bytes.count(pending) >= count) {
+                leave
+            }
+            pending = wire.glued([pending, link.receive(CHUNK)])
+        }
+    }
+
+    skill take(count) {
+        pull(count)
+        @head = bytes.slice(pending, 0, count)
+        pending = bytes.slice(pending, count, bytes.count(pending))
+        out head
+    }
+
+    skill next_record() {
+        @head = take(5)
+        @size = bytes.get(head, 3) * 256 + bytes.get(head, 4)
+        out [bytes.get(head, 0), head, take(size)]
+    }
+
+    skill three(data, at) {
+        out bytes.get(data, at) * 65536 + bytes.get(data, at + 1) * 256 + bytes.get(data, at + 2)
+    }
+
+    skill message() {
+        drum (CHUNK) {
+            (bytes.count(inbox) >= 4) {
+                @size = 4 + three(inbox, 1)
+                (bytes.count(inbox) >= size) {
+                    @made = bytes.slice(inbox, 0, size)
+                    inbox = bytes.slice(inbox, size, bytes.count(inbox))
+                    out made
+                }
+            }
+            @piece = next_record()
+            @kind = group.get(piece, 0)
+            (kind == ALERT) {
+                out error.Alert
+            }
+            ((kind == HANDSHAKE) ○ (group.count(receiving) == 0)) {
+                inbox = wire.glued([inbox, group.get(piece, 2)])
+            }
+            ((kind == APPLICATION) ○ (group.count(receiving) == 2)) {
+                @inner = wire.opened(receiving, got, group.get(piece, 1), group.get(piece, 2))
+                got = got + 1
+                (group.get(inner, 0) == ALERT) {
+                    out error.Alert
+                }
+                ((group.get(inner, 0) == HANDSHAKE) == no) {
+                    out error.UnexpectedRecord
+                }
+                inbox = wire.glued([inbox, group.get(inner, 1)])
+            }
+        }
+        out error.UnexpectedRecord
+    }
+
+    skill heard() {
+        out hash.digest(wire.glued(transcript))
+    }
+
+    skill chain(message) {
+        @found = []
+        @at = 5 + bytes.get(message, 4)
+        @end = at + 3 + three(message, at)
+        at = at + 3
+        drum (bytes.count(message)) {
+            (at + 3 > end) {
+                leave
+            }
+            @size = three(message, at)
+            found = group.add(found, bytes.slice(message, at + 3, at + 3 + size))
+            at = at + 3 + size
+            at = at + 2 + bytes.get(message, at) * 256 + bytes.get(message, at + 1)
+        }
+        out found
+    }
+
+    skill handshake(host) {
+        @secret = fresh(32)
+        @ours = greet.client(fresh(32), fresh(32), curve.public_of(secret), host)
+        transcript = [ours]
+        link.send(wire.plain(HANDSHAKE, ours))
+        @theirs = message()
+        transcript = group.add(transcript, theirs)
+        @early = plan.handshake(curve.shared(secret, greet.server(theirs)))
+        @first = heard()
+        @client_side = plan.traffic(early, "c hs traffic", first)
+        @server_side = plan.traffic(early, "s hs traffic", first)
+        receiving = plan.keys(server_side)
+        got = 0
+        drum (CHUNK) {
+            @next = message()
+            @kind = bytes.get(next, 0)
+            (kind == FINISHED) {
+                @expected = plan.finished(server_side, heard())
+                ((code.encode(bytes.slice(next, 4, bytes.count(next))) == code.encode(expected)) == no) {
+                    out error.BadFinished
+                }
+                transcript = group.add(transcript, next)
+                leave
+            }
+            (kind == CERTIFICATE) {
+                certificates = chain(next)
+            }
+            transcript = group.add(transcript, next)
+        }
+        @second = heard()
+        @top = plan.master(early)
+        @proof = plan.finished(client_side, second)
+        @closing = wire.glued([bytes.from_group([FINISHED, 0, 0, bytes.count(proof)]), proof])
+        link.send(wire.glued([wire.plain(CHANGE, bytes.from_group([1])), wire.sealed(plan.keys(client_side), 0, HANDSHAKE, closing)]))
+        sending = plan.keys(plan.traffic(top, "c ap traffic", second))
+        receiving = plan.keys(plan.traffic(top, "s ap traffic", second))
+        sent = 0
+        got = 0
+    }
+
+    skill connect(host, port) {
+        @literal = yes
+        link.sockaddr(host, port) rescue |err| {
+            literal = no
+        }
+        @place = host
+        (literal == no) {
+            @places = names.resolve(host)
+            (group.count(places) == 0) {
+                out error.NoAddress
+            }
+            place = group.get(places, 0)
+        }
+        link = link.connect(place, port)
+        handshake(host)
+    }
+
+    skill send(data) {
+        @total = bytes.count(data)
+        drum ((total + PIECE - 1) / PIECE) {
+            @from = beat * PIECE
+            @to = from + PIECE
+            (to > total) {
+                to = total
+            }
+            link.send(wire.sealed(sending, sent, APPLICATION, bytes.slice(data, from, to)))
+            sent = sent + 1
+        }
+    }
+
+    skill incoming() {
+        drum (CHUNK) {
+            @piece = next_record()
+            (group.get(piece, 0) == APPLICATION) {
+                @inner = wire.opened(receiving, got, group.get(piece, 1), group.get(piece, 2))
+                got = got + 1
+                @kind = group.get(inner, 0)
+                (kind == APPLICATION) {
+                    out group.get(inner, 1)
+                }
+                (kind == ALERT) {
+                    @body = group.get(inner, 1)
+                    (bytes.get(body, 1) == 0) {
+                        out error.Closed
+                    }
+                    out error.Alert
+                }
+            }
+        }
+        out error.UnexpectedRecord
+    }
+
+    skill close() {
+        link.send(wire.sealed(sending, sent, ALERT, bytes.from_group([1, 0]))) rescue |err| { none }
+        link.close()
+    }
+}

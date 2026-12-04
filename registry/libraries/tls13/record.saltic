@@ -1,0 +1,76 @@
+-- record — записи TLS 1.3 (RFC 8446 §5), ребёнок tls13: открытая запись
+-- (тип, 0x0303, длина, данные) и защищённая AES-128-GCM: внутри — данные,
+-- настоящий тип и нули; снаружи тип 23; nonce — вектор потока xor номер записи
+-- (8 байт старшим вперёд справа); дополнительные данные — заголовок записи.
+--
+-- Record { aead } — aead — aes.gcm.Gcm
+--     plain(kind, payload) -> открытая запись
+--     sealed(keys, number, kind, payload) -> защищённая запись (keys — [ключ, вектор])
+--     opened(keys, number, head, body) -> [тип, данные]; Forged (gcm), BadRecord
+--     nonce(vector, number) -> nonce записи
+--     glued(parts) -> буферы подряд одним буфером
+-- HEAD — байт заголовка; TAG — байт метки GCM; MOST — предел данных записи
+--     (2^14 + 256 у защищённой); APPLICATION — тип 23
+
+use core.num
+use core.bytes
+use core.group
+use tarantul.aes.gcm
+
+HEAD = 5
+TAG = 16
+MOST = 16640
+APPLICATION = 23
+
+Record = Box {
+    aead = gcm.Gcm {}
+
+    skill glued(parts) {
+        @items = []
+        drum (parts) {
+            items = group.concat(items, bytes.to_group(group.get(parts, beat)))
+        }
+        out bytes.from_group(items)
+    }
+
+    skill plain(kind, payload) {
+        @size = bytes.count(payload)
+        out glued([bytes.from_group([kind, 3, 3, size / 256, size % 256]), payload])
+    }
+
+    skill nonce(vector, number) {
+        @made = bytes.slice(vector, 0, bytes.count(vector))
+        @rest = number
+        drum (8) {
+            @at = bytes.count(vector) - 1 - beat
+            bytes.set(made, at, num.xor(bytes.get(vector, at), rest % 256))
+            rest = rest / 256
+        }
+        out made
+    }
+
+    skill sealed(keys, number, kind, payload) {
+        @inner = glued([payload, bytes.from_group([kind])])
+        @size = bytes.count(inner) + TAG
+        @head = bytes.from_group([APPLICATION, 3, 3, size / 256, size % 256])
+        @cipher = aead.seal(group.get(keys, 0), nonce(group.get(keys, 1), number), head, inner)
+        out glued([head, cipher])
+    }
+
+    skill opened(keys, number, head, body) {
+        (bytes.count(body) > MOST) {
+            out error.BadRecord
+        }
+        @inner = aead.open(group.get(keys, 0), nonce(group.get(keys, 1), number), head, body)
+        @end = bytes.count(inner)
+        drum (bytes.count(inner) + 1) {
+            (end == 0) {
+                out error.BadRecord
+            }
+            (bytes.get(inner, end - 1) == 0) {
+                end = end - 1
+            }
+        }
+        out [bytes.get(inner, end - 1), bytes.slice(inner, 0, end - 1)]
+    }
+}
