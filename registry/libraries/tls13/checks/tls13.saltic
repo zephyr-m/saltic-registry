@@ -1,11 +1,17 @@
 -- tls13 — проверка слоёв без сети: ключевое расписание (6 случайных
 -- переписок — секреты, ключи, векторы, Finished), ClientHello байт в байт (3
--- хоста), ServerHello (обычный и 4 отказа), nonce записи (номера до 2^40) —
--- против эталона на Python hmac и struct (cases.saltic, делает
+-- хоста с X25519; 2 — второй ClientHello с P-256, с cookie и без),
+-- ServerHello (X25519, P-256 из RFC 8448 и 6 отказов), HelloRetryRequest
+-- (из RFC 8448 с cookie, без cookie и 4 отказа), message_hash (2), пример RFC
+-- 8448 §5 целиком — общий секрет P-256 (ecdsa.shared), хеш переписки с
+-- message_hash, секреты c/s hs traffic; nonce записи (номера до 2^40) — против
+-- эталона на Python hmac и struct (cases.saltic, делает
 -- workbench/references/tls13.py); запись туда и обратно (sealed → unsealed) и
 -- подделка — Forged. Живое рукопожатие — проба с openssl s_server (паспорт).
 --
--- Checks { plan, greet, wire, code, numbers } — check(row) -> «» или что не сошлось
+-- Checks { plan, greet, wire, code, numbers, prime, hash } — check(row) -> «»
+--     или что не сошлось; greeted(row) — ServerHello и HelloRetryRequest;
+--     replayed(row) — пример RFC 8448 §5
 -- program() -> none; TestsFailed
 
 use io
@@ -18,13 +24,17 @@ use hello
 use record
 use checks.cases
 use tarantul.hex.hex
+use tarantul.ecdsa.ecdsa
+use tarantul.sha256.sha256
 
 Checks = Box {
     plan = schedule.Schedule {},
     greet = hello.Hello {},
     wire = record.Record {},
     code = hex.Hex {},
-    numbers = parse.Parse {}
+    numbers = parse.Parse {},
+    prime = ecdsa.Ecdsa {},
+    hash = sha256.Sha256 {}
 
     skill planned(row) {
         @secret = plan.handshake(code.decode(group.get(row, 1)))
@@ -50,6 +60,56 @@ Checks = Box {
         out ""
     }
 
+    skill greeted(row) {
+        @kind = group.get(row, 0)
+        @message = code.decode(group.get(row, 1))
+        @answer = ""
+        @found = [0, bytes.new(0)]
+        (kind == "server") {
+            @heard = greet.server(message) rescue |err| {
+                answer = "{err}"
+                [0, bytes.new(0)]
+            }
+            found = heard
+        }
+        (kind == "retry") {
+            @asked = greet.retry(message) rescue |err| {
+                answer = "{err}"
+                [0, bytes.new(0)]
+            }
+            found = asked
+        }
+        ((answer == group.get(row, 4)) == no) {
+            out "{kind}: {answer}"
+        }
+        (answer == "") {
+            @chosen = group.get(found, 0)
+            @data = code.encode(group.get(found, 1))
+            ((("{chosen}" == group.get(row, 2)) ○ (data == group.get(row, 3))) == no) {
+                out "{kind}: группа {chosen} или данные"
+            }
+        }
+        out ""
+    }
+
+    skill replayed(row) {
+        @shared = prime.shared(code.decode(group.get(row, 1)), code.decode(group.get(row, 2)))
+        ((code.encode(shared) == group.get(row, 7)) == no) {
+            out "RFC 8448: общий секрет P-256"
+        }
+        @heard = hash.digest(bytes.joined([plan.rehashed(code.decode(group.get(row, 3))), code.decode(group.get(row, 4)), code.decode(group.get(row, 5)), code.decode(group.get(row, 6))]))
+        ((code.encode(heard) == group.get(row, 8)) == no) {
+            out "RFC 8448: хеш переписки с message_hash"
+        }
+        @secret = plan.handshake(shared)
+        @c_hs = plan.traffic(secret, "c hs traffic", heard)
+        @s_hs = plan.traffic(secret, "s hs traffic", heard)
+        (((code.encode(c_hs) == group.get(row, 9)) ○ (code.encode(s_hs) == group.get(row, 10))) == no) {
+            out "RFC 8448: секреты hs traffic"
+        }
+        out ""
+    }
+
     skill check(row) {
         @kind = group.get(row, 0)
         pick {
@@ -57,25 +117,23 @@ Checks = Box {
                 out planned(row)
             }
             (kind == "client") {
-                @made = greet.client(code.decode(group.get(row, 1)), code.decode(group.get(row, 2)), code.decode(group.get(row, 3)), group.get(row, 4))
-                (code.encode(made) == group.get(row, 5)) {
+                @made = greet.client(code.decode(group.get(row, 1)), code.decode(group.get(row, 2)), numbers.parse_number(group.get(row, 3)), code.decode(group.get(row, 4)), group.get(row, 5), code.decode(group.get(row, 6)))
+                (code.encode(made) == group.get(row, 7)) {
                     out ""
                 }
                 out "ClientHello"
             }
-            (kind == "server") {
-                @answer = ""
-                @key = greet.server(code.decode(group.get(row, 1))) rescue |err| {
-                    answer = "{err}"
-                    bytes.new(0)
+            ((kind == "server") ○○ (kind == "retry")) {
+                out greeted(row)
+            }
+            (kind == "rehash") {
+                (code.encode(plan.rehashed(code.decode(group.get(row, 1)))) == group.get(row, 2)) {
+                    out ""
                 }
-                ((answer == group.get(row, 3)) == no) {
-                    out "ServerHello: {answer}"
-                }
-                ((code.encode(key) == group.get(row, 2)) == no) {
-                    out "ServerHello: ключ"
-                }
-                out ""
+                out "message_hash"
+            }
+            (kind == "rfc8448") {
+                out replayed(row)
             }
         }
         @nonce = wire.nonce(code.decode(group.get(row, 1)), numbers.parse_number(group.get(row, 2)))

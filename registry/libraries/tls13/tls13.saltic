@@ -1,9 +1,12 @@
 -- tls13 — клиент TLS 1.3 (RFC 8446) на своих кирпичах (решение автора
 -- 04.12.2026: «Saltic всё сам», путь к бирже): имя → адрес (dns), TCP хоста
--- (tcp_linux), рукопожатие 1-RTT — X25519, TLS_AES_128_GCM_SHA256, SNI;
--- ключевое расписание (schedule), записи (record), приветствия (hello);
--- Finished сервера проверяется. Сервер удостоверяет trust (с tls13 2,
--- 04.12.2026): подпись CertificateVerify — ключом его сертификата, цепочка
+-- (tcp_linux), рукопожатие 1-RTT — TLS_AES_128_GCM_SHA256, SNI; группы X25519
+-- и secp256r1 (с tls13 11, 05.12.2026): доля — сначала X25519, на
+-- HelloRetryRequest — второй ClientHello с долей выбранной группы (P-256 —
+-- ecdsa.shared), переписка с message_hash; ключевое расписание (schedule),
+-- записи (record), приветствия (hello); Finished сервера проверяется.
+-- Сервер удостоверяет trust (с tls13 2, 04.12.2026): подпись
+-- CertificateVerify — ключом его сертификата, цепочка
 -- certificates (DER, первым — его) — до корня системы (ROOTS) или своего
 -- (guard.load / guard.anchored до connect), имя хоста, сроки («сейчас» —
 -- guard.instant). Случайные байты — core.process.random (getrandom ядра ОС,
@@ -15,9 +18,10 @@
 --     trust.Trust с корнями; layer — record.Record, net — wire.Wire (числа в
 --     сообщениях), склейка и сравнение — core.bytes
 --     connect(host, port) — открыть и пожать руки; ошибки dns, tcp_linux,
---         hello, trust (WrongHost, Expired, BadChain, UntrustedRoot,
+--         hello, ecdsa, trust (WrongHost, Expired, BadChain, UntrustedRoot,
 --         BadServerSignature, Unsupported), NoCertificate, BadFinished, Alert,
---         UnexpectedRecord
+--         UnexpectedRecord; второй HelloRetryRequest — Retry; HelloRetryRequest
+--         с уже посланной группой или ServerHello с чужой — UnsupportedGroup
 --     send(data) — данные приложения; incoming() -> следующий кусок данных
 --         приложения; сервер закрыл — Closed; close() — close_notify и закрыть
 --     waiting(ms) -> yes, если incoming есть с чего начать: непрочитанные байты
@@ -25,7 +29,9 @@
 -- Внутри: fresh(count) -> случайные байты; pull(count) — дочитать до count;
 --     take(count) -> первые count байт; next_record() -> [тип, заголовок, тело];
 --     message() -> следующее сообщение рукопожатия; heard() -> хеш переписки;
---     chain(message) -> сертификаты из Certificate; handshake(host) — рукопожатие
+--     chain(message) -> сертификаты из Certificate; offered(kind, secret) ->
+--     открытая доля группы; agreed(kind, secret, key) -> общий секрет (x25519
+--     или prime — ecdsa.Ecdsa, P-256); handshake(host) — рукопожатие
 -- CHUNK — байт чтения TCP; PIECE — данных в одной записи; HANDSHAKE, CHANGE,
 --     ALERT, APPLICATION — типы записей; FINISHED, CERTIFICATE, VERIFY — типы
 --     сообщений; ROOTS — корни системы
@@ -39,6 +45,7 @@ use record
 use tarantul.dns.dns
 use tarantul.sha256.sha256
 use tarantul.x25519.x25519
+use tarantul.ecdsa.ecdsa
 use tarantul.tcp_linux.tcp_linux
 use tarantul.trust.trust
 use tarantul.wire.wire
@@ -69,6 +76,7 @@ Tls13 = Box {
     layer = record.Record {},
     net = wire.Wire {},
     curve = x25519.X25519 {},
+    prime = ecdsa.Ecdsa {},
     hash = sha256.Sha256 {},
     names = dns.Dns {},
     guard = trust.Trust {}
@@ -155,14 +163,50 @@ Tls13 = Box {
         out found
     }
 
+    skill offered(kind, secret) {
+        (kind == hello.X25519) {
+            out curve.public_of(secret)
+        }
+        out prime.public_of(secret)
+    }
+
+    skill agreed(kind, secret, key) {
+        (kind == hello.X25519) {
+            out curve.shared(secret, key)
+        }
+        out prime.shared(secret, key)
+    }
+
     skill handshake(host) {
+        @random = fresh(32)
+        @session = fresh(32)
+        @chosen = hello.X25519
         @secret = fresh(32)
-        @ours = greet.client(fresh(32), fresh(32), curve.public_of(secret), host)
+        @ours = greet.client(random, session, chosen, offered(chosen, secret), host, bytes.new(0))
         transcript = [ours]
         link.send(layer.plain(HANDSHAKE, ours))
         @theirs = message()
+        (greet.retried(theirs)) {
+            @asked = greet.retry(theirs)
+            (group.get(asked, 0) == chosen) {
+                out error.UnsupportedGroup
+            }
+            chosen = group.get(asked, 0)
+            secret = fresh(32)
+            @again = greet.client(random, session, chosen, offered(chosen, secret), host, group.get(asked, 1))
+            transcript = [plan.rehashed(ours), theirs, again]
+            link.send(layer.plain(HANDSHAKE, again))
+            theirs = message()
+            (greet.retried(theirs)) {
+                out error.Retry
+            }
+        }
         transcript = group.add(transcript, theirs)
-        @early = plan.handshake(curve.shared(secret, greet.server(theirs)))
+        @answer = greet.server(theirs)
+        ((group.get(answer, 0) == chosen) == no) {
+            out error.UnsupportedGroup
+        }
+        @early = plan.handshake(agreed(chosen, secret, group.get(answer, 1)))
         @first = heard()
         @client_side = plan.traffic(early, "c hs traffic", first)
         @server_side = plan.traffic(early, "s hs traffic", first)
