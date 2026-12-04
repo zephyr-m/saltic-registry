@@ -1,0 +1,94 @@
+-- http — клиент HTTP/1.1 поверх TLS 1.3 (решение автора 04.12.2026, путь к
+-- бирже): запрос пишет request, ответ собирает reader, канал — tls13.
+-- Соединение живёт между запросами (keep-alive): сервер ответил «Connection:
+-- close» или закрыл — следующий запрос сам откроет новое. Сжатие не просим
+-- (Accept-Encoding: identity); HTTP/2, переадресации, куки — нет.
+--
+-- Http { link, parser, writer, host, port, open } — канал tls13.Tls13, разбор
+--     reader.Reader, запись request.Request, куда, открыт ли канал
+--     connect(host, port) — имя → адрес, TCP, рукопожатие и удостоверение
+--         сервера (ошибки tls13 и trust — как есть)
+--     get(path, headers) -> response.Response; post(path, headers, body) ->
+--         Response; headers — [[имя, значение]], body — буфер core.bytes
+--     asked(method, path, headers, body) -> Response — любой метод
+--     hang_up() — закрыть канал (close_notify)
+--     ошибки: reader (BadStatus, BadHeader, BadLength, BadChunk), Closed —
+--         сервер закрыл, не дослав ответ
+-- Внутри: listened() — дочитать кусок из канала в parser; LIMIT — записей TLS
+--     на один ответ
+
+use core.str
+use core.bytes
+use reader
+use request
+use tarantul.tls13.tls13
+
+LIMIT = 100000
+
+Http = Box {
+    link = tls13.Tls13 {},
+    parser = reader.Reader {},
+    writer = request.Request {},
+    host = "",
+    port = 443,
+    open = no
+
+    skill connect(name, number) {
+        host = name
+        port = number
+        link = tls13.Tls13 {}
+        parser = reader.Reader {}
+        link.connect(host, port)
+        open = yes
+    }
+
+    skill get(path, headers) {
+        out asked("GET", path, headers, bytes.new(0))
+    }
+
+    skill post(path, headers, body) {
+        out asked("POST", path, headers, body)
+    }
+
+    skill asked(method, path, headers, body) {
+        (open == no) {
+            connect(host, port)
+        }
+        link.send(writer.written(method, host, path, headers, body))
+        drum (LIMIT) {
+            (parser.ready() == yes) {
+                leave
+            }
+            (open == no) {
+                out error.Closed
+            }
+            listened()
+        }
+        @answer = parser.response()
+        @connection = answer.header("connection") rescue |err| { "" }
+        (str.lower(connection) == "close") {
+            hang_up()
+        }
+        out answer
+    }
+
+    skill listened() {
+        @piece = link.incoming() rescue |err| {
+            (err == error.Closed) {
+                parser.stop()
+                open = no
+                out none
+            }
+            out err
+        }
+        parser.feed(piece)
+        out none
+    }
+
+    skill hang_up() {
+        (open == yes) {
+            link.close()
+        }
+        open = no
+    }
+}

@@ -1,0 +1,175 @@
+-- reader — разбор ответов HTTP/1.1 из потока байтов (RFC 9112 §6), без сети:
+-- байты приходят кусками как попало (feed), ответ готов, когда пришёл целиком
+-- (ready), забирается (response) — остаток остаётся для следующего ответа того
+-- же соединения (keep-alive). Длина тела — Content-Length, chunked (с
+-- расширениями и трейлерами) или «до закрытия» (stop); без тела — 1xx, 204,
+-- 304.
+--
+-- Reader { pending, ended, pieces, digits } — непрочитанные байты, сервер
+--     закрыл, куски chunked, разбор чисел
+--     feed(data) — дописать пришедшие байты; stop() — сервер закрыл
+--     ready() -> yes, если первый ответ пришёл целиком
+--     response() -> response.Response первого ответа (байты его — прочь);
+--         не пришёл — Incomplete
+--     ошибки разбора: BadStatus, BadHeader, BadLength, BadChunk
+-- Внутри: measure() -> конец первого ответа в pending или -1 (мало байт);
+--     heading(gap) -> Response без тела из заголовка до gap; bodiless(answer),
+--     chunked(answer) -> yes/no; walk(start) -> конец тела chunked (куски — в
+--     pieces) или -1; trailers(from) -> конец трейлеров или -1;
+--     chunk_size(from, to) -> размер куска из строки; HEAD_END, LINE_END
+
+use core.str
+use core.bytes
+use core.group
+use craft.text.parse
+use response
+
+HEAD_END = "\r\n\r\n"
+LINE_END = "\r\n"
+
+Reader = Box {
+    pending = bytes.new(0),
+    ended = no,
+    pieces = [],
+    digits = parse.Parse {}
+
+    skill feed(data) {
+        pending = bytes.joined([pending, data])
+    }
+
+    skill stop() {
+        ended = yes
+    }
+
+    skill ready() {
+        @size = measure()
+        out (size >= 0)
+    }
+
+    skill response() {
+        @total = measure()
+        (total < 0) {
+            out error.Incomplete
+        }
+        @gap = bytes.find(pending, str.to_bytes(HEAD_END), 0)
+        @answer = heading(gap)
+        answer.body = bytes.slice(pending, gap + 4, total)
+        ((chunked(answer) == yes) ○ (bodiless(answer) == no)) {
+            answer.body = bytes.joined(pieces)
+        }
+        pending = bytes.slice(pending, total, bytes.count(pending))
+        out answer
+    }
+
+    skill measure() {
+        @gap = bytes.find(pending, str.to_bytes(HEAD_END), 0)
+        (gap < 0) {
+            out -1
+        }
+        @answer = heading(gap)
+        @start = gap + 4
+        (bodiless(answer) == yes) {
+            out start
+        }
+        (chunked(answer) == yes) {
+            out walk(start)
+        }
+        @length = answer.header("content-length") rescue |err| { "" }
+        (str.bytes(length) > 0) {
+            @size = digits.parse_number(length) rescue |err| {
+                out error.BadLength
+            }
+            (bytes.count(pending) >= start + size) {
+                out start + size
+            }
+            out -1
+        }
+        (ended == yes) {
+            out bytes.count(pending)
+        }
+        out -1
+    }
+
+    skill heading(gap) {
+        @rows = str.split(str.from_bytes(bytes.slice(pending, 0, gap)), LINE_END)
+        @words = str.split(group.get(rows, 0), " ")
+        ((group.count(words) < 2) ○○ (str.starts_with(group.get(words, 0), "HTTP/1.") == no)) {
+            out error.BadStatus
+        }
+        @code = digits.parse_number(group.get(words, 1)) rescue |err| {
+            out error.BadStatus
+        }
+        @answer = response.Response {}
+        answer.status = code
+        answer.reason = str.join(group.slice(words, 2, group.count(words)), " ")
+        drum (group.count(rows) - 1) {
+            @row = group.get(rows, beat + 1)
+            @colon = str.find(row, ":", 0)
+            (colon < 1) {
+                out error.BadHeader
+            }
+            @name = str.lower(str.trimmed(str.slice(row, 0, colon)))
+            @value = str.trimmed(str.slice(row, colon + 1, str.bytes(row)))
+            answer.headers = group.add(answer.headers, [name, value])
+        }
+        out answer
+    }
+
+    skill bodiless(answer) {
+        @code = answer.status
+        out (((code < 200) ○○ (code == 204)) ○○ (code == 304))
+    }
+
+    skill chunked(answer) {
+        @coding = answer.header("transfer-encoding") rescue |err| { "" }
+        out str.contains(str.lower(coding), "chunked")
+    }
+
+    skill walk(start) {
+        pieces = []
+        @at = start
+        @crlf = str.to_bytes(LINE_END)
+        drum (bytes.count(pending) + 1) {
+            @line = bytes.find(pending, crlf, at)
+            (line < 0) {
+                out -1
+            }
+            @size = chunk_size(at, line)
+            at = line + 2
+            (size == 0) {
+                out trailers(at)
+            }
+            (bytes.count(pending) < at + size + 2) {
+                out -1
+            }
+            pieces = group.add(pieces, bytes.slice(pending, at, at + size))
+            at = at + size + 2
+        }
+        out -1
+    }
+
+    skill trailers(from) {
+        @at = from
+        @crlf = str.to_bytes(LINE_END)
+        drum (bytes.count(pending) + 1) {
+            @line = bytes.find(pending, crlf, at)
+            (line < 0) {
+                out -1
+            }
+            (line == at) {
+                out at + 2
+            }
+            at = line + 2
+        }
+        out -1
+    }
+
+    skill chunk_size(from, to) {
+        @line = str.from_bytes(bytes.slice(pending, from, to))
+        @bare = str.trimmed(group.get(str.split(line, ";"), 0))
+        @size = digits.parse_hex(bare) rescue |err| {
+            out error.BadChunk
+        }
+        out size
+    }
+}

@@ -1,0 +1,78 @@
+-- request — запрос HTTP/1.1 байтами (RFC 9112) и параметры адреса (RFC 3986).
+--
+-- Request {} — без полей
+--     written(method, host, path, headers, body) -> буфер запроса: «метод путь
+--         HTTP/1.1», Host, User-Agent (AGENT), Accept-Encoding: identity (тело
+--         без сжатия), headers — [[имя, значение]], Content-Length (есть тело
+--         или метод POST/PUT), пустая строка, тело (буфер core.bytes)
+--     query_text(pairs) -> «a=1&b=2» из [[имя, значение]], каждое — escaped
+--     escaped(text) -> байты вне A–Z a–z 0–9 и SAFE — %XX (UTF-8 — по байту)
+-- Внутри: unreserved(code) -> yes, если байт пишется как есть; HEX — цифры %XX
+
+use core.str
+use core.bytes
+use core.group
+
+AGENT = "saltic-http/1"
+SAFE = "-._~"
+HEX = "0123456789ABCDEF"
+
+Request = Box {
+    skill written(method, host, path, headers, body) {
+        @lines = ["{method} {path} HTTP/1.1", "Host: {host}", "User-Agent: {AGENT}", "Accept-Encoding: identity"]
+        drum (headers) {
+            @pair = group.get(headers, beat)
+            @name = group.get(pair, 0)
+            @value = group.get(pair, 1)
+            lines = group.add(lines, "{name}: {value}")
+        }
+        @size = bytes.count(body)
+        (((size > 0) ○○ (method == "POST")) ○○ (method == "PUT")) {
+            lines = group.add(lines, "Content-Length: {size}")
+        }
+        @text = str.join(lines, "\r\n")
+        out bytes.joined([str.to_bytes("{text}\r\n\r\n"), body])
+    }
+
+    skill query_text(pairs) {
+        @parts = []
+        drum (pairs) {
+            @pair = group.get(pairs, beat)
+            @name = escaped(group.get(pair, 0))
+            @value = escaped(group.get(pair, 1))
+            parts = group.add(parts, "{name}={value}")
+        }
+        out str.join(parts, "&")
+    }
+
+    skill escaped(text) {
+        @parts = []
+        drum (str.bytes(text)) {
+            @code = str.byte(text, beat)
+            pick {
+                (unreserved(code) == yes) {
+                    parts = group.add(parts, str.from_byte(code))
+                }
+                {
+                    @high = str.get(HEX, code / 16)
+                    @low = str.get(HEX, code % 16)
+                    parts = group.add(parts, "%{high}{low}")
+                }
+            }
+        }
+        out str.join(parts, "")
+    }
+
+    skill unreserved(code) {
+        ((code >= 48) ○ (code <= 57)) {
+            out yes
+        }
+        ((code >= 65) ○ (code <= 90)) {
+            out yes
+        }
+        ((code >= 97) ○ (code <= 122)) {
+            out yes
+        }
+        out str.contains(SAFE, str.from_byte(code))
+    }
+}

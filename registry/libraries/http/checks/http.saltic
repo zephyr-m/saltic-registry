@@ -1,0 +1,117 @@
+-- http — проверка без сети: запрос байт в байт (GET, POST с телом), параметры
+-- адреса (%XX, кириллица по байтам UTF-8), ответ — Content-Length целиком и
+-- кусками по байту, chunked с расширением и трейлером (пример RFC 9112 §7.1),
+-- два ответа подряд в одном потоке (keep-alive), тело «до закрытия», 204 без
+-- тела, ошибки — BadStatus, BadHeader, BadChunk, Incomplete. Ожидания
+-- написаны руками: формат текстовый, эталону на Python нечего добавить. Живой
+-- обмен — probe.saltic (паспорт).
+--
+-- Checks { writer } — refused(data) -> имя ошибки разбора или "ok"; parsed(data)
+--     -> Response из одного куска
+-- program() -> none; TestsFailed
+
+use core.str
+use core.bytes
+use core.group
+use craft.mantis
+use reader
+use request
+use response
+
+Checks = Box {
+    writer = request.Request {}
+
+    skill parsed(data) {
+        @parser = reader.Reader {}
+        parser.feed(str.to_bytes(data))
+        out parser.response()
+    }
+
+    skill refused(data) {
+        @parser = reader.Reader {}
+        parser.feed(str.to_bytes(data))
+        @answer = parser.response() rescue |err| {
+            (err == error.BadStatus) {
+                out "BadStatus"
+            }
+            (err == error.BadHeader) {
+                out "BadHeader"
+            }
+            (err == error.BadChunk) {
+                out "BadChunk"
+            }
+            (err == error.Incomplete) {
+                out "Incomplete"
+            }
+            out "другая ошибка"
+        }
+        out "ok"
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @probe = Checks {}
+    @writer = request.Request {}
+
+    @plain = str.from_bytes(writer.written("GET", "api.binance.com", "/api/v3/time", [], bytes.new(0)))
+    exam.equal("GET байт в байт", plain, "GET /api/v3/time HTTP/1.1\r\nHost: api.binance.com\r\nUser-Agent: saltic-http/1\r\nAccept-Encoding: identity\r\n\r\n")
+    @posted = str.from_bytes(writer.written("POST", "example.com", "/order", [["Content-Type", "application/json"]], str.to_bytes("\{\"a\":1\}")))
+    exam.equal("POST с телом и длиной", posted, "POST /order HTTP/1.1\r\nHost: example.com\r\nUser-Agent: saltic-http/1\r\nAccept-Encoding: identity\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n\{\"a\":1\}")
+    @empty = str.from_bytes(writer.written("POST", "example.com", "/ping", [], bytes.new(0)))
+    exam.confirms("POST без тела — Content-Length: 0", str.contains(empty, "Content-Length: 0\r\n"))
+    exam.equal("параметры адреса", writer.query_text([["symbol", "BTCUSDT"], ["limit", "5"]]), "symbol=BTCUSDT&limit=5")
+    exam.equal("параметры: %XX", writer.query_text([["q", "a b&c/=~-._"]]), "q=a%20b%26c%2F%3D~-._")
+    exam.equal("параметры: кириллица по байтам", writer.escaped("ёж"), "%D1%91%D0%B6")
+
+    @whole = probe.parsed("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length:  25 \r\n\r\n\{\"serverTime\":1733300000\}")
+    exam.equal("код", whole.status, 200)
+    exam.equal("причина", whole.reason, "OK")
+    exam.equal("заголовок без учёта регистра", whole.header("CONTENT-TYPE"), "application/json")
+    exam.equal("тело по Content-Length", whole.text(), "\{\"serverTime\":1733300000\}")
+
+    @slow = reader.Reader {}
+    @stream = str.to_bytes("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope")
+    @early = no
+    drum (bytes.count(stream)) {
+        (slow.ready() == yes) {
+            early = yes
+        }
+        slow.feed(bytes.slice(stream, beat, beat + 1))
+    }
+    exam.denies("по байту: не готов раньше конца", early)
+    exam.confirms("по байту: готов в конце", slow.ready())
+    @late = slow.response()
+    exam.equal("по байту: причина из двух слов", late.reason, "Not Found")
+    exam.equal("по байту: тело", late.text(), "nope")
+
+    @pieces = probe.parsed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;ext=1\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nExpires: never\r\n\r\n")
+    exam.equal("chunked: куски склеены", pieces.text(), "Wikipedia in\r\n\r\nchunks.")
+
+    @pair = reader.Reader {}
+    pair.feed(str.to_bytes("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\noneHTTP/1.1 201 Created\r\nContent-Length: 3\r\n\r\ntwo"))
+    @first = pair.response()
+    @second = pair.response()
+    exam.equal("keep-alive: первый", first.status, 200)
+    exam.equal("keep-alive: второй", second.status, 201)
+    exam.equal("keep-alive: тело второго", second.text(), "two")
+    exam.denies("keep-alive: после двух пусто", pair.ready())
+
+    @open = reader.Reader {}
+    open.feed(str.to_bytes("HTTP/1.0 200 OK\r\nServer: old\r\n\r\nбез длины"))
+    exam.denies("до закрытия: не готов, пока сервер не закрыл", open.ready())
+    open.stop()
+    @closed = open.response()
+    exam.equal("до закрытия: тело целиком", closed.text(), "без длины")
+
+    @quiet = probe.parsed("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+    exam.equal("204: тела нет", bytes.count(quiet.body), 0)
+
+    exam.equal("плохая строка статуса", probe.refused("SPDY/3 200 OK\r\n\r\n"), "BadStatus")
+    exam.equal("код не число", probe.refused("HTTP/1.1 OK\r\n\r\n"), "BadStatus")
+    exam.equal("заголовок без двоеточия", probe.refused("HTTP/1.1 200 OK\r\nбез двоеточия\r\n\r\n"), "BadHeader")
+    exam.equal("плохой размер куска", probe.refused("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"), "BadChunk")
+    exam.equal("ответ не пришёл", probe.refused("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nмало"), "Incomplete")
+    exam.done()
+    out none
+}
