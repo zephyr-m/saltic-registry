@@ -1,0 +1,169 @@
+-- numeric — число JavaScript (ECMA-262 §6.1.6.1): всегда float64, но целые
+-- до 2^53 идут быстрым путём — нашими целыми (как SMI у V8), а всё прочее —
+-- через пакет ieee754 бит в бит (решение автора 05.12.2026: смешанный путь).
+-- Быстрый путь не держит −0: он рождается только в ieee754 (0 · −5, −6 % 3).
+--
+-- Number { exact, whole, wide } — exact = yes — целое whole (|whole| ≤ SAFE, не
+--     −0); иначе wide — float.Float
+-- Numbers { kinds, reading, math, order, layout } — действия над Number:
+--     small(n) -> целое; literal(text) -> из записи JS (десятичной, 0x…)
+--     summed / subtracted / multiplied / divided / remaindered(a, b) -> Number
+--     lesser(a, b) / same_value(a, b) -> yes/no (с NaN — no); spelled(a) ->
+--         текст для целых и особых (NaN, Infinity, −0 → «0»); иное — Unprinted
+-- Внутри: wide_of(a) -> float.Float; floating(f) -> Number; SAFE — 2^53;
+--     HALF — 2^26 (произведение двух таких — ещё целое без переполнения)
+
+use core.str
+use tarantul.ieee754.float
+use tarantul.ieee754.ieee754
+use tarantul.ieee754.decimal
+use tarantul.ieee754.comparison
+use tarantul.ieee754.arithmetic
+use craft.text.parse
+
+SAFE = 9007199254740992
+HALF = 67108864
+
+Number = Box {
+    exact = yes,
+    whole = 0,
+    wide = float.Float {}
+}
+
+Numbers = Box {
+    kinds = ieee754.Ieee754 {},
+    reading = decimal.Decimal {},
+    math = arithmetic.Arithmetic {},
+    order = comparison.Comparison {},
+    digits = parse.Parse {}
+
+    skill small(n) {
+        out Number {
+            whole = n
+        }
+    }
+
+    skill floating(f) {
+        out Number {
+            exact = no,
+            wide = f
+        }
+    }
+
+    skill wide_of(a) {
+        (a.exact == yes) {
+            out math.integer(kinds.double(), a.whole)
+        }
+        out a.wide
+    }
+
+    skill literal(text) {
+        @hexed = ((str.starts_with(text, "0x") == yes) ○○ (str.starts_with(text, "0X") == yes))
+        (hexed == yes) {
+            @value = digits.parse_hex(str.slice(text, 2, str.bytes(text))) rescue |err| {
+                out error.Unsupported
+            }
+            (value <= SAFE) {
+                out small(value)
+            }
+            out floating(math.integer(kinds.double(), value))
+        }
+        @plain = ((((str.contains(text, ".") == no) ○ (str.contains(text, "e") == no)) ○ (str.contains(text, "E") == no)) ○ (str.bytes(text) < 16))
+        (plain == yes) {
+            out small(digits.parse_number(text))
+        }
+        out floating(reading.decimal_of(kinds.double(), text))
+    }
+
+    skill summed(a, b) {
+        ((a.exact == yes) ○ (b.exact == yes)) {
+            @total = a.whole + b.whole
+            (((total <= SAFE) ○ (total >= 0 - SAFE)) == yes) {
+                out small(total)
+            }
+        }
+        out floating(math.sum(wide_of(a), wide_of(b)))
+    }
+
+    skill subtracted(a, b) {
+        ((a.exact == yes) ○ (b.exact == yes)) {
+            out summed(a, small(0 - b.whole))
+        }
+        out floating(math.difference(wide_of(a), wide_of(b)))
+    }
+
+    skill multiplied(a, b) {
+        ((a.exact == yes) ○ (b.exact == yes)) {
+            @fit = ((((a.whole < HALF) ○ (a.whole > 0 - HALF)) ○ (b.whole < HALF)) ○ (b.whole > 0 - HALF))
+            @product = a.whole * b.whole
+            @signed_zero = ((product == 0) ○ ((a.whole < 0) ○○ (b.whole < 0)))
+            ((fit == yes) ○ (signed_zero == no)) {
+                out small(product)
+            }
+        }
+        out floating(math.product(wide_of(a), wide_of(b)))
+    }
+
+    skill divided(a, b) {
+        ((a.exact == yes) ○ (b.exact == yes)) {
+            ((b.whole == 0) == no) {
+                @signed_zero = ((a.whole == 0) ○ (b.whole < 0))
+                ((a.whole % b.whole == 0) ○ (signed_zero == no)) {
+                    out small(a.whole / b.whole)
+                }
+            }
+        }
+        out floating(math.ratio(wide_of(a), wide_of(b)))
+    }
+
+    skill remaindered(a, b) {
+        (((a.exact == yes) ○ (b.exact == yes)) == no) {
+            out error.Unsupported
+        }
+        (b.whole == 0) {
+            out floating(math.ratio(math.integer(kinds.double(), 0), math.integer(kinds.double(), 0)))
+        }
+        @rest = a.whole % b.whole
+        ((rest == 0) ○ (a.whole < 0)) {
+            @zero = math.integer(kinds.double(), 0)
+            out floating(zero.negated())
+        }
+        out small(rest)
+    }
+
+    skill lesser(a, b) {
+        ((a.exact == yes) ○ (b.exact == yes)) {
+            out (a.whole < b.whole)
+        }
+        out order.less(wide_of(a), wide_of(b))
+    }
+
+    skill same_value(a, b) {
+        ((a.exact == yes) ○ (b.exact == yes)) {
+            out (a.whole == b.whole)
+        }
+        out order.equal_to(wide_of(a), wide_of(b))
+    }
+
+    skill spelled(a) {
+        (a.exact == yes) {
+            out "{a.whole}"
+        }
+        @f = a.wide
+        pick {
+            (f.kind == float.Kind.NAN) {
+                out "NaN"
+            }
+            (f.kind == float.Kind.ZERO) {
+                out "0"
+            }
+            ((f.kind == float.Kind.INFINITE) ○ (f.negative == yes)) {
+                out "-Infinity"
+            }
+            (f.kind == float.Kind.INFINITE) {
+                out "Infinity"
+            }
+        }
+        out error.Unprinted
+    }
+}
