@@ -8,7 +8,7 @@
 -- Время: печатает мс на каждую пару (оба открытых и оба секрета, то есть
 -- обмен целиком за обе стороны) — по времени ничего не проверяется.
 --
--- Dh { groups, suite } — groups — Exchange на 2048, 3072, 4096
+-- Checks { groups, exam } — groups — Exchange на 2048, 3072, 4096, exam — mantis
 --     exchange(width) -> Exchange нужной ширины
 --     same(value, text) -> yes, если Big равен десятичной записи
 --     pair(row) — пара из PAIRS: 4 проверки и время
@@ -19,14 +19,15 @@
 use io
 use core.time
 use core.group
-use craft.testing
+use craft.mantis
 use dh
 use checks.cases
 use tarantul.bignum.bignum
 
 Checks = Box {
     groups = [],
-    suite = testing.test_new()
+    exam = mantis.Mantis {},
+    maker = bignum.Big {}
 
     skill exchange(width) {
         drum (groups) {
@@ -39,7 +40,7 @@ Checks = Box {
     }
 
     skill same(value, text) {
-        out (value.compared(bignum.parse(text)) == 0)
+        out (value.compared(maker.parse(text)) == 0)
     }
 
     skill passed(start) {
@@ -53,8 +54,8 @@ Checks = Box {
     skill pair(row) {
         @side = exchange(group.get(row, 0))
         @name = group.get(row, 1)
-        @a = bignum.parse(group.get(row, 2))
-        @b = bignum.parse(group.get(row, 3))
+        @a = maker.parse(group.get(row, 2))
+        @b = maker.parse(group.get(row, 3))
         @start = time.now()
         @mine = side.public_of(a)
         @theirs = side.public_of(b)
@@ -62,49 +63,49 @@ Checks = Box {
         @second = side.shared(b, mine)
         @spent = passed(start)
         io.show("  {name}: обмен за обе стороны {spent} мс")
-        suite = testing.test_yes(suite, "  {name}: открытый A = pow(2, a, p)", same(mine, group.get(row, 4)))
-        suite = testing.test_yes(suite, "  {name}: открытый B = pow(2, b, p)", same(theirs, group.get(row, 5)))
-        suite = testing.test_yes(suite, "  {name}: секрет у a = Python", same(first, group.get(row, 6)))
-        suite = testing.test_yes(suite, "  {name}: секрет у b = Python", same(second, group.get(row, 6)))
+        exam.confirms("  {name}: открытый A = pow(2, a, p)", same(mine, group.get(row, 4)))
+        exam.confirms("  {name}: открытый B = pow(2, b, p)", same(theirs, group.get(row, 5)))
+        exam.confirms("  {name}: секрет у a = Python", same(first, group.get(row, 6)))
+        exam.confirms("  {name}: секрет у b = Python", same(second, group.get(row, 6)))
     }
 
     skill peer(row) {
         @width = group.get(row, 0)
         @name = group.get(row, 1)
         @side = exchange(width)
-        @key = bignum.parse(group.get(row, 2))
+        @key = maker.parse(group.get(row, 2))
         @checked = "нет ошибки"
         side.checked(key) rescue |err| {
             checked = "{err}"
         }
         @shared = "нет ошибки"
-        side.shared(bignum.of(5), key) rescue |err| {
+        side.shared(maker.of(5), key) rescue |err| {
             shared = "{err}"
         }
-        suite = testing.test_equal(suite, "  ffdhe{width}, чужой открытый {name}: checked", checked, "PublicKeyOutOfRange")
-        suite = testing.test_equal(suite, "  ffdhe{width}, чужой открытый {name}: shared", shared, "PublicKeyOutOfRange")
+        exam.equal("  ffdhe{width}, чужой открытый {name}: checked", checked, "PublicKeyOutOfRange")
+        exam.equal("  ffdhe{width}, чужой открытый {name}: shared", shared, "PublicKeyOutOfRange")
     }
 
     skill private(row) {
         @width = group.get(row, 0)
         @name = group.get(row, 1)
         @side = exchange(width)
-        @key = bignum.parse(group.get(row, 2))
+        @key = maker.parse(group.get(row, 2))
         @public = "нет ошибки"
         side.public_of(key) rescue |err| {
             public = "{err}"
         }
         @shared = "нет ошибки"
-        side.shared(key, bignum.of(5)) rescue |err| {
+        side.shared(key, maker.of(5)) rescue |err| {
             shared = "{err}"
         }
-        suite = testing.test_equal(suite, "  ffdhe{width}, закрытый {name}: public_of", public, "PrivateKeyOutOfRange")
-        suite = testing.test_equal(suite, "  ffdhe{width}, закрытый {name}: shared", shared, "PrivateKeyOutOfRange")
+        exam.equal("  ffdhe{width}, закрытый {name}: public_of", public, "PrivateKeyOutOfRange")
+        exam.equal("  ffdhe{width}, закрытый {name}: shared", shared, "PrivateKeyOutOfRange")
     }
 }
 
 program() {
-    @probe = Dh {
+    @probe = Checks {
         groups = [
             dh.Dh {
                 width = 2048
@@ -126,7 +127,8 @@ program() {
         @prime = side.modulus()
         @spent = probe.passed(start)
         io.show("  ffdhe{width}: разбор p и множитель Барретта {spent} мс")
-        probe.suite = testing.test_yes(probe.suite, "  ffdhe{width}: p", probe.same(prime, group.get(prime_2, 1)))
+        @exam = probe.exam
+        exam.confirms("  ffdhe{width}: p", probe.same(prime, group.get(prime_2, 1)))
     }
     io.show("пары: открытые ключи и общий секрет против Python")
     drum (cases.PAIRS) {
@@ -147,9 +149,11 @@ program() {
         width = 1024
     }
     @unknown = "нет ошибки"
-    odd.public_of(bignum.of(5)) rescue |err| {
+    @five = probe.maker
+    odd.public_of(five.of(5)) rescue |err| {
         unknown = "{err}"
     }
-    @suite = testing.test_equal(probe.suite, "ширина 1024 — UnknownGroup", unknown, "UnknownGroup")
-    out testing.test_finish(suite)
+    @closing = probe.exam
+    closing.equal("ширина 1024 — UnknownGroup", unknown, "UnknownGroup")
+    out closing.done()
 }
