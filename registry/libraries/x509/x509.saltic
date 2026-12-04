@@ -1,23 +1,28 @@
 -- x509 — разбор сертификата X.509 (RFC 5280) из DER поверх asn1: кому выдан и
 -- кем (CN и сырые имена — для цепочки), сроки, ключ (алгоритм, кривая, байты),
--- имена DNS (subjectAltName), CA ли (basicConstraints), подпись и подписанная
--- часть TBS — для проверки подписи (пакет trust). Совпадение имени хоста по
--- RFC 6125: только subjectAltName (CN не смотрим), звёздочка — одна левая
--- метка. Кирпич TLS 1.3 (решение автора 04.12.2026). Подпись НЕ проверяет.
+-- имена DNS (subjectAltName), CA ли (basicConstraints), keyUsage, extendedKeyUsage,
+-- какие расширения критические (с x509 4), подпись и подписанная часть TBS — для
+-- проверки подписи и правил цепочки (решает trust, x509 — только факты).
+-- Совпадение имени хоста по RFC 6125: только subjectAltName (CN не смотрим),
+-- звёздочка — одна левая метка. Кирпич TLS 1.3 (решение автора 04.12.2026).
+-- Подпись НЕ проверяет.
 --
 -- Certificate { version, serial, signed_with, issuer, subject, issuer_name,
 --     subject_name, since, until, key_kind, key_curve, key, names, authority,
---     path_most, tbs, tbs_start, signature } — версия (1…3), серийный номер
---     (байты как есть), OID подписи, выдавший и владелец (сырой DER Name),
---     их CN, сроки «ГГГГММДДЧЧММССZ», OID ключа и кривой («» у RSA), байты
---     ключа, имена DNS, CA ли, pathlen (−1 — нет), байты TBS и где они
+--     path_most, usage, purposes, critical, tbs, tbs_start, signature } — версия
+--     (1…3), серийный номер (байты как есть), OID подписи, выдавший и владелец
+--     (сырой DER Name), их CN, сроки «ГГГГММДДЧЧММССZ», OID ключа и кривой («» у
+--     RSA), байты ключа, имена DNS, CA ли, pathlen (−1 — нет), keyUsage — первый
+--     байт битов (128 — digitalSignature, 4 — keyCertSign; −1 — нет расширения),
+--     OID extendedKeyUsage, OID критических расширений, байты TBS и где они
 --     начинаются, байты подписи
 -- X509 { reader, digits } — reader — asn1.Asn1, digits — craft.text.parse
 --     certificate(data) -> Certificate; BadCertificate, BadDer (asn1)
 --     matches(certificate, host) -> yes, если хост подходит под имена DNS
 -- Внутри: part(items, index) -> элемент или BadCertificate; moment(data, node)
 --     -> срок; common(data, name) -> CN или «»; extended(data, holder, made) —
---     имена и CA из расширений; fits(name, host) -> yes, если одно имя подходит;
+--     имена, CA, keyUsage, EKU и критические из расширений; fits(name, host) ->
+--     yes, если одно имя подходит;
 --     OID_* — расширения и CN; SEQUENCE, OID, BOOLEAN, INTEGER — теги
 
 use core.str
@@ -34,6 +39,8 @@ UTC_TIME = 23
 OID_NAME = "2.5.4.3"
 OID_NAMES = "2.5.29.17"
 OID_CONSTRAINTS = "2.5.29.19"
+OID_USAGE = "2.5.29.15"
+OID_PURPOSES = "2.5.29.37"
 
 Certificate = Box {
     version = 1,
@@ -51,6 +58,9 @@ Certificate = Box {
     names = [],
     authority = no,
     path_most = -1,
+    usage = -1,
+    purposes = [],
+    critical = [],
     tbs = bytes.new(0),
     tbs_start = 0,
     signature = bytes.new(0)
@@ -102,6 +112,25 @@ X509 = Box {
             @ident = reader.oid(data, part(bits, 0))
             @value = group.get(bits, group.count(bits) - 1)
             @inside = reader.element(data, value.start)
+            (group.count(bits) == 3) {
+                @flag = group.get(bits, 1)
+                ((((flag.kind == 0) ○ (flag.tag == BOOLEAN)) ○ (flag.length == 1)) ○ (bytes.get(data, flag.start) > 0)) {
+                    made.critical = group.add(made.critical, ident)
+                }
+            }
+            (ident == OID_USAGE) {
+                @raw = reader.bitstring(data, inside)
+                made.usage = 0
+                (bytes.count(raw) > 0) {
+                    made.usage = bytes.get(raw, 0)
+                }
+            }
+            (ident == OID_PURPOSES) {
+                @listed = reader.children(data, inside)
+                drum (listed) {
+                    made.purposes = group.add(made.purposes, reader.oid(data, group.get(listed, beat)))
+                }
+            }
             (ident == OID_NAMES) {
                 @general = reader.children(data, inside)
                 drum (general) {

@@ -1,36 +1,40 @@
 -- trust — удостоверение сервера TLS (решение автора 04.12.2026): подпись
 -- CertificateVerify TLS 1.3 (RFC 8446 §4.4.3) ключом сертификата сервера и
--- цепочка до корня из хранилища системы (RFC 5280, упрощённо): имя хоста,
--- сроки у всех, каждый подписан следующим (CA), последний — корнем. Подписи
--- (с trust 7, 05.12.2026): ECDSA на P-256 и P-384 (кривая — из ключа
--- сертификата) и RSA PKCS1 v1.5 с SHA-256, SHA-384, SHA-512 (хеш — из OID
--- подписи); CertificateVerify — ECDSA и RSA-PSS (соль — длина хеша) с SHA-256,
--- SHA-384, SHA-512. Хеш по ширине — digest (выбор хеша в одном месте).
--- Сертификаты — DER (x509), корни — PEM (base64). «Сейчас» — по часам (core.time).
+-- цепочка до корня системы (RFC 5280): имя хоста, сроки у всех, каждый подписан
+-- следующим, последний — корнем. Подписи: ECDSA P-256 / P-384 (кривая — из ключа)
+-- и RSA PKCS1 v1.5 с SHA-256 / 384 / 512 (хеш — из OID, ширина — digest);
+-- CertificateVerify — ECDSA и RSA-PSS (соль — длина хеша). С trust 9 — строгая
+-- цепочка: схема сверяется с ключом (§4.2.3: 0403 — P-256, 0503 — P-384, 080x —
+-- rsaEncryption), выше листа — только CA (basicConstraints) с keyCertSign и
+-- pathlen, лист — digitalSignature и serverAuth (или anyExtendedKeyUsage), если
+-- keyUsage / EKU есть; критическое непонятое (RFC 5280 §4.2) — Unsupported; у
+-- корня — keyUsage и pathlen. DER — x509, PEM — base64, «сейчас» — core.time.
 --
 -- Trust { roots, missing } — разобранные корни, OID или схема, которые не поддержаны
 --     load(path) -> сколько корней прочитано из PEM (ca-certificates.crt)
 --     anchored(der) — добавить свой корень (проверки, локальный сервер)
 --     spoken(der, scheme, signature, hashed) -> yes — CertificateVerify верна
---         (scheme: 1027 / 1283 / 1539 — ECDSA SHA-256 / 384 / 512, 2052 / 2053 /
---         2054 — RSA-PSS SHA-256 / 384 / 512); BadServerSignature, Unsupported
+--         (scheme: 1027 / 1283 — ECDSA P-256 SHA-256 / P-384 SHA-384, 2052 / 2053 /
+--         2054 — RSA-PSS SHA-256 / 384 / 512); BadServerSignature (и чужой ключ), Unsupported
 --     vouched(chain, host, now) -> yes — цепочка DER (первым — сервер) ведёт к
---         корню, хост подходит, сроки идут (now — «ГГГГММДДЧЧММССZ»); WrongHost,
---         Expired, BadChain, UntrustedRoot, Unsupported
+--         корню (now — «ГГГГММДДЧЧММССZ»); WrongHost, Expired, BadUsage (лист),
+--         BadChain (подпись, не CA, keyUsage, pathlen), UntrustedRoot, Unsupported
 --     instant() -> «сейчас» UTC «ГГГГММДДЧЧММССZ» (core.time: today, now, civil)
--- Внутри: signs(issuer, cert) -> yes, если подпись cert сходится ключом issuer;
---     checked(holder, kind, hashed, signature) -> yes / no по виду подписи
---         («ecdsa», «rsa», «pss») над готовым хешем;
---     method_of(table, wanted) -> [вид, байт хеша] из SIGNATURES или SCHEMES; [] — нет;
---     later(a, b) -> yes, если срок a позже b; spoken_text(hashed) -> что подписано
--- OID_* — ключи и кривые; SIGNATURES — [OID подписи сертификата, вид, байт
---     хеша]; SCHEMES — [схема TLS, вид, байт хеша]; PAD — 64 пробела;
---     LABEL — «TLS 1.3, server CertificateVerify»; DEPTH — длина цепочки
+-- Внутри: signs(issuer, cert), checked(holder, kind, hashed, signature) -> yes / no
+--     по виду подписи («ecdsa», «rsa», «pss»); method_of(table, wanted) -> строка
+--     SIGNATURES или SCHEMES без первого; later(a, b) — срок a позже b;
+--     spoken_text(hashed) — что подписано; strange(one) -> OID критического
+--     непонятого или «»; served(leaf) — правила листа; entitled(one, below) -> yes,
+--     если CA вправе подписывать (keyCertSign, pathlen ≥ below — промежуточных ниже)
+-- OID_*, UNDERSTOOD (понятые расширения), USAGE_* (биты keyUsage); SIGNATURES —
+--     [OID, вид, байт хеша]; SCHEMES — [схема, вид, байт хеша, ключ или кривая];
+--     PAD, LABEL — пролог CertificateVerify; DEPTH — длина цепочки
 
 use core.str
 use core.time
 use core.bytes
 use core.group
+use core.num
 use io.file
 use tarantul.x509.x509
 use tarantul.base64.base64
@@ -43,6 +47,11 @@ OID_RSA = "1.2.840.113549.1.1.1"
 OID_EC = "1.2.840.10045.2.1"
 OID_P256 = "1.2.840.10045.3.1.7"
 OID_P384 = "1.3.132.0.34"
+OID_SERVER = "1.3.6.1.5.5.7.3.1"
+OID_ANY = "2.5.29.37.0"
+UNDERSTOOD = ["2.5.29.15", "2.5.29.17", "2.5.29.19", "2.5.29.37"]
+USAGE_SIGN = 128
+USAGE_CA = 4
 SIGNATURES = [
     ["1.2.840.113549.1.1.11", "rsa", 32],
     ["1.2.840.113549.1.1.12", "rsa", 48],
@@ -52,12 +61,11 @@ SIGNATURES = [
     ["1.2.840.10045.4.3.4", "ecdsa", 64]
 ]
 SCHEMES = [
-    [1027, "ecdsa", 32],
-    [1283, "ecdsa", 48],
-    [1539, "ecdsa", 64],
-    [2052, "pss", 32],
-    [2053, "pss", 48],
-    [2054, "pss", 64]
+    [1027, "ecdsa", 32, OID_P256],
+    [1283, "ecdsa", 48, OID_P384],
+    [2052, "pss", 32, OID_RSA],
+    [2053, "pss", 48, OID_RSA],
+    [2054, "pss", 64, OID_RSA]
 ]
 PAD = 64
 LABEL = "TLS 1.3, server CertificateVerify"
@@ -142,7 +150,7 @@ Trust = Box {
         drum (table) {
             @row = group.get(table, beat)
             (group.get(row, 0) == wanted) {
-                out [group.get(row, 1), group.get(row, 2)]
+                out group.slice(row, 1, group.count(row))
             }
         }
         out []
@@ -174,6 +182,10 @@ Trust = Box {
         (group.count(method) == 0) {
             missing = "схема {scheme}"
             out error.Unsupported
+        }
+        @owner = group.get(method, 2)
+        (((holder.key_kind == owner) ○○ ((holder.key_kind == OID_EC) ○ (holder.key_curve == owner))) == no) {
+            out error.BadServerSignature
         }
         hash = digest.Hasher {
             width = group.get(method, 1)
@@ -210,6 +222,41 @@ Trust = Box {
         out no
     }
 
+    skill strange(one) {
+        drum (one.critical) {
+            @ident = group.get(one.critical, beat)
+            (group.contains(UNDERSTOOD, ident) == no) {
+                out ident
+            }
+        }
+        out ""
+    }
+
+    skill served(leaf) {
+        @odd = strange(leaf)
+        ((odd == "") == no) {
+            missing = "критическое {odd}"
+            out error.Unsupported
+        }
+        ((leaf.usage >= 0) ○ (num.and(leaf.usage, USAGE_SIGN) == 0)) {
+            out error.BadUsage
+        }
+        (((group.count(leaf.purposes) > 0) ○ (group.contains(leaf.purposes, OID_SERVER) == no)) ○ (group.contains(leaf.purposes, OID_ANY) == no)) {
+            out error.BadUsage
+        }
+        out yes
+    }
+
+    skill entitled(one, below) {
+        ((one.usage >= 0) ○ (num.and(one.usage, USAGE_CA) == 0)) {
+            out no
+        }
+        ((one.path_most >= 0) ○ (below > one.path_most)) {
+            out no
+        }
+        out yes
+    }
+
     skill vouched(chain, host, now) {
         @parsed = []
         drum (chain) {
@@ -225,21 +272,36 @@ Trust = Box {
             }
         }
         @current = group.get(parsed, 0)
+        served(current)
+        @index = 0
+        @below = 0
         drum (DEPTH) {
             drum (roots) {
                 @anchor = group.get(roots, beat)
                 (bytes.same(anchor.subject, current.issuer) == yes) {
                     (signs(anchor, current) == yes) {
+                        (entitled(anchor, below) == no) {
+                            out error.BadChain
+                        }
                         out yes
                     }
                 }
             }
             @at = 0 - 1
+            @plain = 0 - 1
             drum (parsed) {
                 @one = group.get(parsed, beat)
-                (((bytes.same(one.subject, current.issuer) == yes) ○ (one.authority == yes)) ○ (at < 0)) {
-                    at = beat
+                ((bytes.same(one.subject, current.issuer) == yes) ○ ((beat == index) == no)) {
+                    ((one.authority == yes) ○ (at < 0)) {
+                        at = beat
+                    }
+                    (plain < 0) {
+                        plain = beat
+                    }
                 }
+            }
+            ((at < 0) ○ (plain >= 0)) {
+                out error.BadChain
             }
             (at < 0) {
                 out error.UntrustedRoot
@@ -248,7 +310,17 @@ Trust = Box {
             (signs(next, current) == no) {
                 out error.BadChain
             }
+            (entitled(next, below) == no) {
+                out error.BadChain
+            }
+            @odd = strange(next)
+            ((odd == "") == no) {
+                missing = "критическое {odd}"
+                out error.Unsupported
+            }
             current = next
+            index = at
+            below = below + 1
         }
         out error.UntrustedRoot
     }

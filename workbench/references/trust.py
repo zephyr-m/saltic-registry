@@ -5,7 +5,10 @@
 # испорченная подпись, нет промежуточного, чужой корень, схема rsa_pkcs1_sha256
 # в CertificateVerify и ключ P-521 (Unsupported). С trust 7 — цепочки на P-384
 # и смешанные с ECDSA-SHA384 / SHA512 и RSA-SHA384 / SHA512, CertificateVerify
-# ECDSA P-384 SHA-384 и RSA-PSS SHA-384 / SHA-512. Пишет cases.saltic — группу CASES:
+# ECDSA P-384 SHA-384 и RSA-PSS SHA-384 / SHA-512. С trust 9 — строгая цепочка:
+# промежуточный не CA и без basicConstraints, pathlen (у промежуточного и у корня),
+# keyUsage листа и CA, extendedKeyUsage, критическое неизвестное расширение (у листа
+# и у промежуточного), схема CertificateVerify против ключа. Пишет cases.saltic — группу CASES:
 #   [«chain», хост, сейчас ГГГГММДДЧЧММССZ, hex корня, hex цепочки через «,»,
 #    yes или имя ошибки]
 #   [«spoken», hex сертификата, схема, hex подписи, hex хеша переписки, yes или ошибка]
@@ -131,6 +134,65 @@ with tempfile.TemporaryDirectory() as work:
     top = root(work, "root-521", "secp521r1", "sha512")
     leaf = issued(work, "leaf-521", "prime256v1", top, LEAF, digest="sha512")
     rows.append(["chain", "shop.test", NOW, der(top[1]).hex(), der(leaf[1]).hex(), "Unsupported"])
+    # с trust 9 — строгая цепочка (RFC 5280 §4.2, RFC 8446 §4.4.2.2): basicConstraints, pathlen,
+    # keyUsage, extendedKeyUsage, критическое неизвестное; верные openssl подтверждает
+    # (verify -purpose sslserver), отказы — где openssl тоже отказывает, он и отказывает
+    top = root(work, "root-strict", "prime256v1")
+    hexroot = der(top[1]).hex()
+    def strict(name, middles, leaftext, wanted, agree=True):
+        parent, links = top, []
+        for i, text in enumerate(middles):
+            parent = issued(work, name + "-m" + str(i), "prime256v1", parent, text)
+            links.insert(0, parent[1])
+        leaf = issued(work, name + "-leaf", "prime256v1", parent, leaftext)
+        command = ["openssl", "verify", "-purpose", "sslserver", "-CAfile", top[1]]
+        for link in links:
+            command += ["-untrusted", link]
+        told = subprocess.run(command + [leaf[1]], capture_output=True)
+        if agree:
+            assert (told.returncode == 0) == (wanted == "yes"), (name, told.stdout, told.stderr)
+        rows.append(["chain", "shop.test", NOW, hexroot, ",".join([der(leaf[1]).hex()] + [der(l).hex() for l in links]), wanted])
+    USAGE = "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:shop.test\n"
+    strict("full", [CA], USAGE, "yes")
+    strict("deep", ["basicConstraints=critical,CA:TRUE,pathlen:1\nkeyUsage=critical,keyCertSign\n", CA], LEAF, "yes")
+    strict("notca", ["basicConstraints=critical,CA:FALSE\nkeyUsage=critical,keyCertSign\n"], LEAF, "BadChain")
+    strict("nobasic", ["keyUsage=critical,keyCertSign\n"], LEAF, "BadChain")
+    strict("pathlen", ["basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign\n", CA], LEAF, "BadChain")
+    strict("nosign", ["basicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,cRLSign\n"], LEAF, "BadChain")
+    strict("commit", [CA], LEAF + "keyUsage=critical,nonRepudiation\n", "BadUsage")
+    # keyEncipherment без digitalSignature: openssl (правила TLS 1.2) примет, TLS 1.3 — нет
+    strict("cipher", [CA], LEAF + "keyUsage=critical,keyEncipherment\n", "BadUsage", agree=False)
+    strict("client", [CA], LEAF + "extendedKeyUsage=clientAuth\n", "BadUsage")
+    strict("any", [CA], LEAF + "extendedKeyUsage=anyExtendedKeyUsage\n", "yes", agree=False)
+    strict("unknown", [CA], LEAF + "1.3.6.1.4.1.55555.1=critical,ASN1:NULL\n", "Unsupported")
+    strict("middle", [CA + "1.3.6.1.4.1.55555.2=critical,ASN1:NULL\n"], LEAF, "Unsupported")
+    strict("quiet", [CA], LEAF + "1.3.6.1.4.1.55555.3=ASN1:NULL\n", "yes")
+    # корень с pathlen:0 и одним промежуточным — openssl отказывает, мы тоже
+    lowkey = key(work, "root-low", "prime256v1")
+    lowfile = os.path.join(work, "root-low.pem")
+    run("openssl", "req", "-x509", "-new", "-key", lowkey, "-out", lowfile, "-days", "3650", "-subj", "/CN=root-low",
+        "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0", "-addext", "keyUsage=critical,keyCertSign")
+    middle = issued(work, "low-m", "prime256v1", (lowkey, lowfile), CA)
+    leaf = issued(work, "low-leaf", "prime256v1", middle, LEAF)
+    told = subprocess.run(["openssl", "verify", "-CAfile", lowfile, "-untrusted", middle[1], leaf[1]], capture_output=True)
+    assert told.returncode != 0
+    rows.append(["chain", "shop.test", NOW, der(lowfile).hex(), ",".join([der(leaf[1]).hex(), der(middle[1]).hex()]), "BadChain"])
+    # схема CertificateVerify против ключа (RFC 8446 §4.2.3): 0403 — только P-256, 0503 — только
+    # P-384, RSA-PSS — только rsaEncryption; 0603 (P-521) — Unsupported
+    p256 = issued(work, "said-256", "prime256v1", top, LEAF)
+    p384 = issued(work, "said-384", "secp384r1", top, LEAF)
+    rsa = issued(work, "said-rsa", "rsa", top, LEAF)
+    for holder, scheme, hashed, sign, wanted in [(p384, "1027", "sha256", [], "BadServerSignature"),
+                                                  (p256, "1283", "sha384", [], "BadServerSignature"),
+                                                  (p256, "1539", "sha512", [], "Unsupported"),
+                                                  (rsa, "1027", "sha256", [], "BadServerSignature"),
+                                                  (p256, "2052", "sha256", [], "BadServerSignature"),
+                                                  (p384, "1283", "sha384", [], "yes")]:
+        digest = os.urandom(32)
+        message = os.path.join(work, "said-" + scheme)
+        open(message, "wb").write(SPOKEN + digest)
+        signature = run("openssl", "dgst", "-" + hashed, "-sign", holder[0], *sign, message)
+        rows.append(["spoken", der(holder[1]).hex(), scheme, signature.hex(), digest.hex(), wanted])
 
 lines = ["-- cases — эталоны для trust (делает workbench/references/trust.py, руками не править).", "", "CASES = ["]
 for i, row in enumerate(rows):

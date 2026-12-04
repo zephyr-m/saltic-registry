@@ -1,13 +1,16 @@
 # Эталоны для x509: сертификаты X.509 (RFC 5280) — корневые из системы
 # (/etc/ssl/certs/ca-certificates.crt, каждый шестой) и свои от openssl: EC P-256
 # с именами и звёздочкой, RSA без имён, CA с pathlen и сроком после 2049
-# (GeneralizedTime), P-384. Поля достаёт короткий обходчик DER ниже и сверяет
+# (GeneralizedTime), P-384, с keyUsage, extendedKeyUsage и критическим своим
+# расширением (с x509 4). Поля достаёт короткий обходчик DER ниже и сверяет
 # с разбором стандартной библиотеки (ssl._ssl._test_decode_cert): CN выдавшего
 # и владельца, сроки, серийный номер, имена DNS, версия.
 # Пишет cases.saltic — группу CASES:
 #   [«cert», hex DER, версия, hex серийного, OID подписи, CN выдавшего, CN
 #    владельца, с, по (ГГГГММДДЧЧММССZ), OID ключа, OID кривой или «», hex ключа,
-#    имена через «,», CA yes/no, pathlen или -1, начало TBS, длина TBS, hex подписи]
+#    имена через «,», CA yes/no, pathlen или -1, начало TBS, длина TBS, hex подписи,
+#    keyUsage — первый байт битов или -1, OID extendedKeyUsage через «,», OID
+#    критических расширений через «,»]
 #   [«host», имена через «,», хост, yes/no] — совпадение имени (RFC 6125)
 #   [«bad», hex] — не сертификат: разбор должен дать ошибку
 #   python3 -I workbench/references/x509.py
@@ -78,6 +81,7 @@ def fields(der):
     if len(algparts) > 1 and algparts[1][0] == 0x06:
         curve = oid(der[algparts[1][1]:algparts[1][2]])
     names, authority, path = [], "no", -1
+    usage, purposes, critical = -1, [], []
     for extra in parts[6:]:
         if extra[0] != 0xA3:
             continue
@@ -87,6 +91,12 @@ def fields(der):
             ident = oid(der[bits[0][1]:bits[0][2]])
             value = bits[-1]
             inside = walk(der, value[1])
+            if len(bits) == 3 and bits[1][0] == 0x01 and der[bits[1][1]] != 0:
+                critical.append(ident)
+            if ident == "2.5.29.15":
+                usage = der[inside[1] + 1] if inside[2] - inside[1] > 1 else 0
+            if ident == "2.5.29.37":
+                purposes = [oid(der[p[1]:p[2]]) for p in kids(der, inside[1], inside[2])]
             if ident == "2.5.29.17":
                 for general in kids(der, inside[1], inside[2]):
                     if general[0] == 0x82:
@@ -100,7 +110,8 @@ def fields(der):
     return [str(version), der[serial[1]:serial[2]].hex(), oid(der[kids(der, alg[1], alg[2])[0][1]:kids(der, alg[1], alg[2])[0][2]]),
             common(der, issuer), common(der, subject), moment(der, since), moment(der, until),
             oid(der[algparts[0][1]:algparts[0][2]]), curve, der[keybits[1] + 1:keybits[2]].hex(),
-            ",".join(names), authority, str(path), "", "", der[sig[1] + 1:sig[2]].hex()]
+            ",".join(names), authority, str(path), "", "", der[sig[1] + 1:sig[2]].hex(),
+            str(usage), ",".join(purposes), ",".join(critical)]
 
 def stamp(text):
     return time.strftime("%Y%m%d%H%M%SZ", time.strptime(text, "%b %d %H:%M:%S %Y GMT"))
@@ -137,6 +148,7 @@ with tempfile.TemporaryDirectory() as work:
     pems.append(made(work, "rsa", ["-newkey", "rsa:2048"], "/O=Saltic/CN=nosan.test", 30, []))
     pems.append(made(work, "ca", ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"], "/CN=Saltic Test CA", 30000, ["basicConstraints=critical,CA:TRUE,pathlen:1"]))
     pems.append(made(work, "p384", ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384"], "/CN=p384.test", 30, ["subjectAltName=DNS:p384.test"]))
+    pems.append(made(work, "usage", ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"], "/CN=usage.test", 30, ["subjectAltName=DNS:usage.test", "keyUsage=critical,digitalSignature,keyEncipherment", "extendedKeyUsage=serverAuth,clientAuth", "1.3.6.1.4.1.55555.1=critical,ASN1:NULL"]))
     for pem in pems:
         der = ssl.PEM_cert_to_DER_cert(pem)
         row = fields(der)
@@ -146,7 +158,7 @@ with tempfile.TemporaryDirectory() as work:
         row[13] = str(top[1])
         row[14] = str(tbs[2] - top[1])
         rows.append(["cert", der.hex()] + row)
-    last = ssl.PEM_cert_to_DER_cert(pems[-4])
+    last = ssl.PEM_cert_to_DER_cert(pems[-5])
 
 def matches(names, host):
     host = host.lower().rstrip(".")
