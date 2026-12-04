@@ -5,13 +5,19 @@
 --
 -- Number { exact, whole, wide } — exact = yes — целое whole (|whole| ≤ SAFE, не
 --     −0); иначе wide — float.Float
--- Numbers { kinds, reading, math, order, layout } — действия над Number:
---     small(n) -> целое; literal(text) -> из записи JS (десятичной, 0x…)
+-- Numbers { kinds, reading, math, order, digits, code, encoder, sizes } —
+--     действия над Number (ieee754, разбор чисел, hex, округление, цифры bignum):
+--     small(n) -> целое; literal(text) -> из записи JS: десятичной, 0x… любой
+--         длины (одно округление), старой восьмеричной 017 (= 15; с 8 или 9 —
+--         десятичная, как в ECMA-262 Annex B)
 --     summed / subtracted / multiplied / divided / remaindered(a, b) -> Number
+--         (остаток дробных — ieee754 modulo, знак у делимого)
 --     lesser(a, b) / same_value(a, b) -> yes/no (с NaN — no); spelled(a) ->
---         текст для целых и особых (NaN, Infinity, −0 → «0»); иное — Unprinted
--- Внутри: wide_of(a) -> float.Float; floating(f) -> Number; SAFE — 2^53;
---     HALF — 2^26 (произведение двух таких — ещё целое без переполнения)
+--         текст по правилам JS (ieee754 number_text: 2.5, 1e+21, NaN, −0 → «0»)
+-- Внутри: wide_of(a) -> float.Float; floating(f) -> Number; sixteen(body) ->
+--     число из шестнадцатеричных цифр; octal_hex(text) -> те же биты в hex;
+--     SAFE — 2^53; HALF — 2^26 (произведение двух — ещё целое); OCTETS — тройки
+--     бит восьмеричных цифр; HEX — цифры hex
 
 use core.str
 use tarantul.ieee754.float
@@ -19,10 +25,16 @@ use tarantul.ieee754.ieee754
 use tarantul.ieee754.decimal
 use tarantul.ieee754.comparison
 use tarantul.ieee754.arithmetic
+use core.bytes
 use craft.text.parse
+use tarantul.hex.hex
+use tarantul.ieee754.coder
+use tarantul.bignum.magnitude
 
 SAFE = 9007199254740992
 HALF = 67108864
+OCTETS = "000001010011100101110111"
+HEX = "0123456789abcdef"
 
 Number = Box {
     exact = yes,
@@ -35,7 +47,10 @@ Numbers = Box {
     reading = decimal.Decimal {},
     math = arithmetic.Arithmetic {},
     order = comparison.Comparison {},
-    digits = parse.Parse {}
+    digits = parse.Parse {},
+    code = hex.Hex {},
+    encoder = coder.Coder {},
+    sizes = magnitude.Magnitude {}
 
     skill small(n) {
         out Number {
@@ -60,19 +75,56 @@ Numbers = Box {
     skill literal(text) {
         @hexed = ((str.starts_with(text, "0x") == yes) ○○ (str.starts_with(text, "0X") == yes))
         (hexed == yes) {
-            @value = digits.parse_hex(str.slice(text, 2, str.bytes(text))) rescue |err| {
-                out error.Unsupported
-            }
-            (value <= SAFE) {
-                out small(value)
-            }
-            out floating(math.integer(kinds.double(), value))
+            out sixteen(str.slice(text, 2, str.bytes(text)))
         }
-        @plain = ((((str.contains(text, ".") == no) ○ (str.contains(text, "e") == no)) ○ (str.contains(text, "E") == no)) ○ (str.bytes(text) < 16))
-        (plain == yes) {
+        @dotless = (((str.contains(text, ".") == no) ○ (str.contains(text, "e") == no)) ○ (str.contains(text, "E") == no))
+        @legacy = (((dotless == yes) ○ (str.starts_with(text, "0") == yes)) ○ (str.bytes(text) > 1))
+        ((legacy == yes) ○ (((str.contains(text, "8") == no) ○ (str.contains(text, "9") == no)) == yes)) {
+            out sixteen(octal_hex(str.slice(text, 1, str.bytes(text))))
+        }
+        ((dotless == yes) ○ (str.bytes(text) < 16)) {
             out small(digits.parse_number(text))
         }
         out floating(reading.decimal_of(kinds.double(), text))
+    }
+
+    skill sixteen(body) {
+        (str.bytes(body) <= 13) {
+            out small(digits.parse_hex(body))
+        }
+        @even = body
+        (str.bytes(body) % 2 == 1) {
+            even = "0{body}"
+        }
+        @buffer = code.decode(even)
+        @significand = sizes.bytes_number(buffer, 0, bytes.count(buffer), yes)
+        out floating(encoder.rounded(kinds.double(), no, significand, 0))
+    }
+
+    skill octal_hex(text) {
+        @bits = ""
+        drum (str.bytes(text)) {
+            @digit = str.byte(text, beat) - 48
+            bits = str.concat(bits, str.get(OCTETS, digit * 3))
+            bits = str.concat(bits, str.get(OCTETS, digit * 3 + 1))
+            bits = str.concat(bits, str.get(OCTETS, digit * 3 + 2))
+        }
+        drum (3) {
+            (str.bytes(bits) % 4 == 0) {
+                leave
+            }
+            bits = str.concat("0", bits)
+        }
+        @made = ""
+        drum (str.bytes(bits) / 4) {
+            @nibble = str.slice(bits, beat * 4, beat * 4 + 4)
+            @value = 0
+            drum (4) {
+                value = value * 2 + str.byte(nibble, beat) - 48
+            }
+            made = str.concat(made, str.get(HEX, value))
+        }
+        out made
     }
 
     skill summed(a, b) {
@@ -117,11 +169,8 @@ Numbers = Box {
     }
 
     skill remaindered(a, b) {
-        (((a.exact == yes) ○ (b.exact == yes)) == no) {
-            out error.Unsupported
-        }
-        (b.whole == 0) {
-            out floating(math.ratio(math.integer(kinds.double(), 0), math.integer(kinds.double(), 0)))
+        (((a.exact == yes) ○ ((b.exact == yes) ○ ((b.whole == 0) == no))) == no) {
+            out floating(math.modulo(wide_of(a), wide_of(b)))
         }
         @rest = a.whole % b.whole
         ((rest == 0) ○ (a.whole < 0)) {
@@ -149,21 +198,6 @@ Numbers = Box {
         (a.exact == yes) {
             out "{a.whole}"
         }
-        @f = a.wide
-        pick {
-            (f.kind == float.Kind.NAN) {
-                out "NaN"
-            }
-            (f.kind == float.Kind.ZERO) {
-                out "0"
-            }
-            ((f.kind == float.Kind.INFINITE) ○ (f.negative == yes)) {
-                out "-Infinity"
-            }
-            (f.kind == float.Kind.INFINITE) {
-                out "Infinity"
-            }
-        }
-        out error.Unprinted
+        out reading.number_text(a.wide)
     }
 }
