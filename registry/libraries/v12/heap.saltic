@@ -3,7 +3,8 @@
 -- на запуск»). Объект живёт в комнате под номером, ссылка на него — номер
 -- (datum.Value с handle): сколько угодно ссылок и циклов, хозяин один — комната.
 -- Свойства — по порядку добавления (for-in), поиск — словарь; значение —
--- копией. Прототип — номер другого объекта или -1 (§8.6.2).
+-- копией. Прототип — номер другого объекта или -1 (§8.6.2). Массив (array,
+-- §15.4.5.1): индекс ≥ length растит length, запись length режет хвост.
 --
 -- Room { prototype, callable, closure, builtin, keys, cells, places, alive,
 --     hidden, accessors, getters, setters, locked, fixed, bound, slots, engine } — прототип;
@@ -13,10 +14,11 @@
 --     признаки свойства (§8.6.1): hidden — не enumerable, accessors — get / set
 --     (номера функций getters, setters, -1 — нет), locked — не writable, fixed —
 --     не configurable; bound — у окружения with: объект (иначе -1)
--- Heap { rooms, kinds, weaving } — все объекты запуска; datum.Values, strand.Strands
+-- Heap { rooms, kinds, weaving, js } — все объекты запуска; значения, строки, числа
 --     created(prototype) -> номер; own / has_own / looked / reaches(h, key) —
 --     своё, есть ли, по цепочке ([[Get]] данных), in; holder_of(h, key) -> где
---     по цепочке или -1; put(h, key, v) — данные (копия v); put_hidden;
+--     по цепочке или -1; put(h, key, v) — данные (копия v; у массива — правила
+--     length, RangeError); cell_put — без них; put_hidden; arrayed / is_array(h);
 --     accessor_put(h, key, which, maker) — "get" или "set"; is_accessor,
 --     getter_of, setter_of, writable, configurable, enumerable(h, key);
 --     marked(h, key, shown, open, loose) — признаки; erased(h, key) -> yes / no
@@ -24,16 +26,18 @@
 --     made_callable / callable_of / closure_of; made_native / native_of;
 --     bound_made(h, target) / bound_of(h) — окружение with; slots_put(h, values)
 --     / slots_of(h) — внутренние слоты (не свойства, JS их не видит);
---     engine_has / engine_get / engine_put(h, key…) — служебные имена движка в
---     слотах окружения (engine — «имя → слот»)
--- Внутри: spot(h, key) -> место свойства или -1; ключ для словаря —
---     strand.keyed
+--     engine_has / get / put(h, key…) — служебные имена движка в слотах
+--     окружения (engine — «имя → слот»)
+-- Внутри: spot(h, key) -> место или -1 (ключ — strand.keyed); array_index(key)
+--     -> индекс массива или -1; array_length(h); length_set(h, v); MAX_INDEX
 
 use core.str
 use core.dict
 use core.group
 use strand
 use datum
+use numeric
+MAX_INDEX = 4294967295
 
 Room = Box {
     prototype = -1,
@@ -43,6 +47,7 @@ Room = Box {
     bound = -1,
     slots = [],
     engine = dict.new(),
+    array = no,
     keys = [],
     cells = [],
     alive = [],
@@ -58,7 +63,8 @@ Room = Box {
 Heap = Box {
     rooms = [],
     kinds = datum.Values {},
-    weaving = strand.Strands {}
+    weaving = strand.Strands {},
+    js = numeric.Numbers {}
 
     skill created(prototype) {
         rooms = group.add(rooms, Room {
@@ -199,7 +205,7 @@ Heap = Box {
         out no
     }
 
-    skill put(h, key, v) {
+    skill cell_put(h, key, v) {
         @room = group.get(rooms, h)
         @kept = kinds.copied(v)
         @place = spot(h, key)
@@ -220,6 +226,91 @@ Heap = Box {
         room.setters = group.add(room.setters, -1)
         room.locked = group.add(room.locked, no)
         room.fixed = group.add(room.fixed, no)
+        out none
+    }
+
+    skill put(h, key, v) {
+        @room = group.get(rooms, h)
+        (room.array == no) {
+            out cell_put(h, key, v)
+        }
+        (weaving.unwoven(key) == "length") {
+            out length_set(h, v)
+        }
+        cell_put(h, key, v)
+        @index = array_index(key)
+        (((index >= 0) ○ (index >= array_length(h))) == yes) {
+            cell_put(h, weaving.woven("length"), kinds.figure_of(js.small(index + 1)))
+        }
+        out none
+    }
+
+    skill arrayed(h) {
+        @room = group.get(rooms, h)
+        room.array = yes
+        cell_put(h, weaving.woven("length"), kinds.figure_of(js.small(0)))
+        room.hidden = group.replaced(room.hidden, spot(h, weaving.woven("length")), yes)
+        room.fixed = group.replaced(room.fixed, spot(h, weaving.woven("length")), yes)
+        out none
+    }
+
+    skill is_array(h) {
+        @room = group.get(rooms, h)
+        out room.array
+    }
+
+    skill array_index(key) {
+        @units = key.units
+        @count = group.count(units)
+        (((count == 0) ○○ (count > 10)) == yes) {
+            out -1
+        }
+        (((count > 1) ○ (group.get(units, 0) == 48)) == yes) {
+            out -1
+        }
+        @value = 0
+        drum (units) {
+            @unit = group.get(units, beat)
+            (((unit < 48) ○○ (unit > 57)) == yes) {
+                out -1
+            }
+            value = value * 10 + (unit - 48)
+        }
+        (value >= MAX_INDEX) {
+            out -1
+        }
+        out value
+    }
+
+    skill array_length(h) {
+        @held = own(h, weaving.woven("length"))
+        out js.unsigned32(held.figure)
+    }
+
+    skill length_set(h, v) {
+        @wanted = kinds.as_number(v)
+        @size = js.unsigned32(wanted)
+        (js.same_value(wanted, js.small(size)) == no) {
+            out error.RangeError
+        }
+        @room = group.get(rooms, h)
+        @old = array_length(h)
+        (size < old) {
+            drum (room.keys) {
+                @index = array_index(group.get(room.keys, beat))
+                @alive = (group.get(room.alive, beat) == yes)
+                ((((index >= size) ○ (alive == yes)) ○ (group.get(room.fixed, beat) == yes)) == yes) {
+                    size = index + 1
+                }
+            }
+            drum (room.keys) {
+                @index = array_index(group.get(room.keys, beat))
+                (((index >= size) ○ (group.get(room.alive, beat) == yes)) == yes) {
+                    erased(h, group.get(room.keys, beat))
+                }
+            }
+        }
+        cell_put(h, weaving.woven("length"), kinds.figure_of(js.small(size)))
         out none
     }
 

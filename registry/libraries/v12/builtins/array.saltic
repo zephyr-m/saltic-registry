@@ -1,0 +1,361 @@
+-- array — Array и Array.prototype V12 (ES5.1 §15.4), часть без колбэков: Array
+-- (n или элементы; дробная или отрицательная длина — RangeError), isArray,
+-- push, pop, shift, unshift, slice, splice, concat, reverse, indexOf,
+-- lastIndexOf, join и toString. Методы общие (§15.4.4): читают и пишут
+-- через комнату — length и индексы — и работают и с массивом, и с похожим на
+-- него объектом. Дыры (нет индекса) сохраняются. join: элемент-объект
+-- превращает в строку машина (протокол «позови и верни», kind_out
+-- "string"), состояние — кадр ArrayFrame в стеке frames.
+--
+-- ArrayFrame { target, index, total, text, sep } — join на полпути
+-- Arrays { kinds, weaving, js, problem, frames, kind_out, callee_out,
+--     receiver_out, args_out, value_out }
+--     array_called(room, name, receiver, args, shape) -> datum.Value или
+--         NeedsCall; TypeError, RangeError (shape — Array.prototype)
+--     array_resumed(room, got) -> продолжить верхний кадр с ответом машины;
+--     frame_dropped() — снять кадр (исключение прервало)
+-- Внутри: size_of(room, h) -> length; slot_key(i); item_at / has_at(room, h,
+--     i); span_put(room, h, n); clamped(v, size, fallback) -> индекс от
+--     начала или конца; array_made(room, shape); object_target(room, v) ->
+--     номер объекта; joined_step(room) — join дальше
+
+use core.str
+use core.group
+use datum
+use strand
+use numeric
+
+ArrayFrame = Box {
+    target = -1,
+    index = 0,
+    total = 0,
+    text = strand.Strand {},
+    sep = strand.Strand {}
+}
+
+Arrays = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    problem = "",
+    frames = [],
+    kind_out = "call",
+    callee_out = datum.Value {},
+    receiver_out = datum.Value {},
+    args_out = [],
+    value_out = datum.Value {}
+
+    skill size_of(room, h) {
+        out js.unsigned32(kinds.as_number(room.looked(h, weaving.woven("length"))))
+    }
+
+    skill slot_key(i) {
+        out weaving.phrased(js.small(i))
+    }
+
+    skill item_at(room, h, i) {
+        out room.looked(h, slot_key(i))
+    }
+
+    skill has_at(room, h, i) {
+        out room.reaches(h, slot_key(i))
+    }
+
+    skill span_put(room, h, n) {
+        room.put(h, weaving.woven("length"), kinds.figure_of(js.small(n)))
+        out none
+    }
+
+    skill clamped(v, size, fallback) {
+        (v.kind == datum.Kind.UNDEFINED) {
+            out fallback
+        }
+        @n = js.integral(kinds.as_number(v))
+        (n < 0) {
+            n = size + n
+            (n < 0) {
+                n = 0
+            }
+            out n
+        }
+        (n > size) {
+            out size
+        }
+        out n
+    }
+
+    skill array_made(room, shape) {
+        @made = room.created(shape)
+        room.arrayed(made)
+        out made
+    }
+
+    skill object_target(room, v) {
+        ((v.kind == datum.Kind.OBJECT) == no) {
+            problem = "метод массива: this — не объект (строки — шаг 10в)"
+            out error.TypeError
+        }
+        out v.handle
+    }
+
+    skill moved(room, h, from, to) {
+        (has_at(room, h, from) == yes) {
+            room.put(h, slot_key(to), item_at(room, h, from))
+            out none
+        }
+        room.erased(h, slot_key(to))
+        out none
+    }
+
+    skill array_called(room, name, receiver, args, shape) {
+        (name == "Array") {
+            @made = array_made(room, shape)
+            @first = kinds.argument_at(args, 0)
+            (((group.count(args) == 1) ○ (first.kind == datum.Kind.NUMBER)) == yes) {
+                room.put(made, weaving.woven("length"), first) rescue |err| {
+                    problem = "Array: неверная длина"
+                    out err
+                }
+                out kinds.handle_of(made)
+            }
+            drum (args) {
+                room.put(made, slot_key(beat), group.get(args, beat))
+            }
+            out kinds.handle_of(made)
+        }
+        (name == "Array.isArray") {
+            @given = kinds.argument_at(args, 0)
+            (given.kind == datum.Kind.OBJECT) {
+                out kinds.truth_of(room.is_array(given.handle))
+            }
+            out kinds.truth_of(no)
+        }
+        @h = object_target(room, receiver)
+        @size = size_of(room, h)
+        (name == "Array.prototype.push") {
+            drum (args) {
+                room.put(h, slot_key(size + beat), group.get(args, beat))
+            }
+            span_put(room, h, size + group.count(args))
+            out kinds.figure_of(js.small(size + group.count(args)))
+        }
+        (name == "Array.prototype.pop") {
+            (size == 0) {
+                span_put(room, h, 0)
+                out kinds.undefined_of()
+            }
+            @last = kinds.copied(item_at(room, h, size - 1))
+            room.erased(h, slot_key(size - 1))
+            span_put(room, h, size - 1)
+            out last
+        }
+        (name == "Array.prototype.shift") {
+            (size == 0) {
+                span_put(room, h, 0)
+                out kinds.undefined_of()
+            }
+            @first = kinds.copied(item_at(room, h, 0))
+            drum (size - 1) {
+                moved(room, h, beat + 1, beat)
+            }
+            room.erased(h, slot_key(size - 1))
+            span_put(room, h, size - 1)
+            out first
+        }
+        (name == "Array.prototype.unshift") {
+            @count = group.count(args)
+            drum (size) {
+                moved(room, h, size - 1 - beat, size - 1 - beat + count)
+            }
+            drum (args) {
+                room.put(h, slot_key(beat), group.get(args, beat))
+            }
+            span_put(room, h, size + count)
+            out kinds.figure_of(js.small(size + count))
+        }
+        (name == "Array.prototype.slice") {
+            @from = clamped(kinds.argument_at(args, 0), size, 0)
+            @to = clamped(kinds.argument_at(args, 1), size, size)
+            @made = array_made(room, shape)
+            @n = 0
+            drum (to - from) {
+                (has_at(room, h, from + beat) == yes) {
+                    room.put(made, slot_key(beat), item_at(room, h, from + beat))
+                }
+                n = beat + 1
+            }
+            span_put(room, made, n)
+            out kinds.handle_of(made)
+        }
+        (name == "Array.prototype.splice") {
+            @start = clamped(kinds.argument_at(args, 0), size, 0)
+            @wanted = 0
+            (group.count(args) > 1) {
+                wanted = js.integral(kinds.as_number(group.get(args, 1)))
+            }
+            (wanted < 0) {
+                wanted = 0
+            }
+            (wanted > size - start) {
+                wanted = size - start
+            }
+            (group.count(args) == 1) {
+                wanted = size - start
+            }
+            @removed = array_made(room, shape)
+            drum (wanted) {
+                (has_at(room, h, start + beat) == yes) {
+                    room.put(removed, slot_key(beat), item_at(room, h, start + beat))
+                }
+            }
+            span_put(room, removed, wanted)
+            @count = group.count(args) - 2
+            (count < 0) {
+                count = 0
+            }
+            (count < wanted) {
+                drum (size - start - wanted) {
+                    moved(room, h, start + wanted + beat, start + count + beat)
+                }
+                drum (wanted - count) {
+                    room.erased(h, slot_key(size - 1 - beat))
+                }
+            }
+            (count > wanted) {
+                drum (size - start - wanted) {
+                    @k = size - 1 - beat
+                    moved(room, h, k, k - wanted + count)
+                }
+            }
+            drum (count) {
+                room.put(h, slot_key(start + beat), group.get(args, beat + 2))
+            }
+            span_put(room, h, size - wanted + count)
+            out kinds.handle_of(removed)
+        }
+        (name == "Array.prototype.concat") {
+            @made = array_made(room, shape)
+            @n = 0
+            @parts = group.add([], kinds.copied(receiver))
+            drum (args) {
+                parts = group.add(parts, kinds.copied(group.get(args, beat)))
+            }
+            drum (parts) {
+                @part = group.get(parts, beat)
+                @spread = no
+                (part.kind == datum.Kind.OBJECT) {
+                    spread = room.is_array(part.handle)
+                }
+                pick {
+                    (spread == yes) {
+                        @span = size_of(room, part.handle)
+                        drum (span) {
+                            (has_at(room, part.handle, beat) == yes) {
+                                room.put(made, slot_key(n + beat), item_at(room, part.handle, beat))
+                            }
+                        }
+                        n = n + span
+                    }
+                    {
+                        room.put(made, slot_key(n), part)
+                        n = n + 1
+                    }
+                }
+            }
+            span_put(room, made, n)
+            out kinds.handle_of(made)
+        }
+        (name == "Array.prototype.reverse") {
+            drum (size / 2) {
+                @low = beat
+                @high = size - 1 - beat
+                @low_here = has_at(room, h, low)
+                @high_here = has_at(room, h, high)
+                @low_value = kinds.copied(item_at(room, h, low))
+                moved(room, h, high, low)
+                (low_here == yes) {
+                    room.put(h, slot_key(high), low_value)
+                }
+                (low_here == no) {
+                    room.erased(h, slot_key(high))
+                }
+            }
+            out kinds.copied(receiver)
+        }
+        (((name == "Array.prototype.indexOf") ○○ (name == "Array.prototype.lastIndexOf")) == yes) {
+            @wanted_value = kinds.argument_at(args, 0)
+            @backward = (name == "Array.prototype.lastIndexOf")
+            @start = 0
+            (backward == yes) {
+                start = size - 1
+            }
+            (group.count(args) > 1) {
+                start = js.integral(kinds.as_number(group.get(args, 1)))
+                (start < 0) {
+                    start = size + start
+                }
+            }
+            drum (size) {
+                @i = start + beat
+                (backward == yes) {
+                    i = start - beat
+                }
+                (((i >= 0) ○ (i < size)) == yes) {
+                    (((has_at(room, h, i) == yes) ○ (kinds.strictly_equal(item_at(room, h, i), wanted_value) == yes)) == yes) {
+                        out kinds.figure_of(js.small(i))
+                    }
+                }
+            }
+            out kinds.figure_of(js.small(-1))
+        }
+        (((name == "Array.prototype.join") ○○ (name == "Array.prototype.toString")) == yes) {
+            @sep = weaving.woven(",")
+            @given = kinds.argument_at(args, 0)
+            (((name == "Array.prototype.join") ○ ((given.kind == datum.Kind.UNDEFINED) == no)) == yes) {
+                sep = kinds.as_words(given)
+            }
+            frames = group.add(frames, ArrayFrame {
+                target = h,
+                total = size,
+                sep = sep
+            })
+            out joined_step(room)
+        }
+        problem = "нет родной функции {name}"
+        out error.Unsupported
+    }
+
+    skill joined_step(room) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        drum (frame.total - frame.index) {
+            @i = frame.index
+            (i > 0) {
+                frame.text = weaving.concatenated(frame.text, frame.sep)
+            }
+            @v = item_at(room, frame.target, i)
+            frame.index = i + 1
+            (v.kind == datum.Kind.OBJECT) {
+                kind_out = "string"
+                value_out = kinds.copied(v)
+                out error.NeedsCall
+            }
+            (((v.kind == datum.Kind.UNDEFINED) ○○ (v.kind == datum.Kind.NULL)) == no) {
+                frame.text = weaving.concatenated(frame.text, kinds.as_words(v))
+            }
+        }
+        @made = kinds.words_of(frame.text)
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        out made
+    }
+
+    skill frame_dropped() {
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        out none
+    }
+
+    skill array_resumed(room, got) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        frame.text = weaving.concatenated(frame.text, kinds.as_words(got))
+        out joined_step(room)
+    }
+}

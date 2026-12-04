@@ -1,8 +1,9 @@
 -- builtins — встроенные объекты V12 (шаг 10; решение автора 05.12.2026: только
 -- на Saltic, без JS внутри движка). Родная функция — объект комнаты с
 -- callable = -2 и именем в Room.builtin; это имя ведёт к модулю: object —
--- Object и Object.prototype, errors — ошибки как объекты JS; дальше —
--- function, array, string, number, math, json, date, globals. Глобальный eval
+-- Object и Object.prototype, errors — ошибки как объекты JS, function —
+-- Function.prototype, array — Array и методы без колбэков; дальше —
+-- string, number, math, json, date, globals. Глобальный eval
 -- — родной, исполняет машина (runner.eval_run).
 --
 -- Builtins { kinds, weaving, js, problem, shape, objects, failures } —
@@ -28,6 +29,7 @@ use numeric
 use builtins.object
 use builtins.errors
 use builtins.function
+use builtins.array
 
 Builtins = Box {
     kinds = datum.Values {},
@@ -38,10 +40,14 @@ Builtins = Box {
     objects = object.Objects {},
     failures = errors.Errors {},
     functions = function.Functions {},
+    arrays = array.Arrays {},
     function_shape = -1,
+    array_shape = -1,
     asked_callee = datum.Value {},
     asked_receiver = datum.Value {},
     asked_args = [],
+    asked_kind = "call",
+    asked_value = datum.Value {},
     waiting = [],
     answer = datum.Value {},
     unbound_callee = datum.Value {},
@@ -76,6 +82,17 @@ Builtins = Box {
         room.put_hidden(shape, weaving.woven("constructor"), kinds.handle_of(maker))
         planted(room, maker, "defineProperty", "Object.defineProperty")
         planted(room, maker, "getOwnPropertyDescriptor", "Object.getOwnPropertyDescriptor")
+        array_shape = room.created(shape)
+        room.arrayed(array_shape)
+        @maker_array = planted(room, global, "Array", "Array")
+        room.put_hidden(maker_array, weaving.woven("prototype"), kinds.handle_of(array_shape))
+        room.put_hidden(array_shape, weaving.woven("constructor"), kinds.handle_of(maker_array))
+        planted(room, maker_array, "isArray", "Array.isArray")
+        @methods = ["push", "pop", "shift", "unshift", "slice", "splice", "concat", "reverse", "indexOf", "lastIndexOf", "join", "toString"]
+        drum (methods) {
+            @method = group.get(methods, beat)
+            planted(room, array_shape, method, "Array.prototype.{method}")
+        }
         planted(room, global, "eval", "eval")
         @maker_function = planted(room, global, "Function", "Function")
         room.put_hidden(maker_function, weaving.woven("prototype"), kinds.handle_of(function_shape))
@@ -83,21 +100,49 @@ Builtins = Box {
         out shape
     }
 
+    skill made_object(room, as_array) {
+        (as_array == 1) {
+            @made = room.created(array_shape)
+            room.arrayed(made)
+            out made
+        }
+        out room.created(shape)
+    }
+
+    skill request_taken(kind, callee, receiver, args, value) {
+        asked_kind = kind
+        asked_callee = kinds.copied(callee)
+        asked_receiver = kinds.copied(receiver)
+        asked_args = []
+        drum (args) {
+            asked_args = group.add(asked_args, kinds.copied(group.get(args, beat)))
+        }
+        asked_value = kinds.copied(value)
+        out none
+    }
+
     skill native_called(room, callee, receiver, args) {
         @name = room.native_of(callee.handle)
         (str.starts_with(name, "Function") == yes) {
             @made = functions.function_called(room, name, callee, receiver, args, function_shape) rescue |err| {
                 (err == error.NeedsCall) {
-                    asked_callee = kinds.copied(functions.callee_out)
-                    asked_receiver = kinds.copied(functions.receiver_out)
-                    asked_args = []
-                    drum (functions.args_out) {
-                        asked_args = group.add(asked_args, kinds.copied(group.get(functions.args_out, beat)))
-                    }
+                    request_taken("call", functions.callee_out, functions.receiver_out, functions.args_out, kinds.undefined_of())
                     waiting = group.add(waiting, "pass")
                     out error.NeedsCall
                 }
                 problem = functions.problem
+                out err
+            }
+            out made
+        }
+        (str.starts_with(name, "Array") == yes) {
+            @made = arrays.array_called(room, name, receiver, args, array_shape) rescue |err| {
+                (err == error.NeedsCall) {
+                    request_taken(arrays.kind_out, arrays.callee_out, arrays.receiver_out, arrays.args_out, arrays.value_out)
+                    waiting = group.add(waiting, "array")
+                    out error.NeedsCall
+                }
+                problem = arrays.problem
                 out err
             }
             out made
@@ -147,13 +192,23 @@ Builtins = Box {
 
     skill resumed(room, got) {
         @kind = group.get(waiting, group.count(waiting) - 1)
-        (kind == "pass") {
+        (kind == "array") {
+            @made = arrays.array_resumed(room, got) rescue |err| {
+                (err == error.NeedsCall) {
+                    request_taken(arrays.kind_out, arrays.callee_out, arrays.receiver_out, arrays.args_out, arrays.value_out)
+                    out error.NeedsCall
+                }
+                waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+                problem = arrays.problem
+                out err
+            }
             waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-            answer = kinds.copied(got)
+            answer = made
             out none
         }
-        problem = "нет продолжения {kind}"
-        out error.Unsupported
+        waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+        answer = kinds.copied(got)
+        out none
     }
 
     skill native_answer() {
@@ -161,7 +216,13 @@ Builtins = Box {
     }
 
     skill unwound_to(level) {
-        waiting = group.slice(waiting, 0, level - 1)
+        drum (group.count(waiting) - level + 1) {
+            @kind = group.get(waiting, group.count(waiting) - 1)
+            (kind == "array") {
+                arrays.frame_dropped()
+            }
+            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+        }
         out none
     }
 
