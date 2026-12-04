@@ -4,9 +4,12 @@
 -- tarantul.json в папке пакета) собирается из своей папки: сначала tarantul get
 -- там же — с каталогом из этого же реестра (LOCAL=корень, решение автора
 -- 04.12.2026): зависимости — локальные, ещё не запушенные версии, а устаревшая
--- версия в tarantul.json — провал (VersionMismatch). Ход — на экран по проверке;
+-- версия в tarantul.json — провал (VersionMismatch). Ход — на экран по проверке
+-- (⏱ время сборки и прогона каждой, в конце — общее, решение автора 05.12.2026);
 -- вывод сборки — в журнал .cache/build/checks/<имя>.log, упала сборка — хвост
--- журнала на экран. Каждая проверка собирается заново. Компилятор и tarantul —
+-- журнала на экран. Каждая проверка собирается заново; какие гонять — решает
+-- selection (задетые пакеты и зависимые; всё — при смене компилятора, CHECKS_ALL).
+-- Компилятор и tarantul —
 -- из дома Saltic (SALTIC_HOME, его задаёт justfile). Перед публикацией
 -- (git push) его зовёт хук .githooks/pre-push.
 --
@@ -14,7 +17,8 @@
 -- Внутри: home() -> путь дома Saltic; sources() -> проверки из git;
 --     runnable(path) -> yes, если в файле есть program(); flat(path) -> имя для
 --     .cache; package_of(path) -> папка пакета; built(command, folder, env, log)
---     -> yes, если команда прошла (вывод — в журнал); tail(log) — хвост журнала
+--     -> yes, если команда прошла (вывод — в журнал); tail(log) — хвост журнала;
+--     seconds_of(from, to) -> «с.д» между отсчётами time.now (полночь учтена)
 -- BUILD — папка собранного; HEAP — куча проверок; TAIL — строк хвоста; HOME_KEY,
 --     LOCAL — переменные дома Saltic и каталога tarantul
 
@@ -23,6 +27,8 @@ use io.file
 use core.str
 use core.group
 use core.process
+use core.time
+use workbench.check.selection
 
 BUILD = ".cache/build/checks"
 HEAP = "268435456"
@@ -42,7 +48,9 @@ program() {
     @tarantul_ready = no
     @failed = []
     @count = 0
-    @paths = kit.sources()
+    @began = time.now()
+    @picker = selection.Selection {}
+    @paths = picker.selected(kit.sources(), saltic, compiler)
     drum (paths) {
         @path = group.get(paths, beat)
         (kit.runnable(path) == yes) {
@@ -52,6 +60,7 @@ program() {
             @log = "{root}/{BUILD}/{name}.log"
             file.write(log, "")
             io.show("== {path}")
+            @started = time.now()
             @package = kit.package_of(path)
             @own = file.read("{package}/{MANIFEST}") rescue |err| {
                 ""
@@ -70,6 +79,7 @@ program() {
             (own == "") {
                 ready = kit.built([compiler, path, binary, HEAP, "x86_64"], "", [], log)
             }
+            @built = time.now()
             pick {
                 (ready == no) {
                     io.show("  не собралась — журнал {log}")
@@ -87,6 +97,8 @@ program() {
     }
     @broken = group.count(failed)
     (broken > 0) {
+        @overall = kit.seconds_of(began, time.now())
+        io.show("checks: всего {overall} с")
         io.show("checks: из {count} упало {broken}:")
         drum (failed) {
             @entry = group.get(failed, beat)
@@ -94,10 +106,20 @@ program() {
         }
         out error.ChecksFailed
     }
+    @overall = kit.seconds_of(began, time.now())
+    io.show("checks: всего {overall} с")
+    picker.mark_saved()
     out io.show("checks: все {count} зелёные")
 }
 
 Checks = Box {
+    skill seconds_of(from, to) {
+        @gap = (to - from + time.DAY_MILLISECONDS) % time.DAY_MILLISECONDS
+        @whole = gap / 1000
+        @tenth = (gap % 1000) / 100
+        out "{whole}.{tenth}"
+    }
+
     skill home() {
         @found = process.variable(HOME_KEY) rescue |err| {
             io.show("checks: нет SALTIC_HOME — дом Saltic задаёт justfile реестра")

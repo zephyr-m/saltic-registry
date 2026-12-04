@@ -1,0 +1,200 @@
+-- selection — какие проверки гонять (решение автора 05.12.2026, вариант А):
+-- только пакеты, задетые правкой (против upstream — и неотправленные коммиты,
+-- и правки рабочей папки, и новые файлы), и все, кто от них зависит (по
+-- строкам use registry.… и use tarantul.… во всех .saltic пакета, до замыкания).
+-- Всё подряд — если: задано CHECKS_ALL; нет upstream; задет файл вне registry/
+-- (кроме workbench/references/ — эталоны проверки не собирают); язык (soul,
+-- bootstrap, workbench/tarantul дома Saltic) с незакоммиченными правками; отпечаток
+-- компилятора (коммит дома Saltic + sha256 компилятора) не тот, что при последнем
+-- полном зелёном прогоне (MARK). Пакет — папка с паспортом *.passport.json.
+--
+-- Selection { full, print } — прогон полный; отпечаток компилятора ("" — язык
+--     с правками, не запоминаем)
+--     selected(paths, saltic, compiler) -> проверки к прогону (причина — на экран)
+--     mark_saved() — после полного зелёного прогона запомнить отпечаток
+-- Внутри: compiler_print(saltic, compiler) -> отпечаток; changed_paths() ->
+--     задетые файлы; NoUpstream; package_folders() -> папки пакетов;
+--     owner_folder(path, all) -> самая длинная папка пакета, где лежит path;
+--     dependencies_of(folder, all) -> папки, которые пакет берёт; imported_folder
+--     (line, all) -> папка из строки use или ""
+-- MARK — файл отпечатка; ALL_KEY — переменная «гонять всё»
+
+use io
+use io.file
+use core.str
+use core.group
+use core.process
+
+MARK = ".cache/build/checks/compiler.mark"
+ALL_KEY = "CHECKS_ALL"
+
+Selection = Box {
+    full = no,
+    print = ""
+
+    skill compiler_print(saltic, compiler) {
+        @dirty = process.capture(["git", "-C", saltic, "status", "--porcelain", "soul", "bootstrap", "workbench/tarantul"], "", [])
+        ((dirty.output == "") == no) {
+            out ""
+        }
+        @head = process.capture(["git", "-C", saltic, "rev-parse", "HEAD"], "", [])
+        @sum = process.capture(["sha256sum", compiler], "", [])
+        out str.concat(head.output, sum.output)
+    }
+
+    skill changed_paths() {
+        @against = process.capture(["git", "diff", "--name-only", "@\{u\}"], "", [])
+        ((against.code == 0) == no) {
+            out error.NoUpstream
+        }
+        @fresh = process.capture(["git", "ls-files", "--others", "--exclude-standard"], "", [])
+        out group.without(str.lines(str.concat(against.output, fresh.output)), "")
+    }
+
+    skill package_folders() {
+        @listed = process.capture(["git", "ls-files", "registry/*.passport.json"], "", [])
+        @names = group.without(str.lines(listed.output), "")
+        @found = []
+        drum (names) {
+            @parts = str.split(group.get(names, beat), "/")
+            found = group.add(found, str.join(group.slice(parts, 0, group.count(parts) - 1), "/"))
+        }
+        out found
+    }
+
+    skill owner_folder(path, all) {
+        @best = ""
+        drum (all) {
+            @folder = group.get(all, beat)
+            ((str.starts_with(path, "{folder}/") == yes) ○ (str.bytes(folder) > str.bytes(best))) {
+                best = folder
+            }
+        }
+        out best
+    }
+
+    skill imported_folder(line, all) {
+        (str.starts_with(line, "use registry.") == yes) {
+            @dotted = str.slice(line, 4, str.bytes(line))
+            out owner_folder(str.join(str.split(dotted, "."), "/"), all)
+        }
+        (str.starts_with(line, "use tarantul.") == yes) {
+            @rest = str.slice(line, 13, str.bytes(line))
+            @name = group.get(str.split(rest, "."), 0)
+            drum (all) {
+                @folder = group.get(all, beat)
+                (str.ends_with(folder, "/{name}") == yes) {
+                    out folder
+                }
+            }
+        }
+        out ""
+    }
+
+    skill dependencies_of(folder, all) {
+        @listed = process.capture(["git", "ls-files", "{folder}/*.saltic"], "", [])
+        @sources = group.without(str.lines(listed.output), "")
+        @found = []
+        drum (sources) {
+            @text = file.read(group.get(sources, beat)) rescue |err| {
+                ""
+            }
+            @lines = str.lines(text)
+            drum (lines) {
+                @target = imported_folder(group.get(lines, beat), all)
+                (((target == "") == no) ○ ((target == folder) == no)) {
+                    (group.contains(found, target) == no) {
+                        found = group.add(found, target)
+                    }
+                }
+            }
+        }
+        out found
+    }
+
+    skill selected(paths, saltic, compiler) {
+        print = compiler_print(saltic, compiler)
+        full = yes
+        @kept = file.read(MARK) rescue |err| {
+            ""
+        }
+        process.variable(ALL_KEY) rescue |err| {
+            full = no
+        }
+        (full == yes) {
+            io.show("checks: все — задано {ALL_KEY}")
+            out paths
+        }
+        full = yes
+        (print == "") {
+            io.show("checks: все — у языка незакоммиченные правки")
+            out paths
+        }
+        ((kept == print) == no) {
+            io.show("checks: все — компилятор не тот, что при последнем полном прогоне")
+            out paths
+        }
+        @changes = changed_paths() rescue |err| {
+            io.show("checks: все — нет upstream, не с чем сравнить")
+            out paths
+        }
+        @all = package_folders()
+        @touched = []
+        drum (changes) {
+            @path = group.get(changes, beat)
+            @inside = (str.starts_with(path, "registry/") == yes)
+            ((inside == no) ○ (str.starts_with(path, "workbench/references/") == no)) {
+                io.show("checks: все — задет {path}")
+                out paths
+            }
+            @owner = owner_folder(path, all)
+            (((owner == "") == no) ○ (group.contains(touched, owner) == no)) {
+                touched = group.add(touched, owner)
+            }
+        }
+        full = no
+        @direct = group.count(touched)
+        @needs = []
+        drum (all) {
+            needs = group.add(needs, dependencies_of(group.get(all, beat), all))
+        }
+        drum (group.count(all)) {
+            @grown = no
+            drum (all) {
+                @folder = group.get(all, beat)
+                @wanted = group.get(needs, beat)
+                (group.contains(touched, folder) == no) {
+                    drum (wanted) {
+                        (group.contains(touched, group.get(wanted, beat)) == yes) {
+                            touched = group.add(touched, folder)
+                            grown = yes
+                            leave
+                        }
+                    }
+                }
+            }
+            (grown == no) {
+                leave
+            }
+        }
+        @chosen_paths = []
+        drum (paths) {
+            @path = group.get(paths, beat)
+            (group.contains(touched, group.get(str.split(path, "/checks/"), 0)) == yes) {
+                chosen_paths = group.add(chosen_paths, path)
+            }
+        }
+        @total = group.count(touched)
+        @picked = group.count(chosen_paths)
+        @every = group.count(paths)
+        io.show("checks: задето пакетов {direct}, с зависимыми — {total}; проверок {picked} из {every}")
+        out chosen_paths
+    }
+
+    skill mark_saved() {
+        ((full == yes) ○ ((print == "") == no)) {
+            file.write(MARK, print)
+        }
+        out none
+    }
+}
