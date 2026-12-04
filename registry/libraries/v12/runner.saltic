@@ -4,8 +4,9 @@
 -- объект комнаты, в нём сразу undefined, NaN, Infinity (§15.1.1). Значение на
 -- стек кладётся копией (у Box один хозяин). Итог
 -- программы — значение последней инструкции-выражения (как у eval).
--- Ошибки JS пока — ошибками Saltic (ReferenceError, TypeError); как значения
--- JS с try / catch — шаг 6в.
+-- Исключения: ловушки (calling.Handler) — throw разматывает кадры до ближайшей;
+-- ошибки движка (TypeError, ReferenceError) при ловушке — объекты JS с name и
+-- message, без ловушки — ошибки Saltic; непойманный throw — Thrown (текст в problem).
 --
 -- Runner { room, kinds, ops, weaving, js, stack, top, scope, global, result,
 --     problem, plan, body, pc, frames, this_now, calls } — комната, значения,
@@ -21,7 +22,9 @@
 --     updated(old, b) -> [итог, новое]; fault(kind, reason) — ошибка;
 --     current_code(); gathered(n) -> аргументы; called(f, this, args,
 --     constructing, made) — кадр и вход по ответу calling; returned(v) — назад
---     (у new не-объект → сам объект)
+--     (у new не-объект → сам объект); advanced(code, step) -> yes / no (HALT) —
+--     одна команда; catchable(err), error_object(err), thrown(v),
+--     uncaught_text(v) — исключения
 
 use core.str
 use core.group
@@ -51,7 +54,8 @@ Runner = Box {
     pc = 0,
     frames = [],
     this_now = datum.Value {},
-    calls = calling.Calling {}
+    calls = calling.Calling {},
+    handlers = []
 
     skill stacked(v) {
         @kept = kinds.copied(v)
@@ -249,6 +253,260 @@ Runner = Box {
         out [kept, kinds.figure_of(now)]
     }
 
+    skill catchable(err) {
+        (group.count(handlers) == 0) {
+            out no
+        }
+        out (((err == error.TypeError) ○○ (err == error.ReferenceError)) ○○ (err == error.RangeError))
+    }
+
+    skill error_object(err) {
+        @name = "TypeError"
+        (err == error.ReferenceError) {
+            name = "ReferenceError"
+        }
+        (err == error.RangeError) {
+            name = "RangeError"
+        }
+        @made = room.created(-1)
+        room.put_hidden(made, weaving.woven("name"), kinds.words_of(weaving.woven(name)))
+        room.put_hidden(made, weaving.woven("message"), kinds.words_of(weaving.woven(problem)))
+        out kinds.handle_of(made)
+    }
+
+    skill uncaught_text(v) {
+        (v.kind == datum.Kind.OBJECT) {
+            @name = room.looked(v.handle, weaving.woven("name"))
+            @message = room.looked(v.handle, weaving.woven("message"))
+            ((name.kind == datum.Kind.STRING) ○ (message.kind == datum.Kind.STRING)) {
+                @left = weaving.unwoven(name.words)
+                @right = weaving.unwoven(message.words)
+                out "{left}: {right}"
+            }
+            out "[object]"
+        }
+        out weaving.unwoven(kinds.as_words(v))
+    }
+
+    skill thrown(v) {
+        (group.count(handlers) == 0) {
+            problem = uncaught_text(v)
+            out error.Thrown
+        }
+        @trap = group.get(handlers, group.count(handlers) - 1)
+        handlers = group.slice(handlers, 0, group.count(handlers) - 1)
+        frames = group.slice(frames, 0, trap.depth)
+        body = trap.body
+        scope = trap.scope
+        top = trap.top
+        this_now = kinds.copied(trap.this_value)
+        stacked(v)
+        pc = trap.pc
+        out none
+    }
+
+    skill advanced(code_now, step) {
+        @op = step.op
+        pick {
+            (op == opcode.Op.HALT) {
+                out no
+            }
+            (op == opcode.Op.CONSTANT) {
+                stacked(code_now.constant_at(step.a))
+            }
+            (op == opcode.Op.UNDEFINED) {
+                stacked(kinds.undefined_of())
+            }
+            (op == opcode.Op.NULL) {
+                stacked(kinds.null_of())
+            }
+            (op == opcode.Op.TRUE) {
+                stacked(kinds.truth_of(yes))
+            }
+            (op == opcode.Op.FALSE) {
+                stacked(kinds.truth_of(no))
+            }
+            (op == opcode.Op.POP) {
+                unstacked()
+            }
+            (op == opcode.Op.DUPLICATE) {
+                stacked(peeked(0))
+            }
+            (op == opcode.Op.DUPLICATE_PAIR) {
+                stacked(peeked(1))
+                stacked(peeked(1))
+            }
+            (op == opcode.Op.LOAD) {
+                stacked(recalled(code_now.name_at(step.a)))
+            }
+            (op == opcode.Op.STORE) {
+                assigned_name(code_now.name_at(step.a), peeked(0))
+            }
+            (op == opcode.Op.DECLARE) {
+                @name = code_now.name_at(step.a)
+                (room.has_own(scope, name) == no) {
+                    room.put(scope, name, kinds.undefined_of())
+                }
+            }
+            (op == opcode.Op.TYPEOF_NAME) {
+                @name = code_now.name_at(step.a)
+                @kind = "undefined"
+                (holder(name) >= 0) {
+                    kind = calls.kind_name(room, recalled(name))
+                }
+                stacked(kinds.words_of(weaving.woven(kind)))
+            }
+            (op == opcode.Op.OBJECT) {
+                stacked(kinds.handle_of(room.created(-1)))
+            }
+            (op == opcode.Op.DEFINE) {
+                @v = unstacked()
+                @k = unstacked()
+                @o = peeked(0)
+                room.put(o.handle, key_of(k), v)
+            }
+            (op == opcode.Op.GET) {
+                @k = unstacked()
+                @o = unstacked()
+                stacked(fetched(o, key_of(k)))
+            }
+            (op == opcode.Op.SET) {
+                @v = unstacked()
+                @k = unstacked()
+                @o = unstacked()
+                member_set(o, key_of(k), v)
+                stacked(v)
+            }
+            (op == opcode.Op.DELETE) {
+                @k = unstacked()
+                @o = unstacked()
+                (o.kind == datum.Kind.OBJECT) {
+                    room.erased(o.handle, key_of(k))
+                }
+                stacked(kinds.truth_of(yes))
+            }
+            (op == opcode.Op.KEYS) {
+                stacked(listed(unstacked()))
+            }
+            (op == opcode.Op.IN) {
+                @o = unstacked()
+                @k = unstacked()
+                ((o.kind == datum.Kind.OBJECT) == no) {
+                    out fault(error.TypeError, "справа от in — не объект")
+                }
+                stacked(kinds.truth_of(room.reaches(o.handle, key_of(k))))
+            }
+            (op == opcode.Op.UPDATE_NAME) {
+                @name = code_now.name_at(step.a)
+                @pair = updated(kinds.as_number(recalled(name)), step.b)
+                assigned_name(name, group.get(pair, 1))
+                stacked(group.get(pair, 0))
+            }
+            (op == opcode.Op.UPDATE_MEMBER) {
+                @k = unstacked()
+                @o = unstacked()
+                @key = key_of(k)
+                @pair = updated(kinds.as_number(fetched(o, key)), step.b)
+                member_set(o, key, group.get(pair, 1))
+                stacked(group.get(pair, 0))
+            }
+            (op == opcode.Op.JUMP) {
+                pc = step.a
+            }
+            (op == opcode.Op.JUMP_FALSE) {
+                (kinds.truthy(unstacked()) == no) {
+                    pc = step.a
+                }
+            }
+            (op == opcode.Op.JUMP_TRUE) {
+                (kinds.truthy(unstacked()) == yes) {
+                    pc = step.a
+                }
+            }
+            (op == opcode.Op.CLOSURE) {
+                stacked(calls.closure_made(room, plan, step.a, scope))
+            }
+            (op == opcode.Op.THIS) {
+                stacked(this_now)
+            }
+            (op == opcode.Op.CALL) {
+                @args = gathered(step.a)
+                @callee = kinds.copied(unstacked())
+                @receiver = kinds.copied(unstacked())
+                called(callee, receiver, args, no, -1)
+            }
+            (op == opcode.Op.NEW) {
+                @args = gathered(step.a)
+                @callee = kinds.copied(unstacked())
+                ((callee.kind == datum.Kind.OBJECT) == no) {
+                    out fault(error.TypeError, "new — не у функции")
+                }
+                @shape = room.looked(callee.handle, weaving.woven("prototype"))
+                @parent = -1
+                (shape.kind == datum.Kind.OBJECT) {
+                    parent = shape.handle
+                }
+                @made = room.created(parent)
+                called(callee, kinds.handle_of(made), args, yes, made)
+            }
+            (op == opcode.Op.RETURN) {
+                @value = kinds.copied(unstacked())
+                (group.count(frames) == 0) {
+                    result = value
+                    out no
+                }
+                returned(value)
+            }
+            (op == opcode.Op.INSTANCEOF) {
+                @maker = kinds.copied(unstacked())
+                @subject = kinds.copied(unstacked())
+                @answer = calls.descends(room, subject, maker) rescue |err| {
+                    out fault(err, calls.problem)
+                }
+                stacked(kinds.truth_of(answer))
+            }
+            (op == opcode.Op.THROW) {
+                thrown(kinds.copied(unstacked()))
+            }
+            (op == opcode.Op.TRY_ENTER) {
+                handlers = group.add(handlers, calling.Handler {
+                    pc = step.a,
+                    top = top,
+                    depth = group.count(frames),
+                    body = body,
+                    scope = scope,
+                    this_value = kinds.copied(this_now)
+                })
+            }
+            (op == opcode.Op.TRY_EXIT) {
+                handlers = group.slice(handlers, 0, group.count(handlers) - 1)
+            }
+            (op == opcode.Op.CATCH_ENTER) {
+                @caught_value = kinds.copied(unstacked())
+                scope = room.created(scope)
+                room.put(scope, code_now.name_at(step.a), caught_value)
+            }
+            (op == opcode.Op.CATCH_EXIT) {
+                scope = room.prototype_of(scope)
+            }
+            (op == opcode.Op.RESULT) {
+                result = kinds.copied(unstacked())
+            }
+            (op == opcode.Op.TYPEOF) {
+                stacked(kinds.words_of(weaving.woven(calls.kind_name(room, unstacked()))))
+            }
+            ((((op == opcode.Op.NEGATE) ○○ (op == opcode.Op.POSITIVE)) ○○ (op == opcode.Op.NOT)) ○○ (op == opcode.Op.INVERT)) {
+                stacked(ops.applied(op, unstacked()))
+            }
+            {
+                @b = unstacked()
+                @a = unstacked()
+                stacked(ops.combined(op, a, b))
+            }
+        }
+        out yes
+    }
+
     skill executed(code) {
         global = room.created(-1)
         room.put(global, weaving.woven("undefined"), kinds.undefined_of())
@@ -260,184 +518,21 @@ Runner = Box {
         body = -1
         pc = 0
         frames = []
+        handlers = []
         this_now = kinds.handle_of(global)
         always {
             @code_now = current_code()
             @step = code_now.step_at(pc)
-            @op = step.op
             pc = pc + 1
-            pick {
-                (op == opcode.Op.HALT) {
-                    leave
+            @going = advanced(code_now, step) rescue |err| {
+                (catchable(err) == no) {
+                    out err
                 }
-                (op == opcode.Op.CONSTANT) {
-                    stacked(code_now.constant_at(step.a))
-                }
-                (op == opcode.Op.UNDEFINED) {
-                    stacked(kinds.undefined_of())
-                }
-                (op == opcode.Op.NULL) {
-                    stacked(kinds.null_of())
-                }
-                (op == opcode.Op.TRUE) {
-                    stacked(kinds.truth_of(yes))
-                }
-                (op == opcode.Op.FALSE) {
-                    stacked(kinds.truth_of(no))
-                }
-                (op == opcode.Op.POP) {
-                    unstacked()
-                }
-                (op == opcode.Op.DUPLICATE) {
-                    stacked(peeked(0))
-                }
-                (op == opcode.Op.DUPLICATE_PAIR) {
-                    stacked(peeked(1))
-                    stacked(peeked(1))
-                }
-                (op == opcode.Op.LOAD) {
-                    stacked(recalled(code_now.name_at(step.a)))
-                }
-                (op == opcode.Op.STORE) {
-                    assigned_name(code_now.name_at(step.a), peeked(0))
-                }
-                (op == opcode.Op.DECLARE) {
-                    @name = code_now.name_at(step.a)
-                    (room.has_own(scope, name) == no) {
-                        room.put(scope, name, kinds.undefined_of())
-                    }
-                }
-                (op == opcode.Op.TYPEOF_NAME) {
-                    @name = code_now.name_at(step.a)
-                    @kind = "undefined"
-                    (holder(name) >= 0) {
-                        kind = calls.kind_name(room, recalled(name))
-                    }
-                    stacked(kinds.words_of(weaving.woven(kind)))
-                }
-                (op == opcode.Op.OBJECT) {
-                    stacked(kinds.handle_of(room.created(-1)))
-                }
-                (op == opcode.Op.DEFINE) {
-                    @v = unstacked()
-                    @k = unstacked()
-                    @o = peeked(0)
-                    room.put(o.handle, key_of(k), v)
-                }
-                (op == opcode.Op.GET) {
-                    @k = unstacked()
-                    @o = unstacked()
-                    stacked(fetched(o, key_of(k)))
-                }
-                (op == opcode.Op.SET) {
-                    @v = unstacked()
-                    @k = unstacked()
-                    @o = unstacked()
-                    member_set(o, key_of(k), v)
-                    stacked(v)
-                }
-                (op == opcode.Op.DELETE) {
-                    @k = unstacked()
-                    @o = unstacked()
-                    (o.kind == datum.Kind.OBJECT) {
-                        room.erased(o.handle, key_of(k))
-                    }
-                    stacked(kinds.truth_of(yes))
-                }
-                (op == opcode.Op.KEYS) {
-                    stacked(listed(unstacked()))
-                }
-                (op == opcode.Op.IN) {
-                    @o = unstacked()
-                    @k = unstacked()
-                    ((o.kind == datum.Kind.OBJECT) == no) {
-                        out fault(error.TypeError, "справа от in — не объект")
-                    }
-                    stacked(kinds.truth_of(room.reaches(o.handle, key_of(k))))
-                }
-                (op == opcode.Op.UPDATE_NAME) {
-                    @name = code_now.name_at(step.a)
-                    @pair = updated(kinds.as_number(recalled(name)), step.b)
-                    assigned_name(name, group.get(pair, 1))
-                    stacked(group.get(pair, 0))
-                }
-                (op == opcode.Op.UPDATE_MEMBER) {
-                    @k = unstacked()
-                    @o = unstacked()
-                    @key = key_of(k)
-                    @pair = updated(kinds.as_number(fetched(o, key)), step.b)
-                    member_set(o, key, group.get(pair, 1))
-                    stacked(group.get(pair, 0))
-                }
-                (op == opcode.Op.JUMP) {
-                    pc = step.a
-                }
-                (op == opcode.Op.JUMP_FALSE) {
-                    (kinds.truthy(unstacked()) == no) {
-                        pc = step.a
-                    }
-                }
-                (op == opcode.Op.JUMP_TRUE) {
-                    (kinds.truthy(unstacked()) == yes) {
-                        pc = step.a
-                    }
-                }
-                (op == opcode.Op.CLOSURE) {
-                    stacked(calls.closure_made(room, plan, step.a, scope))
-                }
-                (op == opcode.Op.THIS) {
-                    stacked(this_now)
-                }
-                (op == opcode.Op.CALL) {
-                    @args = gathered(step.a)
-                    @callee = kinds.copied(unstacked())
-                    @receiver = kinds.copied(unstacked())
-                    called(callee, receiver, args, no, -1)
-                }
-                (op == opcode.Op.NEW) {
-                    @args = gathered(step.a)
-                    @callee = kinds.copied(unstacked())
-                    ((callee.kind == datum.Kind.OBJECT) == no) {
-                        out fault(error.TypeError, "new — не у функции")
-                    }
-                    @shape = room.looked(callee.handle, weaving.woven("prototype"))
-                    @parent = -1
-                    (shape.kind == datum.Kind.OBJECT) {
-                        parent = shape.handle
-                    }
-                    @made = room.created(parent)
-                    called(callee, kinds.handle_of(made), args, yes, made)
-                }
-                (op == opcode.Op.RETURN) {
-                    @value = kinds.copied(unstacked())
-                    (group.count(frames) == 0) {
-                        result = value
-                        leave
-                    }
-                    returned(value)
-                }
-                (op == opcode.Op.INSTANCEOF) {
-                    @maker = kinds.copied(unstacked())
-                    @subject = kinds.copied(unstacked())
-                    @answer = calls.descends(room, subject, maker) rescue |err| {
-                        out fault(err, calls.problem)
-                    }
-                    stacked(kinds.truth_of(answer))
-                }
-                (op == opcode.Op.RESULT) {
-                    result = kinds.copied(unstacked())
-                }
-                (op == opcode.Op.TYPEOF) {
-                    stacked(kinds.words_of(weaving.woven(calls.kind_name(room, unstacked()))))
-                }
-                ((((op == opcode.Op.NEGATE) ○○ (op == opcode.Op.POSITIVE)) ○○ (op == opcode.Op.NOT)) ○○ (op == opcode.Op.INVERT)) {
-                    stacked(ops.applied(op, unstacked()))
-                }
-                {
-                    @b = unstacked()
-                    @a = unstacked()
-                    stacked(ops.combined(op, a, b))
-                }
+                thrown(error_object(err))
+                yes
+            }
+            (going == no) {
+                leave
             }
         }
         out kinds.copied(result)

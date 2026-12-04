@@ -1,0 +1,120 @@
+-- programming — программа и тела функций V12 (ребёнок stating: тот перерос
+-- лимит): всплытие var и объявлений function (§10.5), предкомпиляция всех
+-- функций тела — каждая своим bytecode.Code в общем списке bodies, номер — по
+-- месту функции в тексте (closure_noted: у Box один хозяин — узлы не храним);
+-- инструкции компилирует stating. У каждого тела свои циклы и стражи try —
+-- снаружи их прячем и возвращаем.
+--
+-- Programming { rules, weaving, bodies } — stating.Stating, strand.Strands,
+--     тела функций программы
+--     programmed(tree) -> bytecode.Code — вся программа (с bodies)
+-- Внутри: prepared(code, items) — функции, всплытие, инструкции;
+--     functions_in(code, items) — тела всех функций внутри; body_of(tree) ->
+--     номер тела; hoisted(items, found) -> имена var
+
+use core.group
+use opcode
+use bytecode
+use stating
+use strand
+
+Programming = Box {
+    rules = stating.Stating {},
+    weaving = strand.Strands {},
+    bodies = []
+
+    skill programmed(tree) {
+        @code = bytecode.Code {}
+        rules.loops = []
+        rules.guards = []
+        bodies = []
+        prepared(code, tree.items)
+        code.emitted(opcode.Op.HALT, 0, 0)
+        code.bodies = bodies
+        bodies = []
+        out code
+    }
+
+    skill prepared(code, items) {
+        functions_in(code, items)
+        @names = hoisted(items, [])
+        drum (names) {
+            code.emitted(opcode.Op.DECLARE, code.named(weaving.woven(group.get(names, beat))), 0)
+        }
+        drum (items) {
+            @item = group.get(items, beat)
+            (item.kind == "function") {
+                rules.declared_function(code, item)
+            }
+        }
+        drum (items) {
+            @item = group.get(items, beat)
+            ((item.kind == "function") == no) {
+                rules.stated(code, item)
+            }
+        }
+        out none
+    }
+
+    skill functions_in(code, items) {
+        drum (items) {
+            @item = group.get(items, beat)
+            pick {
+                ((item.kind == "function") ○○ (item.kind == "lambda")) {
+                    code.closure_noted(item.place, body_of(item))
+                }
+                {
+                    functions_in(code, item.items)
+                }
+            }
+        }
+        out none
+    }
+
+    skill body_of(tree) {
+        @body = bytecode.Code {
+            label = tree.text
+        }
+        (tree.kind == "function") {
+            body.label = ""
+        }
+        @params = group.get(tree.items, 0)
+        drum (params.items) {
+            @param = group.get(params.items, beat)
+            body.params = group.add(body.params, weaving.woven(param.text))
+        }
+        @saved_loops = rules.loops
+        @saved_guards = rules.guards
+        rules.loops = []
+        rules.guards = []
+        @block = group.get(tree.items, 1)
+        prepared(body, block.items)
+        body.emitted(opcode.Op.UNDEFINED, 0, 0)
+        body.emitted(opcode.Op.RETURN, 0, 0)
+        rules.loops = saved_loops
+        rules.guards = saved_guards
+        bodies = group.add(bodies, body)
+        out group.count(bodies) - 1
+    }
+
+    skill hoisted(items, found) {
+        @names = found
+        drum (items) {
+            @item = group.get(items, beat)
+            pick {
+                (item.kind == "var") {
+                    drum (item.items) {
+                        @one = group.get(item.items, beat)
+                        (group.contains(names, one.text) == no) {
+                            names = group.add(names, one.text)
+                        }
+                    }
+                }
+                ((((item.kind == "var") ○○ (item.kind == "function")) ○○ (item.kind == "lambda")) == no) {
+                    names = hoisted(item.items, names)
+                }
+            }
+        }
+        out names
+    }
+}
