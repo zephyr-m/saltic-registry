@@ -14,12 +14,20 @@
 --         (остаток дробных — ieee754 modulo, знак у делимого)
 --     lesser(a, b) / same_value(a, b) -> yes/no (с NaN — no); spelled(a) ->
 --         текст по правилам JS (ieee754 number_text: 2.5, 1e+21, NaN, −0 → «0»)
+--     opposite(a) — унарный минус (−0 из 0); signed32 / unsigned32(a) ->
+--         ToInt32 / ToUint32 (по кругу 2^32, дробное — к нулю, NaN и ±∞ → 0);
+--         anded / ored / xored(a, b), inverted(a) — & | ^ ~; pushed_left /
+--         pushed_right / pushed_unsigned(a, b) — << >> >>> (сдвиг по модулю 32)
+-- Только 64-битные цели: целые до 2^53 (на 32-битных обычное число — до 2^28)
 -- Внутри: wide_of(a) -> float.Float; floating(f) -> Number; sixteen(body) ->
 --     число из шестнадцатеричных цифр; octal_hex(text) -> те же биты в hex;
+--     magnitude_value(digits) -> целое из цифр bignum; WRAP, HALF_WRAP — 2^32, 2^31;
 --     SAFE — 2^53; HALF — 2^26 (произведение двух — ещё целое); OCTETS — тройки
 --     бит восьмеричных цифр; HEX — цифры hex
 
 use core.str
+use core.num
+use core.group
 use tarantul.ieee754.float
 use tarantul.ieee754.ieee754
 use tarantul.ieee754.decimal
@@ -34,6 +42,8 @@ use tarantul.bignum.magnitude
 SAFE = 9007199254740992
 HALF = 67108864
 OCTETS = "000001010011100101110111"
+WRAP = 4294967296
+HALF_WRAP = 2147483648
 HEX = "0123456789abcdef"
 
 Number = Box {
@@ -199,5 +209,93 @@ Numbers = Box {
             out "{a.whole}"
         }
         out reading.number_text(a.wide)
+    }
+
+    skill opposite(a) {
+        ((a.exact == yes) ○ ((a.whole == 0) == no)) {
+            out small(0 - a.whole)
+        }
+        @f = wide_of(a)
+        out floating(f.negated())
+    }
+
+    skill magnitude_value(digits_low_first) {
+        @value = 0
+        @count = group.count(digits_low_first)
+        drum (count) {
+            value = value * 16384 + group.get(digits_low_first, count - 1 - beat)
+        }
+        out value
+    }
+
+    skill unsigned32(a) {
+        (a.exact == yes) {
+            @rest = a.whole % WRAP
+            (rest < 0) {
+                rest = rest + WRAP
+            }
+            out rest
+        }
+        @f = a.wide
+        ((f.kind == float.Kind.FINITE) == no) {
+            out 0
+        }
+        (f.exponent >= 32) {
+            out 0
+        }
+        @bits = f.significand
+        (f.exponent > 0) {
+            bits = sizes.shifted_bits(bits, f.exponent)
+        }
+        (f.exponent < 0) {
+            @parts = sizes.cut_bits(bits, 0 - f.exponent)
+            bits = group.get(parts, 0)
+        }
+        @low = group.get(sizes.cut_bits(bits, 32), 1)
+        @value = magnitude_value(low)
+        ((f.negative == yes) ○ (value > 0)) {
+            out WRAP - value
+        }
+        out value
+    }
+
+    skill signed32(a) {
+        @value = unsigned32(a)
+        (value >= HALF_WRAP) {
+            out value - WRAP
+        }
+        out value
+    }
+
+    skill anded(a, b) {
+        out small(signed32(small(num.and(unsigned32(a), unsigned32(b)))))
+    }
+
+    skill ored(a, b) {
+        out small(signed32(small(num.or(unsigned32(a), unsigned32(b)))))
+    }
+
+    skill xored(a, b) {
+        out small(signed32(small(num.xor(unsigned32(a), unsigned32(b)))))
+    }
+
+    skill inverted(a) {
+        out small(0 - signed32(a) - 1)
+    }
+
+    skill pushed_left(a, b) {
+        @count = unsigned32(b) % 32
+        @kept = unsigned32(a) % num.power2(32 - count)
+        out small(signed32(small(kept * num.power2(count))))
+    }
+
+    skill pushed_right(a, b) {
+        @count = unsigned32(b) % 32
+        out small(num.shift_right(signed32(a), count))
+    }
+
+    skill pushed_unsigned(a, b) {
+        @count = unsigned32(b) % 32
+        out small(unsigned32(a) / num.power2(count))
     }
 }
