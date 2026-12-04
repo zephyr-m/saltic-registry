@@ -8,11 +8,12 @@
 --     expand(secret, info, length) -> length байт (до 255 × 32); TooLong
 --     expand_label(secret, label, context, length) -> Expand с HkdfLabel TLS 1.3:
 --         длина (2 байта) ‖ «tls13 » + метка (байт длины) ‖ контекст (байт длины)
--- Внутри: joined(first, second) -> буфер подряд; HASH — байт ответа HMAC; MOST —
+-- Внутри: HASH — байт ответа HMAC; MOST —
 --     предел Expand; PREFIX — приставка меток TLS 1.3
 
 use core.str
 use core.bytes
+use core.group
 use tarantul.sha256.sha256
 
 HASH = 32
@@ -30,48 +31,22 @@ Hkdf = Box {
         out hash.hmac(key, material)
     }
 
-    skill joined(first, second) {
-        @made = bytes.new(bytes.count(first) + bytes.count(second))
-        drum (bytes.count(first)) {
-            bytes.set(made, beat, bytes.get(first, beat))
-        }
-        drum (bytes.count(second)) {
-            bytes.set(made, bytes.count(first) + beat, bytes.get(second, beat))
-        }
-        out made
-    }
-
     skill expand(secret, info, length) {
         (length > MOST) {
             out error.TooLong
         }
-        @made = bytes.new(length)
+        @blocks = []
         @block = bytes.new(0)
         drum ((length + HASH - 1) / HASH) {
-            @counter = bytes.new(1)
-            bytes.set(counter, 0, beat + 1)
-            block = hash.hmac(secret, joined(joined(block, info), counter))
-            @from = beat * HASH
-            drum (HASH) {
-                (from + beat < length) {
-                    bytes.set(made, from + beat, bytes.get(block, beat))
-                }
-            }
+            block = hash.hmac(secret, bytes.joined([block, info, bytes.from_group([beat + 1])]))
+            blocks = group.add(blocks, block)
         }
-        out made
+        out bytes.slice(bytes.joined(blocks), 0, length)
     }
 
     skill expand_label(secret, label, context, length) {
-        @name = str.concat(PREFIX, label)
-        @size = str.bytes(name)
-        @head = bytes.new(3 + size + 1)
-        bytes.set(head, 0, length / 256)
-        bytes.set(head, 1, length % 256)
-        bytes.set(head, 2, size)
-        drum (size) {
-            bytes.set(head, 3 + beat, str.byte(name, beat))
-        }
-        bytes.set(head, 3 + size, bytes.count(context))
-        out expand(secret, joined(head, context), length)
+        @name = str.to_bytes(str.concat(PREFIX, label))
+        @head = bytes.from_group([length / 256, length % 256, bytes.count(name)])
+        out expand(secret, bytes.joined([head, name, bytes.from_group([bytes.count(context)]), context]), length)
     }
 }
