@@ -1,6 +1,6 @@
 # Эталоны для linear: точные дроби Python (fractions) — определитель и решение
 # A·x = b на целых матрицах считаются без единой ошибки округления. Пишет
-# cases.saltic — группу CASES [[n, a00 … a(n−1)(n−1), b0 … b(n−1), det, x0 …]].
+# cases.saltic — группы SIZES [n, …] и CASES [[a00 … a(n−1)(n−1), b0 … b(n−1), det, x0 …]].
 #   python3 workbench/references/linear.py
 import random, os
 from fractions import Fraction
@@ -55,10 +55,12 @@ while len(rows) < 30:
     x = solve(m, b)
     rows.append([n] + [c for row in m for c in row] + b + [d] + x)
 
-lines = ["-- cases — эталоны для linear, точные дроби Python (делает workbench/references/linear.py, руками не править).", "", "CASES = ["]
+lines = ["-- cases — эталоны для linear, точные дроби Python (делает workbench/references/linear.py, руками не править).",
+         "-- Размеры — отдельно (SIZES, целые): смешанная группа целого и дробных портит типы.", "",
+         "SIZES = [" + ", ".join(str(row[0]) for row in rows) + "]", "", "CASES = ["]
 for i, row in enumerate(rows):
     tail = "," if i < len(rows) - 1 else ""
-    lines.append("    [" + str(row[0]) + ", " + ", ".join(lit(float(v)) for v in row[1:]) + "]" + tail)
+    lines.append("    [" + ", ".join(lit(float(v)) for v in row[1:]) + "]" + tail)
 lines.append("]")
 with open(os.path.join(HERE, "cases.saltic"), "w") as out:
     out.write("\n".join(lines) + "\n")

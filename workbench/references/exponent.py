@@ -1,6 +1,6 @@
 # Эталоны для exponent: Python math (double) считает функции в случайных
-# точках, зерно закреплено. Пишет cases.saltic — группу CASES
-# [[функция, x, y, ответ], …]; y есть только у raised. Числа — десятичной
+# точках, зерно закреплено. Пишет cases.saltic — группы EXP, LOG, LOG2, LOG10,
+# RAISED: [[x, y, ответ], …]; y есть только у raised. Числа — десятичной
 # записью без «e», в пределах 1e−40 … 1e40, чтобы литералы были короткими.
 # Входы сначала округляются до 50 значимых бит — ровно как их держит
 # core.fraction, — и Python считает от того же x, что и Saltic.
@@ -54,7 +54,9 @@ for _ in range(25):
 for x, y in [(2.0, 10.0), (2.0, -3.0), (-2.0, 3.0), (-2.0, 4.0), (9.0, 0.5), (10.0, 20.0), (1.0001, 10000.0), (5.0, 0.0), (0.0, 3.0), (1.5, -2.0)]:
     cases.append(("raised", x, y, x ** y))
 
-lines = ["-- cases — эталоны Python math для exponent (делает workbench/references/exponent.py, руками не править).", "", "CASES = ["]
+lines = ["-- cases — эталоны Python math для exponent (делает workbench/references/exponent.py, руками не править).",
+         "-- По группе на функцию: [[x, y, ответ], …] — только дробные (смешанная группа «строка + дробные»",
+         "-- портит строку; имя функции задаёт проверка)."]
 cases = [(name, held(x), held(y), None) for name, x, y, _ in cases]
 def answer(name, x, y):
     if name == "exp": return math.exp(x)
@@ -63,10 +65,14 @@ def answer(name, x, y):
     if name == "log10": return math.log10(x)
     return x ** y
 cases = [(name, x, y, answer(name, x, y)) for name, x, y, _ in cases]
-for i, (name, x, y, want) in enumerate(cases):
-    tail = "," if i < len(cases) - 1 else ""
-    lines.append(f'    ["{name}", {lit(x)}, {lit(y)}, {lit(want)}]{tail}')
-lines.append("]")
+for name in ["exp", "log", "log2", "log10", "raised"]:
+    own = [(x, y, want) for case_name, x, y, want in cases if case_name == name]
+    lines.append("")
+    lines.append(name.upper() + " = [")
+    for i, (x, y, want) in enumerate(own):
+        tail = "," if i < len(own) - 1 else ""
+        lines.append(f"    [{lit(x)}, {lit(y)}, {lit(want)}]{tail}")
+    lines.append("]")
 with open(os.path.join(HERE, "cases.saltic"), "w") as out:
     out.write("\n".join(lines) + "\n")
 print(len(cases), "случаев")
