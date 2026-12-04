@@ -1,0 +1,75 @@
+-- parser — проверка парсера V12 без чужого кода: дерево скобками для
+-- старшинства (* раньше +, - слева направо, && раньше ||), ASI (перевод строки
+-- — новая инструкция; return и перевод строки — пустой return), полей,
+-- индексов, вызовов и new, if / else, for и for-in, объекта (с дырами в
+-- массиве и get), try / catch / finally, switch, префиксных и постфиксных,
+-- ?:, метки; ошибки — BadSyntax. Ожидания — по ECMA-262, написаны руками.
+--
+-- Checks { reading } — tree(source) -> дерево скобками без (program …);
+--     refused(source) -> имя ошибки или "ok"
+-- program() -> none; TestsFailed
+
+use core.str
+use core.group
+use craft.mantis
+use parser
+
+Checks = Box {
+    reading = parser.Parser {}
+
+    skill tree(source) {
+        @made = reading.script(source)
+        @parts = []
+        drum (made.items) {
+            @item = group.get(made.items, beat)
+            parts = group.add(parts, item.outline())
+        }
+        out str.join(parts, " ")
+    }
+
+    skill refused(source) {
+        @made = reading.script(source) rescue |err| {
+            (err == error.BadSyntax) {
+                out "BadSyntax"
+            }
+            (err == error.BadSource) {
+                out "BadSource"
+            }
+            out "другая ошибка"
+        }
+        out "ok"
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @probe = Checks {}
+
+    exam.equal("var", probe.tree("var a = 1, b;"), "(var (let a (number 1)) (let b))")
+    exam.equal("* раньше +", probe.tree("x = 1 + 2 * 3;"), "(expression (assign = (name x) (binary + (number 1) (binary * (number 2) (number 3)))))")
+    exam.equal("- слева направо", probe.tree("a - b - c"), "(expression (binary - (binary - (name a) (name b)) (name c)))")
+    exam.equal("&& раньше ||", probe.tree("a || b && c"), "(expression (logical || (name a) (logical && (name b) (name c))))")
+    exam.equal("ASI: перевод строки", probe.tree("a\nb"), "(expression (name a)) (expression (name b))")
+    exam.equal("ASI: return и перевод строки", probe.tree("function f() \{ return\n1 \}"), "(function f (params) (block (return) (expression (number 1))))")
+    exam.equal("поля, индекс, вызов", probe.tree("a.b[c](1, 2).d"), "(expression (member d (call (index (member b (name a)) (name c)) (number 1) (number 2))))")
+    exam.equal("new", probe.tree("new Foo(1).bar"), "(expression (member bar (new (name Foo) (number 1))))")
+    exam.equal("if и else", probe.tree("if (a) b; else c;"), "(if (name a) (expression (name b)) (expression (name c)))")
+    exam.equal("for", probe.tree("for (var i = 0; i < 3; i++) x();"), "(for (var (let i (number 0))) (binary < (name i) (number 3)) (update x++ (name i)) (expression (call (name x))))")
+    exam.equal("for-in", probe.tree("for (k in o) f(k);"), "(forin (name k) (name o) (expression (call (name f) (name k))))")
+    exam.equal("объект, массив с дырой, get", probe.tree("o = \{a: 1, 'b': [1,,2], get c() \{ return 3 \}\};"), "(expression (assign = (name o) (object (init a (number 1)) (init 'b' (array (number 1) (hole) (number 2))) (get c (lambda (params) (block (return (number 3))))))))")
+    exam.equal("try, catch, finally", probe.tree("try \{ a() \} catch (e) \{ b() \} finally \{ c() \}"), "(try (block (expression (call (name a)))) (catch e (block (expression (call (name b))))) (finally (block (expression (call (name c))))))")
+    exam.equal("switch", probe.tree("switch (x) \{ case 1: a(); break; default: b() \}"), "(switch (name x) (case (number 1) (expression (call (name a))) (break)) (default (expression (call (name b)))))")
+    exam.equal("префиксные и постфиксные", probe.tree("!a; typeof b; ++c; d--;"), "(expression (unary ! (name a))) (expression (unary typeof (name b))) (expression (update ++x (name c))) (expression (update x-- (name d)))")
+    exam.equal("?:", probe.tree("a ? b : c"), "(expression (conditional (name a) (name b) (name c)))")
+    exam.equal("метка", probe.tree("out: while (1) break out;"), "(label out (while (number 1) (break (name out))))")
+    exam.equal("функция-выражение", probe.tree("var f = function (a, b) \{ return a \};"), "(var (let f (lambda (params (name a) (name b)) (block (return (name a))))))")
+
+    exam.equal("нет значения", probe.refused("a = ;"), "BadSyntax")
+    exam.equal("присвоить числу", probe.refused("1 = 2"), "BadSyntax")
+    exam.equal("throw и перевод строки", probe.refused("throw\n1"), "BadSyntax")
+    exam.equal("try без catch", probe.refused("try \{\}"), "BadSyntax")
+    exam.equal("скобка не закрыта", probe.refused("(a"), "BadSyntax")
+    exam.equal("ошибка лексера", probe.refused("'abc"), "BadSource")
+    exam.done()
+    out none
+}
