@@ -1,0 +1,138 @@
+-- websocket — проверка без сети на примерах RFC 6455: ключ → Accept (§1.3),
+-- кадры §5.7 — «Hello» без маски и с маской 37 fa 21 3d, PING, сообщение из двух
+-- кусков, длины 7, 16 и 64 бита (256 байт и 65 536 байт); кадры приходят по
+-- байту; сборка сообщений: PING → ответ, PONG, CLOSE, кусок не к месту —
+-- BadFrame; вход: 101 с верным Accept, чужой Accept, не 101. Hex — через
+-- tarantul.
+--
+-- Checks { code } — hexed(fin, opcode, text, mask) -> hex кадра; read(hex) ->
+--     Frame из одного куска
+-- program() -> none; TestsFailed
+
+use core.str
+use core.bytes
+use core.group
+use craft.mantis
+use frame
+use stream
+use assembler
+use handshake
+use tarantul.hex.hex
+use tarantul.http.response
+
+Checks = Box {
+    code = hex.Hex {}
+
+    skill hexed(fin, opcode, text, mask) {
+        @piece = frame.Frame {}
+        piece.fin = fin
+        piece.opcode = opcode
+        piece.payload = str.to_bytes(text)
+        out code.encode(piece.packed(code.decode(mask)))
+    }
+
+    skill read(text) {
+        @flow = stream.Stream {}
+        flow.feed(code.decode(text))
+        out flow.taken()
+    }
+
+    skill answer(status, upgrade, accept) {
+        @made = response.Response {}
+        made.status = status
+        made.headers = [["upgrade", upgrade], ["sec-websocket-accept", accept]]
+        out made
+    }
+
+    skill refused(made, key) {
+        @shake = handshake.Handshake {}
+        @done = shake.confirmed(made, key) rescue |err| {
+            (err == error.BadAccept) {
+                out "BadAccept"
+            }
+            (err == error.BadUpgrade) {
+                out "BadUpgrade"
+            }
+            out "другая ошибка"
+        }
+        out "ok"
+    }
+
+    skill sorted(piece, gather) {
+        @what = gather.took(piece) rescue |err| {
+            (err == error.BadFrame) {
+                out "BadFrame"
+            }
+            out "другая ошибка"
+        }
+        out what
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @probe = Checks {}
+    @shake = handshake.Handshake {}
+    @code = hex.Hex {}
+
+    exam.equal("Accept из RFC §1.3", shake.accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    exam.equal("ключ из 16 байт", shake.key(code.decode("000102030405060708090a0b0c0d0e0f")), "AAECAwQFBgcICQoLDA0ODw==")
+    exam.equal("вход: 101 и верный Accept", probe.refused(probe.answer(101, "WebSocket", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "dGhlIHNhbXBsZSBub25jZQ=="), "ok")
+    exam.equal("вход: чужой Accept", probe.refused(probe.answer(101, "websocket", "AAAA"), "dGhlIHNhbXBsZSBub25jZQ=="), "BadAccept")
+    exam.equal("вход: не 101", probe.refused(probe.answer(200, "websocket", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "dGhlIHNhbXBsZSBub25jZQ=="), "BadUpgrade")
+
+    exam.equal("§5.7 Hello без маски", probe.hexed(yes, frame.TEXT, "Hello", ""), "810548656c6c6f")
+    exam.equal("§5.7 Hello с маской", probe.hexed(yes, frame.TEXT, "Hello", "37fa213d"), "818537fa213d7f9f4d5158")
+    exam.equal("§5.7 PING Hello", probe.hexed(yes, frame.PING, "Hello", ""), "890548656c6c6f")
+    exam.equal("§5.7 первый кусок Hel", probe.hexed(no, frame.TEXT, "Hel", ""), "010348656c")
+    exam.equal("§5.7 второй кусок lo", probe.hexed(yes, frame.CONTINUATION, "lo", ""), "80026c6f")
+
+    @mid = frame.Frame {}
+    mid.opcode = frame.BINARY
+    mid.payload = bytes.new(256)
+    @mid_head = bytes.slice(mid.packed(bytes.new(0)), 0, 4)
+    exam.equal("256 байт — длина 16 бит", code.encode(mid_head), "827e0100")
+    @big = frame.Frame {}
+    big.opcode = frame.BINARY
+    big.payload = bytes.new(65536)
+    @big_bytes = big.packed(bytes.new(0))
+    exam.equal("65 536 байт — длина 64 бита", code.encode(bytes.slice(big_bytes, 0, 10)), "827f0000000000010000")
+    @back = stream.Stream {}
+    back.feed(big_bytes)
+    @again = back.taken()
+    exam.equal("65 536 байт — обратно", bytes.count(again.payload), 65536)
+
+    @masked = probe.read("818537fa213d7f9f4d5158")
+    exam.equal("кадр с маской раскрыт", str.from_bytes(masked.payload), "Hello")
+    exam.confirms("FIN", masked.fin)
+    exam.equal("вид TEXT", masked.opcode, frame.TEXT)
+
+    @slow = stream.Stream {}
+    @flow = code.decode("010348656c80026c6f")
+    @early = no
+    drum (bytes.count(flow) - 1) {
+        slow.feed(bytes.slice(flow, beat, beat + 1))
+        (beat < 4) {
+            (slow.ready() == yes) {
+                early = yes
+            }
+        }
+    }
+    slow.feed(bytes.slice(flow, bytes.count(flow) - 1, bytes.count(flow)))
+    exam.denies("по байту: первый кусок не готов раньше конца", early)
+    @gather = assembler.Assembler {}
+    exam.equal("кусок Hel — ждать", gather.took(slow.taken()), "more")
+    exam.equal("кусок lo — сообщение", gather.took(slow.taken()), "message")
+    exam.equal("сообщение склеено", str.from_bytes(gather.message), "Hello")
+    exam.equal("вид сообщения", gather.kind, frame.TEXT)
+    exam.denies("после двух кадров пусто", slow.ready())
+
+    exam.equal("PING — ответить", gather.took(probe.read("890548656c6c6f")), "ping")
+    exam.equal("PONG понесёт то же тело", str.from_bytes(gather.reply), "Hello")
+    exam.equal("PONG — ничего", gather.took(probe.read("8a00")), "more")
+    exam.equal("CLOSE", gather.took(probe.read("880203e8")), "close")
+    @lost = assembler.Assembler {}
+    exam.equal("продолжение без начала", probe.sorted(probe.read("80026c6f"), lost), "BadFrame")
+    exam.done()
+    out none
+}

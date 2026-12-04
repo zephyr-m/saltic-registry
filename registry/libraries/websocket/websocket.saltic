@@ -1,0 +1,99 @@
+-- websocket — клиент WebSocket (RFC 6455) поверх http и tls13 (решение автора
+-- 04.12.2026, путь к бирже: живые цены). Вход — GET с Upgrade по тому же
+-- соединению http (handshake), дальше по нему ходят кадры (frame, stream);
+-- сообщения из кусков собирает assembler. На PING сервера сам отвечает PONG
+-- (бинанс без ответа рвёт связь), на CLOSE — закрывает. Маска каждого кадра и
+-- ключ входа — core.process.random.
+--
+-- WebSocket { client, flow, gather, shake, open } — http.Http, stream.Stream,
+--     assembler.Assembler, handshake.Handshake, открыт ли
+--     entered(host, port, path) — соединение, вход, сервер подтвердил ключ;
+--         ошибки http и tls13, BadUpgrade, BadAccept
+--     message() -> тело следующего сообщения (буфер core.bytes; вид —
+--         gather.kind); сервер закрыл — Closed; ошибки кадров — BadFrame
+--     say(text) — текстовое сообщение; sent(opcode, payload) — любой кадр
+--     hang_up() — CLOSE и закрыть канал
+-- Внутри: noise(count) -> случайные байты; LIMIT — кадров и записей на одно
+--     сообщение
+
+use core.str
+use core.bytes
+use core.process
+use frame
+use stream
+use assembler
+use handshake
+use tarantul.http.http
+
+LIMIT = 100000
+
+WebSocket = Box {
+    client = http.Http {},
+    flow = stream.Stream {},
+    gather = assembler.Assembler {},
+    shake = handshake.Handshake {},
+    open = no
+
+    skill entered(host, port, path) {
+        client.connect(host, port)
+        @key = shake.key(noise(16))
+        @answer = client.asked("GET", path, shake.asking(key), bytes.new(0))
+        shake.confirmed(answer, key)
+        flow = stream.Stream {}
+        gather = assembler.Assembler {}
+        @parser = client.parser
+        flow.feed(parser.pending)
+        open = yes
+    }
+
+    skill message() {
+        @link = client.link
+        drum (LIMIT) {
+            (flow.ready() == yes) {
+                @what = gather.took(flow.taken())
+                pick {
+                    (what == "message") {
+                        out gather.message
+                    }
+                    (what == "ping") {
+                        sent(frame.PONG, gather.reply)
+                    }
+                    (what == "close") {
+                        hang_up()
+                        out error.Closed
+                    }
+                }
+            }
+            (flow.ready() == no) {
+                flow.feed(link.incoming())
+            }
+        }
+        out error.Closed
+    }
+
+    skill say(text) {
+        sent(frame.TEXT, str.to_bytes(text))
+    }
+
+    skill sent(opcode, payload) {
+        @piece = frame.Frame {}
+        piece.opcode = opcode
+        piece.payload = payload
+        @link = client.link
+        link.send(piece.packed(noise(4)))
+    }
+
+    skill hang_up() {
+        (open == yes) {
+            open = no
+            sent(frame.CLOSE, bytes.new(0)) rescue |err| { none }
+            client.hang_up()
+        }
+    }
+
+    skill noise(count) {
+        @made = bytes.new(count)
+        process.random(made)
+        out made
+    }
+}

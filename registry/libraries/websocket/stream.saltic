@@ -1,0 +1,82 @@
+-- stream — разбор кадров WebSocket из потока байтов (RFC 6455 §5.2), без
+-- сети: байты приходят кусками как попало (feed), кадр готов, когда пришёл
+-- целиком (ready), забирается (taken) — остаток ждёт следующего. Кадр с маской
+-- (так пишет клиент) раскрывается.
+--
+-- Stream { pending, start, size, masked } — непрочитанные байты; начало тела,
+--     длина и маска первого кадра (их ставит measure)
+--     feed(data) — дописать; ready() -> yes, если первый кадр пришёл целиком
+--     taken() -> frame.Frame первого кадра (байты его — прочь); не пришёл —
+--         Incomplete
+-- Внутри: measure() -> конец первого кадра или -1 (мало байт)
+
+use core.bytes
+use frame
+use tarantul.wire.wire
+
+Stream = Box {
+    pending = bytes.new(0),
+    start = 0,
+    size = 0,
+    masked = no,
+    net = wire.Wire {}
+
+    skill feed(data) {
+        pending = bytes.joined([pending, data])
+    }
+
+    skill ready() {
+        @total = measure()
+        out (total >= 0)
+    }
+
+    skill taken() {
+        @total = measure()
+        (total < 0) {
+            out error.Incomplete
+        }
+        @first = bytes.get(pending, 0)
+        @piece = frame.Frame {}
+        piece.fin = (first >= frame.FIN)
+        piece.opcode = first % 16
+        @body = bytes.slice(pending, start, total)
+        (masked == yes) {
+            body = piece.flipped(body, bytes.slice(pending, start - 4, start))
+        }
+        piece.payload = body
+        pending = bytes.slice(pending, total, bytes.count(pending))
+        out piece
+    }
+
+    skill measure() {
+        @count = bytes.count(pending)
+        (count < 2) {
+            out -1
+        }
+        @second = bytes.get(pending, 1)
+        masked = (second >= frame.MASKED)
+        size = second % 128
+        start = 2
+        (size == frame.MEDIUM) {
+            (count < 4) {
+                out -1
+            }
+            size = net.word(pending, 2)
+            start = 4
+        }
+        (size == frame.LONG) {
+            (count < 10) {
+                out -1
+            }
+            size = net.long(pending, 2) * 4294967296 + net.long(pending, 6)
+            start = 10
+        }
+        (masked == yes) {
+            start = start + 4
+        }
+        (count >= start + size) {
+            out start + size
+        }
+        out -1
+    }
+}

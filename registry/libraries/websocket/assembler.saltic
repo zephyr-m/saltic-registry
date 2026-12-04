@@ -1,0 +1,59 @@
+-- assembler — сообщения WebSocket из кадров (RFC 6455 §5.4–5.5): куски одного
+-- сообщения (TEXT/BINARY, потом CONTINUATION до FIN) склеиваются; PING требует
+-- PONG с тем же телом; PONG ничего не значит; CLOSE — сервер закрывает.
+-- Без сети: решает, что делать, а шлёт хозяин websocket.
+--
+-- Assembler { parts, kind, message, reply } — куски недособранного сообщения,
+--     его вид, последнее целое сообщение, тело для PONG
+--     took(piece) -> что дальше: "message" (готово — в message, вид — kind),
+--         "ping" (ответить PONG с reply), "close", "more" (ждать ещё); кусок не
+--         к месту — BadFrame
+
+use core.bytes
+use core.group
+use frame
+
+Assembler = Box {
+    parts = [],
+    kind = 0,
+    message = bytes.new(0),
+    reply = bytes.new(0)
+
+    skill took(piece) {
+        @code = piece.opcode
+        pick {
+            (code == frame.PING) {
+                reply = piece.payload
+                out "ping"
+            }
+            (code == frame.PONG) {
+                out "more"
+            }
+            (code == frame.CLOSE) {
+                out "close"
+            }
+            (code == frame.CONTINUATION) {
+                (group.count(parts) == 0) {
+                    out error.BadFrame
+                }
+                parts = group.add(parts, piece.payload)
+            }
+            {
+                (((code == frame.TEXT) ○○ (code == frame.BINARY)) == no) {
+                    out error.BadFrame
+                }
+                (group.count(parts) > 0) {
+                    out error.BadFrame
+                }
+                kind = code
+                parts = [piece.payload]
+            }
+        }
+        (piece.fin == yes) {
+            message = bytes.joined(parts)
+            parts = []
+            out "message"
+        }
+        out "more"
+    }
+}

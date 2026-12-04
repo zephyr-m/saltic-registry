@@ -1,0 +1,49 @@
+-- handshake — вход в WebSocket по HTTP/1.1 (RFC 6455 §4): клиент шлёт GET с
+-- Upgrade: websocket и случайным ключом (16 байт в base64), сервер отвечает
+-- 101 и подтверждает ключ: Sec-WebSocket-Accept = base64(SHA-1(ключ + GUID)).
+--
+-- Handshake { hash, code } — sha1.Sha1, base64.Base64
+--     key(noise) -> ключ из 16 случайных байт (base64)
+--     asking(key) -> заголовки запроса [[имя, значение]] для http
+--     accept(key) -> ответ, которого ждём от сервера
+--     confirmed(answer, key) -> yes; не 101 — BadUpgrade, чужой Upgrade —
+--         BadUpgrade, чужой Accept — BadAccept
+-- GUID — константа RFC 6455 §1.3; VERSION — 13
+
+use core.str
+use tarantul.sha1.sha1
+use tarantul.base64.base64
+
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+VERSION = "13"
+
+Handshake = Box {
+    hash = sha1.Sha1 {},
+    code = base64.Base64 {}
+
+    skill key(noise) {
+        out code.encode(noise)
+    }
+
+    skill asking(key) {
+        out [["Upgrade", "websocket"], ["Connection", "Upgrade"], ["Sec-WebSocket-Key", key], ["Sec-WebSocket-Version", VERSION]]
+    }
+
+    skill accept(key) {
+        out code.encode(hash.digest(str.to_bytes("{key}{GUID}")))
+    }
+
+    skill confirmed(answer, key) {
+        (answer.status == 101) {
+            @upgrade = answer.header("upgrade") rescue |err| { "" }
+            (str.lower(upgrade) == "websocket") {
+                @given = answer.header("sec-websocket-accept") rescue |err| { "" }
+                (given == accept(key)) {
+                    out yes
+                }
+                out error.BadAccept
+            }
+        }
+        out error.BadUpgrade
+    }
+}

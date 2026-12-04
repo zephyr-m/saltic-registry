@@ -1,0 +1,77 @@
+-- frame — кадр WebSocket (RFC 6455 §5.2): FIN, вид (opcode), тело. Кадр сам
+-- себя пишет байтами — с маской клиента (4 байта, §5.3) или без (так пишет
+-- сервер); маска накладывается XOR по кругу и снимается тем же XOR.
+--
+-- Frame { fin, opcode, payload } — последний ли кусок сообщения, вид, тело
+--     (буфер core.bytes)
+--     packed(mask) -> байты кадра: длина 7 бит (до SHORT), 16 (до 2^16) или
+--         64; mask — 4 байта или пустой буфер (без маски)
+--     flipped(data, mask) -> data XOR mask по кругу
+-- Виды: CONTINUATION, TEXT, BINARY, CLOSE, PING, PONG; FIN, MASKED — старшие
+--     биты байтов заголовка; SHORT, MEDIUM, LONG — длина 7 бит и метки 16 и 64
+
+use core.num
+use core.bytes
+use core.group
+use tarantul.wire.wire
+
+CONTINUATION = 0
+TEXT = 1
+BINARY = 2
+CLOSE = 8
+PING = 9
+PONG = 10
+FIN = 128
+MASKED = 128
+SHORT = 125
+MEDIUM = 126
+LONG = 127
+
+Frame = Box {
+    fin = yes,
+    opcode = 1,
+    payload = bytes.new(0),
+    net = wire.Wire {}
+
+    skill packed(mask) {
+        @size = bytes.count(payload)
+        @first = opcode
+        (fin == yes) {
+            first = first + FIN
+        }
+        @bit = 0
+        (bytes.count(mask) == 4) {
+            bit = MASKED
+        }
+        @head = bytes.new(2)
+        pick {
+            (size <= SHORT) {
+                bytes.set(head, 1, bit + size)
+            }
+            (size < 65536) {
+                head = bytes.new(4)
+                bytes.set(head, 1, bit + MEDIUM)
+                net.put_word(head, 2, size)
+            }
+            {
+                head = bytes.new(10)
+                bytes.set(head, 1, bit + LONG)
+                net.put_long(head, 2, size / 4294967296)
+                net.put_long(head, 6, size % 4294967296)
+            }
+        }
+        bytes.set(head, 0, first)
+        (bit == MASKED) {
+            out bytes.joined([head, mask, flipped(payload, mask)])
+        }
+        out bytes.joined([head, payload])
+    }
+
+    skill flipped(data, mask) {
+        @made = bytes.new(bytes.count(data))
+        drum (bytes.count(data)) {
+            bytes.set(made, beat, num.xor(bytes.get(data, beat), bytes.get(mask, beat % 4)))
+        }
+        out made
+    }
+}
