@@ -5,14 +5,15 @@
 -- Finished сервера проверяется. Сервер удостоверяет trust (с tls13 2,
 -- 04.12.2026): подпись CertificateVerify — ключом его сертификата, цепочка
 -- certificates (DER, первым — его) — до корня системы (ROOTS) или своего
--- (guard.load / guard.anchored до connect), имя хоста, сроки.
--- Случайные байты — /dev/urandom через od, «сейчас» — date -u (костыли: нужны
--- getrandom и дата в ядре языка).
+-- (guard.load / guard.anchored до connect), имя хоста, сроки («сейчас» —
+-- guard.instant). Случайные байты — /dev/urandom через od (костыль: нужен
+-- getrandom в ядре языка).
 --
 -- Tls13 { link, pending, inbox, transcript, sending, receiving, sent, got,
 --     certificates, guard } — соединение TCP, непрочитанные байты, недочитанные
 --     сообщения рукопожатия, переписка, ключи потоков, номера записей, цепочка,
---     trust.Trust с корнями
+--     trust.Trust с корнями; layer — record.Record, net — wire.Wire (числа в
+--     сообщениях), склейка и сравнение — core.bytes
 --     connect(host, port) — открыть и пожать руки; ошибки dns, tcp_linux,
 --         hello, trust (WrongHost, Expired, BadChain, UntrustedRoot,
 --         BadServerSignature, Unsupported), NoCertificate, BadFinished, Alert,
@@ -22,8 +23,7 @@
 -- Внутри: fresh(count) -> случайные байты; pull(count) — дочитать до count;
 --     take(count) -> первые count байт; next_record() -> [тип, заголовок, тело];
 --     message() -> следующее сообщение рукопожатия; heard() -> хеш переписки;
---     chain(message) -> сертификаты из Certificate; three(data, at) -> 24 бита;
---     handshake(host) — рукопожатие; stamp() -> «сейчас» ГГГГММДДЧЧММССZ
+--     chain(message) -> сертификаты из Certificate; handshake(host) — рукопожатие
 -- CHUNK — байт чтения TCP; PIECE — данных в одной записи; HANDSHAKE, CHANGE,
 --     ALERT, APPLICATION — типы записей; FINISHED, CERTIFICATE, VERIFY — типы
 --     сообщений; ROOTS — корни системы
@@ -41,6 +41,7 @@ use tarantul.sha256.sha256
 use tarantul.x25519.x25519
 use tarantul.tcp_linux.tcp_linux
 use tarantul.trust.trust
+use tarantul.wire.wire
 
 CHUNK = 16384
 PIECE = 16384
@@ -65,7 +66,8 @@ Tls13 = Box {
     certificates = [],
     plan = schedule.Schedule {},
     greet = hello.Hello {},
-    wire = record.Record {},
+    layer = record.Record {},
+    net = wire.Wire {},
     curve = x25519.X25519 {},
     hash = sha256.Sha256 {},
     code = hex.Hex {},
@@ -83,7 +85,7 @@ Tls13 = Box {
             (bytes.count(pending) >= count) {
                 leave
             }
-            pending = wire.glued([pending, link.receive(CHUNK)])
+            pending = bytes.joined([pending, link.receive(CHUNK)])
         }
     }
 
@@ -96,18 +98,14 @@ Tls13 = Box {
 
     skill next_record() {
         @head = take(5)
-        @size = bytes.get(head, 3) * 256 + bytes.get(head, 4)
+        @size = net.word(head, 3)
         out [bytes.get(head, 0), head, take(size)]
-    }
-
-    skill three(data, at) {
-        out bytes.get(data, at) * 65536 + bytes.get(data, at + 1) * 256 + bytes.get(data, at + 2)
     }
 
     skill message() {
         drum (CHUNK) {
             (bytes.count(inbox) >= 4) {
-                @size = 4 + three(inbox, 1)
+                @size = 4 + net.triple(inbox, 1)
                 (bytes.count(inbox) >= size) {
                     @made = bytes.slice(inbox, 0, size)
                     inbox = bytes.slice(inbox, size, bytes.count(inbox))
@@ -120,10 +118,10 @@ Tls13 = Box {
                 out error.Alert
             }
             ((kind == HANDSHAKE) ○ (group.count(receiving) == 0)) {
-                inbox = wire.glued([inbox, group.get(piece, 2)])
+                inbox = bytes.joined([inbox, group.get(piece, 2)])
             }
             ((kind == APPLICATION) ○ (group.count(receiving) == 2)) {
-                @inner = wire.unsealed(receiving, got, group.get(piece, 1), group.get(piece, 2))
+                @inner = layer.unsealed(receiving, got, group.get(piece, 1), group.get(piece, 2))
                 got = got + 1
                 (group.get(inner, 0) == ALERT) {
                     out error.Alert
@@ -131,29 +129,29 @@ Tls13 = Box {
                 ((group.get(inner, 0) == HANDSHAKE) == no) {
                     out error.UnexpectedRecord
                 }
-                inbox = wire.glued([inbox, group.get(inner, 1)])
+                inbox = bytes.joined([inbox, group.get(inner, 1)])
             }
         }
         out error.UnexpectedRecord
     }
 
     skill heard() {
-        out hash.digest(wire.glued(transcript))
+        out hash.digest(bytes.joined(transcript))
     }
 
     skill chain(message) {
         @found = []
         @at = 5 + bytes.get(message, 4)
-        @end = at + 3 + three(message, at)
+        @end = at + 3 + net.triple(message, at)
         at = at + 3
         drum (bytes.count(message)) {
             (at + 3 > end) {
                 leave
             }
-            @size = three(message, at)
+            @size = net.triple(message, at)
             found = group.add(found, bytes.slice(message, at + 3, at + 3 + size))
             at = at + 3 + size
-            at = at + 2 + bytes.get(message, at) * 256 + bytes.get(message, at + 1)
+            at = at + 2 + net.word(message, at)
         }
         out found
     }
@@ -162,7 +160,7 @@ Tls13 = Box {
         @secret = fresh(32)
         @ours = greet.client(fresh(32), fresh(32), curve.public_of(secret), host)
         transcript = [ours]
-        link.send(wire.plain(HANDSHAKE, ours))
+        link.send(layer.plain(HANDSHAKE, ours))
         @theirs = message()
         transcript = group.add(transcript, theirs)
         @early = plan.handshake(curve.shared(secret, greet.server(theirs)))
@@ -176,7 +174,7 @@ Tls13 = Box {
             @kind = bytes.get(next, 0)
             (kind == FINISHED) {
                 @expected = plan.finished(server_side, heard())
-                ((code.encode(bytes.slice(next, 4, bytes.count(next))) == code.encode(expected)) == no) {
+                (bytes.same(bytes.slice(next, 4, bytes.count(next)), expected) == no) {
                     out error.BadFinished
                 }
                 transcript = group.add(transcript, next)
@@ -189,18 +187,18 @@ Tls13 = Box {
                 (group.count(certificates) == 0) {
                     out error.NoCertificate
                 }
-                @scheme = bytes.get(next, 4) * 256 + bytes.get(next, 5)
-                @size = bytes.get(next, 6) * 256 + bytes.get(next, 7)
+                @scheme = net.word(next, 4)
+                @size = net.word(next, 6)
                 guard.spoken(group.get(certificates, 0), scheme, bytes.slice(next, 8, 8 + size), heard())
             }
             transcript = group.add(transcript, next)
         }
-        guard.vouched(certificates, host, stamp())
+        guard.vouched(certificates, host, guard.instant())
         @second = heard()
         @top = plan.master(early)
         @proof = plan.finished(client_side, second)
-        @closing = wire.glued([bytes.from_group([FINISHED, 0, 0, bytes.count(proof)]), proof])
-        link.send(wire.glued([wire.plain(CHANGE, bytes.from_group([1])), wire.sealed(plan.keys(client_side), 0, HANDSHAKE, closing)]))
+        @closing = bytes.joined([bytes.from_group([FINISHED, 0, 0, bytes.count(proof)]), proof])
+        link.send(bytes.joined([layer.plain(CHANGE, bytes.from_group([1])), layer.sealed(plan.keys(client_side), 0, HANDSHAKE, closing)]))
         sending = plan.keys(plan.traffic(top, "c ap traffic", second))
         receiving = plan.keys(plan.traffic(top, "s ap traffic", second))
         sent = 0
@@ -227,11 +225,6 @@ Tls13 = Box {
         handshake(host)
     }
 
-    skill stamp() {
-        @done = process.capture(["date", "-u", "+%Y%m%d%H%M%SZ"], "", [])
-        out group.get(str.lines(done.output), 0)
-    }
-
     skill send(data) {
         @total = bytes.count(data)
         drum ((total + PIECE - 1) / PIECE) {
@@ -240,7 +233,7 @@ Tls13 = Box {
             (to > total) {
                 to = total
             }
-            link.send(wire.sealed(sending, sent, APPLICATION, bytes.slice(data, from, to)))
+            link.send(layer.sealed(sending, sent, APPLICATION, bytes.slice(data, from, to)))
             sent = sent + 1
         }
     }
@@ -249,7 +242,7 @@ Tls13 = Box {
         drum (CHUNK) {
             @piece = next_record()
             (group.get(piece, 0) == APPLICATION) {
-                @inner = wire.unsealed(receiving, got, group.get(piece, 1), group.get(piece, 2))
+                @inner = layer.unsealed(receiving, got, group.get(piece, 1), group.get(piece, 2))
                 got = got + 1
                 @kind = group.get(inner, 0)
                 (kind == APPLICATION) {
@@ -268,7 +261,7 @@ Tls13 = Box {
     }
 
     skill close() {
-        link.send(wire.sealed(sending, sent, ALERT, bytes.from_group([1, 0]))) rescue |err| { none }
+        link.send(layer.sealed(sending, sent, ALERT, bytes.from_group([1, 0]))) rescue |err| { none }
         link.close()
     }
 }
