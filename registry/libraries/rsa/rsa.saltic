@@ -5,10 +5,12 @@
 -- для подписи на общей с чужими машине не годится. Ключи не создаёт: их
 -- дают снаружи.
 --
--- Rsa { n, e, size, bits, reducer } — открытый ключ; n и e — цифры
+-- Rsa { n, e, size, bits, reducer, der } — открытый ключ (der — asn1.Asn1); n и e — цифры
 --     bignum; size — байт в n, bits — бит в n, reducer — modulus.Modulus:
 --     public_from(n_bytes, e_bytes) -> Rsa из байтов n и e;
 --         ModulusTooSmall
+--     public_from_der(key) -> Rsa из RSAPublicKey в DER (SEQUENCE { n, e } — ключ
+--         сертификата X.509); BadKey, BadDer (asn1), ModulusTooSmall
 --     verified(message, signature) -> yes — RSASSA-PKCS1-v1_5;
 --         WrongSignatureLength, SignatureOutOfRange, SignatureMismatch
 --     verified_pss(message, signature, salt_size) -> yes — RSASSA-PSS, соль
@@ -22,8 +24,10 @@
 --         key.verified(message, signature) rescue |err| { … }
 
 use core.bytes
+use core.group
 use tarantul.bignum.magnitude
 use tarantul.sha256.sha256
+use tarantul.asn1.asn1
 use modulus
 use octets
 use pkcs1
@@ -37,7 +41,8 @@ Rsa = Box {
     reducer = modulus.Modulus {},
     math = magnitude.Magnitude {},
     hash = sha256.Sha256 {},
-    convert = octets.Octets {}
+    convert = octets.Octets {},
+    der = asn1.Asn1 {}
 
     skill public_from(n_bytes, e_bytes) {
         @digits = convert.number(n_bytes)
@@ -50,6 +55,15 @@ Rsa = Box {
             bits = top,
             reducer = made
         }
+    }
+
+    skill public_from_der(key) {
+        @top = der.element(key, 0)
+        @parts = der.children(key, top)
+        ((group.count(parts) == 2) == no) {
+            out error.BadKey
+        }
+        out public_from(der.unsigned(key, group.get(parts, 0)), der.unsigned(key, group.get(parts, 1)))
     }
 
     skill opened(signature) {
@@ -68,7 +82,7 @@ Rsa = Box {
         @expected = pkcs1.Pkcs1 {}
         @wanted = expected.framed(hash.digest(message), size)
         @got = convert.written(m, size)
-        (convert.same(got, wanted) == no) {
+        (bytes.same(got, wanted) == no) {
             out error.SignatureMismatch
         }
         out yes
