@@ -10,25 +10,23 @@
 --
 -- Runner { room, kinds, ops, weaving, js, stack, top, scope, global, result,
 --     problem, plan, body, pc, frames, this_now, calls, handlers, names,
---     natives_ops, object_shape, last_thrown } — комната, значения, команды,
---     строки, числа, стек (top — сколько в нём), текущее и глобальное
---     окружение, итог, что не так, программа, номер тела (-1 — программа),
---     адрес, кадры, this, вызовы, ловушки try, имена и свойства, родные
---     функции, Object.prototype, последний брошенный
+--     natives_ops, object_shape, last_thrown, direct_eval, evals } — комната,
+--     значения, команды, строки, числа, стек (top — сколько), окружения, итог,
+--     что не так, программа, тело (-1 — программа), адрес, кадры, this, вызовы,
+--     ловушки try, имена, родные функции, Object.prototype, брошенное, «CALL —
+--     прямой eval», компиляция eval
 --     executed(code) -> datum.Value — исполнить программу
--- Внутри: stacked(v) — положить копию; unstacked() -> снять; peeked(depth)
---     -> значение под вершиной; key_of(v) -> strand.Strand ключа (ToString);
---     named_value(name) / property(o, key) / property_set(o, key, v, strict) — над
---     scoping (отказ → fault с причиной); name_set(name, v, strict); fault(kind,
---     reason) — ошибка;
---     current_code(); gathered(n) -> аргументы; called(f, this, args,
---     constructing, made) — кадр и вход по ответу calling; returned(v) — назад
---     (у new не-объект → сам объект); advanced(code, step) -> yes / no (HALT) —
---     одна команда; catchable(err), thrown(v) — исключения (объект ошибки и
---     текст непойманного — natives); primitive(v, hint) -> простое значение
---     (ToPrimitive: valueOf / toString, у строки-подсказки — наоборот); invoked(f,
---     this, args) -> итог вызова JS посреди команды (driven(depth) — крутить
---     машину, пока кадров больше depth); родные функции — natives
+-- Внутри: stacked(v) / unstacked() / peeked(depth) — стек; key_of(v) -> ключ
+--     (ToString); named_value / property / property_set / name_set — над
+--     scoping (отказ → fault с причиной); fault(kind, reason) — ошибка;
+--     current_code(); gathered(n) -> аргументы; framed(constructing, made) —
+--     кадр; called(f, this, args, constructing, made) — вход по ответу calling;
+--     returned(v) — назад (у new не-объект → объект); advanced(code, step) ->
+--     yes / no (HALT); catchable(err), thrown(v) — исключения (объект ошибки —
+--     natives); primitive(v, hint) — ToPrimitive; invoked(f, this, args) —
+--     вызов посреди команды; driven(depth) / sheltered(depth) — крутить машину
+--     (без внешних ловушек), пока кадров больше depth; eval_run(args, direct) —
+--     eval: тела копией в plan.bodies (evaluating), свой кадр, итог — RESULT_PUSH
 
 use core.str
 use core.group
@@ -42,6 +40,7 @@ use operating
 use calling
 use scoping
 use natives
+use evaluating
 
 ENGINE_MARK = 37
 
@@ -67,7 +66,9 @@ Runner = Box {
     names = scoping.Scoping {},
     natives_ops = natives.Natives {},
     object_shape = -1,
-    last_thrown = datum.Value {}
+    last_thrown = datum.Value {},
+    direct_eval = no,
+    evals = evaluating.Evaluating {}
 
     skill stacked(v) {
         @kept = kinds.copied(v)
@@ -157,10 +158,29 @@ Runner = Box {
         out args
     }
 
+    skill framed(constructing, made) {
+        frames = group.add(frames, calling.Frame {
+            body = body,
+            pc = pc,
+            scope = scope,
+            base = top,
+            this_value = kinds.copied(this_now),
+            constructing = constructing,
+            made = made
+        })
+        out none
+    }
+
     skill called(callee, receiver, args, constructing, made) {
+        @direct = direct_eval
+        direct_eval = no
         ((callee.kind == datum.Kind.OBJECT) ○ (str.bytes(room.native_of(callee.handle)) > 0)) {
             (constructing == yes) {
                 out fault(error.TypeError, "родная функция — не конструктор")
+            }
+            (room.native_of(callee.handle) == "eval") {
+                stacked(eval_run(args, direct))
+                out none
             }
             @answer = natives_ops.native_called(room, room.native_of(callee.handle), receiver, args) rescue |err| {
                 out fault(err, natives_ops.problem)
@@ -171,15 +191,7 @@ Runner = Box {
         @entry = calls.entered(room, plan, callee, receiver, args, global, object_shape) rescue |err| {
             out fault(err, calls.problem)
         }
-        frames = group.add(frames, calling.Frame {
-            body = body,
-            pc = pc,
-            scope = scope,
-            base = top,
-            this_value = kinds.copied(this_now),
-            constructing = constructing,
-            made = made
-        })
+        framed(constructing, made)
         body = entry.body
         pc = 0
         scope = entry.scope
@@ -200,19 +212,56 @@ Runner = Box {
         out none
     }
 
-    skill invoked(callee, receiver, args) {
-        @depth = group.count(frames)
+    skill sheltered(depth) {
         @saved = handlers
         handlers = []
-        called(callee, receiver, args, no, -1) rescue |err| {
-            handlers = saved
-            out err
-        }
         driven(depth) rescue |err| {
             handlers = saved
             out err
         }
         handlers = saved
+        out none
+    }
+
+    skill invoked(callee, receiver, args) {
+        @depth = group.count(frames)
+        called(callee, receiver, args, no, -1)
+        sheltered(depth)
+        out kinds.copied(unstacked())
+    }
+
+    skill eval_run(args, direct) {
+        @source = natives_ops.argument(args, 0)
+        ((source.kind == datum.Kind.STRING) == no) {
+            out source
+        }
+        @code_now = current_code()
+        @outer_strict = ((direct == yes) ○ (code_now.strict == yes))
+        @made = evals.eval_code(weaving.unwoven(source.words), group.count(plan.bodies), outer_strict) rescue |err| {
+            out fault(error.SyntaxError, evals.problem)
+        }
+        drum (made.bodies) {
+            plan.bodies = group.add(plan.bodies, evals.runnable(group.get(made.bodies, beat)))
+        }
+        plan.bodies = group.add(plan.bodies, evals.runnable(made))
+        @place = evals.eval_scope(room, scope, global, direct, made.strict)
+        @self = kinds.copied(this_now)
+        (direct == no) {
+            self = kinds.handle_of(global)
+        }
+        @saved = kinds.copied(result)
+        result = kinds.undefined_of()
+        @depth = group.count(frames)
+        framed(no, -1)
+        body = group.count(plan.bodies) - 1
+        pc = 0
+        scope = place
+        this_now = self
+        sheltered(depth) rescue |err| {
+            result = saved
+            out err
+        }
+        result = saved
         out kinds.copied(unstacked())
     }
 
@@ -220,10 +269,7 @@ Runner = Box {
         ((v.kind == datum.Kind.OBJECT) == no) {
             out kinds.copied(v)
         }
-        @order = ["valueOf", "toString"]
-        (hint == "string") {
-            order = ["toString", "valueOf"]
-        }
+        @order = ops.primitive_order(hint)
         drum (order) {
             @method = room.looked(v.handle, weaving.woven(group.get(order, beat)))
             @callable = ((method.kind == datum.Kind.OBJECT) ○ ((room.callable_of(method.handle) == -1) == no))
@@ -257,7 +303,7 @@ Runner = Box {
         (group.count(handlers) == 0) {
             out no
         }
-        out ((((err == error.TypeError) ○○ (err == error.ReferenceError)) ○○ (err == error.RangeError)) ○○ (err == error.Thrown))
+        out (((((err == error.TypeError) ○○ (err == error.ReferenceError)) ○○ (err == error.RangeError)) ○○ (err == error.SyntaxError)) ○○ (err == error.Thrown))
     }
 
     skill thrown(v) {
@@ -287,17 +333,8 @@ Runner = Box {
             (op == opcode.Op.CONSTANT) {
                 stacked(code_now.constant_at(step.a))
             }
-            (op == opcode.Op.UNDEFINED) {
-                stacked(kinds.undefined_of())
-            }
-            (op == opcode.Op.NULL) {
-                stacked(kinds.null_of())
-            }
-            (op == opcode.Op.TRUE) {
-                stacked(kinds.truth_of(yes))
-            }
-            (op == opcode.Op.FALSE) {
-                stacked(kinds.truth_of(no))
+            (((op == opcode.Op.UNDEFINED) ○○ (op == opcode.Op.NULL)) ○○ ((op == opcode.Op.TRUE) ○○ (op == opcode.Op.FALSE))) {
+                stacked(ops.literal_of(op))
             }
             (op == opcode.Op.POP) {
                 unstacked()
@@ -390,13 +427,8 @@ Runner = Box {
             (op == opcode.Op.JUMP) {
                 pc = step.a
             }
-            (op == opcode.Op.JUMP_FALSE) {
-                (kinds.truthy(unstacked()) == no) {
-                    pc = step.a
-                }
-            }
-            (op == opcode.Op.JUMP_TRUE) {
-                (kinds.truthy(unstacked()) == yes) {
+            ((op == opcode.Op.JUMP_FALSE) ○○ (op == opcode.Op.JUMP_TRUE)) {
+                (kinds.truthy(unstacked()) == (op == opcode.Op.JUMP_TRUE)) {
                     pc = step.a
                 }
             }
@@ -405,6 +437,12 @@ Runner = Box {
             }
             (op == opcode.Op.THIS) {
                 stacked(this_now)
+            }
+            (op == opcode.Op.EVAL_MARK) {
+                direct_eval = yes
+            }
+            (op == opcode.Op.RESULT_PUSH) {
+                stacked(result)
             }
             (op == opcode.Op.CALL) {
                 @args = gathered(step.a)
@@ -446,9 +484,7 @@ Runner = Box {
                 handlers = group.slice(handlers, 0, group.count(handlers) - 1)
             }
             (op == opcode.Op.CATCH_ENTER) {
-                @caught_value = kinds.copied(unstacked())
-                scope = room.created(scope)
-                room.put(scope, code_now.name_at(step.a), caught_value)
+                scope = names.caught_scope(room, scope, code_now.name_at(step.a), unstacked())
             }
             (op == opcode.Op.WITH_ENTER) {
                 @inner = names.with_scope(room, scope, unstacked()) rescue |err| {
