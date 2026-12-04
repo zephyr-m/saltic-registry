@@ -1,28 +1,28 @@
 -- pss — кодирование EMSA-PSS (RFC 8017, 9.1 и B.2.1): хеш и MGF1 — тот же
--- хеш, что дал digest (по его длине: SHA-256, SHA-384, SHA-512 — hasher, с
+-- хеш, что дал hashed (по его длине: SHA-256, SHA-384, SHA-512 — пакет digest, с
 -- rsa 16). bits — emBits, на бит короче модуля (RFC 8017, 8.1.1); EM —
 -- ⌈bits / 8⌉ байт, лишние старшие биты первого байта — нули. Соль даёт тот,
 -- кто подписывает.
 --
--- Pss { hash } — hash — hasher.Hasher (ширина — по digest):
---     encoded(digest, salt, bits) -> EM; SaltTooLong, если EM короче
+-- Pss { hash } — hash — digest.Hasher (ширина — по hashed):
+--     encoded(hashed, salt, bits) -> EM; SaltTooLong, если EM короче
 --         хеш + соль + 2 байта
---     checked(digest, encoded, bits, salt_size) -> yes; SignatureMismatch —
+--     checked(hashed, encoded, bits, salt_size) -> yes; SignatureMismatch —
 --         любое расхождение (RFC 8017, 9.1.2: «inconsistent»)
 --     mgf(seed, size) -> size байт MGF1(seed)
---     salted(digest, salt) -> H = Hash(8 нулей ‖ digest ‖ salt)
+--     salted(hashed, salt) -> H = Hash(8 нулей ‖ hashed ‖ salt)
 -- TRAILER — последний байт EM (0xbc); ZEROS — нулей перед хешем в M'
 
 use core.num
 use core.bytes
 use tarantul.wire.wire
-use hasher
+use tarantul.digest.digest
 
 TRAILER = 188
 ZEROS = 8
 
 Pss = Box {
-    hash = hasher.Hasher {},
+    hash = digest.Hasher {},
     order = wire.Wire {}
 
     skill mgf(seed, size) {
@@ -45,21 +45,21 @@ Pss = Box {
         out made
     }
 
-    skill salted(digest, salt) {
-        @joined = bytes.new(ZEROS + bytes.count(digest) + bytes.count(salt))
-        drum (bytes.count(digest)) {
-            bytes.set(joined, ZEROS + beat, bytes.get(digest, beat))
+    skill salted(hashed, salt) {
+        @joined = bytes.new(ZEROS + bytes.count(hashed) + bytes.count(salt))
+        drum (bytes.count(hashed)) {
+            bytes.set(joined, ZEROS + beat, bytes.get(hashed, beat))
         }
-        @at = ZEROS + bytes.count(digest)
+        @at = ZEROS + bytes.count(hashed)
         drum (bytes.count(salt)) {
             bytes.set(joined, at + beat, bytes.get(salt, beat))
         }
         out hash.digest(joined)
     }
 
-    skill encoded(digest, salt, bits) {
-        hash = hasher.Hasher {
-            width = bytes.count(digest)
+    skill encoded(hashed, salt, bits) {
+        hash = digest.Hasher {
+            width = bytes.count(hashed)
         }
         @size = (bits + 7) / 8
         @salt_size = bytes.count(salt)
@@ -72,7 +72,7 @@ Pss = Box {
         drum (salt_size) {
             bytes.set(made, inner - salt_size + beat, bytes.get(salt, beat))
         }
-        @sealed = salted(digest, salt)
+        @sealed = salted(hashed, salt)
         @veil = mgf(sealed, inner)
         drum (inner) {
             bytes.set(made, beat, num.xor(bytes.get(made, beat), bytes.get(veil, beat)))
@@ -85,9 +85,9 @@ Pss = Box {
         out made
     }
 
-    skill checked(digest, encoded, bits, salt_size) {
-        hash = hasher.Hasher {
-            width = bytes.count(digest)
+    skill checked(hashed, encoded, bits, salt_size) {
+        hash = digest.Hasher {
+            width = bytes.count(hashed)
         }
         @size = (bits + 7) / 8
         @inner = size - hash.width - 1
@@ -120,7 +120,7 @@ Pss = Box {
         ((bytes.get(block, border) == 1) == no) {
             out error.SignatureMismatch
         }
-        @again = salted(digest, bytes.slice(block, inner - salt_size, inner))
+        @again = salted(hashed, bytes.slice(block, inner - salt_size, inner))
         drum (hash.width) {
             ((bytes.get(again, beat) == bytes.get(sealed, beat)) == no) {
                 out error.SignatureMismatch

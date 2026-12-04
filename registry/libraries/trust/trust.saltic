@@ -5,13 +5,13 @@
 -- (с trust 7, 05.12.2026): ECDSA на P-256 и P-384 (кривая — из ключа
 -- сертификата) и RSA PKCS1 v1.5 с SHA-256, SHA-384, SHA-512 (хеш — из OID
 -- подписи); CertificateVerify — ECDSA и RSA-PSS (соль — длина хеша) с SHA-256,
--- SHA-384, SHA-512. Хеш по ширине — rsa.hasher (выбор хеша в одном месте).
+-- SHA-384, SHA-512. Хеш по ширине — digest (выбор хеша в одном месте).
 -- Сертификаты — DER (x509), корни — PEM (base64). «Сейчас» — по часам (core.time).
 --
 -- Trust { roots, missing } — разобранные корни, OID или схема, которые не поддержаны
 --     load(path) -> сколько корней прочитано из PEM (ca-certificates.crt)
 --     anchored(der) — добавить свой корень (проверки, локальный сервер)
---     spoken(der, scheme, signature, digest) -> yes — CertificateVerify верна
+--     spoken(der, scheme, signature, hashed) -> yes — CertificateVerify верна
 --         (scheme: 1027 / 1283 / 1539 — ECDSA SHA-256 / 384 / 512, 2052 / 2053 /
 --         2054 — RSA-PSS SHA-256 / 384 / 512); BadServerSignature, Unsupported
 --     vouched(chain, host, now) -> yes — цепочка DER (первым — сервер) ведёт к
@@ -19,10 +19,10 @@
 --         Expired, BadChain, UntrustedRoot, Unsupported
 --     instant() -> «сейчас» UTC «ГГГГММДДЧЧММССZ» (core.time: today, now, civil)
 -- Внутри: signs(issuer, cert) -> yes, если подпись cert сходится ключом issuer;
---     checked(holder, kind, digest, signature) -> yes / no по виду подписи
+--     checked(holder, kind, hashed, signature) -> yes / no по виду подписи
 --         («ecdsa», «rsa», «pss») над готовым хешем;
 --     method_of(table, wanted) -> [вид, байт хеша] из SIGNATURES или SCHEMES; [] — нет;
---     later(a, b) -> yes, если срок a позже b; spoken_text(digest) -> что подписано
+--     later(a, b) -> yes, если срок a позже b; spoken_text(hashed) -> что подписано
 -- OID_* — ключи и кривые; SIGNATURES — [OID подписи сертификата, вид, байт
 --     хеша]; SCHEMES — [схема TLS, вид, байт хеша]; PAD — 64 пробела;
 --     LABEL — «TLS 1.3, server CertificateVerify»; DEPTH — длина цепочки
@@ -37,7 +37,7 @@ use tarantul.base64.base64
 use tarantul.ecdsa.ecdsa
 use tarantul.ecdsa.curve
 use tarantul.rsa.rsa
-use tarantul.rsa.hasher
+use tarantul.digest.digest
 
 OID_RSA = "1.2.840.113549.1.1.1"
 OID_EC = "1.2.840.10045.2.1"
@@ -74,7 +74,7 @@ Trust = Box {
             size = 48
         }
     },
-    hash = hasher.Hasher {},
+    hash = digest.Hasher {},
     keys = rsa.Rsa {}
 
     skill load(path) {
@@ -98,7 +98,7 @@ Trust = Box {
         roots = group.add(roots, parser.certificate(der))
     }
 
-    skill checked(holder, kind, digest, signature) {
+    skill checked(holder, kind, hashed, signature) {
         (kind == "ecdsa") {
             ((holder.key_kind == OID_EC) == no) {
                 missing = holder.key_kind
@@ -109,13 +109,13 @@ Trust = Box {
                     @raw = narrow.signature_from_der(signature) rescue |err| {
                         out no
                     }
-                    out narrow.verify_digest(holder.key, digest, raw)
+                    out narrow.verify_digest(holder.key, hashed, raw)
                 }
                 (holder.key_curve == OID_P384) {
                     @raw = wide.signature_from_der(signature) rescue |err| {
                         out no
                     }
-                    out wide.verify_digest(holder.key, digest, raw)
+                    out wide.verify_digest(holder.key, hashed, raw)
                 }
             }
             missing = holder.key_curve
@@ -127,12 +127,12 @@ Trust = Box {
         }
         @key = keys.public_from_der(holder.key)
         (kind == "rsa") {
-            key.verified_digest(digest, signature) rescue |err| {
+            key.verified_digest(hashed, signature) rescue |err| {
                 out no
             }
             out yes
         }
-        key.verified_pss_digest(digest, signature, bytes.count(digest)) rescue |err| {
+        key.verified_pss_digest(hashed, signature, bytes.count(hashed)) rescue |err| {
             out no
         }
         out yes
@@ -154,31 +154,31 @@ Trust = Box {
             missing = cert.signed_with
             out error.Unsupported
         }
-        hash = hasher.Hasher {
+        hash = digest.Hasher {
             width = group.get(method, 1)
         }
         out checked(issuer, group.get(method, 0), hash.digest(cert.tbs), cert.signature)
     }
 
-    skill spoken_text(digest) {
+    skill spoken_text(hashed) {
         @spaces = bytes.new(PAD)
         drum (PAD) {
             bytes.set(spaces, beat, 32)
         }
-        out bytes.joined([spaces, str.to_bytes(LABEL), bytes.new(1), digest])
+        out bytes.joined([spaces, str.to_bytes(LABEL), bytes.new(1), hashed])
     }
 
-    skill spoken(der, scheme, signature, digest) {
+    skill spoken(der, scheme, signature, hashed) {
         @holder = parser.certificate(der)
         @method = method_of(SCHEMES, scheme)
         (group.count(method) == 0) {
             missing = "схема {scheme}"
             out error.Unsupported
         }
-        hash = hasher.Hasher {
+        hash = digest.Hasher {
             width = group.get(method, 1)
         }
-        (checked(holder, group.get(method, 0), hash.digest(spoken_text(digest)), signature) == no) {
+        (checked(holder, group.get(method, 0), hash.digest(spoken_text(hashed)), signature) == no) {
             out error.BadServerSignature
         }
         out yes
