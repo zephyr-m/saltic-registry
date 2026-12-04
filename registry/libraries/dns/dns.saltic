@@ -6,13 +6,14 @@
 -- (не случайный: от подмены ответа не защищён — безопасность позже). Кирпич
 -- TLS 1.3: адрес биржи по имени (решение автора 04.12.2026).
 --
--- Dns { codec } — codec — message.Message (запрос и разбор ответа)
+-- Dns { codec, digits } — codec — message.Message (запрос и разбор ответа),
+--     digits — craft.text.parse (строгий parse_number для адреса)
 --     resolve(name) -> группа адресов «a.b.c.d» (пусто — у имени нет A);
 --         BadName, NoSuchName, ServerFailed, Truncated, WrongAnswer, BadMessage,
 --         NoResolver, Timeout, ошибки core.socket
 --     resolver(text) -> первый nameserver из текста resolv.conf; NoResolver
 --     sockaddr(address) -> 16 байтов sockaddr_in на порт 53; BadAddress
--- Внутри: number(digits) -> число или −1; AF_INET, SOCK_DGRAM, SOCK_NONBLOCK;
+-- Внутри: AF_INET, SOCK_DGRAM, SOCK_NONBLOCK;
 --     PORT — 53; SIZE — байт под ответ; RESOLV — путь resolv.conf
 
 use core.str
@@ -21,6 +22,7 @@ use core.bytes
 use core.group
 use core.socket
 use io.file
+use craft.text.parse
 use message
 
 AF_INET = 2
@@ -35,22 +37,8 @@ RESOLV = "/etc/resolv.conf"
 NAMESERVER = "nameserver "
 
 Dns = Box {
-    codec = message.Message {}
-
-    skill number(digits) {
-        (str.bytes(digits) == 0) {
-            out 0 - 1
-        }
-        @made = 0
-        drum (str.bytes(digits)) {
-            @code = str.byte(digits, beat)
-            ((code < 48) ○○ (code > 57)) {
-                out 0 - 1
-            }
-            made = made * 10 + code - 48
-        }
-        out made
-    }
+    codec = message.Message {},
+    digits = parse.Parse {}
 
     skill resolver(text) {
         @lines = str.lines(text)
@@ -77,8 +65,10 @@ Dns = Box {
         bytes.set(made, 2, PORT / 256)
         bytes.set(made, 3, PORT % 256)
         drum (parts) {
-            @octet = number(group.get(parts, beat))
-            ((octet < 0) ○○ (octet > 255)) {
+            @octet = digits.parse_number(group.get(parts, beat)) rescue |err| {
+                out error.BadAddress
+            }
+            (octet > 255) {
                 out error.BadAddress
             }
             bytes.set(made, 4 + beat, octet)
