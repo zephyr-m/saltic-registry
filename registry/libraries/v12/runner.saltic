@@ -24,8 +24,8 @@
 --     current_code(); gathered(n) -> аргументы; called(f, this, args,
 --     constructing, made) — кадр и вход по ответу calling; returned(v) — назад
 --     (у new не-объект → сам объект); advanced(code, step) -> yes / no (HALT) —
---     одна команда; catchable(err), error_object(err), thrown(v),
---     uncaught_text(v) — исключения; primitive(v, hint) -> простое значение
+--     одна команда; catchable(err), thrown(v) — исключения (объект ошибки и
+--     текст непойманного — natives); primitive(v, hint) -> простое значение
 --     (ToPrimitive: valueOf / toString, у строки-подсказки — наоборот); invoked(f,
 --     this, args) -> итог вызова JS посреди команды (driven(depth) — крутить
 --     машину, пока кадров больше depth); родные функции — natives
@@ -42,6 +42,8 @@ use operating
 use calling
 use scoping
 use natives
+
+ENGINE_MARK = 37
 
 Runner = Box {
     room = heap.Heap {},
@@ -106,6 +108,9 @@ Runner = Box {
 
     skill property(o, key) {
         @found = names.fetched(room, o, key) rescue |err| {
+            (err == error.NeedsCall) {
+                out invoked(kinds.handle_of(names.pending), o, [])
+            }
             out fault(err, names.problem)
         }
         out found
@@ -113,6 +118,10 @@ Runner = Box {
 
     skill property_set(o, key, v) {
         names.member_set(room, o, key, v) rescue |err| {
+            (err == error.NeedsCall) {
+                invoked(kinds.handle_of(names.pending), o, [v])
+                out none
+            }
             out fault(err, names.problem)
         }
         out none
@@ -139,7 +148,10 @@ Runner = Box {
             (constructing == yes) {
                 out fault(error.TypeError, "родная функция — не конструктор")
             }
-            stacked(natives_ops.native_called(room, room.native_of(callee.handle), receiver, args))
+            @answer = natives_ops.native_called(room, room.native_of(callee.handle), receiver, args) rescue |err| {
+                out fault(err, natives_ops.problem)
+            }
+            stacked(answer)
             out none
         }
         @entry = calls.entered(room, plan, callee, receiver, args, global, object_shape) rescue |err| {
@@ -234,37 +246,9 @@ Runner = Box {
         out ((((err == error.TypeError) ○○ (err == error.ReferenceError)) ○○ (err == error.RangeError)) ○○ (err == error.Thrown))
     }
 
-    skill error_object(err) {
-        @name = "TypeError"
-        (err == error.ReferenceError) {
-            name = "ReferenceError"
-        }
-        (err == error.RangeError) {
-            name = "RangeError"
-        }
-        @made = room.created(object_shape)
-        room.put_hidden(made, weaving.woven("name"), kinds.words_of(weaving.woven(name)))
-        room.put_hidden(made, weaving.woven("message"), kinds.words_of(weaving.woven(problem)))
-        out kinds.handle_of(made)
-    }
-
-    skill uncaught_text(v) {
-        (v.kind == datum.Kind.OBJECT) {
-            @name = room.looked(v.handle, weaving.woven("name"))
-            @message = room.looked(v.handle, weaving.woven("message"))
-            ((name.kind == datum.Kind.STRING) ○ (message.kind == datum.Kind.STRING)) {
-                @left = weaving.unwoven(name.words)
-                @right = weaving.unwoven(message.words)
-                out "{left}: {right}"
-            }
-            out "[object]"
-        }
-        out weaving.unwoven(kinds.as_words(v))
-    }
-
     skill thrown(v) {
         (group.count(handlers) == 0) {
-            problem = uncaught_text(v)
+            problem = natives_ops.uncaught_text(room, v)
             last_thrown = kinds.copied(v)
             out error.Thrown
         }
@@ -321,6 +305,9 @@ Runner = Box {
                 @name = code_now.name_at(step.a)
                 (room.has_own(scope, name) == no) {
                     room.put(scope, name, kinds.undefined_of())
+                    (weaving.unit_at(name, 0) == ENGINE_MARK) {
+                        room.marked(scope, name, no, yes, yes)
+                    }
                 }
             }
             (op == opcode.Op.TYPEOF_NAME) {
@@ -333,6 +320,16 @@ Runner = Box {
             }
             (op == opcode.Op.OBJECT) {
                 stacked(kinds.handle_of(room.created(object_shape)))
+            }
+            (op == opcode.Op.ACCESSOR) {
+                @f = unstacked()
+                @k = unstacked()
+                @o = peeked(0)
+                @which = "get"
+                (step.b == 1) {
+                    which = "set"
+                }
+                room.accessor_put(o.handle, key_of(k), which, f.handle)
             }
             (op == opcode.Op.DEFINE) {
                 @v = unstacked()
@@ -355,10 +352,11 @@ Runner = Box {
             (op == opcode.Op.DELETE) {
                 @k = unstacked()
                 @o = unstacked()
+                @gone = yes
                 (o.kind == datum.Kind.OBJECT) {
-                    room.erased(o.handle, key_of(k))
+                    gone = room.erased(o.handle, key_of(k))
                 }
-                stacked(kinds.truth_of(yes))
+                stacked(kinds.truth_of(gone))
             }
             (op == opcode.Op.KEYS) {
                 stacked(names.listed(room, unstacked(), -1))
@@ -507,9 +505,11 @@ Runner = Box {
         room.put(global, weaving.woven("undefined"), kinds.undefined_of())
         room.put(global, weaving.woven("NaN"), kinds.figure_of(js.nan()))
         room.put(global, weaving.woven("Infinity"), kinds.figure_of(js.infinite(no)))
-        object_shape = room.created(-1)
-        natives_ops.planted(room, object_shape, "valueOf", "Object.prototype.valueOf")
-        natives_ops.planted(room, object_shape, "toString", "Object.prototype.toString")
+        @constants = ["undefined", "NaN", "Infinity"]
+        drum (constants) {
+            room.marked(global, weaving.woven(group.get(constants, beat)), no, no, no)
+        }
+        object_shape = natives_ops.founded(room, global)
         scope = global
         result = kinds.undefined_of()
         plan = code
@@ -530,7 +530,7 @@ Runner = Box {
                     thrown(kinds.copied(last_thrown))
                 }
                 ((err == error.Thrown) == no) {
-                    thrown(error_object(err))
+                    thrown(natives_ops.error_made(room, err, problem))
                 }
                 yes
             }

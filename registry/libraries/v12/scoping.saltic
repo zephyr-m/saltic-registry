@@ -5,13 +5,16 @@
 -- повторов), ++ и --. Состояние машины не трогает: комнату (heap.Heap) и
 -- окружения получает параметрами; отказ — ошибка, причина — в problem.
 --
--- Scoping { kinds, weaving, js, problem } — datum.Values, strand.Strands,
+-- Scoping { kinds, weaving, js, problem, pending } — datum.Values, strand.Strands,
 --     numeric.Numbers, причина последнего отказа
 --     holder(room, scope, name) -> окружение с этим именем или -1
 --     recalled(room, scope, name) -> значение; ReferenceError
---     assigned_name(room, scope, global, name, v) — записать (нет — в глобальное)
---     fetched(room, o, key) -> свойство; у undefined и null — TypeError
---     member_set(room, o, key, v) — записать свойство; TypeError
+--     assigned_name(room, scope, global, name, v) — записать (нет — в
+--         глобальное; не writable — тихо мимо)
+--     fetched(room, o, key) -> свойство; у undefined и null — TypeError; get —
+--         NeedsCall, функция в pending (позовёт машина)
+--     member_set(room, o, key, v) — записать (set — NeedsCall и pending; не
+--         writable, своё или по цепочке, — тихо мимо); TypeError
 --     listed(room, o, shape) -> массив ключей for-in (прототип массива — shape)
 --     updated(old, b) -> [итог, новое] для ++ / -- (b: бит 0 — постфикс,
 --         бит 1 — уменьшение)
@@ -25,7 +28,8 @@ Scoping = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
     js = numeric.Numbers {},
-    problem = ""
+    problem = "",
+    pending = -1
 
     skill holder(room, scope, name) {
         @at = scope
@@ -56,6 +60,9 @@ Scoping = Box {
         (found < 0) {
             found = global
         }
+        (((room.has_own(found, name) == yes) ○ (room.writable(found, name) == no)) == yes) {
+            out none
+        }
         room.put(found, name, v)
         out none
     }
@@ -63,7 +70,18 @@ Scoping = Box {
     skill fetched(room, o, key) {
         pick {
             (o.kind == datum.Kind.OBJECT) {
-                out room.looked(o.handle, key)
+                @holder = room.holder_of(o.handle, key)
+                (holder < 0) {
+                    out kinds.undefined_of()
+                }
+                (room.is_accessor(holder, key) == yes) {
+                    pending = room.getter_of(holder, key)
+                    (pending < 0) {
+                        out kinds.undefined_of()
+                    }
+                    out error.NeedsCall
+                }
+                out room.own(holder, key)
             }
             (o.kind == datum.Kind.STRING) {
                 (weaving.unwoven(key) == "length") {
@@ -92,6 +110,19 @@ Scoping = Box {
 
     skill member_set(room, o, key, v) {
         (o.kind == datum.Kind.OBJECT) {
+            @holder = room.holder_of(o.handle, key)
+            (holder >= 0) {
+                (room.is_accessor(holder, key) == yes) {
+                    pending = room.setter_of(holder, key)
+                    (pending < 0) {
+                        out none
+                    }
+                    out error.NeedsCall
+                }
+                (room.writable(holder, key) == no) {
+                    out none
+                }
+            }
             room.put(o.handle, key, v)
             out none
         }
