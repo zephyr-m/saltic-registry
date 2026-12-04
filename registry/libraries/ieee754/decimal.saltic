@@ -1,0 +1,129 @@
+-- decimal — разбор десятичной записи в число IEEE 754 точно: цифры записи —
+-- целое D на цифрах bignum, порядок — E; значение D · 10^E. При E ≥ 0 —
+-- точное произведение, при E < 0 — деление на 10^−E с «липким» битом остатка,
+-- потом одно округление (coder.rounded): к ближайшему, при равенстве — к
+-- чётному. Слишком большое — ±∞, слишком малое — ±0 (оценка по битам D, без
+-- огромных степеней).
+-- Запись: «-» впереди можно; цифры, точка (с цифрами хоть с одной стороны:
+-- «1.», «.5»); порядок «e» или «E», знак «+» / «-», цифры. Иное — NotDecimal.
+--
+-- Decimal { encoder, math, numbers } — encoder — coder.Coder, math —
+--         magnitude.Magnitude, numbers — bignum.Big (степени десяти)
+--     decimal_of(layout, text) -> float.Float; NotDecimal
+--     ten_power(k) -> цифры 10^k, k ≥ 0
+--     exponent_of(text, from) -> целое порядка из text с from; NotDecimal
+-- EXPONENT_CAP — предел порядка записи: дальше уже только ±∞ или ±0
+
+use core.str
+use core.group
+use registry.libraries.bignum.magnitude
+use registry.libraries.bignum.bignum
+use registry.libraries.ieee754.coder
+
+EXPONENT_CAP = 100000000
+
+Decimal = Box {
+    encoder = coder.Coder {},
+    math = magnitude.Magnitude {},
+    numbers = bignum.Big {}
+
+    skill ten_power(k) {
+        @base = numbers.of(10)
+        @raised = base.power(k)
+        out raised.digits
+    }
+
+    skill exponent_of(text, from) {
+        @size = str.bytes(text)
+        @at = from
+        @sign = 1
+        (at < size) {
+            @code = str.byte(text, at)
+            (code == 45) {
+                sign = -1
+                at = at + 1
+            }
+            (code == 43) {
+                at = at + 1
+            }
+        }
+        (at >= size) {
+            out error.NotDecimal
+        }
+        @value = 0
+        drum (size - at) {
+            @code = str.byte(text, at + beat)
+            ((code < 48) ○○ (code > 57)) {
+                out error.NotDecimal
+            }
+            (value < EXPONENT_CAP) {
+                value = value * 10 + code - 48
+            }
+        }
+        out sign * value
+    }
+
+    skill decimal_of(layout, text) {
+        @size = str.bytes(text)
+        @at = 0
+        @negative = no
+        ((size > 0) ○ (str.byte(text, 0) == 45)) {
+            negative = yes
+            at = 1
+        }
+        @mark = str.find(str.lower(text), "e", at)
+        @order = 0
+        (mark < 0) {
+            mark = size
+        }
+        (mark < size) {
+            order = exponent_of(text, mark + 1)
+        }
+        @digits = []
+        @seen = 0
+        @point = no
+        drum (mark - at) {
+            @code = str.byte(text, at + beat)
+            pick {
+                ((code > 47) ○ (code < 58)) {
+                    digits = math.sum(math.scaled(digits, 10), math.of(code - 48))
+                    seen = seen + 1
+                    (point == yes) {
+                        order = order - 1
+                    }
+                }
+                ((code == 46) ○ (point == no)) {
+                    point = yes
+                }
+                {
+                    out error.NotDecimal
+                }
+            }
+        }
+        (seen == 0) {
+            out error.NotDecimal
+        }
+        (group.count(digits) == 0) {
+            out encoder.zero_of(layout, negative)
+        }
+        @width = math.bits(digits)
+        (order >= 0) {
+            ((width - 1 + order * 3) > layout.bias()) {
+                out encoder.endless(layout, negative)
+            }
+            out encoder.rounded(layout, negative, math.product(digits, ten_power(order)), 0)
+        }
+        ((width + order * 3) < (layout.lowest() - layout.fraction_bits)) {
+            out encoder.zero_of(layout, negative)
+        }
+        @divisor = ten_power(0 - order)
+        @extra = layout.fraction_bits + 3 + math.bits(divisor)
+        @parts = math.split(math.shifted_bits(digits, extra), divisor)
+        @sticky = 0
+        (group.count(group.get(parts, 1)) > 0) {
+            sticky = 1
+        }
+        @quotient = math.sum(math.scaled(group.get(parts, 0), 2), math.of(sticky))
+        out encoder.rounded(layout, negative, quotient, 0 - extra - 1)
+    }
+}
