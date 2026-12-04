@@ -6,7 +6,8 @@
 # float32: считаем в double и округляем в float32 — для + − × ÷ это точно
 # (53 ≥ 2·24 + 2, двойное округление не мешает).
 # Ещё: compare32/64.txt — сравнения, decimal32/64.txt — разбор десятичной
-# записи (описание — у build_compare и build_decimal).
+# записи, print32/64.txt — печать, modulo32/64.txt — остаток (описание — у
+# build_compare, build_decimal, build_print и build_modulo).
 import math, random, struct, os
 
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "ieee754", "checks", "cases")
@@ -190,3 +191,130 @@ def build_decimal(width, name, seed):
 
 build_decimal(4, "decimal32.txt", 2026_12_07)
 build_decimal(8, "decimal64.txt", 2026_12_08)
+
+# Печать: строка «биты цифры точка запись». Цифры и точка — кратчайшие (число =
+# 0.цифры · 10^точка, n у ECMA-262); у ±∞ и NaN — «- -». float64 — repr()
+# Python (кратчайшая запись Гея); float32 — перебор: для k = 1, 2, … берём
+# два k-значных соседа точного значения (вниз и вверх), оставляем те, что
+# читаются обратно (nearest), из них — ближайший, при равенстве — чётный.
+# Перебор сверяется с repr на каждом float64, иначе стоп. Запись — правила
+# Number::toString ECMA-262 §6.1.6.1.20 поверх цифр.
+from decimal import Decimal
+
+def exact_of(bits, width):
+    value = value_of(bits, width)
+    return Fraction(value)
+
+def repr_digits(value):
+    sign, digits, exponent = Decimal(repr(abs(value))).normalize().as_tuple()
+    text = "".join(str(d) for d in digits)
+    return text, len(text) + exponent
+
+def searched_digits(bits, width):
+    size = abs(exact_of(bits, width))
+    sign_bit = 1 << (width * 8 - 1)
+    target = bits & ~sign_bit
+    point = 0
+    while Fraction(10) ** point <= size: point += 1
+    while Fraction(10) ** (point - 1) > size: point -= 1
+    for count in range(1, 30):
+        scale = Fraction(10) ** (count - point)
+        low = (size * scale).numerator // (size * scale).denominator
+        found = []
+        for whole in (low, low + 1):
+            if whole == 0: continue
+            candidate = Fraction(whole) / scale
+            if nearest(candidate, width) == target:
+                found.append((abs(candidate - size), whole % 2, whole))
+        if found:
+            found.sort()
+            whole = found[0][2]
+            text = str(whole).rstrip("0")
+            return text, len(str(whole)) - count + point
+    raise AssertionError(hex(bits))
+
+def js_text(digits, point, negative):
+    size = len(digits)
+    sign = "-" if negative else ""
+    if size <= point <= 21: return sign + digits + "0" * (point - size)
+    if 0 < point <= 21: return sign + digits[:point] + "." + digits[point:]
+    if -6 < point <= 0: return sign + "0." + "0" * -point + digits
+    power = point - 1
+    mark = "+" if power >= 0 else "-"
+    mantissa = digits if size == 1 else digits[0] + "." + digits[1:]
+    return sign + mantissa + "e" + mark + str(abs(power))
+
+def print_line(bits, width):
+    value = value_of(bits, width)
+    digits = width * 2
+    head = f"{bits:0{digits}X}"
+    if math.isnan(value): return head + " - - NaN"
+    if math.isinf(value): return head + " - - " + ("-Infinity" if value < 0 else "Infinity")
+    if value == 0: return head + " 0 1 0"
+    text, point = searched_digits(bits, width)
+    if width == 8:
+        assert (text, point) == repr_digits(value), (hex(bits), text, point, repr(value))
+    return f"{head} {text} {point} {js_text(text, point, value < 0)}"
+
+def double_bits(value):
+    return int.from_bytes(struct.pack(">d", value), "big")
+
+def single_bits(value):
+    return int.from_bytes(struct.pack(">f", value), "big")
+
+PRINT_HARD = [5e-324, -5e-324, 1.7976931348623157e308, 2.0 ** 53, 2.0 ** 53 + 2, 0.1 + 0.2, 0.1, 2.5,
+    1e21, 1e21 * (1 - 2 ** -53), 9.999999999999999e20, 123456789012345678901.0, 1e20, 1e-7, 1e-6,
+    0.000001234, 1.234e-7, 123e-20, 2.2250738585072014e-308, 2.225073858507201e-308, 1.0, -1.0,
+    0.0, -0.0, math.inf, -math.inf, math.nan, 100.0, 1e22, 1e23, 5e-310, 4.35, 0.3, 2.0 / 3, 1e300, 9007199254740993.0]
+PRINT_HARD32 = [1.4e-45, 3.4028234663852886e38, 16777216.0, 16777218.0, 0.1, 0.2, 0.3, 2.5, 1e-7, 1e21, 1e20,
+    1.1754943508222875e-38, 1.0, -1.0, 0.0, -0.0, math.inf, -math.inf, math.nan, 3.14159265, 1e-6, 123e-20]
+
+def build_print(width, name, seed):
+    rng = random.Random(seed)
+    if width == 8:
+        hard = [double_bits(v) for v in PRINT_HARD] + [double_bits(2.0 ** p) for p in range(-1074, 1024, 37)]
+    else:
+        hard = [single_bits(v) for v in PRINT_HARD32] + [single_bits(2.0 ** p) for p in range(-149, 128, 7)]
+    picks = hard + [pick_bits(rng, width) for _ in range(COUNT)]
+    lines = [print_line(bits, width) for bits in picks]
+    with open(os.path.join(HERE, name), "w") as out:
+        out.write("\n".join(lines) + "\n")
+
+build_print(4, "print32.txt", 2026_12_09)
+build_print(8, "print64.txt", 2026_12_10)
+
+# Остаток: строка «a b ответ», как у f32/f64.txt; ответ — math.fmod (знак у
+# делимого, точно; x % 0 и ∞ % x — NaN). float32 — fmod в double точен и
+# представим в float32. Пары — pick_bits, плюс близкие порядки и делимое
+# крупнее делителя.
+def fmod_of(a, b):
+    if math.isnan(a) or math.isnan(b) or math.isinf(a) or b == 0: return math.nan
+    if math.isinf(b): return a
+    return math.fmod(a, b)
+
+def build_modulo(width, name, seed):
+    rng = random.Random(seed)
+    pairs = [(5.5, 2.0), (-5.5, 2.0), (5.5, -2.0), (-4.0, 2.0), (1.0, 0.0), (math.inf, 2.0), (2.0, math.inf),
+        (-0.0, 3.0), (0.0, -3.0), (0.0, 0.0), (math.nan, 1.0), (1.0, math.nan), (1e300, 3.0), (1e-300, 3.0),
+        (0.3, 0.1), (5e-324, 2.0), (1.7976931348623157e308, 5e-324), (-1.7976931348623157e308, 1.5), (7.0, -math.inf)]
+    fmt = ">f" if width == 4 else ">d"
+    def bits(value):
+        try:
+            return int.from_bytes(struct.pack(fmt, value), "big")
+        except OverflowError:
+            return int.from_bytes(struct.pack(fmt, math.copysign(math.inf, value)), "big")
+    rows = [(bits(a), bits(b)) for a, b in pairs]
+    for _ in range(COUNT):
+        a_bits = pick_bits(rng, width)
+        b_bits = pick_bits(rng, width) if rng.random() < 0.6 else (a_bits ^ rng.getrandbits(width * 4)) >> rng.randint(0, 6)
+        rows.append((a_bits, b_bits))
+    lines = []
+    digits = width * 2
+    for a_bits, b_bits in rows:
+        result = fmod_of(value_of(a_bits, width), value_of(b_bits, width))
+        lines.append(f"{a_bits:0{digits}X} {b_bits:0{digits}X} {text_of(result, width)}")
+    with open(os.path.join(HERE, name), "w") as out:
+        out.write("\n".join(lines) + "\n")
+
+build_modulo(4, "modulo32.txt", 2026_12_11)
+build_modulo(8, "modulo64.txt", 2026_12_12)
