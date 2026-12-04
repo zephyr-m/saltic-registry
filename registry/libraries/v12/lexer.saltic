@@ -1,0 +1,443 @@
+-- lexer — первый шаг V12: текст JavaScript ES5 → лента токенов (ECMA-262 §11).
+-- Пробелы, переводы строк и комментарии пропускает, но помнит перевод строки
+-- перед токеном (ASI). Главная хитрость JS — «/»: деление или регулярка
+-- решается по предыдущему токену (regex_allowed). Байт ≥ 128 в имени считается
+-- буквой Unicode (точная таблица ID_Start — позже).
+--
+-- Lexer { source, at, line, fresh, tokens, problem } — текст, место, строка,
+--     перевод строки перед следующим токеном, готовые токены, что не так
+--     read(source) -> группа token.Token (последний — END); ошибка в тексте —
+--         BadSource, причина и строка — в problem
+-- Внутри: skipped() — пробелы и комментарии; taken(kind, from, units) — токен;
+--     name() / number() / quoted(quote) / pattern() / sign() — виды токенов;
+--     escape() -> единицы UTF-16 одного экрана в строке; failed(reason) —
+--     ошибка; regex_allowed() -> yes, если «/» — начало регулярки;
+--     octet(i) -> байт или -1; digit / hex / start / part(c) -> yes/no;
+--     hex_value(from, count) -> число; units_of(point) -> 1–2 единицы UTF-16
+-- KEYWORDS — слова языка ES5 и запасные; FOUR, THREE, TWO, ONE — знаки по
+--     длине (берётся самый длинный); VALUED — слова, после которых «/» — деление
+
+use core.str
+use core.group
+use craft.text.parse
+use craft.protocols.data.json.text
+use token
+
+KEYWORDS = ["break", "case", "catch", "continue", "debugger", "default", "delete", "do", "else", "finally", "for", "function", "if", "in", "instanceof", "new", "return", "switch", "this", "throw", "try", "typeof", "var", "void", "while", "with", "null", "true", "false", "class", "const", "enum", "export", "extends", "import", "super", "implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"]
+FOUR = [">>>="]
+THREE = ["===", "!==", ">>>", "<<=", ">>="]
+TWO = ["<=", ">=", "==", "!=", "++", "--", "<<", ">>", "&&", "||", "+=", "-=", "*=", "%=", "&=", "|=", "^=", "/="]
+ONE = "\{\}()[].;,<>+-*%&|^!~?:=/"
+VALUED = ["this", "null", "true", "false"]
+
+Lexer = Box {
+    source = "",
+    at = 0,
+    line = 1,
+    fresh = no,
+    tokens = [],
+    problem = "",
+    digits = parse.Parse {},
+    text_ops = text.Text {}
+
+    skill read(input) {
+        source = input
+        at = 0
+        line = 1
+        fresh = no
+        tokens = []
+        problem = ""
+        drum (str.bytes(source) + 1) {
+            skipped()
+            (at >= str.bytes(source)) {
+                leave
+            }
+            @c = octet(at)
+            pick {
+                (start(c) == yes) {
+                    name()
+                }
+                (digit(c) == yes) {
+                    number()
+                }
+                (((c == 46) ○ (digit(octet(at + 1)) == yes)) == yes) {
+                    number()
+                }
+                (((c == 34) ○○ (c == 39)) == yes) {
+                    quoted(c)
+                }
+                (((c == 47) ○ (regex_allowed() == yes)) == yes) {
+                    pattern()
+                }
+                {
+                    sign()
+                }
+            }
+        }
+        taken(token.Kind.END, at, [])
+        out tokens
+    }
+
+    skill failed(reason) {
+        problem = "строка {line}: {reason}"
+        out error.BadSource
+    }
+
+    skill taken(kind, from, units) {
+        tokens = group.add(tokens, token.Token {
+            kind = kind,
+            text = str.slice(source, from, at),
+            units = units,
+            line = line,
+            fresh_line = fresh
+        })
+        fresh = no
+        out none
+    }
+
+    skill octet(i) {
+        ((i < 0) ○○ (i >= str.bytes(source))) {
+            out -1
+        }
+        out str.byte(source, i)
+    }
+
+    skill digit(c) {
+        out ((c >= 48) ○ (c <= 57))
+    }
+
+    skill hex(c) {
+        (digit(c) == yes) {
+            out yes
+        }
+        ((c >= 65) ○ (c <= 70)) {
+            out yes
+        }
+        out ((c >= 97) ○ (c <= 102))
+    }
+
+    skill start(c) {
+        ((c >= 65) ○ (c <= 90)) {
+            out yes
+        }
+        ((c >= 97) ○ (c <= 122)) {
+            out yes
+        }
+        out ((((c == 36) ○○ (c == 95)) ○○ (c == 92)) ○○ (c >= 128))
+    }
+
+    skill part(c) {
+        out ((start(c) == yes) ○○ (digit(c) == yes))
+    }
+
+    skill skipped() {
+        drum (str.bytes(source) + 1) {
+            @c = octet(at)
+            pick {
+                ((((c == 32) ○○ (c == 9)) ○○ (c == 11)) ○○ (c == 12)) {
+                    at = at + 1
+                }
+                ((c == 194) ○ (octet(at + 1) == 160)) {
+                    at = at + 2
+                }
+                ((c == 239) ○ (octet(at + 1) == 187)) {
+                    at = at + 3
+                }
+                (c == 10) {
+                    line = line + 1
+                    fresh = yes
+                    at = at + 1
+                }
+                (c == 13) {
+                    line = line + 1
+                    fresh = yes
+                    at = at + 1
+                    (octet(at) == 10) {
+                        at = at + 1
+                    }
+                }
+                ((c == 47) ○ (octet(at + 1) == 47)) {
+                    @end = str.find(source, "\n", at)
+                    at = end
+                    (end < 0) {
+                        at = str.bytes(source)
+                    }
+                }
+                ((c == 47) ○ (octet(at + 1) == 42)) {
+                    @close = str.find(source, "*/", at + 2)
+                    (close < 0) {
+                        out failed("комментарий /* не закрыт")
+                    }
+                    @inside = str.slice(source, at, close)
+                    @breaks = group.count(str.split(inside, "\n")) - 1
+                    (breaks > 0) {
+                        line = line + breaks
+                        fresh = yes
+                    }
+                    at = close + 2
+                }
+                {
+                    out none
+                }
+            }
+        }
+        out none
+    }
+
+    skill name() {
+        @from = at
+        drum (str.bytes(source) - at) {
+            @c = octet(at)
+            (part(c) == no) {
+                leave
+            }
+            at = at + 1
+            (c == 92) {
+                ((octet(at) == 117) ○ (hex(octet(at + 1)) == yes)) {
+                    at = at + 5
+                }
+            }
+        }
+        @word = str.slice(source, from, at)
+        (group.contains(KEYWORDS, word) == yes) {
+            out taken(token.Kind.KEYWORD, from, [])
+        }
+        out taken(token.Kind.NAME, from, [])
+    }
+
+    skill number() {
+        @from = at
+        ((octet(at) == 48) ○ ((octet(at + 1) == 120) ○○ (octet(at + 1) == 88))) {
+            at = at + 2
+            drum (str.bytes(source) - at) {
+                (hex(octet(at)) == no) {
+                    leave
+                }
+                at = at + 1
+            }
+            (at == from + 2) {
+                out failed("в числе 0x нет цифр")
+            }
+        }
+        (at == from) {
+            @dotted = no
+            drum (str.bytes(source) - at) {
+                @c = octet(at)
+                pick {
+                    (digit(c) == yes) {
+                        at = at + 1
+                    }
+                    ((c == 46) ○ (dotted == no)) {
+                        dotted = yes
+                        at = at + 1
+                    }
+                    {
+                        leave
+                    }
+                }
+            }
+            ((octet(at) == 101) ○○ (octet(at) == 69)) {
+                at = at + 1
+                ((octet(at) == 43) ○○ (octet(at) == 45)) {
+                    at = at + 1
+                }
+                (digit(octet(at)) == no) {
+                    out failed("у степени числа нет цифр")
+                }
+                drum (str.bytes(source) - at) {
+                    (digit(octet(at)) == no) {
+                        leave
+                    }
+                    at = at + 1
+                }
+            }
+        }
+        (start(octet(at)) == yes) {
+            out failed("сразу после числа — буква")
+        }
+        out taken(token.Kind.NUMBER, from, [])
+    }
+
+    skill quoted(quote) {
+        @from = at
+        @units = []
+        at = at + 1
+        drum (str.bytes(source) - at + 1) {
+            @c = octet(at)
+            pick {
+                (c == quote) {
+                    at = at + 1
+                    out taken(token.Kind.STRING, from, units)
+                }
+                (((c == 10) ○○ (c == 13)) ○○ (c < 0)) {
+                    out failed("строка не закрыта")
+                }
+                (c == 92) {
+                    units = group.concat(units, escape())
+                }
+                (c < 128) {
+                    units = group.add(units, c)
+                    at = at + 1
+                }
+                {
+                    @read = text_ops.read_utf8(source, at)
+                    (read.ok == no) {
+                        out failed("в строке не UTF-8")
+                    }
+                    units = group.concat(units, units_of(read.value))
+                    at = read.index
+                }
+            }
+        }
+        out failed("строка не закрыта")
+    }
+
+    skill escape() {
+        @c = octet(at + 1)
+        at = at + 2
+        pick {
+            (c == 110) {
+                out [10]
+            }
+            (c == 116) {
+                out [9]
+            }
+            (c == 114) {
+                out [13]
+            }
+            (c == 98) {
+                out [8]
+            }
+            (c == 102) {
+                out [12]
+            }
+            (c == 118) {
+                out [11]
+            }
+            ((c == 48) ○ (digit(octet(at)) == no)) {
+                out [0]
+            }
+            (c == 120) {
+                at = at + 2
+                @byte = hex_value(at - 2, 2)
+                out [byte]
+            }
+            (c == 117) {
+                at = at + 4
+                @unit = hex_value(at - 4, 4)
+                out [unit]
+            }
+            (c == 10) {
+                line = line + 1
+                out []
+            }
+            (c == 13) {
+                line = line + 1
+                (octet(at) == 10) {
+                    at = at + 1
+                }
+                out []
+            }
+            (c < 0) {
+                out failed("строка не закрыта")
+            }
+            (c >= 128) {
+                @read = text_ops.read_utf8(source, at - 1)
+                at = read.index
+                out units_of(read.value)
+            }
+        }
+        out [c]
+    }
+
+    skill hex_value(from, count) {
+        drum (count) {
+            (hex(octet(from + beat)) == no) {
+                out failed("в экране \\x или \\u не шестнадцатеричная цифра")
+            }
+        }
+        out digits.parse_hex(str.slice(source, from, from + count))
+    }
+
+    skill units_of(point) {
+        (point < 65536) {
+            out [point]
+        }
+        @rest = point - 65536
+        out [55296 + rest / 1024, 56320 + rest % 1024]
+    }
+
+    skill regex_allowed() {
+        @count = group.count(tokens)
+        (count == 0) {
+            out yes
+        }
+        @last = group.get(tokens, count - 1)
+        pick {
+            (last.kind == token.Kind.KEYWORD) {
+                out (group.contains(VALUED, last.text) == no)
+            }
+            (last.kind == token.Kind.PUNCT) {
+                out (group.contains([")", "]", "\}"], last.text) == no)
+            }
+        }
+        out no
+    }
+
+    skill pattern() {
+        @from = at
+        @inside = no
+        at = at + 1
+        drum (str.bytes(source) - at + 1) {
+            @c = octet(at)
+            pick {
+                (((c == 10) ○○ (c == 13)) ○○ (c < 0)) {
+                    out failed("регулярка не закрыта")
+                }
+                (c == 92) {
+                    at = at + 2
+                }
+                (c == 91) {
+                    inside = yes
+                    at = at + 1
+                }
+                (c == 93) {
+                    inside = no
+                    at = at + 1
+                }
+                ((c == 47) ○ (inside == no)) {
+                    at = at + 1
+                    drum (str.bytes(source) - at) {
+                        (part(octet(at)) == no) {
+                            leave
+                        }
+                        at = at + 1
+                    }
+                    out taken(token.Kind.REGEX, from, [])
+                }
+                {
+                    at = at + 1
+                }
+            }
+        }
+        out failed("регулярка не закрыта")
+    }
+
+    skill sign() {
+        @from = at
+        drum ([FOUR, THREE, TWO]) {
+            @size = 4 - beat
+            @piece = str.slice(source, at, at + size) rescue |err| { "" }
+            (group.contains(group.get([FOUR, THREE, TWO], beat), piece) == yes) {
+                at = at + size
+                out taken(token.Kind.PUNCT, from, [])
+            }
+        }
+        @one = str.slice(source, at, at + 1)
+        (str.contains(ONE, one) == yes) {
+            at = at + 1
+            out taken(token.Kind.PUNCT, from, [])
+        }
+        out failed("непонятный знак «{one}»")
+    }
+}
