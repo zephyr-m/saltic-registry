@@ -9,11 +9,11 @@
 --     read(source) -> группа token.Token (последний — END); ошибка в тексте —
 --         BadSource, причина и строка — в problem
 -- Внутри: skipped() — пробелы и комментарии; taken(kind, from, units) — токен;
---     name() / number() / quoted(quote) / pattern() / sign() — виды токенов;
+--     name() / number() / quoted(quote) / regex_token() / sign() — виды токенов;
 --     escape() -> единицы UTF-16 одного экрана в строке; failed(reason) —
 --     ошибка; regex_allowed() -> yes, если «/» — начало регулярки;
---     octet(i) -> байт или -1; digit / hex / start / part(c) -> yes/no;
---     hex_value(from, count) -> число; units_of(point) -> 1–2 единицы UTF-16
+--     octet(i) -> байт или -1; decimal_byte / hex / start / part(c) -> yes/no;
+--     hex_value(from, count) -> число; единицы UTF-16 — strand.units_of
 -- KEYWORDS — слова языка ES5 и запасные; FOUR, THREE, TWO, ONE — знаки по
 --     длине (берётся самый длинный); VALUED — слова, после которых «/» — деление
 
@@ -22,6 +22,7 @@ use core.group
 use craft.text.parse
 use craft.protocols.data.json.text
 use token
+use strand
 
 KEYWORDS = ["break", "case", "catch", "continue", "debugger", "default", "delete", "do", "else", "finally", "for", "function", "if", "in", "instanceof", "new", "return", "switch", "this", "throw", "try", "typeof", "var", "void", "while", "with", "null", "true", "false", "class", "const", "enum", "export", "extends", "import", "super", "implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"]
 FOUR = [">>>="]
@@ -38,7 +39,8 @@ Lexer = Box {
     tokens = [],
     problem = "",
     digits = parse.Parse {},
-    text_ops = text.Text {}
+    text_ops = text.Text {},
+    weaving = strand.Strands {}
 
     skill read(input) {
         source = input
@@ -57,17 +59,17 @@ Lexer = Box {
                 (start(c) == yes) {
                     name()
                 }
-                (digit(c) == yes) {
+                (decimal_byte(c) == yes) {
                     number()
                 }
-                (((c == 46) ○ (digit(octet(at + 1)) == yes)) == yes) {
+                (((c == 46) ○ (decimal_byte(octet(at + 1)) == yes)) == yes) {
                     number()
                 }
                 (((c == 34) ○○ (c == 39)) == yes) {
                     quoted(c)
                 }
                 (((c == 47) ○ (regex_allowed() == yes)) == yes) {
-                    pattern()
+                    regex_token()
                 }
                 {
                     sign()
@@ -102,12 +104,12 @@ Lexer = Box {
         out str.byte(source, i)
     }
 
-    skill digit(c) {
+    skill decimal_byte(c) {
         out ((c >= 48) ○ (c <= 57))
     }
 
     skill hex(c) {
-        (digit(c) == yes) {
+        (decimal_byte(c) == yes) {
             out yes
         }
         ((c >= 65) ○ (c <= 70)) {
@@ -127,7 +129,7 @@ Lexer = Box {
     }
 
     skill part(c) {
-        out ((start(c) == yes) ○○ (digit(c) == yes))
+        out ((start(c) == yes) ○○ (decimal_byte(c) == yes))
     }
 
     skill skipped() {
@@ -224,7 +226,7 @@ Lexer = Box {
             drum (str.bytes(source) - at) {
                 @c = octet(at)
                 pick {
-                    (digit(c) == yes) {
+                    (decimal_byte(c) == yes) {
                         at = at + 1
                     }
                     ((c == 46) ○ (dotted == no)) {
@@ -241,11 +243,11 @@ Lexer = Box {
                 ((octet(at) == 43) ○○ (octet(at) == 45)) {
                     at = at + 1
                 }
-                (digit(octet(at)) == no) {
+                (decimal_byte(octet(at)) == no) {
                     out failed("у степени числа нет цифр")
                 }
                 drum (str.bytes(source) - at) {
-                    (digit(octet(at)) == no) {
+                    (decimal_byte(octet(at)) == no) {
                         leave
                     }
                     at = at + 1
@@ -284,7 +286,7 @@ Lexer = Box {
                     (read.ok == no) {
                         out failed("в строке не UTF-8")
                     }
-                    units = group.concat(units, units_of(read.value))
+                    units = group.concat(units, weaving.units_of(read.value))
                     at = read.index
                 }
             }
@@ -314,7 +316,7 @@ Lexer = Box {
             (c == 118) {
                 out [11]
             }
-            ((c == 48) ○ (digit(octet(at)) == no)) {
+            ((c == 48) ○ (decimal_byte(octet(at)) == no)) {
                 out [0]
             }
             (c == 120) {
@@ -344,7 +346,7 @@ Lexer = Box {
             (c >= 128) {
                 @read = text_ops.read_utf8(source, at - 1)
                 at = read.index
-                out units_of(read.value)
+                out weaving.units_of(read.value)
             }
         }
         out [c]
@@ -357,14 +359,6 @@ Lexer = Box {
             }
         }
         out digits.parse_hex(str.slice(source, from, from + count))
-    }
-
-    skill units_of(point) {
-        (point < 65536) {
-            out [point]
-        }
-        @rest = point - 65536
-        out [55296 + rest / 1024, 56320 + rest % 1024]
     }
 
     skill regex_allowed() {
@@ -384,7 +378,7 @@ Lexer = Box {
         out no
     }
 
-    skill pattern() {
+    skill regex_token() {
         @from = at
         @inside = no
         at = at + 1
