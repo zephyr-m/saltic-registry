@@ -1,0 +1,154 @@
+-- heap — комната объектов JavaScript на один запуск (идеальная память Saltic:
+-- комната по сроку жизни, умирает целиком — решение автора 05.12.2026, «арена
+-- на запуск»). Объект живёт в комнате под номером, ссылка на него — номер
+-- (datum.Value с handle): сколько угодно ссылок и циклов, хозяин один — комната.
+-- Свойства — по порядку добавления (для for-in; удалённое и снова добавленное —
+-- в конец), поиск по ключу — словарь;
+-- значение кладётся копией. Прототип — номер другого объекта или -1 (§8.6.2).
+--
+-- Room { prototype, keys, cells, places, alive } — объект: прототип; ключи
+--     (strand.Strand) по порядку; значения (datum.Value) на тех же местах;
+--     places — словарь «ключ текстом → место»; alive — живо ли свойство
+-- Heap { rooms, kinds } — все объекты запуска; kinds — datum.Values
+--     created(prototype) -> номер нового объекта
+--     own(h, key) -> datum.Value или undefined; has_own(h, key) -> yes/no
+--     looked(h, key) -> значение по цепочке прототипов ([[Get]], §8.12.3)
+--     reaches(h, key) -> yes/no — in (§8.12.6); put(h, key, v) — своё
+--         свойство (копия v); erased(h, key) -> yes (delete); own_keys(h) ->
+--         группа ключей по порядку; prototype_of(h) -> номер или -1
+-- Внутри: spot(h, key) -> место свойства или -1; key_text(key) -> текст
+--     ключа для словаря (коды единиц через «,» — без потерь на суррогатах)
+
+use core.str
+use core.dict
+use core.group
+use strand
+use datum
+
+Room = Box {
+    prototype = -1,
+    keys = [],
+    cells = [],
+    alive = [],
+    places = dict.new()
+}
+
+Heap = Box {
+    rooms = [],
+    kinds = datum.Values {}
+
+    skill created(prototype) {
+        rooms = group.add(rooms, Room {
+            prototype = prototype
+        })
+        out group.count(rooms) - 1
+    }
+
+    skill prototype_of(h) {
+        @room = group.get(rooms, h)
+        out room.prototype
+    }
+
+    skill key_text(key) {
+        @parts = []
+        drum (key.units) {
+            @unit = group.get(key.units, beat)
+            parts = group.add(parts, "{unit}")
+        }
+        out str.join(parts, ",")
+    }
+
+    skill spot(h, key) {
+        @room = group.get(rooms, h)
+        @name = key_text(key)
+        (dict.has(room.places, name) == no) {
+            out -1
+        }
+        @place = dict.get(room.places, name)
+        (group.get(room.alive, place) == no) {
+            out -1
+        }
+        out place
+    }
+
+    skill has_own(h, key) {
+        out (spot(h, key) >= 0)
+    }
+
+    skill own(h, key) {
+        @place = spot(h, key)
+        (place < 0) {
+            out kinds.undefined_of()
+        }
+        @room = group.get(rooms, h)
+        out kinds.copied(group.get(room.cells, place))
+    }
+
+    skill looked(h, key) {
+        @at = h
+        drum (group.count(rooms) + 1) {
+            (at < 0) {
+                leave
+            }
+            (has_own(at, key) == yes) {
+                out own(at, key)
+            }
+            at = prototype_of(at)
+        }
+        out kinds.undefined_of()
+    }
+
+    skill reaches(h, key) {
+        @at = h
+        drum (group.count(rooms) + 1) {
+            (at < 0) {
+                leave
+            }
+            (has_own(at, key) == yes) {
+                out yes
+            }
+            at = prototype_of(at)
+        }
+        out no
+    }
+
+    skill put(h, key, v) {
+        @room = group.get(rooms, h)
+        @kept = kinds.copied(v)
+        @place = spot(h, key)
+        (place >= 0) {
+            room.cells = group.replaced(room.cells, place, kept)
+            out none
+        }
+        dict.set(room.places, key_text(key), group.count(room.cells))
+        room.keys = group.add(room.keys, strand.Strand {
+            units = key.units
+        })
+        room.cells = group.add(room.cells, kept)
+        room.alive = group.add(room.alive, yes)
+        out none
+    }
+
+    skill erased(h, key) {
+        @place = spot(h, key)
+        (place >= 0) {
+            @room = group.get(rooms, h)
+            room.alive = group.replaced(room.alive, place, no)
+        }
+        out yes
+    }
+
+    skill own_keys(h) {
+        @room = group.get(rooms, h)
+        @made = []
+        drum (room.keys) {
+            (group.get(room.alive, beat) == yes) {
+                @key = group.get(room.keys, beat)
+                made = group.add(made, strand.Strand {
+                    units = key.units
+                })
+            }
+        }
+        out made
+    }
+}
