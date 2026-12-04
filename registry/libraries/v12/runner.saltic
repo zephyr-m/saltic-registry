@@ -7,13 +7,11 @@
 -- Ошибки JS пока — ошибками Saltic (ReferenceError, TypeError); как значения
 -- JS с try / catch — шаг 6в.
 --
--- Frame { body, pc, scope, base, this_value, constructing, made } — кадр
---     вызова: куда вернуться; base — вершина стека до вызова; у new — объект
--- Runner { room, kinds, ops, weaving, stack, top, scope, global, result,
---     problem, plan, body, pc, frames, this_now } — комната, значения,
---     команды над значениями, строки,
---     стек (top — сколько в нём), текущее и глобальное окружение, итог, что
---     не так; программа, номер тела (-1 — сама программа), адрес, кадры, this
+-- Runner { room, kinds, ops, weaving, js, stack, top, scope, global, result,
+--     problem, plan, body, pc, frames, this_now, calls } — комната, значения,
+--     команды над значениями, строки, числа, стек (top — сколько в нём),
+--     текущее и глобальное окружение, итог, что не так, программа, номер тела
+--     (-1 — сама программа), адрес, кадры (calling.Frame), this, вызовы
 --     executed(code) -> datum.Value — исполнить программу
 -- Внутри: stacked(v) — положить копию; unstacked() -> снять; peeked(depth)
 --     -> значение под вершиной; key_of(v) -> strand.Strand ключа (ToString);
@@ -21,11 +19,9 @@
 --     значение имени; assigned_name(name, v) — записать имя; fetched(o, key) /
 --     member_set(o, key, v) — свойство; listed(o) -> массив ключей for-in;
 --     updated(old, b) -> [итог, новое]; fault(kind, reason) — ошибка;
---     current_code(); gathered(n) -> аргументы; closure_made(i) -> функция;
---     entered(f, this, args, constructing, made) — вызов: окружение — объект с
---     прототипом-замыканием, параметры, arguments, имя функции-выражения;
---     returned(v) — назад (у new не-объект → сам объект); descends(v, f) —
---     instanceof; kind_name(v) -> typeof («function» у функции)
+--     current_code(); gathered(n) -> аргументы; called(f, this, args,
+--     constructing, made) — кадр и вход по ответу calling; returned(v) — назад
+--     (у new не-объект → сам объект)
 
 use core.str
 use core.group
@@ -36,16 +32,7 @@ use heap
 use strand
 use numeric
 use operating
-
-Frame = Box {
-    body = -1,
-    pc = 0,
-    scope = -1,
-    base = 0,
-    this_value = datum.Value {},
-    constructing = no,
-    made = -1
-}
+use calling
 
 Runner = Box {
     room = heap.Heap {},
@@ -63,7 +50,8 @@ Runner = Box {
     body = -1,
     pc = 0,
     frames = [],
-    this_now = datum.Value {}
+    this_now = datum.Value {},
+    calls = calling.Calling {}
 
     skill stacked(v) {
         @kept = kinds.copied(v)
@@ -196,13 +184,6 @@ Runner = Box {
         out kinds.handle_of(made)
     }
 
-    skill kind_name(v) {
-        ((v.kind == datum.Kind.OBJECT) ○ (room.callable_of(v.handle) >= 0)) {
-            out "function"
-        }
-        out kinds.type_name(v)
-    }
-
     skill current_code() {
         (body < 0) {
             out plan
@@ -219,26 +200,11 @@ Runner = Box {
         out args
     }
 
-    skill closure_made(index) {
-        @made = room.created(-1)
-        room.made_callable(made, index, scope)
-        @shape = group.get(plan.bodies, index)
-        @prototype = room.created(-1)
-        room.put_hidden(prototype, weaving.woven("constructor"), kinds.handle_of(made))
-        room.put_hidden(made, weaving.woven("prototype"), kinds.handle_of(prototype))
-        room.put_hidden(made, weaving.woven("length"), kinds.figure_of(js.small(group.count(shape.params))))
-        out kinds.handle_of(made)
-    }
-
-    skill entered(callee, receiver, args, constructing, made) {
-        @index = -1
-        (callee.kind == datum.Kind.OBJECT) {
-            index = room.callable_of(callee.handle)
+    skill called(callee, receiver, args, constructing, made) {
+        @entry = calls.entered(room, plan, callee, receiver, args, global) rescue |err| {
+            out fault(err, calls.problem)
         }
-        (index < 0) {
-            out fault(error.TypeError, "вызов не функции")
-        }
-        frames = group.add(frames, Frame {
+        frames = group.add(frames, calling.Frame {
             body = body,
             pc = pc,
             scope = scope,
@@ -247,30 +213,10 @@ Runner = Box {
             constructing = constructing,
             made = made
         })
-        @shape = group.get(plan.bodies, index)
-        body = index
+        body = entry.body
         pc = 0
-        scope = room.created(room.closure_of(callee.handle))
-        @listing = room.created(-1)
-        drum (args) {
-            room.put(listing, weaving.phrased(js.small(beat)), group.get(args, beat))
-        }
-        room.put_hidden(listing, weaving.woven("length"), kinds.figure_of(js.small(group.count(args))))
-        room.put(scope, weaving.woven("arguments"), kinds.handle_of(listing))
-        drum (shape.params) {
-            @value = kinds.undefined_of()
-            (beat < group.count(args)) {
-                value = group.get(args, beat)
-            }
-            room.put(scope, group.get(shape.params, beat), value)
-        }
-        (((str.bytes(shape.label) > 0) ○ (room.has_own(scope, weaving.woven(shape.label)) == no)) == yes) {
-            room.put(scope, weaving.woven(shape.label), callee)
-        }
-        this_now = kinds.copied(receiver)
-        (((receiver.kind == datum.Kind.UNDEFINED) ○○ (receiver.kind == datum.Kind.NULL)) == yes) {
-            this_now = kinds.handle_of(global)
-        }
+        scope = entry.scope
+        this_now = kinds.copied(entry.this_value)
         out none
     }
 
@@ -288,34 +234,6 @@ Runner = Box {
         }
         stacked(given)
         out none
-    }
-
-    skill descends(subject, maker) {
-        @index = -1
-        (maker.kind == datum.Kind.OBJECT) {
-            index = room.callable_of(maker.handle)
-        }
-        (index < 0) {
-            out fault(error.TypeError, "справа от instanceof — не функция")
-        }
-        @shape = room.looked(maker.handle, weaving.woven("prototype"))
-        ((shape.kind == datum.Kind.OBJECT) == no) {
-            out fault(error.TypeError, "у функции нет prototype")
-        }
-        ((subject.kind == datum.Kind.OBJECT) == no) {
-            out no
-        }
-        @at = room.prototype_of(subject.handle)
-        drum (group.count(room.rooms) + 1) {
-            (at < 0) {
-                leave
-            }
-            (at == shape.handle) {
-                out yes
-            }
-            at = room.prototype_of(at)
-        }
-        out no
     }
 
     skill updated(old, b) {
@@ -393,7 +311,7 @@ Runner = Box {
                     @name = code_now.name_at(step.a)
                     @kind = "undefined"
                     (holder(name) >= 0) {
-                        kind = kind_name(recalled(name))
+                        kind = calls.kind_name(room, recalled(name))
                     }
                     stacked(kinds.words_of(weaving.woven(kind)))
                 }
@@ -465,7 +383,7 @@ Runner = Box {
                     }
                 }
                 (op == opcode.Op.CLOSURE) {
-                    stacked(closure_made(step.a))
+                    stacked(calls.closure_made(room, plan, step.a, scope))
                 }
                 (op == opcode.Op.THIS) {
                     stacked(this_now)
@@ -474,7 +392,7 @@ Runner = Box {
                     @args = gathered(step.a)
                     @callee = kinds.copied(unstacked())
                     @receiver = kinds.copied(unstacked())
-                    entered(callee, receiver, args, no, -1)
+                    called(callee, receiver, args, no, -1)
                 }
                 (op == opcode.Op.NEW) {
                     @args = gathered(step.a)
@@ -488,7 +406,7 @@ Runner = Box {
                         parent = shape.handle
                     }
                     @made = room.created(parent)
-                    entered(callee, kinds.handle_of(made), args, yes, made)
+                    called(callee, kinds.handle_of(made), args, yes, made)
                 }
                 (op == opcode.Op.RETURN) {
                     @value = kinds.copied(unstacked())
@@ -501,13 +419,16 @@ Runner = Box {
                 (op == opcode.Op.INSTANCEOF) {
                     @maker = kinds.copied(unstacked())
                     @subject = kinds.copied(unstacked())
-                    stacked(kinds.truth_of(descends(subject, maker)))
+                    @answer = calls.descends(room, subject, maker) rescue |err| {
+                        out fault(err, calls.problem)
+                    }
+                    stacked(kinds.truth_of(answer))
                 }
                 (op == opcode.Op.RESULT) {
                     result = kinds.copied(unstacked())
                 }
                 (op == opcode.Op.TYPEOF) {
-                    stacked(kinds.words_of(weaving.woven(kind_name(unstacked()))))
+                    stacked(kinds.words_of(weaving.woven(calls.kind_name(room, unstacked()))))
                 }
                 ((((op == opcode.Op.NEGATE) ○○ (op == opcode.Op.POSITIVE)) ○○ (op == opcode.Op.NOT)) ○○ (op == opcode.Op.INVERT)) {
                     stacked(ops.applied(op, unstacked()))
