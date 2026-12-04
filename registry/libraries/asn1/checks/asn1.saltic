@@ -1,0 +1,201 @@
+-- asn1 — проверка чтения DER (cases.saltic, делает workbench/references/asn1.py):
+-- обход в глубину трёх сертификатов (тег, класс, составной, начало, длина) и
+-- их OID подписи, серийный номер и notBefore; ручные векторы X.690 — INTEGER
+-- (знаковые и беззнаковые), OID (в том числе 2.999.3), BIT STRING, длинная
+-- форма длины (200 и 300 байт), вложенный SEQUENCE в SET; плохие входы —
+-- каждый даёт BadDer (текст ошибки «BadDer»).
+--
+-- Checks { reader, code, numbers } — check(row) -> yes, если случай сошёлся
+--     tree_of(data, root) -> текст обхода в глубину: на узел «глубина класс тег
+--         составной начало длина|»
+--     cert(row) -> yes, если сошлись обход, OID подписи, серийный номер, notBefore
+--     refuses(row) -> yes, если навык дал BadDer
+-- program() -> none; TestsFailed
+
+use io
+use core.group
+use core.str
+use core.num
+use craft.text.parse
+use asn1
+use checks.cases
+use tarantul.hex.hex
+
+Checks = Box {
+    reader = asn1.Asn1 {},
+    code = hex.Hex {},
+    numbers = parse.Parse {}
+
+    skill flag(value) {
+        @made = "0"
+        (value == yes) {
+            made = "1"
+        }
+        out made
+    }
+
+    skill tree_of(data, root) {
+        @text = ""
+        @stack = [root]
+        @depths = [0]
+        drum (100000) {
+            (group.count(stack) == 0) {
+                leave
+            }
+            @top_at = group.count(stack) - 1
+            @node = group.get(stack, top_at)
+            @depth = group.get(depths, top_at)
+            stack = group.slice(stack, 0, top_at)
+            depths = group.slice(depths, 0, top_at)
+            @fields = [num.text(depth), num.text(node.kind), num.text(node.tag), flag(node.built), num.text(node.start), num.text(node.length)]
+            text = str.concat(text, str.concat(str.join(fields, " "), "|"))
+            (node.built == yes) {
+                @kids = reader.children(data, node)
+                @count = group.count(kids)
+                drum (count) {
+                    stack = group.add(stack, group.get(kids, count - 1 - beat))
+                    depths = group.add(depths, depth + 1)
+                }
+            }
+        }
+        out text
+    }
+
+    skill cert(row) {
+        @data = code.decode(group.get(row, 1))
+        @root = reader.element(data, 0)
+        ((tree_of(data, root) == group.get(row, 2)) == no) {
+            out no
+        }
+        @parts = reader.children(data, root)
+        @kids = reader.children(data, group.get(parts, 0))
+        @first_kid = group.get(kids, 0)
+        @shift = 0
+        ((first_kid.kind == 2) ○ (first_kid.tag == 0)) {
+            shift = 1
+        }
+        @serial = group.get(kids, shift)
+        @sigalg = group.get(kids, shift + 1)
+        @validity = group.get(kids, shift + 3)
+        @sig_parts = reader.children(data, sigalg)
+        @sig_node = group.get(sig_parts, 0)
+        ((reader.oid(data, sig_node) == group.get(row, 3)) == no) {
+            out no
+        }
+        ((code.encode(reader.octets(data, serial)) == group.get(row, 4)) == no) {
+            out no
+        }
+        @validity_parts = reader.children(data, validity)
+        @since_node = group.get(validity_parts, 0)
+        @since = str.from_bytes(reader.words(data, since_node))
+        ((since == group.get(row, 5)) == no) {
+            out no
+        }
+        out yes
+    }
+
+    skill refuses(row) {
+        @data = code.decode(group.get(row, 2))
+        @kind = group.get(row, 1)
+        @node = reader.element(data, 0) rescue |err| {
+            out ("{err}" == "BadDer")
+        }
+        (kind == "element") {
+            out no
+        }
+        pick {
+            (kind == "unsigned") {
+                reader.unsigned(data, node) rescue |err| {
+                    out ("{err}" == "BadDer")
+                }
+            }
+            (kind == "small") {
+                reader.small(data, node) rescue |err| {
+                    out ("{err}" == "BadDer")
+                }
+            }
+            (kind == "oid") {
+                reader.oid(data, node) rescue |err| {
+                    out ("{err}" == "BadDer")
+                }
+            }
+            (kind == "bits") {
+                reader.bits(data, node) rescue |err| {
+                    out ("{err}" == "BadDer")
+                }
+            }
+            (kind == "words") {
+                reader.words(data, node) rescue |err| {
+                    out ("{err}" == "BadDer")
+                }
+            }
+        }
+        out no
+    }
+
+    skill check(row) {
+        @kind = group.get(row, 0)
+        pick {
+            (kind == "cert") {
+                out cert(row)
+            }
+            (kind == "tree") {
+                @data = code.decode(group.get(row, 1))
+                out (tree_of(data, reader.element(data, 0)) == group.get(row, 2))
+            }
+            (kind == "small") {
+                @data = code.decode(group.get(row, 1))
+                @value = reader.small(data, reader.element(data, 0))
+                @magnitude = numbers.parse_size(group.get(row, 3))
+                (group.get(row, 2) == "-") {
+                    magnitude = 0 - magnitude
+                }
+                out (value == magnitude)
+            }
+            (kind == "unsigned") {
+                @data = code.decode(group.get(row, 1))
+                out (code.encode(reader.unsigned(data, reader.element(data, 0))) == group.get(row, 2))
+            }
+            (kind == "oid") {
+                @data = code.decode(group.get(row, 1))
+                out (reader.oid(data, reader.element(data, 0)) == group.get(row, 2))
+            }
+            (kind == "bits") {
+                @data = code.decode(group.get(row, 1))
+                out (code.encode(reader.bits(data, reader.element(data, 0))) == group.get(row, 2))
+            }
+            (kind == "words") {
+                @data = code.decode(group.get(row, 1))
+                out (code.encode(reader.words(data, reader.element(data, 0))) == group.get(row, 2))
+            }
+            (kind == "octets") {
+                @data = code.decode(group.get(row, 1))
+                out (code.encode(reader.octets(data, reader.element(data, 0))) == group.get(row, 2))
+            }
+            (kind == "bad") {
+                out refuses(row)
+            }
+        }
+        out no
+    }
+}
+
+program() {
+    @probe = Checks {}
+    @wrong = 0
+    drum (group.count(cases.CASES)) {
+        @case = group.get(cases.CASES, beat)
+        (probe.check(case) == no) {
+            wrong = wrong + 1
+            @kind = group.get(case, 0)
+            io.show("asn1: не сошлось — {beat}: {kind}")
+        }
+    }
+    (wrong > 0) {
+        io.show("asn1: не сошлось {wrong}")
+        out error.TestsFailed
+    }
+    @total = group.count(cases.CASES)
+    io.show("asn1: {total} случаев сошлись")
+    out none
+}
