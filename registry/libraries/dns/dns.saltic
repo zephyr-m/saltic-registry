@@ -6,13 +6,13 @@
 -- (не случайный: от подмены ответа не защищён — безопасность позже). Кирпич
 -- TLS 1.3: адрес биржи по имени (решение автора 04.12.2026).
 --
--- Dns { codec, digits } — codec — message.Message (запрос и разбор ответа),
---     digits — craft.text.parse (строгий parse_number для адреса)
+-- Dns { codec, address } — codec — message.Message (запрос и разбор ответа),
+--     address — tcp_linux.Link (sockaddr резолвера: адрес и порт 53; плохой
+--     адрес — BadAddress там же)
 --     resolve(name) -> группа адресов «a.b.c.d» (пусто — у имени нет A);
 --         BadName, NoSuchName, ServerFailed, Truncated, WrongAnswer, BadMessage,
---         NoResolver, Timeout, ошибки core.socket
+--         NoResolver, BadAddress, Timeout, ошибки core.socket
 --     resolver(text) -> первый nameserver из текста resolv.conf; NoResolver
---     sockaddr(address) -> 16 байтов sockaddr_in на порт 53; BadAddress
 -- Внутри: AF_INET, SOCK_DGRAM, SOCK_NONBLOCK;
 --     PORT — 53; SIZE — байт под ответ; RESOLV — путь resolv.conf
 
@@ -22,8 +22,8 @@ use core.bytes
 use core.group
 use core.socket
 use io.file
-use craft.text.parse
 use message
+use tarantul.tcp_linux.tcp_linux
 
 AF_INET = 2
 SOCK_DGRAM = 2
@@ -38,7 +38,7 @@ NAMESERVER = "nameserver "
 
 Dns = Box {
     codec = message.Message {},
-    digits = parse.Parse {}
+    address = tcp_linux.Link {}
 
     skill resolver(text) {
         @lines = str.lines(text)
@@ -55,32 +55,11 @@ Dns = Box {
         out error.NoResolver
     }
 
-    skill sockaddr(address) {
-        @parts = str.split(address, ".")
-        ((group.count(parts) == 4) == no) {
-            out error.BadAddress
-        }
-        @made = bytes.new(16)
-        bytes.set(made, 0, AF_INET)
-        bytes.set(made, 2, PORT / 256)
-        bytes.set(made, 3, PORT % 256)
-        drum (parts) {
-            @octet = digits.parse_number(group.get(parts, beat)) rescue |err| {
-                out error.BadAddress
-            }
-            (octet > 255) {
-                out error.BadAddress
-            }
-            bytes.set(made, 4 + beat, octet)
-        }
-        out made
-    }
-
     skill resolve(name) {
         @id = time.now() % 65536
         @asked = codec.query(name, id)
         @server = resolver(file.read(RESOLV))
-        @place = sockaddr(server)
+        @place = address.sockaddr(server, PORT)
         @handle = socket.open(AF_INET, SOCK_DGRAM + SOCK_NONBLOCK, 0)
         socket.connect(handle, place) rescue |err| {
             @shut = socket.close(handle) rescue |again| { none }
