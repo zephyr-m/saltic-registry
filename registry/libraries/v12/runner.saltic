@@ -9,11 +9,12 @@
 -- message, без ловушки — ошибки Saltic; непойманный throw — Thrown (текст в problem).
 --
 -- Runner { room, kinds, ops, weaving, js, stack, top, scope, global, result,
---     problem, plan, body, pc, frames, this_now, calls, handlers, names } —
---     комната, значения,
---     команды над значениями, строки, числа, стек (top — сколько в нём),
---     текущее и глобальное окружение, итог, что не так, программа, номер тела
---     (-1 — сама программа), адрес, кадры (calling.Frame), this, вызовы
+--     problem, plan, body, pc, frames, this_now, calls, handlers, names,
+--     natives_ops, object_shape, last_thrown } — комната, значения, команды,
+--     строки, числа, стек (top — сколько в нём), текущее и глобальное
+--     окружение, итог, что не так, программа, номер тела (-1 — программа),
+--     адрес, кадры, this, вызовы, ловушки try, имена и свойства, родные
+--     функции, Object.prototype, последний брошенный
 --     executed(code) -> datum.Value — исполнить программу
 -- Внутри: stacked(v) — положить копию; unstacked() -> снять; peeked(depth)
 --     -> значение под вершиной; key_of(v) -> strand.Strand ключа (ToString);
@@ -24,7 +25,10 @@
 --     constructing, made) — кадр и вход по ответу calling; returned(v) — назад
 --     (у new не-объект → сам объект); advanced(code, step) -> yes / no (HALT) —
 --     одна команда; catchable(err), error_object(err), thrown(v),
---     uncaught_text(v) — исключения
+--     uncaught_text(v) — исключения; primitive(v, hint) -> простое значение
+--     (ToPrimitive: valueOf / toString, у строки-подсказки — наоборот); invoked(f,
+--     this, args) -> итог вызова JS посреди команды (driven(depth) — крутить
+--     машину, пока кадров больше depth); родные функции — natives
 
 use core.str
 use core.group
@@ -37,6 +41,7 @@ use numeric
 use operating
 use calling
 use scoping
+use natives
 
 Runner = Box {
     room = heap.Heap {},
@@ -57,7 +62,10 @@ Runner = Box {
     this_now = datum.Value {},
     calls = calling.Calling {},
     handlers = [],
-    names = scoping.Scoping {}
+    names = scoping.Scoping {},
+    natives_ops = natives.Natives {},
+    object_shape = -1,
+    last_thrown = datum.Value {}
 
     skill stacked(v) {
         @kept = kinds.copied(v)
@@ -86,7 +94,7 @@ Runner = Box {
     }
 
     skill key_of(v) {
-        out kinds.as_words(v)
+        out kinds.as_words(primitive(v, "string"))
     }
 
     skill named_value(name) {
@@ -127,7 +135,14 @@ Runner = Box {
     }
 
     skill called(callee, receiver, args, constructing, made) {
-        @entry = calls.entered(room, plan, callee, receiver, args, global) rescue |err| {
+        ((callee.kind == datum.Kind.OBJECT) ○ (str.bytes(room.native_of(callee.handle)) > 0)) {
+            (constructing == yes) {
+                out fault(error.TypeError, "родная функция — не конструктор")
+            }
+            stacked(natives_ops.native_called(room, room.native_of(callee.handle), receiver, args))
+            out none
+        }
+        @entry = calls.entered(room, plan, callee, receiver, args, global, object_shape) rescue |err| {
             out fault(err, calls.problem)
         }
         frames = group.add(frames, calling.Frame {
@@ -144,6 +159,56 @@ Runner = Box {
         scope = entry.scope
         this_now = kinds.copied(entry.this_value)
         out none
+    }
+
+    skill driven(depth) {
+        always {
+            (group.count(frames) <= depth) {
+                leave
+            }
+            @code_now = current_code()
+            @step = code_now.step_at(pc)
+            pc = pc + 1
+            advanced(code_now, step)
+        }
+        out none
+    }
+
+    skill invoked(callee, receiver, args) {
+        @depth = group.count(frames)
+        @saved = handlers
+        handlers = []
+        called(callee, receiver, args, no, -1) rescue |err| {
+            handlers = saved
+            out err
+        }
+        driven(depth) rescue |err| {
+            handlers = saved
+            out err
+        }
+        handlers = saved
+        out kinds.copied(unstacked())
+    }
+
+    skill primitive(v, hint) {
+        ((v.kind == datum.Kind.OBJECT) == no) {
+            out kinds.copied(v)
+        }
+        @order = ["valueOf", "toString"]
+        (hint == "string") {
+            order = ["toString", "valueOf"]
+        }
+        drum (order) {
+            @method = room.looked(v.handle, weaving.woven(group.get(order, beat)))
+            @callable = ((method.kind == datum.Kind.OBJECT) ○ ((room.callable_of(method.handle) == -1) == no))
+            (callable == yes) {
+                @made = invoked(method, v, [])
+                ((made.kind == datum.Kind.OBJECT) == no) {
+                    out made
+                }
+            }
+        }
+        out fault(error.TypeError, "объект не превращается в простое значение")
     }
 
     skill returned(value) {
@@ -166,7 +231,7 @@ Runner = Box {
         (group.count(handlers) == 0) {
             out no
         }
-        out (((err == error.TypeError) ○○ (err == error.ReferenceError)) ○○ (err == error.RangeError))
+        out ((((err == error.TypeError) ○○ (err == error.ReferenceError)) ○○ (err == error.RangeError)) ○○ (err == error.Thrown))
     }
 
     skill error_object(err) {
@@ -177,7 +242,7 @@ Runner = Box {
         (err == error.RangeError) {
             name = "RangeError"
         }
-        @made = room.created(-1)
+        @made = room.created(object_shape)
         room.put_hidden(made, weaving.woven("name"), kinds.words_of(weaving.woven(name)))
         room.put_hidden(made, weaving.woven("message"), kinds.words_of(weaving.woven(problem)))
         out kinds.handle_of(made)
@@ -200,6 +265,7 @@ Runner = Box {
     skill thrown(v) {
         (group.count(handlers) == 0) {
             problem = uncaught_text(v)
+            last_thrown = kinds.copied(v)
             out error.Thrown
         }
         @trap = group.get(handlers, group.count(handlers) - 1)
@@ -266,7 +332,7 @@ Runner = Box {
                 stacked(kinds.words_of(weaving.woven(kind)))
             }
             (op == opcode.Op.OBJECT) {
-                stacked(kinds.handle_of(room.created(-1)))
+                stacked(kinds.handle_of(room.created(object_shape)))
             }
             (op == opcode.Op.DEFINE) {
                 @v = unstacked()
@@ -307,7 +373,7 @@ Runner = Box {
             }
             (op == opcode.Op.UPDATE_NAME) {
                 @name = code_now.name_at(step.a)
-                @pair = names.updated(kinds.as_number(named_value(name)), step.b)
+                @pair = names.updated(kinds.as_number(primitive(named_value(name), "number")), step.b)
                 names.assigned_name(room, scope, global, name, group.get(pair, 1))
                 stacked(group.get(pair, 0))
             }
@@ -315,7 +381,7 @@ Runner = Box {
                 @k = unstacked()
                 @o = unstacked()
                 @key = key_of(k)
-                @pair = names.updated(kinds.as_number(property(o, key)), step.b)
+                @pair = names.updated(kinds.as_number(primitive(property(o, key), "number")), step.b)
                 property_set(o, key, group.get(pair, 1))
                 stacked(group.get(pair, 0))
             }
@@ -333,7 +399,7 @@ Runner = Box {
                 }
             }
             (op == opcode.Op.CLOSURE) {
-                stacked(calls.closure_made(room, plan, step.a, scope))
+                stacked(calls.closure_made(room, plan, step.a, scope, object_shape))
             }
             (op == opcode.Op.THIS) {
                 stacked(this_now)
@@ -351,7 +417,7 @@ Runner = Box {
                     out fault(error.TypeError, "new — не у функции")
                 }
                 @shape = room.looked(callee.handle, weaving.woven("prototype"))
-                @parent = -1
+                @parent = object_shape
                 (shape.kind == datum.Kind.OBJECT) {
                     parent = shape.handle
                 }
@@ -405,11 +471,31 @@ Runner = Box {
                 stacked(kinds.words_of(weaving.woven(calls.kind_name(room, unstacked()))))
             }
             ((((op == opcode.Op.NEGATE) ○○ (op == opcode.Op.POSITIVE)) ○○ (op == opcode.Op.NOT)) ○○ (op == opcode.Op.INVERT)) {
-                stacked(ops.applied(op, unstacked()))
+                @operand = kinds.copied(unstacked())
+                ((op == opcode.Op.NOT) == no) {
+                    operand = primitive(operand, "number")
+                }
+                stacked(ops.applied(op, operand))
             }
             {
-                @b = unstacked()
-                @a = unstacked()
+                @b = kinds.copied(unstacked())
+                @a = kinds.copied(unstacked())
+                @strict = ((op == opcode.Op.STRICT_EQUAL) ○○ (op == opcode.Op.STRICT_NOT_EQUAL))
+                @loose = ((op == opcode.Op.EQUAL) ○○ (op == opcode.Op.NOT_EQUAL))
+                @hint = "number"
+                ((loose == yes) ○○ (op == opcode.Op.ADD)) {
+                    hint = "default"
+                }
+                @a_empty = ((a.kind == datum.Kind.UNDEFINED) ○○ (a.kind == datum.Kind.NULL))
+                @b_empty = ((b.kind == datum.Kind.UNDEFINED) ○○ (b.kind == datum.Kind.NULL))
+                @a_object = (a.kind == datum.Kind.OBJECT)
+                @b_object = (b.kind == datum.Kind.OBJECT)
+                ((strict == no) ○ ((loose == no) ○○ (((b_object == no) ○ (b_empty == no)) == yes))) {
+                    a = primitive(a, hint)
+                }
+                ((strict == no) ○ ((loose == no) ○○ (((a_object == no) ○ (a_empty == no)) == yes))) {
+                    b = primitive(b, hint)
+                }
                 stacked(ops.combined(op, a, b))
             }
         }
@@ -421,6 +507,9 @@ Runner = Box {
         room.put(global, weaving.woven("undefined"), kinds.undefined_of())
         room.put(global, weaving.woven("NaN"), kinds.figure_of(js.nan()))
         room.put(global, weaving.woven("Infinity"), kinds.figure_of(js.infinite(no)))
+        object_shape = room.created(-1)
+        natives_ops.planted(room, object_shape, "valueOf", "Object.prototype.valueOf")
+        natives_ops.planted(room, object_shape, "toString", "Object.prototype.toString")
         scope = global
         result = kinds.undefined_of()
         plan = code
@@ -437,7 +526,12 @@ Runner = Box {
                 (catchable(err) == no) {
                     out err
                 }
-                thrown(error_object(err))
+                (err == error.Thrown) {
+                    thrown(kinds.copied(last_thrown))
+                }
+                ((err == error.Thrown) == no) {
+                    thrown(error_object(err))
+                }
                 yes
             }
             (going == no) {
