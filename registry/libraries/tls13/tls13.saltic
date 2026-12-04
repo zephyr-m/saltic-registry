@@ -2,26 +2,31 @@
 -- 04.12.2026: «Saltic всё сам», путь к бирже): имя → адрес (dns), TCP хоста
 -- (tcp_linux), рукопожатие 1-RTT — X25519, TLS_AES_128_GCM_SHA256, SNI;
 -- ключевое расписание (schedule), записи (record), приветствия (hello);
--- Finished сервера проверяется. Сертификаты сервера складываются в
--- certificates (DER, первым — его собственный) для проверки цепочки — пакет
--- trust; CertificateVerify пока НЕ проверяется: до trust сервер не
--- удостоверен — подмену посредником это не ловит.
--- Случайные байты — /dev/urandom через od (костыль: нужен getrandom в ядре языка).
+-- Finished сервера проверяется. Сервер удостоверяет trust (с tls13 2,
+-- 04.12.2026): подпись CertificateVerify — ключом его сертификата, цепочка
+-- certificates (DER, первым — его) — до корня системы (ROOTS) или своего
+-- (guard.load / guard.anchored до connect), имя хоста, сроки.
+-- Случайные байты — /dev/urandom через od, «сейчас» — date -u (костыли: нужны
+-- getrandom и дата в ядре языка).
 --
 -- Tls13 { link, pending, inbox, transcript, sending, receiving, sent, got,
---     certificates } — соединение TCP, непрочитанные байты, недочитанные
---     сообщения рукопожатия, переписка, ключи потоков, номера записей, цепочка
+--     certificates, guard } — соединение TCP, непрочитанные байты, недочитанные
+--     сообщения рукопожатия, переписка, ключи потоков, номера записей, цепочка,
+--     trust.Trust с корнями
 --     connect(host, port) — открыть и пожать руки; ошибки dns, tcp_linux,
---         hello, BadFinished, Alert, UnexpectedRecord
+--         hello, trust (WrongHost, Expired, BadChain, UntrustedRoot,
+--         BadServerSignature, Unsupported), NoCertificate, BadFinished, Alert,
+--         UnexpectedRecord
 --     send(data) — данные приложения; incoming() -> следующий кусок данных
 --         приложения; сервер закрыл — Closed; close() — close_notify и закрыть
 -- Внутри: fresh(count) -> случайные байты; pull(count) — дочитать до count;
 --     take(count) -> первые count байт; next_record() -> [тип, заголовок, тело];
 --     message() -> следующее сообщение рукопожатия; heard() -> хеш переписки;
 --     chain(message) -> сертификаты из Certificate; three(data, at) -> 24 бита;
---     handshake(host) — рукопожатие
+--     handshake(host) — рукопожатие; stamp() -> «сейчас» ГГГГММДДЧЧММССZ
 -- CHUNK — байт чтения TCP; PIECE — данных в одной записи; HANDSHAKE, CHANGE,
---     ALERT, APPLICATION — типы записей; FINISHED, CERTIFICATE — типы сообщений
+--     ALERT, APPLICATION — типы записей; FINISHED, CERTIFICATE, VERIFY — типы
+--     сообщений; ROOTS — корни системы
 
 use core.str
 use core.bytes
@@ -35,6 +40,7 @@ use tarantul.dns.dns
 use tarantul.sha256.sha256
 use tarantul.x25519.x25519
 use tarantul.tcp_linux.tcp_linux
+use tarantul.trust.trust
 
 CHUNK = 16384
 PIECE = 16384
@@ -44,6 +50,8 @@ ALERT = 21
 APPLICATION = 23
 FINISHED = 20
 CERTIFICATE = 11
+VERIFY = 15
+ROOTS = "/etc/ssl/certs/ca-certificates.crt"
 
 Tls13 = Box {
     link = tcp_linux.Link {},
@@ -61,7 +69,8 @@ Tls13 = Box {
     curve = x25519.X25519 {},
     hash = sha256.Sha256 {},
     code = hex.Hex {},
-    names = dns.Dns {}
+    names = dns.Dns {},
+    guard = trust.Trust {}
 
     skill fresh(count) {
         @done = process.capture(["od", "-An", "-tx1", "-N", "{count}", "/dev/urandom"], "", [])
@@ -114,7 +123,7 @@ Tls13 = Box {
                 inbox = wire.glued([inbox, group.get(piece, 2)])
             }
             ((kind == APPLICATION) ○ (group.count(receiving) == 2)) {
-                @inner = wire.opened(receiving, got, group.get(piece, 1), group.get(piece, 2))
+                @inner = wire.unsealed(receiving, got, group.get(piece, 1), group.get(piece, 2))
                 got = got + 1
                 (group.get(inner, 0) == ALERT) {
                     out error.Alert
@@ -176,8 +185,17 @@ Tls13 = Box {
             (kind == CERTIFICATE) {
                 certificates = chain(next)
             }
+            (kind == VERIFY) {
+                (group.count(certificates) == 0) {
+                    out error.NoCertificate
+                }
+                @scheme = bytes.get(next, 4) * 256 + bytes.get(next, 5)
+                @size = bytes.get(next, 6) * 256 + bytes.get(next, 7)
+                guard.spoken(group.get(certificates, 0), scheme, bytes.slice(next, 8, 8 + size), heard())
+            }
             transcript = group.add(transcript, next)
         }
+        guard.vouched(certificates, host, stamp())
         @second = heard()
         @top = plan.master(early)
         @proof = plan.finished(client_side, second)
@@ -202,8 +220,16 @@ Tls13 = Box {
             }
             place = group.get(places, 0)
         }
+        (group.count(guard.roots) == 0) {
+            guard.load(ROOTS)
+        }
         link = link.connect(place, port)
         handshake(host)
+    }
+
+    skill stamp() {
+        @done = process.capture(["date", "-u", "+%Y%m%d%H%M%SZ"], "", [])
+        out group.get(str.lines(done.output), 0)
     }
 
     skill send(data) {
@@ -223,7 +249,7 @@ Tls13 = Box {
         drum (CHUNK) {
             @piece = next_record()
             (group.get(piece, 0) == APPLICATION) {
-                @inner = wire.opened(receiving, got, group.get(piece, 1), group.get(piece, 2))
+                @inner = wire.unsealed(receiving, got, group.get(piece, 1), group.get(piece, 2))
                 got = got + 1
                 @kind = group.get(inner, 0)
                 (kind == APPLICATION) {
