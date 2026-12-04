@@ -2,10 +2,11 @@
 -- CertificateVerify TLS 1.3 (RFC 8446 §4.4.3) ключом сертификата сервера и
 -- цепочка до корня из хранилища системы (RFC 5280, упрощённо): имя хоста,
 -- сроки у всех, каждый подписан следующим (CA), последний — корнем. Подписи:
--- ECDSA P-256 + SHA-256 и RSA PKCS1 / PSS + SHA-256; ECDSA-SHA384 и P-384 —
--- пока Unsupported (следующий шаг). Сертификаты — DER (x509), корни — PEM.
+-- ECDSA P-256 + SHA-256 (ecdsa.verify_der) и RSA PKCS1 / PSS + SHA-256
+-- (rsa.public_from_der); ECDSA-SHA384 и P-384 — пока Unsupported. Сертификаты —
+-- DER (x509), корни — PEM (base64). «Сейчас» — по часам (core.time).
 --
--- Trust { roots, missing } — разобранные корни, OID, который не поддержан
+-- Trust { roots, missing } — разобранные корни, OID или схема, которые не поддержаны
 --     load(path) -> сколько корней прочитано из PEM (ca-certificates.crt)
 --     anchored(der) — добавить свой корень (проверки, локальный сервер)
 --     spoken(der, scheme, signature, digest) -> yes — CertificateVerify верна
@@ -14,23 +15,23 @@
 --     vouched(chain, host, now) -> yes — цепочка DER (первым — сервер) ведёт к
 --         корню, хост подходит, сроки идут (now — «ГГГГММДДЧЧММССZ»); WrongHost,
 --         Expired, BadChain, UntrustedRoot, Unsupported
+--     instant() -> «сейчас» UTC «ГГГГММДДЧЧММССZ» (core.time: today, now, civil)
 -- Внутри: signs(issuer, cert) -> yes, если подпись cert сходится ключом issuer;
 --     checked(holder, kind, message, signature) -> yes / no по виду подписи;
---     raw(signature) -> r ‖ s по 32 байта из DER; public(holder) -> rsa.Rsa;
 --     later(a, b) -> yes, если срок a позже b; spoken_text(digest) -> что подписано
--- OID_* — ключи, кривая, подписи; ECDSA_SCHEME, PSS_SCHEME — схемы TLS; PAD — 32
---     пробела ×2; LABEL — «TLS 1.3, server CertificateVerify»; DEPTH — длина цепочки
+-- OID_* — ключи, кривая, подписи; ECDSA_SCHEME, PSS_SCHEME — схемы TLS; SALT —
+--     соль PSS; PAD — 64 пробела; LABEL — «TLS 1.3, server CertificateVerify»;
+--     DEPTH — длина цепочки
 
 use core.str
+use core.time
 use core.bytes
 use core.group
 use io.file
-use tarantul.asn1.asn1
 use tarantul.x509.x509
 use tarantul.base64.base64
 use tarantul.ecdsa.ecdsa
 use tarantul.rsa.rsa
-use tarantul.rsa.octets
 
 OID_RSA = "1.2.840.113549.1.1.1"
 OID_EC = "1.2.840.10045.2.1"
@@ -40,7 +41,6 @@ OID_ECDSA_SHA256 = "1.2.840.10045.4.3.2"
 ECDSA_SCHEME = 1027
 PSS_SCHEME = 2052
 SALT = 32
-HALF = 32
 PAD = 64
 LABEL = "TLS 1.3, server CertificateVerify"
 DEPTH = 8
@@ -49,11 +49,9 @@ Trust = Box {
     roots = [],
     missing = "",
     parser = x509.X509 {},
-    reader = asn1.Asn1 {},
     text = base64.Base64 {},
     curve = ecdsa.Ecdsa {},
-    keys = rsa.Rsa {},
-    convert = octets.Octets {}
+    keys = rsa.Rsa {}
 
     skill load(path) {
         @blocks = text.pem_blocks(file.read(path), "CERTIFICATE")
@@ -76,57 +74,25 @@ Trust = Box {
         roots = group.add(roots, parser.certificate(der))
     }
 
-    skill raw(signature) {
-        @top = reader.element(signature, 0)
-        @parts = reader.children(signature, top)
-        ((group.count(parts) == 2) == no) {
-            out error.BadSignature
-        }
-        @r = convert.written(convert.number(reader.unsigned(signature, group.get(parts, 0))), HALF)
-        @s = convert.written(convert.number(reader.unsigned(signature, group.get(parts, 1))), HALF)
-        @made = bytes.new(HALF * 2)
-        drum (HALF) {
-            bytes.set(made, beat, bytes.get(r, beat))
-            bytes.set(made, HALF + beat, bytes.get(s, beat))
-        }
-        out made
-    }
-
-    skill public(holder) {
-        @top = reader.element(holder.key, 0)
-        @parts = reader.children(holder.key, top)
-        out keys.public_from(reader.unsigned(holder.key, group.get(parts, 0)), reader.unsigned(holder.key, group.get(parts, 1)))
-    }
-
     skill checked(holder, kind, message, signature) {
-        pick {
-            (kind == "ecdsa") {
-                (((holder.key_kind == OID_EC) ○ (holder.key_curve == OID_P256)) == no) {
-                    missing = holder.key_curve
-                    out error.Unsupported
-                }
-                @plain = raw(signature) rescue |err| {
-                    out no
-                }
-                out curve.verify(holder.key, message, plain)
+        (kind == "ecdsa") {
+            (((holder.key_kind == OID_EC) ○ (holder.key_curve == OID_P256)) == no) {
+                missing = holder.key_curve
+                out error.Unsupported
             }
-            (kind == "rsa") {
-                ((holder.key_kind == OID_RSA) == no) {
-                    missing = holder.key_kind
-                    out error.Unsupported
-                }
-                @key = public(holder)
-                key.verified(message, signature) rescue |err| {
-                    out no
-                }
-                out yes
-            }
+            out curve.verify_der(holder.key, message, signature)
         }
         ((holder.key_kind == OID_RSA) == no) {
             missing = holder.key_kind
             out error.Unsupported
         }
-        @key = public(holder)
+        @key = keys.public_from_der(holder.key)
+        (kind == "rsa") {
+            key.verified(message, signature) rescue |err| {
+                out no
+            }
+            out yes
+        }
         key.verified_pss(message, signature, SALT) rescue |err| {
             out no
         }
@@ -151,18 +117,11 @@ Trust = Box {
     }
 
     skill spoken_text(digest) {
-        @size = str.bytes(LABEL)
-        @made = bytes.new(PAD + size + 1 + bytes.count(digest))
+        @spaces = bytes.new(PAD)
         drum (PAD) {
-            bytes.set(made, beat, 32)
+            bytes.set(spaces, beat, 32)
         }
-        drum (size) {
-            bytes.set(made, PAD + beat, str.byte(LABEL, beat))
-        }
-        drum (bytes.count(digest)) {
-            bytes.set(made, PAD + size + 1 + beat, bytes.get(digest, beat))
-        }
-        out made
+        out bytes.joined([spaces, str.to_bytes(LABEL), bytes.new(1), digest])
     }
 
     skill spoken(der, scheme, signature, digest) {
@@ -184,6 +143,18 @@ Trust = Box {
             out error.BadServerSignature
         }
         out yes
+    }
+
+    skill instant() {
+        @parts = time.civil(time.today())
+        @seconds = time.now() / 1000
+        @year = group.get(parts, 0)
+        @month = time.two(group.get(parts, 1))
+        @day = time.two(group.get(parts, 2))
+        @hour = time.two(seconds / 3600)
+        @minute = time.two(seconds / 60 % 60)
+        @second = time.two(seconds % 60)
+        out "{year}{month}{day}{hour}{minute}{second}Z"
     }
 
     skill later(a, b) {
@@ -218,7 +189,7 @@ Trust = Box {
         drum (DEPTH) {
             drum (roots) {
                 @anchor = group.get(roots, beat)
-                (convert.same(anchor.subject, current.issuer) == yes) {
+                (bytes.same(anchor.subject, current.issuer) == yes) {
                     (signs(anchor, current) == yes) {
                         out yes
                     }
@@ -227,7 +198,7 @@ Trust = Box {
             @at = 0 - 1
             drum (parsed) {
                 @one = group.get(parsed, beat)
-                (((convert.same(one.subject, current.issuer) == yes) ○ (one.authority == yes)) ○ (at < 0)) {
+                (((bytes.same(one.subject, current.issuer) == yes) ○ (one.authority == yes)) ○ (at < 0)) {
                     at = beat
                 }
             }
