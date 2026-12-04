@@ -5,16 +5,21 @@
 -- повторов), ++ и --. Состояние машины не трогает: комнату (heap.Heap) и
 -- окружения получает параметрами; отказ — ошибка, причина — в problem.
 --
--- Scoping { kinds, weaving, js, problem, pending } — datum.Values, strand.Strands,
+-- with: окружение с bound отсылает поиск к объекту (from_with).
+-- Scoping { kinds, weaving, js, problem, pending, holder_now, from_with } —
+--     datum.Values, strand.Strands,
 --     numeric.Numbers, причина последнего отказа
---     holder(room, scope, name) -> окружение с этим именем или -1
---     recalled(room, scope, name) -> значение; ReferenceError
---     assigned_name(room, scope, global, name, v) — записать (нет — в
---         глобальное; не writable — тихо мимо)
+--     holder(room, scope, name) -> окружение (или объект with) с именем или -1;
+--     implicit_this(room, scope, name) -> объект with или undefined;
+--     name_declared(room, scope, name, hidden) — var; contained(room, o, key) — in
+--     recalled(room, scope, name) -> значение (get — NeedsCall, this —
+--         holder_now); ReferenceError
+--     assigned_name(room, scope, global, name, v, strict) — через member_set (нет — в
+--         глобальное, у строгого — ReferenceError)
 --     fetched(room, o, key) -> свойство; у undefined и null — TypeError; get —
 --         NeedsCall, функция в pending (позовёт машина)
---     member_set(room, o, key, v) — записать (set — NeedsCall и pending; не
---         writable, своё или по цепочке, — тихо мимо); TypeError
+--     member_set(room, o, key, v, strict) — записать (set — NeedsCall и pending; не
+--         writable или нет set — тихо мимо, у строгого — TypeError); TypeError
 --     listed(room, o, shape) -> массив ключей for-in (прототип массива — shape)
 --     updated(old, b) -> [итог, новое] для ++ / -- (b: бит 0 — постфикс,
 --         бит 1 — уменьшение)
@@ -29,15 +34,25 @@ Scoping = Box {
     weaving = strand.Strands {},
     js = numeric.Numbers {},
     problem = "",
-    pending = -1
+    pending = -1,
+    holder_now = -1,
+    from_with = no
 
     skill holder(room, scope, name) {
         @at = scope
+        from_with = no
         drum (group.count(room.rooms) + 1) {
             (at < 0) {
                 leave
             }
-            (room.has_own(at, name) == yes) {
+            @target = room.bound_of(at)
+            (target >= 0) {
+                (room.reaches(target, name) == yes) {
+                    from_with = yes
+                    out target
+                }
+            }
+            (((target < 0) ○ (room.has_own(at, name) == yes)) == yes) {
                 out at
             }
             at = room.prototype_of(at)
@@ -52,7 +67,8 @@ Scoping = Box {
             problem = "{text} не объявлено"
             out error.ReferenceError
         }
-        out room.own(found, name)
+        holder_now = found
+        out fetched(room, kinds.handle_of(found), name)
     }
 
     skill assigned_name(room, scope, global, name, v, strict) {
@@ -65,16 +81,35 @@ Scoping = Box {
             }
             found = global
         }
-        (((room.has_own(found, name) == yes) ○ (room.writable(found, name) == no)) == yes) {
-            (strict == yes) {
-                @text = weaving.unwoven(name)
-                problem = "строгий режим: {text} только для чтения"
-                out error.TypeError
-            }
-            out none
-        }
-        room.put(found, name, v)
+        holder_now = found
+        member_set(room, kinds.handle_of(found), name, v, strict)
         out none
+    }
+
+    skill implicit_this(room, scope, name) {
+        @found = holder(room, scope, name)
+        (((found >= 0) ○ (from_with == yes)) == yes) {
+            out kinds.handle_of(found)
+        }
+        out kinds.undefined_of()
+    }
+
+    skill name_declared(room, scope, name, hidden) {
+        (room.has_own(scope, name) == no) {
+            room.put(scope, name, kinds.undefined_of())
+            (hidden == yes) {
+                room.marked(scope, name, no, yes, yes)
+            }
+        }
+        out none
+    }
+
+    skill contained(room, o, key) {
+        ((o.kind == datum.Kind.OBJECT) == no) {
+            problem = "справа от in — не объект"
+            out error.TypeError
+        }
+        out kinds.truth_of(room.reaches(o.handle, key))
     }
 
     skill fetched(room, o, key) {

@@ -101,6 +101,9 @@ Runner = Box {
 
     skill named_value(name) {
         @found = names.recalled(room, scope, name) rescue |err| {
+            (err == error.NeedsCall) {
+                out invoked(kinds.handle_of(names.pending), kinds.handle_of(names.holder_now), [])
+            }
             out fault(err, names.problem)
         }
         out found
@@ -129,6 +132,10 @@ Runner = Box {
 
     skill name_set(name, v, strict) {
         names.assigned_name(room, scope, global, name, v, strict) rescue |err| {
+            (err == error.NeedsCall) {
+                invoked(kinds.handle_of(names.pending), kinds.handle_of(names.holder_now), [v])
+                out none
+            }
             out fault(err, names.problem)
         }
         out none
@@ -310,12 +317,7 @@ Runner = Box {
             }
             (op == opcode.Op.DECLARE) {
                 @name = code_now.name_at(step.a)
-                (room.has_own(scope, name) == no) {
-                    room.put(scope, name, kinds.undefined_of())
-                    (weaving.unit_at(name, 0) == ENGINE_MARK) {
-                        room.marked(scope, name, no, yes, yes)
-                    }
-                }
+                names.name_declared(room, scope, name, (weaving.unit_at(name, 0) == ENGINE_MARK))
             }
             (op == opcode.Op.TYPEOF_NAME) {
                 @name = code_now.name_at(step.a)
@@ -374,10 +376,10 @@ Runner = Box {
             (op == opcode.Op.IN) {
                 @o = unstacked()
                 @k = unstacked()
-                ((o.kind == datum.Kind.OBJECT) == no) {
-                    out fault(error.TypeError, "справа от in — не объект")
+                @inside = names.contained(room, o, key_of(k)) rescue |err| {
+                    out fault(err, names.problem)
                 }
-                stacked(kinds.truth_of(room.reaches(o.handle, key_of(k))))
+                stacked(inside)
             }
             (op == opcode.Op.UPDATE_NAME) {
                 @name = code_now.name_at(step.a)
@@ -469,6 +471,17 @@ Runner = Box {
                 scope = room.created(scope)
                 room.put(scope, code_now.name_at(step.a), caught_value)
             }
+            (op == opcode.Op.WITH_ENTER) {
+                @target = unstacked()
+                ((target.kind == datum.Kind.OBJECT) == no) {
+                    out fault(error.TypeError, "with: нужен объект (обёртки простых значений — шаг 10)")
+                }
+                scope = room.created(scope)
+                room.bound_made(scope, target.handle)
+            }
+            (op == opcode.Op.THIS_OF_NAME) {
+                stacked(names.implicit_this(room, scope, code_now.name_at(step.a)))
+            }
             (op == opcode.Op.CATCH_EXIT) {
                 scope = room.prototype_of(scope)
             }
@@ -488,20 +501,11 @@ Runner = Box {
             {
                 @b = kinds.copied(unstacked())
                 @a = kinds.copied(unstacked())
-                @strict = ((op == opcode.Op.STRICT_EQUAL) ○○ (op == opcode.Op.STRICT_NOT_EQUAL))
-                @loose = ((op == opcode.Op.EQUAL) ○○ (op == opcode.Op.NOT_EQUAL))
-                @hint = "number"
-                ((loose == yes) ○○ (op == opcode.Op.ADD)) {
-                    hint = "default"
-                }
-                @a_empty = ((a.kind == datum.Kind.UNDEFINED) ○○ (a.kind == datum.Kind.NULL))
-                @b_empty = ((b.kind == datum.Kind.UNDEFINED) ○○ (b.kind == datum.Kind.NULL))
-                @a_object = (a.kind == datum.Kind.OBJECT)
-                @b_object = (b.kind == datum.Kind.OBJECT)
-                ((strict == no) ○ ((loose == no) ○○ (((b_object == no) ○ (b_empty == no)) == yes))) {
+                @hint = ops.sides_converted(op, a, b)
+                (ops.left_converted == yes) {
                     a = primitive(a, hint)
                 }
-                ((strict == no) ○ ((loose == no) ○○ (((a_object == no) ○ (a_empty == no)) == yes))) {
+                (ops.right_converted == yes) {
                     b = primitive(b, hint)
                 }
                 stacked(ops.combined(op, a, b))
