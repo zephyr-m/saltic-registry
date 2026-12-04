@@ -1,0 +1,79 @@
+-- trust — проверка удостоверения: цепочки openssl (корень → промежуточный →
+-- сервер) на EC P-256 и RSA 2048 — верные (имя и звёздочка) и отказы (чужой
+-- хост, просрочен, ещё не начался, нет промежуточного, чужой корень, испорченная
+-- подпись, ECDSA-SHA384); CertificateVerify, подписанная openssl, — верная,
+-- с чужим хешем, с чужой схемой (cases.saltic, делает workbench/references/trust.py,
+-- openssl сам подтверждает каждую верную); и корни системы читаются.
+--
+-- Checks { code, numbers } — chain(row) / said(row) -> «yes» или имя ошибки
+-- program() -> none; TestsFailed
+
+use io
+use core.str
+use core.group
+use craft.text.parse
+use trust
+use checks.cases
+use tarantul.hex.hex
+
+Checks = Box {
+    code = hex.Hex {},
+    numbers = parse.Parse {}
+
+    skill chain(row) {
+        @guard = trust.Trust {}
+        guard.anchored(code.decode(group.get(row, 3)))
+        @links = []
+        @parts = str.split(group.get(row, 4), ",")
+        drum (parts) {
+            links = group.add(links, code.decode(group.get(parts, beat)))
+        }
+        @answer = guard.vouched(links, group.get(row, 1), group.get(row, 2)) rescue |err| {
+            out "{err}"
+        }
+        out "yes"
+    }
+
+    skill said(row) {
+        @guard = trust.Trust {}
+        @answer = guard.spoken(code.decode(group.get(row, 1)), numbers.parse_number(group.get(row, 2)), code.decode(group.get(row, 3)), code.decode(group.get(row, 4))) rescue |err| {
+            out "{err}"
+        }
+        out "yes"
+    }
+}
+
+program() {
+    @probe = Checks {}
+    @wrong = 0
+    drum (cases.CASES) {
+        @case = group.get(cases.CASES, beat)
+        @got = ""
+        pick {
+            (group.get(case, 0) == "chain") {
+                got = probe.chain(case)
+            }
+            (group.get(case, 0) == "spoken") {
+                got = probe.said(case)
+            }
+        }
+        @wanted = group.get(case, group.count(case) - 1)
+        ((got == wanted) == no) {
+            wrong = wrong + 1
+            io.show("trust: случай {beat} — {got}, ждали {wanted}")
+        }
+    }
+    @system = trust.Trust {}
+    @many = system.load("/etc/ssl/certs/ca-certificates.crt")
+    (many < 100) {
+        wrong = wrong + 1
+        io.show("trust: корней системы прочитано {many}")
+    }
+    (wrong > 0) {
+        io.show("trust: не сошлось {wrong}")
+        out error.TestsFailed
+    }
+    @total = group.count(cases.CASES)
+    io.show("trust: {total} случаев сошлись, корней системы — {many}")
+    out none
+}
