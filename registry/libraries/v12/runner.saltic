@@ -21,7 +21,8 @@
 --     primitive(v, hint) — ToPrimitive; invoked(f, this, args) — вызов посреди
 --     команды; driven(depth) / sheltered(depth) — крутить машину (без внешних
 --     ловушек), пока кадров больше depth; eval_run(args, direct) — eval: тела
---     копией в программу (evaluating), свой кадр, итог — RESULT_PUSH
+--     копией в программу (evaluating), свой кадр, итог — RESULT_PUSH;
+--     serviced() — протокол «позови и верни» родных функций (builtins)
 
 use core.str
 use core.group
@@ -113,14 +114,24 @@ Runner = Box {
         @direct = direct_eval
         direct_eval = no
         ((callee.kind == datum.Kind.OBJECT) ○ (str.bytes(room.native_of(callee.handle)) > 0)) {
-            (constructing == yes) {
+            @name = room.native_of(callee.handle)
+            @makes = ((name == "Object") ○○ (name == "Function"))
+            (((constructing == yes) ○ (makes == no)) == yes) {
                 out fault(error.TypeError, "родная функция — не конструктор")
             }
-            (room.native_of(callee.handle) == "eval") {
+            (name == "eval") {
                 regs.stacked(eval_run(args, direct))
                 out none
             }
-            @answer = natives_ops.native_called(room, room.native_of(callee.handle), receiver, args) rescue |err| {
+            (name == "Function") {
+                regs.stacked(eval_run([kinds.words_of(natives_ops.function_text(args))], no))
+                out none
+            }
+            @answer = natives_ops.native_called(room, callee, receiver, args) rescue |err| {
+                (err == error.NeedsCall) {
+                    regs.stacked(serviced())
+                    out none
+                }
                 out fault(err, natives_ops.problem)
             }
             regs.stacked(answer)
@@ -132,6 +143,27 @@ Runner = Box {
         regs.framed(constructing, made)
         regs.went_to(entry.body, entry.scope, entry.this_value)
         out none
+    }
+
+    skill serviced() {
+        @level = natives_ops.native_depth()
+        always {
+            (natives_ops.native_depth() < level) {
+                leave
+            }
+            @got = invoked(natives_ops.asked_callee, natives_ops.asked_receiver, natives_ops.asked_args) rescue |err| {
+                natives_ops.unwound_to(level)
+                out err
+            }
+            @state = natives_ops.resumed(room, got) rescue |err| {
+                ((err == error.NeedsCall) == no) {
+                    natives_ops.unwound_to(level)
+                    out fault(err, natives_ops.problem)
+                }
+                none
+            }
+        }
+        out natives_ops.native_answer()
     }
 
     skill driven(depth) {
@@ -339,7 +371,7 @@ Runner = Box {
                 }
             }
             (op == opcode.Op.CLOSURE) {
-                regs.stacked(calls.closure_made(room, regs.plan, step.a, regs.scope, object_shape))
+                regs.stacked(calls.closure_made(room, regs.plan, step.a, regs.scope, object_shape, natives_ops.function_shape))
             }
             (op == opcode.Op.THIS) {
                 regs.stacked(regs.this_now)

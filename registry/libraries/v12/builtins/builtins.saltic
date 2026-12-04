@@ -12,7 +12,10 @@
 --         Infinity (только чтение, не перечисляются), Object с методами, eval
 --     native_called(room, name, receiver, args) -> datum.Value; TypeError,
 --         незнакомое имя — Unsupported
---     error_made(room, err, reason) -> объект ошибки; uncaught_text(room, v)
+--     error_made(room, err, reason) -> объект ошибки; uncaught_text(room, v);
+--     function_text(args) -> исходник для Function(…); протокол «позови и
+--     верни»: NeedsCall — позвать asked_callee, ответ — resumed(room, got)
+--     (стек waiting), итог — native_answer(); native_depth(), unwound_to(level)
 -- Внутри: planted(room, holder, key, name) -> родная функция неперечисляемым
 --     свойством holder
 
@@ -23,6 +26,7 @@ use strand
 use numeric
 use builtins.object
 use builtins.errors
+use builtins.function
 
 Builtins = Box {
     kinds = datum.Values {},
@@ -31,10 +35,17 @@ Builtins = Box {
     problem = "",
     shape = -1,
     objects = object.Objects {},
-    failures = errors.Errors {}
+    failures = errors.Errors {},
+    functions = function.Functions {},
+    function_shape = -1,
+    asked_callee = datum.Value {},
+    asked_receiver = datum.Value {},
+    asked_args = [],
+    waiting = [],
+    answer = datum.Value {}
 
     skill planted(room, holder, key, name) {
-        @made = room.created(-1)
+        @made = room.created(function_shape)
         room.made_native(made, name)
         room.put_hidden(holder, weaving.woven(key), kinds.handle_of(made))
         out made
@@ -49,6 +60,12 @@ Builtins = Box {
             room.marked(global, weaving.woven(group.get(constants, beat)), no, no, no)
         }
         shape = room.created(-1)
+        function_shape = room.created(shape)
+        room.made_native(function_shape, "Function.prototype")
+        planted(room, function_shape, "call", "Function.prototype.call")
+        planted(room, function_shape, "apply", "Function.prototype.apply")
+        planted(room, function_shape, "bind", "Function.prototype.bind")
+        planted(room, function_shape, "toString", "Function.prototype.toString")
         planted(room, shape, "valueOf", "Object.prototype.valueOf")
         planted(room, shape, "toString", "Object.prototype.toString")
         @maker = planted(room, global, "Object", "Object")
@@ -57,10 +74,31 @@ Builtins = Box {
         planted(room, maker, "defineProperty", "Object.defineProperty")
         planted(room, maker, "getOwnPropertyDescriptor", "Object.getOwnPropertyDescriptor")
         planted(room, global, "eval", "eval")
+        @maker_function = planted(room, global, "Function", "Function")
+        room.put_hidden(maker_function, weaving.woven("prototype"), kinds.handle_of(function_shape))
+        room.put_hidden(function_shape, weaving.woven("constructor"), kinds.handle_of(maker_function))
         out shape
     }
 
-    skill native_called(room, name, receiver, args) {
+    skill native_called(room, callee, receiver, args) {
+        @name = room.native_of(callee.handle)
+        (str.starts_with(name, "Function") == yes) {
+            @made = functions.function_called(room, name, callee, receiver, args, function_shape) rescue |err| {
+                (err == error.NeedsCall) {
+                    asked_callee = kinds.copied(functions.callee_out)
+                    asked_receiver = kinds.copied(functions.receiver_out)
+                    asked_args = []
+                    drum (functions.args_out) {
+                        asked_args = group.add(asked_args, kinds.copied(group.get(functions.args_out, beat)))
+                    }
+                    waiting = group.add(waiting, "pass")
+                    out error.NeedsCall
+                }
+                problem = functions.problem
+                out err
+            }
+            out made
+        }
         (str.starts_with(name, "Object") == yes) {
             @made = objects.object_called(room, name, receiver, args, shape) rescue |err| {
                 problem = objects.problem
@@ -72,6 +110,34 @@ Builtins = Box {
         out error.Unsupported
     }
 
+    skill native_depth() {
+        out group.count(waiting)
+    }
+
+    skill resumed(room, got) {
+        @kind = group.get(waiting, group.count(waiting) - 1)
+        (kind == "pass") {
+            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+            answer = kinds.copied(got)
+            out none
+        }
+        problem = "нет продолжения {kind}"
+        out error.Unsupported
+    }
+
+    skill native_answer() {
+        out kinds.copied(answer)
+    }
+
+    skill unwound_to(level) {
+        waiting = group.slice(waiting, 0, level - 1)
+        out none
+    }
+
+
+    skill function_text(args) {
+        out functions.function_source(args)
+    }
     skill error_made(room, err, reason) {
         out failures.error_object(room, shape, err, reason)
     }

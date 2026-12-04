@@ -1,0 +1,148 @@
+-- function — Function.prototype V12 (ES5.1 §15.3.4): call (this — первый
+-- аргумент, дальше аргументы), apply (аргументы — из массива или похожего на
+-- массив: length и индексы; undefined и null — без аргументов), bind (связанная
+-- функция: цель, this и первые аргументы — во внутренних слотах, не в
+-- свойствах; length — длина цели минус связанные), toString (текст функции не
+-- храним — «function имя() { [native code] }»). Вызвать функцию сам модуль не
+-- может: отвечает NeedsCall, а что позвать — в полях callee_out,
+-- receiver_out, args_out (протокол «позови и верни», builtins).
+--
+-- Functions { kinds, weaving, js, problem, callee_out, receiver_out, args_out }
+--     function_source(args) -> текст (function anonymous(параметры) { тело })
+--         для Function(…) — компилирует машина как косвенный eval
+--     function_called(room, name, callee, receiver, args, shape) -> datum.Value или
+--         NeedsCall (позвать); TypeError (shape — Function.prototype)
+-- Внутри: callable(room, v) -> yes, если функция; list_of(room, v) ->
+--     аргументы из массива
+
+use core.group
+use datum
+use strand
+use numeric
+
+Functions = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    problem = "",
+    callee_out = datum.Value {},
+    receiver_out = datum.Value {},
+    args_out = []
+
+    skill callable(room, v) {
+        (v.kind == datum.Kind.OBJECT) {
+            out ((room.callable_of(v.handle) == -1) == no)
+        }
+        out no
+    }
+
+    skill list_of(room, v) {
+        (((v.kind == datum.Kind.UNDEFINED) ○○ (v.kind == datum.Kind.NULL)) == yes) {
+            out []
+        }
+        ((v.kind == datum.Kind.OBJECT) == no) {
+            problem = "apply: аргументы — не объект"
+            out error.TypeError
+        }
+        @size = kinds.as_number(room.looked(v.handle, weaving.woven("length")))
+        @count = js.unsigned32(size)
+        @found = []
+        drum (count) {
+            found = group.add(found, room.looked(v.handle, weaving.phrased(js.small(beat))))
+        }
+        out found
+    }
+
+    skill function_source(args) {
+        @params = ""
+        @body = ""
+        drum (args) {
+            @text = weaving.unwoven(kinds.as_words(group.get(args, beat)))
+            pick {
+                (beat == group.count(args) - 1) {
+                    body = text
+                }
+                (beat == 0) {
+                    params = text
+                }
+                {
+                    params = "{params},{text}"
+                }
+            }
+        }
+        out weaving.woven("(function anonymous({params}\n) \{\n{body}\n\})")
+    }
+
+    skill function_called(room, name, callee, receiver, args, shape) {
+        (name == "Function.prototype") {
+            out kinds.undefined_of()
+        }
+        (name == "Function.bound") {
+            @inner = room.slots_of(callee.handle)
+            callee_out = kinds.copied(group.get(inner, 0))
+            receiver_out = kinds.copied(group.get(inner, 1))
+            args_out = []
+            drum (group.count(inner) - 2) {
+                args_out = group.add(args_out, kinds.copied(group.get(inner, beat + 2)))
+            }
+            drum (args) {
+                args_out = group.add(args_out, kinds.copied(group.get(args, beat)))
+            }
+            out error.NeedsCall
+        }
+        (callable(room, receiver) == no) {
+            problem = "{name}: this — не функция"
+            out error.TypeError
+        }
+        (name == "Function.prototype.toString") {
+            @label = room.looked(receiver.handle, weaving.woven("name"))
+            @text = ""
+            (label.kind == datum.Kind.STRING) {
+                text = weaving.unwoven(label.words)
+            }
+            out kinds.words_of(weaving.woven("function {text}() \{ [native code] \}"))
+        }
+        (name == "Function.prototype.call") {
+            callee_out = kinds.copied(receiver)
+            receiver_out = kinds.argument_at(args, 0)
+            args_out = []
+            drum (args) {
+                (beat > 0) {
+                    args_out = group.add(args_out, kinds.copied(group.get(args, beat)))
+                }
+            }
+            out error.NeedsCall
+        }
+        (name == "Function.prototype.apply") {
+            callee_out = kinds.copied(receiver)
+            receiver_out = kinds.argument_at(args, 0)
+            args_out = list_of(room, kinds.argument_at(args, 1))
+            out error.NeedsCall
+        }
+        (name == "Function.prototype.bind") {
+            @made = room.created(shape)
+            room.made_native(made, "Function.bound")
+            @kept = [kinds.copied(receiver), kinds.argument_at(args, 0)]
+            @extra = group.count(args) - 1
+            (extra < 0) {
+                extra = 0
+            }
+            drum (extra) {
+                kept = group.add(kept, kinds.copied(group.get(args, beat + 1)))
+            }
+            room.slots_put(made, kept)
+            @length = room.looked(receiver.handle, weaving.woven("length"))
+            @left = 0
+            (length.kind == datum.Kind.NUMBER) {
+                left = js.unsigned32(length.figure) - extra
+            }
+            (left < 0) {
+                left = 0
+            }
+            room.put_hidden(made, weaving.woven("length"), kinds.figure_of(js.small(left)))
+            out kinds.handle_of(made)
+        }
+        problem = "нет родной функции {name}"
+        out error.Unsupported
+    }
+}
