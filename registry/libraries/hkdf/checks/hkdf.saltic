@@ -1,9 +1,12 @@
--- hkdf — проверка HKDF-SHA256 и HKDF-Expand-Label: векторы RFC 5869 A.1–A.3,
--- RFC 8448 (early secret, Derive-Secret «derived»), длины у границ блока
--- (0, 1, 31, 32, 33, 64, 65, 8160) и случайные — против эталона на Python hmac
--- (cases.saltic, делает workbench/references/hkdf.py); длина больше 8160 — TooLong.
+-- hkdf — проверка HKDF и HKDF-Expand-Label на SHA-256 и SHA-384: векторы RFC
+-- 5869 A.1–A.3, RFC 8448 (early secret, Derive-Secret «derived»), SHA-384 —
+-- early secret, «derived», «traffic upd» (сверены с openssl kdf), длины у
+-- границ блока (SHA-256: 0, 1, 31, 32, 33, 64, 65, 8160; SHA-384: 0, 1, 47, 48,
+-- 49, 96, 97, 12240) и случайные — против эталона на Python hmac (cases.saltic,
+-- делает workbench/references/hkdf.py); длина больше 255 блоков — TooLong.
 --
--- Checks { kdf, code, numbers } — check(row) -> yes, если сошлось
+-- Checks { code, numbers } — check(row) -> yes, если сошлось; ширина хеша —
+--     второе поле строки; kdf_of(width) -> hkdf.Hkdf с хешем этой ширины
 -- program() -> none; TestsFailed
 
 use io
@@ -12,29 +15,37 @@ use craft.text.parse
 use hkdf
 use checks.cases
 use tarantul.hex.hex
+use tarantul.digest.digest
 
 Checks = Box {
-    kdf = hkdf.Hkdf {},
     code = hex.Hex {},
     numbers = parse.Parse {}
 
-    skill check(row) {
-        @kind = group.get(row, 0)
-        pick {
-            (kind == "extract") {
-                out (code.encode(kdf.extract(code.decode(group.get(row, 1)), code.decode(group.get(row, 2)))) == group.get(row, 3))
-            }
-            (kind == "expand") {
-                out (code.encode(kdf.expand(code.decode(group.get(row, 1)), code.decode(group.get(row, 2)), numbers.parse_size(group.get(row, 3)))) == group.get(row, 4))
+    skill kdf_of(width) {
+        out hkdf.Hkdf {
+            hash = digest.Hasher {
+                width = width
             }
         }
-        out (code.encode(kdf.expand_label(code.decode(group.get(row, 1)), group.get(row, 2), code.decode(group.get(row, 3)), numbers.parse_size(group.get(row, 4)))) == group.get(row, 5))
+    }
+
+    skill check(row) {
+        @kind = group.get(row, 0)
+        @kdf = kdf_of(numbers.parse_size(group.get(row, 1)))
+        pick {
+            (kind == "extract") {
+                out (code.encode(kdf.extract(code.decode(group.get(row, 2)), code.decode(group.get(row, 3)))) == group.get(row, 4))
+            }
+            (kind == "expand") {
+                out (code.encode(kdf.expand(code.decode(group.get(row, 2)), code.decode(group.get(row, 3)), numbers.parse_size(group.get(row, 4)))) == group.get(row, 5))
+            }
+        }
+        out (code.encode(kdf.expand_label(code.decode(group.get(row, 2)), group.get(row, 3), code.decode(group.get(row, 4)), numbers.parse_size(group.get(row, 5)))) == group.get(row, 6))
     }
 }
 
 program() {
     @probe = Checks {}
-    @kdf = hkdf.Hkdf {}
     @code = hex.Hex {}
     @wrong = 0
     drum (cases.CASES) {
@@ -46,18 +57,24 @@ program() {
         }
     }
     @long = "нет"
-    kdf.expand(code.decode("00"), code.decode(""), 8161) rescue |err| {
+    @short = probe.kdf_of(32)
+    short.expand(code.decode("00"), code.decode(""), 8161) rescue |err| {
         long = "{err}"
     }
-    (long == "нет") {
+    @wider = "нет"
+    @wide = probe.kdf_of(48)
+    wide.expand(code.decode("00"), code.decode(""), 12241) rescue |err| {
+        wider = "{err}"
+    }
+    ((long == "нет") ○○ (wider == "нет")) {
         wrong = wrong + 1
-        io.show("hkdf: длина 8161 прошла без TooLong")
+        io.show("hkdf: длина 8161 (SHA-256) или 12241 (SHA-384) прошла без TooLong")
     }
     (wrong > 0) {
         io.show("hkdf: не сошлось {wrong}")
         out error.TestsFailed
     }
     @total = group.count(cases.CASES)
-    io.show("hkdf: {total} случаев сошлись, TooLong — {long}")
+    io.show("hkdf: {total} случаев сошлись, TooLong — {long} и {wider}")
     out none
 }

@@ -1,20 +1,24 @@
-# Эталоны для tls13: ключевое расписание TLS 1.3 (RFC 8446 §7.1, SHA-256) на
-# Python hmac и hashlib — своя независимая запись; сверено с RFC 8448 (early
-# secret, derived). ClientHello собран по RFC 8446 §4.1.2 на struct (группы
-# X25519 и secp256r1, доля одной группы, cookie — с tls13 11), ServerHello и
+# Эталоны для tls13: ключевое расписание TLS 1.3 (RFC 8446 §7.1) на Python hmac
+# и hashlib — своя независимая запись; наборы 0x1301 (SHA-256, ключ 16) и
+# 0x1302 (SHA-384, ключ 32; с tls13 12); сверено с RFC 8448 (early secret,
+# derived), SHA-384 — с openssl kdf 3.6 (early secret, derived, «traffic upd»,
+# «key»). KeyUpdate (§7.2) — секрет N+1 = Expand-Label(N, «traffic upd», «», Hash.length).
+# ClientHello собран по RFC 8446 §4.1.2 на struct (наборы 0x1301 и 0x1302,
+# группы X25519 и secp256r1, доля одной группы, cookie, подписи 8 схем), ServerHello и
 # HelloRetryRequest — разобранные эталонные ответы (обычные, не 1.3, чужой шифр
 # и группа); пример RFC 8448 §5 «HelloRetryRequest» (X25519 → P-256 с cookie)
 # — байты из RFC, сверены здесь: длины, ECDH P-256 на целых Python по SEC 1
 # (секрет и открытый ключ клиента, общий секрет), хеш переписки с
 # message_hash (§4.4.1) и секреты c/s hs traffic. Пишет cases.saltic — группу CASES:
-#   [«schedule», hex общего секрета, hex H(CH..SH), hex H(CH..sFin),
+#   [«schedule», набор, hex общего секрета, hex H(CH..SH), hex H(CH..sFin),
 #    c hs, s hs, c ap, s ap, ключ и iv клиента hs, ключ и iv сервера hs,
 #    ключ и iv клиента ap, ключ и iv сервера ap, finished клиента от H(CH..sFin)]
+#   [«renew», набор, hex секрета, hex следующего, hex его ключа, hex его iv]
 #   [«client», hex random, hex session, группа, hex открытого ключа, имя хоста,
 #    hex cookie или «», hex ClientHello]
-#   [«server», hex ServerHello, группа или «», hex открытого ключа сервера или «», ошибка или «»]
-#   [«retry», hex HelloRetryRequest, группа или «», hex cookie или «», ошибка или «»]
-#   [«rehash», hex ClientHello, hex message_hash]
+#   [«server», hex ServerHello, группа или «», hex открытого ключа сервера или «», набор или «», ошибка или «»]
+#   [«retry», hex HelloRetryRequest, группа или «», hex cookie или «», набор или «», ошибка или «»]
+#   [«rehash», набор, hex ClientHello, hex message_hash]
 #   [«rfc8448», секрет P-256 клиента, ключ сервера, CH1, HRR, CH2, SH2, общий
 #    секрет, хеш переписки, c hs traffic, s hs traffic] — всё hex
 #   [«nonce», hex iv, номер записи, hex nonce]
@@ -26,34 +30,52 @@ rng = random.Random(2026_12_04)
 EMPTY = hashlib.sha256(b"").digest()
 RETRY = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
 
-def extract(salt, ikm):
-    return hmac.new(salt or bytes(32), ikm, hashlib.sha256).digest()
+# набор → [хеш, байт хеша, байт ключа AES-GCM]
+SUITES = {0x1301: [hashlib.sha256, 32, 16], 0x1302: [hashlib.sha384, 48, 32]}
 
-def expand(prk, info, length):
+def extract(salt, ikm, suite=0x1301):
+    algo, width, _ = SUITES[suite]
+    return hmac.new(salt or bytes(width), ikm, algo).digest()
+
+def expand(prk, info, length, suite=0x1301):
     made, block, n = b"", b"", 1
     while len(made) < length:
-        block = hmac.new(prk, block + info + bytes([n]), hashlib.sha256).digest()
+        block = hmac.new(prk, block + info + bytes([n]), SUITES[suite][0]).digest()
         made, n = made + block, n + 1
     return made[:length]
 
-def label(secret, name, context, length):
+def label(secret, name, context, length, suite=0x1301):
     full = b"tls13 " + name.encode()
-    return expand(secret, struct.pack(">H", length) + bytes([len(full)]) + full + bytes([len(context)]) + context, length)
+    return expand(secret, struct.pack(">H", length) + bytes([len(full)]) + full + bytes([len(context)]) + context, length, suite)
 
 early = extract(b"", bytes(32))
 assert early.hex() == "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a"
 assert label(early, "derived", EMPTY, 32).hex() == "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba"
+# SHA-384 — ответы openssl kdf 3.6 (HKDF EXTRACT_ONLY, TLS13-KDF EXPAND_ONLY, 05.12.2026)
+early384 = extract(b"", bytes(48), 0x1302)
+assert early384.hex() == "7ee8206f5570023e6dc7519eb1073bc4e791ad37b5c382aa10ba18e2357e716971f9362f2c2fe2a76bfd78dfec4ea9b5"
+assert label(early384, "derived", hashlib.sha384(b"").digest(), 48, 0x1302).hex() == "1591dac5cbbf0330a4a84de9c753330e92d01f0a88214b4464972fd668049e93e52f2b16fad922fdc0584478428f282b"
+assert label(early384, "traffic upd", b"", 48, 0x1302).hex() == "f88095e8c8849b1399d4ade5457f8e021bcdb98b4c7b7c21ccd50830e09eea0edfea41fda81ae6fa9efafeb91f42ac23"
+assert label(early384, "key", b"", 32, 0x1302).hex() == "ebcdc973d6a2f2183366ca8b2fd863591bf528b2524b5cd7c66cf7a70467b6cf"
 
-def schedule(shared, hello_hash, finish_hash):
-    hs = extract(label(early, "derived", EMPTY, 32), shared)
-    c_hs, s_hs = label(hs, "c hs traffic", hello_hash, 32), label(hs, "s hs traffic", hello_hash, 32)
-    master = extract(label(hs, "derived", EMPTY, 32), bytes(32))
-    c_ap, s_ap = label(master, "c ap traffic", finish_hash, 32), label(master, "s ap traffic", finish_hash, 32)
+def schedule(shared, hello_hash, finish_hash, suite=0x1301):
+    algo, width, size = SUITES[suite]
+    empty = algo(b"").digest()
+    start = extract(b"", bytes(width), suite)
+    hs = extract(label(start, "derived", empty, width, suite), shared, suite)
+    c_hs, s_hs = label(hs, "c hs traffic", hello_hash, width, suite), label(hs, "s hs traffic", hello_hash, width, suite)
+    master = extract(label(hs, "derived", empty, width, suite), bytes(width), suite)
+    c_ap, s_ap = label(master, "c ap traffic", finish_hash, width, suite), label(master, "s ap traffic", finish_hash, width, suite)
     keys = []
     for secret in [c_hs, s_hs, c_ap, s_ap]:
-        keys += [label(secret, "key", b"", 16), label(secret, "iv", b"", 12)]
-    finished = hmac.new(label(c_hs, "finished", b"", 32), finish_hash, hashlib.sha256).digest()
+        keys += [label(secret, "key", b"", size, suite), label(secret, "iv", b"", 12, suite)]
+    finished = hmac.new(label(c_hs, "finished", b"", width, suite), finish_hash, algo).digest()
     return [c_hs, s_hs, c_ap, s_ap] + keys + [finished]
+
+def renew(secret, suite):
+    algo, width, size = SUITES[suite]
+    following = label(secret, "traffic upd", b"", width, suite)
+    return [following, label(following, "key", b"", size, suite), label(following, "iv", b"", 12, suite)]
 
 def noise(n):
     return bytes(rng.randrange(256) for _ in range(n))
@@ -65,12 +87,12 @@ def client(rand, session, group, public, host, cookie):
     name = host.encode()
     exts = ext(0, struct.pack(">HBH", len(name) + 3, 0, len(name)) + name)
     exts += ext(10, struct.pack(">HHH", 4, 0x001d, 0x0017))
-    exts += ext(13, struct.pack(">HHHH", 6, 0x0403, 0x0804, 0x0401))
+    exts += ext(13, struct.pack(">9H", 16, 0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601))
     exts += ext(43, bytes([2]) + struct.pack(">H", 0x0304))
     exts += ext(51, struct.pack(">HHH", len(public) + 4, group, len(public)) + public)
     if cookie:
         exts += ext(44, cookie)
-    body = struct.pack(">H", 0x0303) + rand + bytes([len(session)]) + session + struct.pack(">HH", 2, 0x1301) + bytes([1, 0]) + struct.pack(">H", len(exts)) + exts
+    body = struct.pack(">H", 0x0303) + rand + bytes([len(session)]) + session + struct.pack(">HHH", 4, 0x1301, 0x1302) + bytes([1, 0]) + struct.pack(">H", len(exts)) + exts
     return bytes([1]) + len(body).to_bytes(3, "big") + body
 
 def hello(rand, session, suite, exts):
@@ -86,8 +108,9 @@ def hrr(suite, version, group, cookie):
         exts += ext(44, cookie)
     return hello(RETRY, noise(32), suite, exts)
 
-def message_hash(first):
-    return bytes([254, 0, 0, 32]) + hashlib.sha256(first).digest()
+def message_hash(first, suite=0x1301):
+    algo, width, _ = SUITES[suite]
+    return bytes([254, 0, 0, width]) + algo(first).digest()
 
 # P-256 (SEC 2, FIPS 186-4): точки в аффинных координатах, умножение — удвоение и сложение
 P = 2 ** 256 - 2 ** 224 + 2 ** 192 + 2 ** 96 - 1
@@ -149,7 +172,7 @@ assert schedule(IKM, HELLO_HASH, HELLO_HASH)[:2] == [C_HS, S_HS]
 rows = []
 for _ in range(6):
     shared, h1, h2 = noise(32), noise(32), noise(32)
-    rows.append(["schedule", shared.hex(), h1.hex(), h2.hex()] + [v.hex() for v in schedule(shared, h1, h2)])
+    rows.append(["schedule", "4865", shared.hex(), h1.hex(), h2.hex()] + [v.hex() for v in schedule(shared, h1, h2)])
 for host in ["example.com", "api.binance.com", "localhost"]:
     r, s, p = noise(32), noise(32), noise(32)
     rows.append(["client", r.hex(), s.hex(), "29", p.hex(), host, "", client(r, s, 0x001d, p, host, b"").hex()])
@@ -158,27 +181,43 @@ for host, cookie in [("microsoft.com", COOKIE), ("server", b"")]:
     p = encoded(times(rng.randrange(1, 2 ** 255), G))
     rows.append(["client", r.hex(), s.hex(), "23", p.hex(), host, cookie.hex(), client(r, s, 0x0017, p, host, cookie).hex()])
 key = noise(32)
-rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0304, 0x001d, key).hex(), "29", key.hex(), ""])
-rows.append(["server", SH2.hex(), "23", SERVER_PUBLIC.hex(), ""])
-rows.append(["server", server(RETRY, noise(32), 0x1301, 0x0304, 0x001d, noise(32)).hex(), "", "", "Retry"])
-rows.append(["server", HRR.hex(), "", "", "Retry"])
-rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0303, 0x001d, noise(32)).hex(), "", "", "NotTls13"])
-rows.append(["server", server(noise(32), noise(32), 0x1302, 0x0304, 0x001d, noise(32)).hex(), "", "", "UnsupportedSuite"])
-rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0304, 0x0018, noise(97)).hex(), "", "", "UnsupportedGroup"])
-rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0304, 0x0017, noise(32)).hex(), "", "", "BadHello"])
-rows.append(["retry", HRR.hex(), "23", COOKIE.hex(), ""])
-rows.append(["retry", hrr(0x1301, 0x0304, 0x0017, b"").hex(), "23", "", ""])
-rows.append(["retry", hrr(0x1301, 0x0304, 0x0018, b"").hex(), "", "", "UnsupportedGroup"])
-rows.append(["retry", hrr(0x1301, 0x0303, 0x0017, b"").hex(), "", "", "NotTls13"])
-rows.append(["retry", hrr(0x1302, 0x0304, 0x0017, b"").hex(), "", "", "UnsupportedSuite"])
-rows.append(["retry", SH2.hex(), "", "", "BadHello"])
+rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0304, 0x001d, key).hex(), "29", key.hex(), "4865", ""])
+rows.append(["server", SH2.hex(), "23", SERVER_PUBLIC.hex(), "4865", ""])
+rows.append(["server", server(RETRY, noise(32), 0x1301, 0x0304, 0x001d, noise(32)).hex(), "", "", "", "Retry"])
+rows.append(["server", HRR.hex(), "", "", "", "Retry"])
+rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0303, 0x001d, noise(32)).hex(), "", "", "", "NotTls13"])
+rows.append(["server", server(noise(32), noise(32), 0x1303, 0x0304, 0x001d, noise(32)).hex(), "", "", "", "UnsupportedSuite"])
+rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0304, 0x0018, noise(97)).hex(), "", "", "", "UnsupportedGroup"])
+rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0304, 0x0017, noise(32)).hex(), "", "", "", "BadHello"])
+rows.append(["retry", HRR.hex(), "23", COOKIE.hex(), "4865", ""])
+rows.append(["retry", hrr(0x1301, 0x0304, 0x0017, b"").hex(), "23", "", "4865", ""])
+rows.append(["retry", hrr(0x1301, 0x0304, 0x0018, b"").hex(), "", "", "", "UnsupportedGroup"])
+rows.append(["retry", hrr(0x1301, 0x0303, 0x0017, b"").hex(), "", "", "", "NotTls13"])
+rows.append(["retry", hrr(0x1303, 0x0304, 0x0017, b"").hex(), "", "", "", "UnsupportedSuite"])
+rows.append(["retry", SH2.hex(), "", "", "", "BadHello"])
 for first in [CH1, client(noise(32), noise(32), 0x001d, noise(32), "example.com", b"")]:
-    rows.append(["rehash", first.hex(), message_hash(first).hex()])
+    rows.append(["rehash", "4865", first.hex(), message_hash(first).hex()])
 rows.append(["rfc8448"] + [v.hex() for v in [CLIENT, SERVER_PUBLIC, CH1, HRR, CH2, SH2, IKM, HELLO_HASH, C_HS, S_HS]])
 for seq in [0, 1, 255, 256, 65537, 2 ** 40 + 7]:
     iv = noise(12)
     padded = bytes(4) + seq.to_bytes(8, "big")
     rows.append(["nonce", iv.hex(), str(seq), bytes(a ^ b for a, b in zip(iv, padded)).hex()])
+# с tls13 12: набор 0x1302 (SHA-384, AES-256-GCM) и KeyUpdate
+for _ in range(3):
+    shared, h1, h2 = noise(32), noise(48), noise(48)
+    rows.append(["schedule", "4866", shared.hex(), h1.hex(), h2.hex()] + [v.hex() for v in schedule(shared, h1, h2, 0x1302)])
+for suite, width in [(0x1301, 32), (0x1301, 32), (0x1302, 48), (0x1302, 48)]:
+    secret = noise(width)
+    rows.append(["renew", str(suite), secret.hex()] + [v.hex() for v in renew(secret, suite)])
+rows.append(["renew", "4866", early384.hex()] + [v.hex() for v in renew(early384, 0x1302)])
+key = noise(32)
+rows.append(["server", server(noise(32), noise(32), 0x1302, 0x0304, 0x001d, key).hex(), "29", key.hex(), "4866", ""])
+key = encoded(times(rng.randrange(1, 2 ** 255), G))
+rows.append(["server", server(noise(32), noise(32), 0x1302, 0x0304, 0x0017, key).hex(), "23", key.hex(), "4866", ""])
+cookie = noise(40)
+rows.append(["retry", hrr(0x1302, 0x0304, 0x0017, cookie).hex(), "23", cookie.hex(), "4866", ""])
+rows.append(["server", server(noise(32), noise(32), 0x1304, 0x0304, 0x001d, noise(32)).hex(), "", "", "", "UnsupportedSuite"])
+rows.append(["rehash", "4866", CH1.hex(), message_hash(CH1, 0x1302).hex()])
 
 lines = ["-- cases — эталоны для tls13 (делает workbench/references/tls13.py, руками не править).", "", "CASES = ["]
 for i, row in enumerate(rows):

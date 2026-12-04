@@ -1,43 +1,45 @@
--- hkdf — выработка ключей HKDF-SHA256 (RFC 5869) и HKDF-Expand-Label TLS 1.3
+-- hkdf — выработка ключей HKDF (RFC 5869) и HKDF-Expand-Label TLS 1.3
 -- (RFC 8446 §7.1): из общего секрета (X25519, пароль, PRK) — сколько надо
 -- ключей и векторов. Первый кирпич TLS 1.3 (решение автора 04.12.2026).
+-- Хеш — digest.Hasher (с hkdf 4, 05.12.2026): SHA-256 (по умолчанию),
+-- SHA-384 или SHA-512 по его ширине — для наборов TLS 1.3 на SHA-384.
 -- Ключи, соли, ответы — буферы core.bytes; метка — текст ASCII.
 --
--- Hkdf { hash } — hash — sha256.Sha256 (HMAC-SHA256)
---     extract(salt, material) -> 32 байта PRK; пустая соль — 32 нулевых байта
---     expand(secret, info, length) -> length байт (до 255 × 32); TooLong
+-- Hkdf { hash } — hash — digest.Hasher (HMAC по ширине width: 32, 48, 64)
+--     Пример: hkdf.Hkdf { hash = digest.Hasher { width = 48 } } — HKDF-SHA384
+--     extract(salt, material) -> PRK ширины хеша; пустая соль — нули ширины хеша
+--     expand(secret, info, length) -> length байт (до 255 × ширина); TooLong
 --     expand_label(secret, label, context, length) -> Expand с HkdfLabel TLS 1.3:
 --         длина (2 байта) ‖ «tls13 » + метка (байт длины) ‖ контекст (байт длины)
--- Внутри: HASH — байт ответа HMAC; MOST —
---     предел Expand; PREFIX — приставка меток TLS 1.3
+-- Внутри: BLOCKS — предел блоков Expand (255); PREFIX — приставка меток TLS 1.3
 
 use core.str
 use core.bytes
 use core.group
-use tarantul.sha256.sha256
+use tarantul.digest.digest
 
-HASH = 32
-MOST = 8160
+BLOCKS = 255
 PREFIX = "tls13 "
 
 Hkdf = Box {
-    hash = sha256.Sha256 {}
+    hash = digest.Hasher {}
 
     skill extract(salt, material) {
         @key = salt
         (bytes.count(salt) == 0) {
-            key = bytes.new(HASH)
+            key = bytes.new(hash.width)
         }
         out hash.hmac(key, material)
     }
 
     skill expand(secret, info, length) {
-        (length > MOST) {
+        @width = hash.width
+        (length > BLOCKS * width) {
             out error.TooLong
         }
         @blocks = []
         @block = bytes.new(0)
-        drum ((length + HASH - 1) / HASH) {
+        drum ((length + width - 1) / width) {
             block = hash.hmac(secret, bytes.joined([block, info, bytes.from_group([beat + 1])]))
             blocks = group.add(blocks, block)
         }

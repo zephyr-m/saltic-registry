@@ -1,58 +1,94 @@
--- schedule — ключевое расписание TLS 1.3 (RFC 8446 §7.1) для набора
--- TLS_AES_128_GCM_SHA256, ребёнок tls13: из общего секрета (X25519 или
--- secp256r1) и хешей переписки — секреты рукопожатия и приложения, ключи и
--- векторы записей, проверка Finished. Ключи — буферы core.bytes.
+-- schedule — ключевое расписание TLS 1.3 (RFC 8446 §7.1), ребёнок tls13: из
+-- общего секрета (X25519 или secp256r1) и хешей переписки — секреты
+-- рукопожатия и приложения, ключи и векторы записей, проверка Finished,
+-- следующий секрет потока для KeyUpdate (§7.2). Наборы (с tls13 12,
+-- 05.12.2026): TLS_AES_128_GCM_SHA256 (по умолчанию) и TLS_AES_256_GCM_SHA384 —
+-- хеш HKDF, HMAC и переписки — digest.Hasher по ширине, ключ AES-GCM 16 или
+-- 32 байта. Ключи — буферы core.bytes.
 --
--- Schedule { kdf, hash } — hkdf.Hkdf и sha256.Sha256
+-- Schedule { kdf, hash, cipher } — hkdf.Hkdf и digest.Hasher одной ширины,
+--     cipher — байт ключа AES-GCM
+--     suited(suite) — расписание набора suite (SUITES); UnsupportedSuite
+--     hashed(message) -> хеш набора (переписка, с tls13 12)
 --     rehashed(first) -> message_hash вместо первого ClientHello после
---         HelloRetryRequest (§4.4.1): 254, 00 00 HASH, Hash(first); с tls13 11
+--         HelloRetryRequest (§4.4.1): 254, 00 00 ширина, Hash(first); с tls13 11
 --     handshake(shared) -> секрет рукопожатия (early → derived → Extract с shared)
 --     master(secret) -> главный секрет из секрета рукопожатия
---     traffic(secret, label, digest) -> секрет потока: Derive-Secret
+--     traffic(secret, label, summary) -> секрет потока: Derive-Secret
 --         («c hs traffic», «s hs traffic», «c ap traffic», «s ap traffic»)
---     keys(secret) -> [ключ 16 байт, вектор 12 байт] записей потока
---     finished(secret, digest) -> verify_data Finished (HMAC ключом «finished»)
+--     renewed(secret) -> секрет потока N+1: Expand-Label(N, «traffic upd», «»,
+--         ширина хеша) — KeyUpdate (§7.2); с tls13 12
+--     keys(secret) -> [ключ cipher байт, вектор 12 байт] записей потока
+--     finished(secret, summary) -> verify_data Finished (HMAC ключом «finished»)
 -- Внутри: derived(secret) -> Derive-Secret «derived» от пустой переписки;
---     HASH — байт хеша; KEY, VECTOR — байт ключа и вектора AES-128-GCM
+--     VECTOR — байт вектора AES-GCM; SUITES — [набор, байт хеша, байт ключа]
 
 use core.bytes
+use core.group
 use tarantul.hkdf.hkdf
-use tarantul.sha256.sha256
+use tarantul.digest.digest
 
-HASH = 32
-KEY = 16
 VECTOR = 12
+SUITES = [[4865, 32, 16], [4866, 48, 32]]
 
 Schedule = Box {
     kdf = hkdf.Hkdf {},
-    hash = sha256.Sha256 {}
+    hash = digest.Hasher {},
+    cipher = 16
+
+    skill suited(suite) {
+        drum (SUITES) {
+            @row = group.get(SUITES, beat)
+            (group.get(row, 0) == suite) {
+                hash = digest.Hasher {
+                    width = group.get(row, 1)
+                }
+                kdf = hkdf.Hkdf {
+                    hash = digest.Hasher {
+                        width = group.get(row, 1)
+                    }
+                }
+                cipher = group.get(row, 2)
+                out none
+            }
+        }
+        out error.UnsupportedSuite
+    }
+
+    skill hashed(message) {
+        out hash.digest(message)
+    }
 
     skill derived(secret) {
-        out kdf.expand_label(secret, "derived", hash.digest(bytes.new(0)), HASH)
+        out kdf.expand_label(secret, "derived", hash.digest(bytes.new(0)), hash.width)
     }
 
     skill rehashed(first) {
-        out bytes.joined([bytes.from_group([254, 0, 0, HASH]), hash.digest(first)])
+        out bytes.joined([bytes.from_group([254, 0, 0, hash.width]), hash.digest(first)])
     }
 
     skill handshake(shared) {
-        @early = kdf.extract(bytes.new(0), bytes.new(HASH))
+        @early = kdf.extract(bytes.new(0), bytes.new(hash.width))
         out kdf.extract(derived(early), shared)
     }
 
     skill master(secret) {
-        out kdf.extract(derived(secret), bytes.new(HASH))
+        out kdf.extract(derived(secret), bytes.new(hash.width))
     }
 
-    skill traffic(secret, label, digest) {
-        out kdf.expand_label(secret, label, digest, HASH)
+    skill traffic(secret, label, summary) {
+        out kdf.expand_label(secret, label, summary, hash.width)
+    }
+
+    skill renewed(secret) {
+        out kdf.expand_label(secret, "traffic upd", bytes.new(0), hash.width)
     }
 
     skill keys(secret) {
-        out [kdf.expand_label(secret, "key", bytes.new(0), KEY), kdf.expand_label(secret, "iv", bytes.new(0), VECTOR)]
+        out [kdf.expand_label(secret, "key", bytes.new(0), cipher), kdf.expand_label(secret, "iv", bytes.new(0), VECTOR)]
     }
 
-    skill finished(secret, digest) {
-        out hash.hmac(kdf.expand_label(secret, "finished", bytes.new(0), HASH), digest)
+    skill finished(secret, summary) {
+        out hash.hmac(kdf.expand_label(secret, "finished", bytes.new(0), hash.width), summary)
     }
 }
