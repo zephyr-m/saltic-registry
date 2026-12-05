@@ -1,0 +1,325 @@
+-- trigonometry — sin, cos, tan и обратные IEEE 754, точно округлённые.
+-- Сокращение аргумента точное (Пейн — Хэнек на bignum): π считается заново
+-- на столько бит, сколько у x до точки, плюс точность — r = x − q · π/2
+-- верен и у 1e22, и у 2^1000. Обратные — через atan(n / d) рядом по
+-- z ≤ tan(π/8) (обмен n и d — π/2 − atan, z > √2 − 1 — π/4 − atan).
+-- sin(±0) = ±0, cos(±0) = 1; ±∞ и NaN — NaN; asin / acos вне [−1, 1] — NaN;
+-- atan2 — особые случаи IEEE (±0 и ±∞ с учётом знаков, ±π, ±π/2, ±π/4, ±3π/4).
+--
+-- Trigonometry { math, encoder, numbers, wide, sums }
+--     sine(a) / cosine(a) / tangent(a) -> sin / cos / tan
+--     arcsine(a) / arccosine(a) / arctangent(a) -> asin / acos / atan
+--     arctangent_of(y, x) -> atan2(y, x), угол точки (x, y)
+--     circular(a, which) -> which 0 — sin, 1 — cos, 2 — tan
+--     reduction(a, precision) -> [r, знак r, q mod 4]: |a| = q · π/2 + r
+--     arc_of(top, bottom, precision) -> atan(top / bottom), top, bottom ≥ 0
+--     angled(layout, negative, top, bottom, form, behind, extra) -> Float угла
+--         atan(top / bottom); form 1 — asin (bottom² − top² под корнем вместо
+--         bottom), 2 — acos; behind — π − угол; extra — лишние биты точности
+
+use core.group
+use registry.libraries.bignum.magnitude
+use registry.libraries.ieee754.float
+use registry.libraries.ieee754.coder
+use registry.libraries.ieee754.arithmetic
+use registry.libraries.ieee754.elementary.fixed
+use registry.libraries.ieee754.elementary.series
+
+Trigonometry = Box {
+    math = Magnitude {},
+    encoder = Coder {},
+    numbers = Arithmetic {},
+    wide = Fixed {},
+    sums = Series {}
+
+    skill reduction(a, precision) {
+        @lead = wide.lead_of(a)
+        (lead < -1) {
+            out [wide.fixed_of(a, precision), no, 0]
+        }
+        @deep = precision + lead + 8
+        @quarter = sums.pi(deep - 1)
+        @halves = math.cut_bits(quarter, 1)
+        @half = group.get(halves, 0)
+        @parts = math.split(math.sum(wide.fixed_of(a, deep), half), quarter)
+        @rest = group.get(parts, 1)
+        @turn = math.digit(group.get(parts, 0), 0) % 4
+        @r = []
+        @negative = no
+        pick {
+            (math.order(rest, half) >= 0) {
+                r = math.difference(rest, half)
+            }
+            {
+                r = math.difference(half, rest)
+                negative = yes
+            }
+        }
+        @cut = math.cut_bits(r, deep - precision)
+        out [group.get(cut, 0), negative, turn]
+    }
+
+    skill circular(a, which) {
+        @layout = a.layout
+        pick {
+            ((a.kind == float.Kind.NAN) ○○ (a.kind == float.Kind.INFINITE)) {
+                out encoder.nan_of(layout)
+            }
+            (a.kind == float.Kind.ZERO) {
+                (which == 1) {
+                    out numbers.integer(layout, 1)
+                }
+                out a
+            }
+        }
+        @precision = wide.start_bits(layout)
+        @lead = wide.lead_of(a)
+        (((which == 1) == no) ○ (lead < 0)) {
+            precision = precision - lead
+        }
+        @spread = math.two_to(fixed.SPREAD_BITS)
+        always {
+            @turned = reduction(a, precision)
+            @r_negative = group.get(turned, 1)
+            @pair = sums.circular_series(group.get(turned, 0), precision)
+            @sine_part = group.get(pair, 0)
+            @cosine_part = group.get(pair, 1)
+            @step = group.get(turned, 2)
+            (which == 2) {
+                @top = sine_part
+                @bottom = cosine_part
+                @negative = r_negative
+                ((step % 2) == 1) {
+                    top = cosine_part
+                    bottom = sine_part
+                    negative = (r_negative == no)
+                }
+                negative = ((negative == a.negative) == no)
+                (math.order(bottom, spread) > 0) {
+                    @low = []
+                    (math.order(top, spread) > 0) {
+                        low = wide.fixed_quotient(math.difference(top, spread), math.sum(bottom, spread), precision)
+                    }
+                    @high = math.sum(wide.fixed_quotient(math.sum(top, spread), math.difference(bottom, spread), precision), [1])
+                    (wide.bounded(layout, negative, low, high, 0 - precision) == yes) {
+                        out encoder.rounded(layout, negative, wide.fixed_quotient(top, bottom, precision), 0 - precision)
+                    }
+                }
+            }
+            (which < 2) {
+                @place = (step + which) % 4
+                @value = sine_part
+                @negative = r_negative
+                pick {
+                    (place == 1) {
+                        value = cosine_part
+                        negative = no
+                    }
+                    (place == 2) {
+                        negative = (r_negative == no)
+                    }
+                    (place == 3) {
+                        value = cosine_part
+                        negative = yes
+                    }
+                }
+                (which == 0) {
+                    negative = ((negative == a.negative) == no)
+                }
+                (wide.settled(layout, negative, value, 0 - precision) == yes) {
+                    out encoder.rounded(layout, negative, value, 0 - precision)
+                }
+            }
+            precision = precision * 2
+        }
+    }
+
+    skill sine(a) {
+        out circular(a, 0)
+    }
+
+    skill cosine(a) {
+        out circular(a, 1)
+    }
+
+    skill tangent(a) {
+        out circular(a, 2)
+    }
+
+    skill arc_of(top, bottom, precision) {
+        @swapped = (math.order(top, bottom) > 0)
+        @small = top
+        @large = bottom
+        (swapped == yes) {
+            small = bottom
+            large = top
+        }
+        @total = math.sum(small, large)
+        @shifted = (math.order(math.product(total, total), math.shifted_bits(math.product(large, large), 1)) > 0)
+        @upper = small
+        @lower = large
+        (shifted == yes) {
+            upper = math.difference(large, small)
+            lower = total
+        }
+        @part = sums.odd_series(wide.fixed_quotient(upper, lower, precision), precision, yes)
+        ((swapped == no) ○ (shifted == no)) {
+            out part
+        }
+        @eighth = sums.pi(precision - 2)
+        pick {
+            (swapped == no) {
+                out math.difference(eighth, part)
+            }
+            (shifted == no) {
+                out math.difference(math.shifted_bits(eighth, 1), part)
+            }
+        }
+        out math.sum(eighth, part)
+    }
+
+    skill angled(layout, negative, top, bottom, form, behind, extra) {
+        @precision = wide.start_bits(layout) + extra
+        always {
+            @upper = top
+            @lower = bottom
+            (form > 0) {
+                @scaled = wide.fixed_quotient(top, bottom, precision)
+                @root = wide.integer_root(math.difference(math.two_to(2 * precision), math.product(scaled, scaled)), 2)
+                upper = scaled
+                lower = root
+                (form == 2) {
+                    upper = root
+                    lower = scaled
+                }
+            }
+            @value = arc_of(upper, lower, precision)
+            (behind == yes) {
+                value = math.difference(sums.pi(precision), value)
+            }
+            (wide.settled(layout, negative, value, 0 - precision) == yes) {
+                out encoder.rounded(layout, negative, value, 0 - precision)
+            }
+            precision = precision * 2
+        }
+    }
+
+    skill arctangent(a) {
+        @layout = a.layout
+        pick {
+            (a.kind == float.Kind.NAN) {
+                out encoder.nan_of(layout)
+            }
+            (a.kind == float.Kind.ZERO) {
+                out a
+            }
+            (a.kind == float.Kind.INFINITE) {
+                out angled(layout, a.negative, [1], [], 0, no, 0)
+            }
+        }
+        @lead = wide.lead_of(a)
+        @extra = 0
+        (lead < 0) {
+            extra = 0 - lead
+        }
+        (a.exponent >= 0) {
+            out angled(layout, a.negative, math.shifted_bits(a.significand, a.exponent), [1], 0, no, extra)
+        }
+        out angled(layout, a.negative, a.significand, math.two_to(0 - a.exponent), 0, no, extra)
+    }
+
+    skill arcsine(a) {
+        @layout = a.layout
+        pick {
+            ((a.kind == float.Kind.NAN) ○○ (a.kind == float.Kind.INFINITE)) {
+                out encoder.nan_of(layout)
+            }
+            (a.kind == float.Kind.ZERO) {
+                out a
+            }
+        }
+        @lead = wide.lead_of(a)
+        (lead >= 0) {
+            (wide.trailing_zeros(a.significand) == (math.bits(a.significand) - 1)) {
+                (lead == 0) {
+                    out angled(layout, a.negative, [1], [], 0, no, 0)
+                }
+            }
+            out encoder.nan_of(layout)
+        }
+        out angled(layout, a.negative, a.significand, math.two_to(0 - a.exponent), 1, no, 0 - lead)
+    }
+
+    skill arccosine(a) {
+        @layout = a.layout
+        pick {
+            ((a.kind == float.Kind.NAN) ○○ (a.kind == float.Kind.INFINITE)) {
+                out encoder.nan_of(layout)
+            }
+            (a.kind == float.Kind.ZERO) {
+                out angled(layout, no, [1], [], 0, no, 0)
+            }
+        }
+        @lead = wide.lead_of(a)
+        (lead >= 0) {
+            (wide.trailing_zeros(a.significand) == (math.bits(a.significand) - 1)) {
+                (lead == 0) {
+                    (a.negative == no) {
+                        out encoder.zero_of(layout, no)
+                    }
+                    out angled(layout, no, [], [1], 0, yes, 0)
+                }
+            }
+            out encoder.nan_of(layout)
+        }
+        out angled(layout, no, a.significand, math.two_to(0 - a.exponent), 2, a.negative, 0)
+    }
+
+    skill arctangent_of(y, x) {
+        @layout = y.layout
+        (numbers.either_nan(y, x) == yes) {
+            out encoder.nan_of(layout)
+        }
+        pick {
+            (y.kind == float.Kind.ZERO) {
+                (x.negative == yes) {
+                    out angled(layout, y.negative, [], [1], 0, yes, 0)
+                }
+                out y
+            }
+            (y.kind == float.Kind.INFINITE) {
+                (x.kind == float.Kind.INFINITE) {
+                    out angled(layout, y.negative, [1], [1], 0, x.negative, 0)
+                }
+                out angled(layout, y.negative, [1], [], 0, no, 0)
+            }
+            (x.kind == float.Kind.INFINITE) {
+                (x.negative == yes) {
+                    out angled(layout, y.negative, [], [1], 0, yes, 0)
+                }
+                out encoder.zero_of(layout, y.negative)
+            }
+            (x.kind == float.Kind.ZERO) {
+                out angled(layout, y.negative, [1], [], 0, no, 0)
+            }
+        }
+        @low = y.exponent
+        (x.exponent < low) {
+            low = x.exponent
+        }
+        @top = math.shifted_bits(y.significand, y.exponent - low)
+        @bottom = math.shifted_bits(x.significand, x.exponent - low)
+        @extra = 0
+        (x.negative == no) {
+            extra = wide.lead_of(x) - wide.lead_of(y)
+            @cap = layout.bias() + layout.fraction_bits + 8
+            (extra > cap) {
+                extra = cap
+            }
+            (extra < 0) {
+                extra = 0
+            }
+        }
+        out angled(layout, y.negative, top, bottom, 0, x.negative, extra)
+    }
+}

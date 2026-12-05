@@ -1,0 +1,168 @@
+-- fixed — точный счёт элементарных функций: числа с фиксированной точкой
+-- на цифрах bignum и одно округление по Зиву. Значение — magnitude M,
+-- означает M · 2^−precision (знак — отдельно, у вызывающего). Функция
+-- считает приближение с ошибкой меньше 2^SPREAD_BITS единиц, settled
+-- проверяет, что оба края отрезка округляются в одно число; нет — счёт
+-- заново с удвоенной точностью (точные случаи разобраны заранее, иначе Зив не
+-- сходится).
+--
+-- Fixed { math, encoder } — math — magnitude.Magnitude, encoder — coder.Coder
+--     start_bits(layout) -> начальная точность: дробь формата + EXTRA_BITS
+--     lead_of(number) -> порядок старшего бита конечного числа
+--     trailing_zeros(digits) -> нулевых младших бит; small_of(digits) -> целое
+--     fixed_of(number, precision) -> |number| · 2^precision, вниз
+--     fixed_product(a, b, precision) / fixed_quotient(a, b, precision) -> a · b
+--         и a / b в той же точности, вниз
+--     integer_root(n, degree) -> ⌊n^(1/degree)⌋: корень старших бит, потом
+--         вдвое длиннее, пока не весь n; root_from(n, degree, start) — Ньютон
+--         сверху от start ≥ корня
+--     signed_total(a, a_negative, b, b_negative) -> [|сумма|, знак] со знаками
+--     settled(layout, negative, middle, exponent) -> yes, если middle · 2^exponent
+--         ± 2^SPREAD_BITS единиц округляется в одно число формата
+--     bounded(layout, negative, low, high, exponent) -> то же для отрезка low…high
+-- SPREAD_BITS — запас ошибки приближения; EXTRA_BITS — точность сверх формата
+
+use core.group
+use registry.libraries.bignum.magnitude
+use registry.libraries.ieee754.float
+use registry.libraries.ieee754.coder
+
+SPREAD_BITS = 24
+EXTRA_BITS = 96
+
+Fixed = Box {
+    math = Magnitude {},
+    encoder = Coder {}
+
+    skill start_bits(layout) {
+        out layout.fraction_bits + EXTRA_BITS
+    }
+
+    skill lead_of(number) {
+        out number.exponent + math.bits(number.significand) - 1
+    }
+
+    skill trailing_zeros(digits) {
+        @count = 0
+        always {
+            (math.bit(digits, count) == 1) {
+                leave
+            }
+            count = count + 1
+        }
+        out count
+    }
+
+    skill small_of(digits) {
+        @value = 0
+        @size = group.count(digits)
+        drum (size) {
+            value = value * magnitude.BASE + group.get(digits, size - 1 - beat)
+        }
+        out value
+    }
+
+    skill fixed_of(number, precision) {
+        @shift = number.exponent + precision
+        (shift >= 0) {
+            out math.shifted_bits(number.significand, shift)
+        }
+        @parts = math.cut_bits(number.significand, 0 - shift)
+        out group.get(parts, 0)
+    }
+
+    skill fixed_product(a, b, precision) {
+        @parts = math.cut_bits(math.product(a, b), precision)
+        out group.get(parts, 0)
+    }
+
+    skill fixed_quotient(a, b, precision) {
+        @parts = math.split(math.shifted_bits(a, precision), b)
+        out group.get(parts, 0)
+    }
+
+    skill integer_root(n, degree) {
+        (group.count(math.trimmed(n)) == 0) {
+            out []
+        }
+        @whole = (math.bits(n) + degree - 1) / degree
+        @size = whole
+        @count = 0
+        always {
+            (size <= 32) {
+                leave
+            }
+            size = size / 2
+            count = count + 1
+        }
+        @shift = whole - size
+        @parts = math.cut_bits(n, degree * shift)
+        @top = group.get(parts, 0)
+        @guess = root_from(top, degree, math.two_to((math.bits(top) + degree - 1) / degree))
+        drum (count) {
+            @level = whole
+            drum (count - 1 - beat) {
+                level = level / 2
+            }
+            @next = whole - level
+            @cut = math.cut_bits(n, degree * next)
+            guess = root_from(group.get(cut, 0), degree, math.shifted_bits(math.sum(guess, [1]), shift - next))
+            shift = next
+        }
+        out guess
+    }
+
+    skill root_from(n, degree, start) {
+        @guess = start
+        always {
+            @power = [1]
+            drum (degree - 1) {
+                power = math.product(power, guess)
+            }
+            @parts = math.split(n, power)
+            @total = math.sum(math.scaled(guess, degree - 1), group.get(parts, 0))
+            @halves = math.split_small(total, degree)
+            @next = group.get(halves, 0)
+            (math.order(next, guess) >= 0) {
+                leave
+            }
+            guess = next
+        }
+        out guess
+    }
+
+    skill signed_total(a, a_negative, b, b_negative) {
+        (a_negative == b_negative) {
+            out [math.sum(a, b), a_negative]
+        }
+        @side = math.order(a, b)
+        (side == 0) {
+            out [[], no]
+        }
+        (side > 0) {
+            out [math.difference(a, b), a_negative]
+        }
+        out [math.difference(b, a), b_negative]
+    }
+
+    skill settled(layout, negative, middle, exponent) {
+        @spread = math.two_to(SPREAD_BITS)
+        @low = []
+        (math.order(middle, spread) > 0) {
+            low = math.difference(middle, spread)
+        }
+        out bounded(layout, negative, low, math.sum(middle, spread), exponent)
+    }
+
+    skill bounded(layout, negative, low, high, exponent) {
+        @lower = encoder.rounded(layout, negative, low, exponent)
+        @upper = encoder.rounded(layout, negative, high, exponent)
+        ((lower.kind == upper.kind) == no) {
+            out no
+        }
+        ((lower.kind == float.Kind.FINITE) == no) {
+            out yes
+        }
+        out ((lower.exponent == upper.exponent) ○ (math.order(lower.significand, upper.significand) == 0))
+    }
+}

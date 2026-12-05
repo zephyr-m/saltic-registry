@@ -1,0 +1,219 @@
+-- oracle — эталон проверок elementary: те же функции другими путями, на
+-- DEPTH бит в фиксированной точке, без Зива. e^x — ряд Тейлора прямо от x;
+-- ln — x = m · 2^k, m ∈ [1, 2), ln 2 = Σ 1 / (k · 2^k); sin и cos — ряды
+-- прямо от x (без сокращения); atan — ряд Эйлера по x² / (1 + x²), π =
+-- 4 · (atan ½ + atan ⅓). Точный ответ округляется coder.rounded с краями
+-- ± 2^LOOSE_BITS единиц (у значений больше 1 — столько же от значения): края в
+-- разных числах — UNDECIDED (эталону мало бит).
+-- Значение — [magnitude, знак], magnitude M — M · 2^−DEPTH.
+--
+-- Oracle { math, encoder, wide, reader, two_cache, circle_cache } — wide —
+--         elementary.fixed.Fixed, reader — decimal.Decimal; кэши — ln 2 и π,
+--         считаются один раз
+--     two_logarithm() / half_circle() -> ln 2 / π
+--     euler_arctangent(top, bottom) -> atan(top / bottom), top ≤ bottom
+--     ratio_angle(top, bottom) -> atan(top / bottom), top, bottom ≥ 0
+--     exponent_of(x, negative) -> e^(±x), x — magnitude
+--     logarithm(significand, exponent) -> [|ln|, знак]
+--     sine_cosine(x) -> [|sin|, знак sin, |cos|, знак cos], x ≥ 0
+--     oracle_hex(layout, value, negative) -> hex точно округлённого или UNDECIDED
+--     exact_of(number) -> |number| в DEPTH битах (точно, если хватает)
+--     shown_hex(number) -> hex или NAN; token_number(layout, token) -> Float из hex,
+--         «=десятичной» или NAN — строки таблиц проверок
+
+use core.str
+use core.group
+use registry.libraries.bignum.magnitude
+use registry.libraries.ieee754.float
+use registry.libraries.ieee754.coder
+use registry.libraries.ieee754.decimal
+use registry.libraries.ieee754.elementary.fixed
+
+DEPTH = 400
+LOOSE_BITS = 48
+
+Oracle = Box {
+    math = Magnitude {},
+    encoder = Coder {},
+    wide = Fixed {},
+    reader = Decimal {},
+    two_cache = [],
+    circle_cache = []
+
+    skill exact_of(number) {
+        out wide.fixed_of(number, DEPTH)
+    }
+
+    skill two_logarithm() {
+        (group.count(two_cache) > 0) {
+            out two_cache
+        }
+        @power = math.two_to(DEPTH)
+        @total = []
+        @index = 1
+        always {
+            @half = math.cut_bits(power, 1)
+            power = group.get(half, 0)
+            (group.count(power) == 0) {
+                leave
+            }
+            @term = math.split_small(power, index)
+            total = math.sum(total, group.get(term, 0))
+            index = index + 1
+        }
+        two_cache = total
+        out two_cache
+    }
+
+    skill euler_arctangent(top, bottom) {
+        @whole = math.sum(math.product(top, top), math.product(bottom, bottom))
+        @ratio = wide.fixed_quotient(math.product(top, top), whole, DEPTH)
+        @term = wide.fixed_quotient(math.product(top, bottom), whole, DEPTH)
+        @total = term
+        @index = 1
+        always {
+            term = wide.fixed_product(term, ratio, DEPTH)
+            @parts = math.split_small(math.scaled(term, 2 * index), 2 * index + 1)
+            term = group.get(parts, 0)
+            (group.count(term) == 0) {
+                leave
+            }
+            total = math.sum(total, term)
+            index = index + 1
+        }
+        out total
+    }
+
+    skill half_circle() {
+        (group.count(circle_cache) > 0) {
+            out circle_cache
+        }
+        circle_cache = math.shifted_bits(math.sum(euler_arctangent([1], [2]), euler_arctangent([1], [3])), 2)
+        out circle_cache
+    }
+
+    skill ratio_angle(top, bottom) {
+        (math.order(top, bottom) > 0) {
+            @parts = math.cut_bits(half_circle(), 1)
+            out math.difference(group.get(parts, 0), euler_arctangent(bottom, top))
+        }
+        out euler_arctangent(top, bottom)
+    }
+
+    skill exponent_of(x, negative) {
+        @unit = math.two_to(DEPTH)
+        @term = unit
+        @total = unit
+        @index = 1
+        always {
+            term = wide.fixed_product(term, x, DEPTH)
+            @parts = math.split_small(term, index)
+            term = group.get(parts, 0)
+            (group.count(term) == 0) {
+                leave
+            }
+            total = math.sum(total, term)
+            index = index + 1
+        }
+        (negative == yes) {
+            out wide.fixed_quotient(unit, total, DEPTH)
+        }
+        out total
+    }
+
+    skill logarithm(significand, exponent) {
+        @width = math.bits(significand) - 1
+        @unit = math.two_to(width)
+        @z = wide.fixed_quotient(math.difference(significand, unit), math.sum(significand, unit), DEPTH)
+        @square = wide.fixed_product(z, z, DEPTH)
+        @power = z
+        @total = z
+        @index = 1
+        always {
+            power = wide.fixed_product(power, square, DEPTH)
+            (group.count(power) == 0) {
+                leave
+            }
+            @parts = math.split_small(power, 2 * index + 1)
+            total = math.sum(total, group.get(parts, 0))
+            index = index + 1
+        }
+        @part = math.shifted_bits(total, 1)
+        @power_two = exponent + width
+        @size = power_two
+        (power_two < 0) {
+            size = 0 - power_two
+        }
+        out wide.signed_total(math.product(two_logarithm(), math.of(size)), (power_two < 0), part, no)
+    }
+
+    skill sine_cosine(x) {
+        @sine_up = x
+        @sine_down = []
+        @cosine_up = math.two_to(DEPTH)
+        @cosine_down = []
+        @term = x
+        @index = 1
+        always {
+            index = index + 1
+            @parts = math.split_small(wide.fixed_product(term, x, DEPTH), index)
+            term = group.get(parts, 0)
+            (group.count(term) == 0) {
+                leave
+            }
+            pick {
+                ((index % 4) == 0) {
+                    cosine_up = math.sum(cosine_up, term)
+                }
+                ((index % 4) == 1) {
+                    sine_up = math.sum(sine_up, term)
+                }
+                ((index % 4) == 2) {
+                    cosine_down = math.sum(cosine_down, term)
+                }
+                {
+                    sine_down = math.sum(sine_down, term)
+                }
+            }
+        }
+        @sine = wide.signed_total(sine_up, no, sine_down, yes)
+        @cosine = wide.signed_total(cosine_up, no, cosine_down, yes)
+        out [group.get(sine, 0), group.get(sine, 1), group.get(cosine, 0), group.get(cosine, 1)]
+    }
+
+    skill oracle_hex(layout, value, negative) {
+        @loose = LOOSE_BITS
+        (math.bits(value) > DEPTH) {
+            loose = loose + math.bits(value) - DEPTH
+        }
+        @spread = math.two_to(loose)
+        @low = []
+        (math.order(value, spread) > 0) {
+            low = math.difference(value, spread)
+        }
+        @lower = encoder.rounded(layout, negative, low, 0 - DEPTH)
+        @upper = encoder.rounded(layout, negative, math.sum(value, spread), 0 - DEPTH)
+        @lower_text = encoder.hex_of(lower)
+        (lower_text == encoder.hex_of(upper)) {
+            out lower_text
+        }
+        out "UNDECIDED"
+    }
+
+    skill shown_hex(number) {
+        (number.kind == float.Kind.NAN) {
+            out "NAN"
+        }
+        out encoder.hex_of(number)
+    }
+
+    skill token_number(layout, token) {
+        (token == "NAN") {
+            out encoder.nan_of(layout)
+        }
+        (str.starts_with(token, "=") == yes) {
+            out reader.decimal_of(layout, str.slice(token, 1, str.bytes(token)))
+        }
+        out encoder.unhexed(layout, token)
+    }
+}
