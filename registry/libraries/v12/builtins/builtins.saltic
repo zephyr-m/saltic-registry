@@ -3,8 +3,8 @@
 -- callable = -2 и именем в Room.builtin; это имя ведёт к модулю: object —
 -- Object и Object.prototype, errors — ошибки как объекты JS, function —
 -- Function.prototype, array (+ arraylike, array_walks, array_sort) — Array и
--- все методы ES5; дальше —
--- string, number, math, json, date, globals. Глобальный eval
+-- все методы ES5, string (+ string_methods) — String; дальше —
+-- number, math, json, date, globals. Глобальный eval
 -- — родной, исполняет машина (runner.eval_run).
 --
 -- Builtins { kinds, weaving, js, problem, shape, objects, failures } —
@@ -15,6 +15,7 @@
 --     native_called(room, name, receiver, args) -> datum.Value; TypeError,
 --         незнакомое имя — Unsupported
 --     error_made(room, err, reason) -> объект ошибки; uncaught_text(room, v);
+--     object_boxed(room, v) -> обёртка простого (ToObject; число и булево — 10г);
 --     function_text(args) -> исходник для Function(…); протокол «позови и
 --     верни»: NeedsCall — позвать asked_callee, ответ — resumed(room, got)
 --     (стек waiting), итог — native_answer(); native_depth(), unwound_to(level);
@@ -33,6 +34,7 @@ use builtins.function
 use builtins.array
 use builtins.array_walks
 use builtins.array_sort
+use builtins.string
 
 Builtins = Box {
     kinds = datum.Values {},
@@ -46,6 +48,8 @@ Builtins = Box {
     arrays = array.Arrays {},
     walks = array_walks.Walks {},
     sorts = array_sort.Sorts {},
+    strings = string.Strings {},
+    string_shape = -1,
     function_shape = -1,
     array_shape = -1,
     asked_callee = datum.Value {},
@@ -98,6 +102,20 @@ Builtins = Box {
             @method = group.get(methods, beat)
             planted(room, array_shape, method, "Array.prototype.{method}")
         }
+        string_shape = room.created(shape)
+        room.class_set(string_shape, "String")
+        room.slots_put(string_shape, [kinds.words_of(weaving.woven(""))])
+        room.put(string_shape, weaving.woven("length"), kinds.figure_of(js.small(0)))
+        room.marked(string_shape, weaving.woven("length"), no, no, no)
+        @maker_string = planted(room, global, "String", "String")
+        room.put_hidden(maker_string, weaving.woven("prototype"), kinds.handle_of(string_shape))
+        room.put_hidden(string_shape, weaving.woven("constructor"), kinds.handle_of(maker_string))
+        planted(room, maker_string, "fromCharCode", "String.fromCharCode")
+        @string_names = ["toString", "valueOf"]
+        drum (string_names) {
+            @method = group.get(string_names, beat)
+            planted(room, string_shape, method, "String.prototype.{method}")
+        }
         planted(room, global, "eval", "eval")
         @maker_function = planted(room, global, "Function", "Function")
         room.put_hidden(maker_function, weaving.woven("prototype"), kinds.handle_of(function_shape))
@@ -126,8 +144,28 @@ Builtins = Box {
         out none
     }
 
-    skill native_called(room, callee, receiver, args) {
+    skill native_called(room, callee, receiver, args, constructing) {
         @name = room.native_of(callee.handle)
+        @target = kinds.copied(receiver)
+        (((str.starts_with(name, "Array.prototype.") == yes) ○ (receiver.kind == datum.Kind.STRING)) == yes) {
+            target = kinds.handle_of(strings.string_wrapped(room, receiver, string_shape))
+        }
+        (str.starts_with(name, "String") == yes) {
+            @made = strings.string_called(room, name, receiver, args, constructing, string_shape) rescue |err| {
+                (err == error.NeedsCall) {
+                    request_taken(strings.kind_out, strings.callee_out, strings.receiver_out, strings.args_out, strings.value_out)
+                    waiting = group.add(waiting, "string")
+                    out error.NeedsCall
+                }
+                problem = strings.problem
+                out err
+            }
+            out made
+        }
+        @first = kinds.argument_at(args, 0)
+        (((name == "Object") ○ (first.kind == datum.Kind.STRING)) == yes) {
+            out kinds.handle_of(strings.string_wrapped(room, first, string_shape))
+        }
         (str.starts_with(name, "Function") == yes) {
             @made = functions.function_called(room, name, callee, receiver, args, function_shape) rescue |err| {
                 (err == error.NeedsCall) {
@@ -141,7 +179,7 @@ Builtins = Box {
             out made
         }
         (walks.walk_named(name) == yes) {
-            @made = walks.walk_called(room, name, receiver, args, array_shape) rescue |err| {
+            @made = walks.walk_called(room, name, target, args, array_shape) rescue |err| {
                 (err == error.NeedsCall) {
                     request_taken(walks.kind_out, walks.callee_out, walks.receiver_out, walks.args_out, walks.value_out)
                     waiting = group.add(waiting, "walk")
@@ -153,7 +191,7 @@ Builtins = Box {
             out made
         }
         (name == "Array.prototype.sort") {
-            @made = sorts.sort_called(room, receiver, args) rescue |err| {
+            @made = sorts.sort_called(room, target, args) rescue |err| {
                 (err == error.NeedsCall) {
                     request_taken(sorts.kind_out, sorts.callee_out, sorts.receiver_out, sorts.args_out, sorts.value_out)
                     waiting = group.add(waiting, "sort")
@@ -165,7 +203,7 @@ Builtins = Box {
             out made
         }
         (str.starts_with(name, "Array") == yes) {
-            @made = arrays.array_called(room, name, receiver, args, array_shape) rescue |err| {
+            @made = arrays.array_called(room, name, target, args, array_shape) rescue |err| {
                 (err == error.NeedsCall) {
                     request_taken(arrays.kind_out, arrays.callee_out, arrays.receiver_out, arrays.args_out, arrays.value_out)
                     waiting = group.add(waiting, "array")
@@ -221,6 +259,20 @@ Builtins = Box {
 
     skill resumed(room, got) {
         @kind = group.get(waiting, group.count(waiting) - 1)
+        (kind == "string") {
+            @made = strings.string_resumed(room, got, string_shape) rescue |err| {
+                (err == error.NeedsCall) {
+                    request_taken(strings.kind_out, strings.callee_out, strings.receiver_out, strings.args_out, strings.value_out)
+                    out error.NeedsCall
+                }
+                waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+                problem = strings.problem
+                out err
+            }
+            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+            answer = made
+            out none
+        }
         (kind == "walk") {
             @made = walks.walk_resumed(room, got) rescue |err| {
                 (err == error.NeedsCall) {
@@ -284,12 +336,22 @@ Builtins = Box {
             (kind == "sort") {
                 sorts.frame_dropped()
             }
+            (kind == "string") {
+                strings.frame_dropped()
+            }
             waiting = group.slice(waiting, 0, group.count(waiting) - 1)
         }
         out none
     }
 
 
+
+    skill object_boxed(room, v) {
+        (v.kind == datum.Kind.STRING) {
+            out kinds.handle_of(strings.string_wrapped(room, v, string_shape))
+        }
+        out kinds.copied(v)
+    }
     skill function_text(args) {
         out functions.function_source(args)
     }

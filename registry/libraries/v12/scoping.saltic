@@ -6,7 +6,9 @@
 -- окружения получает параметрами; отказ — ошибка, причина — в problem.
 --
 -- with: окружение с bound отсылает поиск к объекту (from_with).
--- Scoping { kinds, weaving, js, problem, pending, holder_now, from_with } —
+-- Scoping { kinds, weaving, js, problem, pending, holder_now, from_with,
+--     string_shape, number_shape, boolean_shape } — свойства простых — из их
+--     прототипов (shape_property);
 --     datum.Values, strand.Strands,
 --     numeric.Numbers, причина последнего отказа
 --     holder(room, scope, name) -> окружение (или объект with) с именем или -1;
@@ -41,8 +43,10 @@ Scoping = Box {
     problem = "",
     pending = -1,
     holder_now = -1,
-    from_with = no
-
+    from_with = no,
+    string_shape = -1,
+    number_shape = -1,
+    boolean_shape = -1
 
     skill is_engine(name) {
         out (weaving.unit_at(name, 0) == ENGINE_MARK)
@@ -143,7 +147,6 @@ Scoping = Box {
         out kinds.truth_of(room.reaches(o.handle, key))
     }
 
-
     skill removed(room, o, key, strict) {
         @gone = yes
         (o.kind == datum.Kind.OBJECT) {
@@ -156,12 +159,12 @@ Scoping = Box {
         out kinds.truth_of(gone)
     }
 
-
     skill caught_scope(room, scope, name, v) {
         @made = room.created(scope)
         room.put(made, name, v)
         out made
     }
+
     skill with_scope(room, scope, target) {
         ((target.kind == datum.Kind.OBJECT) == no) {
             problem = "with: нужен объект (обёртки простых значений — шаг 10)"
@@ -171,6 +174,25 @@ Scoping = Box {
         room.bound_made(made, target.handle)
         out made
     }
+
+    skill shape_property(room, shape, o, key) {
+        (shape < 0) {
+            out kinds.undefined_of()
+        }
+        @holder = room.holder_of(shape, key)
+        (holder < 0) {
+            out kinds.undefined_of()
+        }
+        (room.is_accessor(holder, key) == yes) {
+            pending = room.getter_of(holder, key)
+            (pending < 0) {
+                out kinds.undefined_of()
+            }
+            out error.NeedsCall
+        }
+        out room.own(holder, key)
+    }
+
     skill fetched(room, o, key) {
         pick {
             (o.kind == datum.Kind.OBJECT) {
@@ -191,16 +213,11 @@ Scoping = Box {
                 (weaving.unwoven(key) == "length") {
                     out kinds.figure_of(js.small(weaving.extent(o.words)))
                 }
-                @index = js.decimal_value(weaving.unwoven(key)) rescue |err| {
-                    out kinds.undefined_of()
+                @index = room.array_index(key)
+                (((index >= 0) ○ (index < weaving.extent(o.words))) == yes) {
+                    out kinds.words_of(weaving.piece_at(o.words, index))
                 }
-                (index.exact == yes) {
-                    @piece = weaving.piece_at(o.words, index.whole)
-                    (weaving.extent(piece) > 0) {
-                        out kinds.words_of(piece)
-                    }
-                }
-                out kinds.undefined_of()
+                out shape_property(room, string_shape, o, key)
             }
             ((o.kind == datum.Kind.UNDEFINED) ○○ (o.kind == datum.Kind.NULL)) {
                 @what = kinds.type_name(o)
@@ -209,7 +226,10 @@ Scoping = Box {
                 out error.TypeError
             }
         }
-        out kinds.undefined_of()
+        (o.kind == datum.Kind.NUMBER) {
+            out shape_property(room, number_shape, o, key)
+        }
+        out shape_property(room, boolean_shape, o, key)
     }
 
     skill member_set(room, o, key, v, strict) {
@@ -245,6 +265,11 @@ Scoping = Box {
         ((o.kind == datum.Kind.UNDEFINED) ○○ (o.kind == datum.Kind.NULL)) {
             @text = weaving.unwoven(key)
             problem = "нельзя записать свойство {text}"
+            out error.TypeError
+        }
+        (strict == yes) {
+            @text = weaving.unwoven(key)
+            problem = "строгий режим: свойство {text} у простого значения"
             out error.TypeError
         }
         out none
