@@ -3,14 +3,14 @@
 # случаи, эталон сверяется с опубликованными векторами: FIPS 197 (приложения
 # B, C.1, C.3), SP 800-38A F.5.1 и F.5.5 (CTR-AES128 и CTR-AES256), тест-кейсы
 # GCM 1–6 и 13–18 McGrew–Viega; не сошлось — падает, cases.saltic не пишется.
-# Пишет registry/libraries/aes/checks/cases.saltic — группу CASES (всё в hex):
+# Пишет registry/libraries/crypto/ciphers/aes/checks/cases.saltic — группу CASES (всё в hex):
 # [«block», ключ, текст, шифр], [«ctr», ключ, счётчик, текст, ответ],
 # [«gcm», ключ, номер, aad, текст, шифр с тегом].
 #   python3 -I workbench/references/aes.py
 import os
 import random
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "aes", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "crypto", "ciphers", "aes", "checks")
 rng = random.Random(2026_11_24)
 
 

@@ -1,7 +1,7 @@
 # Эталон для blake3: BLAKE3 по спецификации (github.com/BLAKE3-team/BLAKE3-specs),
 # написан здесь же — в стандартной библиотеке Python BLAKE3 нет. Сначала сверяет
 # себя с официальным test_vectors.json (все 35 длин от 0 до 102400, три режима, вывод 131 байт),
-# потом пишет registry/libraries/blake3/checks/cases.saltic:
+# потом пишет registry/libraries/crypto/hashes/blake3/checks/cases.saltic:
 #   OFFICIAL — [длина входа, hash, keyed_hash, derive_key] из официального файла
 #     (вход — байты i % 251, ключ KEY, контекст CONTEXT);
 #   CASES — [режим, hex входа, hex ключа / контекст / «», hex ответа] от этого
@@ -11,7 +11,7 @@
 # test_vectors.json (sha256 у взятого 24.11.2026: dcb91ea8…db32f624).
 import json, os, random, sys
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "blake3", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "crypto", "hashes", "blake3", "checks")
 MASK = 0xFFFFFFFF
 IV = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19]
 PERMUTATION = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]

@@ -6,7 +6,7 @@
 #   python3 workbench/references/chacha.py
 import os, random, subprocess, struct
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "chacha", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "crypto", "ciphers", "chacha", "checks")
 rng = random.Random(2026_11_22)
 
 def raw(n):

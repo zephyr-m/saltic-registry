@@ -23,7 +23,7 @@
 #   python3 -I workbench/references/ecdsa.py <четыре файла>
 import hashlib, hmac, json, os, random, sys
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "ecdsa", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "crypto", "keys", "ecdsa", "checks")
 rng = random.Random(2026_11_24)
 CUT = 6
 

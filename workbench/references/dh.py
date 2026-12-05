@@ -4,7 +4,7 @@
 # формуле RFC 7919 (приложение A): p = 2^b − 2^(b−64) + {[2^(b−130)·e] + X}·2^64 − 1,
 # число e — из decimal с запасом точности. Так пакет (у него p из hex RFC)
 # сверяется с независимым путём. Числа — десятичным текстом.
-# Пишет registry/libraries/dh/checks/cases.saltic:
+# Пишет registry/libraries/crypto/keys/dh/checks/cases.saltic:
 #   PRIMES — [ширина, p];
 #   PAIRS — [ширина, имя, закрытый a, закрытый b, открытый A, открытый B, секрет];
 #   BAD_PEERS — [ширина, имя, чужой открытый y] — по RFC 7919 §5.1 нужна ошибка;
@@ -17,7 +17,7 @@ from decimal import Decimal, getcontext
 
 sys.set_int_max_str_digits(0)
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "dh", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "crypto", "keys", "dh", "checks")
 rng = random.Random(2026_11_24)
 G = 2
 GROUPS = {2048: 560316, 3072: 2625351, 4096: 5736041}

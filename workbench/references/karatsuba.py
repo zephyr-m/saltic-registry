@@ -1,6 +1,6 @@
 # Эталоны для karatsuba (умножение больших целых): произведения считает сам
 # Python — его целые произвольной длины точные. Числа — десятичным текстом.
-# Пишет registry/libraries/karatsuba/checks/cases.saltic — группу CASES:
+# Пишет registry/libraries/math/numbers/karatsuba/checks/cases.saltic — группу CASES:
 # [имя случая, множитель a, множитель b, произведение a · b].
 # Случаи: 0, 1 и знаки; края цифры bignum (2^14) и порога (20 цифр по 14 бит,
 # и вдвое, и вчетверо); нули внутри и одни девятки (переносы при сложении
@@ -12,7 +12,7 @@ import sys
 
 sys.set_int_max_str_digits(0)
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "karatsuba", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "math", "numbers", "karatsuba", "checks")
 rng = random.Random(2026_11_24)
 BASE = 1 << 14
 

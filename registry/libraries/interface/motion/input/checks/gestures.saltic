@@ -1,0 +1,92 @@
+-- gestures — проверка ядра жестов на изменениях нижнего ядра, как их даёт
+-- Wayland: указатель без кнопки — ни одного жеста; левая зажата — тяга left
+-- со сдвигом по x и по y; отпущена — тяги нет; средняя зажата — тяга middle;
+-- клик левой и шаг колеса — по-прежнему CLICK и WHEEL.
+--
+-- Checks { core, time } — хозяин проверки (закон 22), сценарий: moved(x, y), held(id,
+--     number), clicked(), wheeled(total) — изменение в ядро; taken() -> жесты из ядра
+--     строкой (ядро пустеет); described(gesture) -> жест одной строкой «DRAG left 5 0»
+-- program() -> none; TestsFailed
+
+use core.str
+use core.group
+use craft.mantis
+use registry.libraries.interface.motion.input.events
+use registry.libraries.interface.motion.input.gestures
+
+Checks = Box {
+    core = events.Core {},
+    reader = gestures.Reader {},
+    time = 0,
+    events_ops = events.Events {}
+
+    skill moved(x, y) {
+        time = time + 10
+        core = events_ops.pair(core, gestures.POINTER_X, x, gestures.POINTER_Y, y, time)
+    }
+
+    skill held(id, number) {
+        time = time + 10
+        core = events_ops.change(core, id, number, "", time)
+    }
+
+    skill clicked() {
+        time = time + 1000
+        core = events_ops.bump(core, gestures.POINTER_LEFT, time)
+    }
+
+    skill wheeled(total) {
+        time = time + 10
+        core = events_ops.change(core, gestures.POINTER_WHEEL, total, "", time)
+    }
+
+    skill taken() {
+        @drained = reader.drain(core)
+        core = drained.core
+        @lines = []
+        drum (drained.gestures) {
+            @gesture = group.get(drained.gestures, beat)
+            lines = group.add(lines, described(gesture))
+        }
+        out str.join(lines, " | ")
+    }
+
+    skill described(gesture) {
+        pick {
+            (gesture.kind == gestures.Kind.DRAG) {
+                out "DRAG {gesture.text} {gesture.dx} {gesture.dy}"
+            }
+            (gesture.kind == gestures.Kind.CLICK) {
+                out "CLICK {gesture.x} {gesture.y}"
+            }
+            (gesture.kind == gestures.Kind.WHEEL) {
+                out "WHEEL {gesture.amount}"
+            }
+        }
+        out "другой"
+    }
+}
+
+program() {
+    @exam = mantis.Mantis {}
+    @script = Checks {}
+    script.moved(10, 10)
+    exam.equal("указатель без кнопки — жестов нет", script.taken(), "")
+    script.held(gestures.POINTER_LEFT_HELD, 1)
+    script.moved(15, 12)
+    exam.equal("левая зажата — тяга по x и по y", script.taken(), "DRAG left 5 0 | DRAG left 0 2")
+    script.moved(15, 4)
+    exam.equal("тяга вверх — минус по y", script.taken(), "DRAG left 0 -8")
+    script.held(gestures.POINTER_LEFT_HELD, 0)
+    script.moved(30, 30)
+    exam.equal("левая отпущена — тяги нет", script.taken(), "")
+    script.held(gestures.POINTER_MIDDLE_HELD, 1)
+    script.moved(27, 30)
+    exam.equal("средняя зажата — тяга middle", script.taken(), "DRAG middle -3 0")
+    script.held(gestures.POINTER_MIDDLE_HELD, 0)
+    script.clicked()
+    exam.equal("клик левой — как раньше", script.taken(), "CLICK 27 30")
+    script.wheeled(2)
+    exam.equal("колесо — как раньше", script.taken(), "WHEEL 2")
+    out exam.done()
+}

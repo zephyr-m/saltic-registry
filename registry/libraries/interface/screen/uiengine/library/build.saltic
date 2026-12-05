@@ -1,0 +1,218 @@
+-- build — собирает закрытую библиотеку JTML: registry/libraries/interface/screen/uiengine/library/level-2…4/*.jtml →
+-- registry/libraries/interface/screen/uiengine/library.saltic (списки NAMES, LEVELS, TEXTS — имя, уровень, текст). Уровень 1 — атомы,
+-- 5 — страница программы (решение автора 16.11.2026). Проверяет каждый файл:
+-- один {"component": {"name", "params", "body"}}, name — имя файла без .jtml,
+-- этажность строгая, как в React (решение автора 17.11.2026): уровень 2 — только
+-- из атомов, 3 — только из жителей 2-го (ни одного голого атома), 4 — только из
+-- жителей 3-го; layer — не атом, а раскладка слоёв, можно везде. box-полка —
+-- без VISUAL (только flow, gap, justify, align, padding, grow, размеры, at,
+-- id, children, layers) — тоже раскладка, можно на любом этаже; box с видом —
+-- атом, как text, field и slider (решение автора 17.11.2026). Нарушения
+-- печатаются все сразу, списком «житель — что берёт не со своего этажа»; модуль
+-- при этом пишется (жителей пересобирают этаж за этажом), но сборка кончается
+-- ошибкой LevelBroken. Печатает шаги; прочие ошибки — с именем файла, модуль
+-- тогда не пишется.
+--
+-- program() — собрать и записать
+-- Внутри: escaped(text) — текст для строки Saltic; calls(node) -> имена
+--     всех узлов дерева, кроме layer и box-полки (узлы — корень тела и
+--     элементы массивов свойств); drawn(props) -> yes, если у box есть ключ
+--     из VISUAL; floor_of(names, levels, tag) -> этаж узла (атом — 1, житель —
+--     его уровень, нет такого — 0);
+--     body_of(read) -> тело компонента; level_of(names, levels, name) -> уровень или 0
+
+use io
+use io.file
+use core.str
+use core.group
+use registry.libraries.interface.screen.uiengine.jtml.reader
+
+ROOT = "registry/libraries/interface/screen/uiengine/library"
+OUTPUT = "registry/libraries/interface/screen/uiengine/library.saltic"
+ATOMS = ["box", "text", "field", "slider", "circle"]
+LAYER = "layer"
+BOX = "box"
+VISUAL = ["fill", "edge", "radius", "shadow", "inset", "icon", "ink", "tone", "border", "corners", "fade"]
+TAIL = ".jtml"
+
+
+
+
+
+
+
+program() {
+    @kit = Build {}
+    @reader_ops = reader.Reader {}
+    @names = []
+    @levels = []
+    @texts = []
+    @bodies = []
+    drum (3) {
+        @level = beat + 2
+        @folder = "{ROOT}/level-{level}"
+        @files = file.list(folder)
+        @count = group.count(files)
+        io.show("уровень {level}: {folder}, файлов {count}")
+        drum (files) {
+            @name = group.get(files, beat)
+            (str.ends_with(name, TAIL) == yes) {
+                @short = str.slice(name, 0, str.bytes(name) - str.bytes(TAIL))
+                @text = file.read("{folder}/{name}")
+                @read = reader_ops.read_jtml(text) rescue |err| {
+                    io.show("  {name}: не JTML ({err})")
+                    out err
+                }
+                ((group.get(read.keys, 0) == "component") == no) {
+                    io.show("  {name}: не \{\"component\": …\}")
+                    out error.NotComponent
+                }
+                @about = group.get(read.items, 0)
+                @told = ""
+                drum (about.keys) {
+                    (group.get(about.keys, beat) == "name") {
+                        @said = group.get(about.items, beat)
+                        told = said.words
+                    }
+                }
+                ((told == short) == no) {
+                    io.show("  {name}: name «{told}» не совпадает с именем файла")
+                    out error.NameMismatch
+                }
+                names = group.add(names, short)
+                levels = group.add(levels, level)
+                texts = group.add(texts, text)
+                bodies = group.add(bodies, read)
+            }
+        }
+    }
+    @broken = 0
+    drum (names) {
+        @index = beat
+        @name = group.get(names, index)
+        @level = group.get(levels, index)
+        @wrong = []
+        @bodys = kit.calls(kit.body_of(group.get(bodies, index)))
+        drum (bodys) {
+            @body = group.get(bodys, beat)
+            @floor = kit.floor_of(names, levels, body)
+            (floor == 0) {
+                io.show("  {name}: зовёт «{body}», а его нет в библиотеке")
+                out error.UnknownComponent
+            }
+            (((floor == level - 1) == no) ○ (group.contains(wrong, "{body} ({floor})") == no)) {
+                wrong = group.add(wrong, "{body} ({floor})")
+            }
+        }
+        (group.count(wrong) > 0) {
+            @list = str.join(wrong, ", ")
+            @need = level - 1
+            io.show("  {name} (уровень {level}, можно только этаж {need}): {list}")
+            broken = broken + 1
+        }
+    }
+    @quoted = []
+    @numbers = []
+    @bodies_text = []
+    drum (names) {
+        @name = group.get(names, beat)
+        @level = group.get(levels, beat)
+        @text = kit.escaped(group.get(texts, beat))
+        quoted = group.add(quoted, "    \"{name}\"")
+        numbers = group.add(numbers, "    {level}")
+        bodies_text = group.add(bodies_text, "    \"{text}\"")
+    }
+    @name_list = str.join(quoted, ",\n")
+    @level_list = str.join(numbers, ",\n")
+    @text_list = str.join(bodies_text, ",\n")
+    @module = "-- library — закрытая библиотека компонентов JTML (решение автора 16.11.2026):\n-- уровень 1 — атомы, 2–4 — жители из registry/libraries/interface/screen/uiengine/library/level-N/*.jtml, 5 — страница\n-- программы. Сгенерировано registry/libraries/interface/screen/uiengine/library/build.saltic — руками не править.\n--\n-- library_find(name) -> текст JTML компонента; UnknownComponent\n-- library_level(name) -> уровень; UnknownComponent\n\nuse core.group\n\nNAMES = [\n{name_list}\n]\nLEVELS = [\n{level_list}\n]\nTEXTS = [\n{text_list}\n]\n\nLibrary = Box \{\n    skill library_find(name) \{\n        drum (NAMES) \{\n            (group.get(NAMES, beat) == name) \{\n                out group.get(TEXTS, beat)\n            \}\n        \}\n        out error.UnknownComponent\n    \}\n\n    skill library_level(name) \{\n        drum (NAMES) \{\n            (group.get(NAMES, beat) == name) \{\n                out group.get(LEVELS, beat)\n            \}\n        \}\n        out error.UnknownComponent\n    \}\n\}\n"
+    file.write(OUTPUT, module)
+    @total = group.count(names)
+    io.show("записано {OUTPUT}: жителей {total}")
+    (broken > 0) {
+        io.show("этажность нарушена: {broken} из {total} жителей")
+        out error.LevelBroken
+    }
+    out none
+}
+
+Build = Box {
+    reader_ops = reader.Reader {}
+
+    skill escaped(text) {
+        @done = reader_ops.replaced(text, "\\", "\\\\")
+        done = reader_ops.replaced(done, "\"", "\\\"")
+        done = reader_ops.replaced(done, "\{", "\\\{")
+        done = reader_ops.replaced(done, "\}", "\\\}")
+        out reader_ops.replaced(done, "\n", " ")
+    }
+
+    skill calls(node) {
+        @found = []
+        ((node.kind == reader.Kind.JTML_OBJECT) == no) {
+            out found
+        }
+        ((group.count(node.keys) == 1) == no) {
+            out found
+        }
+        @tag = group.get(node.keys, 0)
+        @props = group.get(node.items, 0)
+        @shelf = no
+        ((tag == BOX) ○ (drawn(props) == no)) {
+            shelf = yes
+        }
+        (((tag == LAYER) == no) ○ (shelf == no)) {
+            found = group.add(found, tag)
+        }
+        (props.kind == reader.Kind.JTML_OBJECT) {
+            drum (props.items) {
+                @item = group.get(props.items, beat)
+                (item.kind == reader.Kind.JTML_ARRAY) {
+                    drum (item.items) {
+                        @inner = group.get(item.items, beat)
+                        found = group.concat(found, calls(inner))
+                    }
+                }
+            }
+        }
+        out found
+    }
+
+    skill body_of(read) {
+        @about = group.get(read.items, 0)
+        drum (about.keys) {
+            (group.get(about.keys, beat) == "body") {
+                out group.get(about.items, beat)
+            }
+        }
+        out reader.Value {}
+    }
+
+    skill drawn(props) {
+        (props.kind == reader.Kind.JTML_OBJECT) {
+            drum (props.keys) {
+                @key = group.get(props.keys, beat)
+                (group.contains(VISUAL, key) == yes) {
+                    out yes
+                }
+            }
+        }
+        out no
+    }
+
+    skill floor_of(names, levels, tag) {
+        (group.contains(ATOMS, tag) == yes) {
+            out 1
+        }
+        out level_of(names, levels, tag)
+    }
+
+    skill level_of(names, levels, name) {
+        drum (names) {
+            (group.get(names, beat) == name) {
+                out group.get(levels, beat)
+            }
+        }
+        out 0
+    }
+}

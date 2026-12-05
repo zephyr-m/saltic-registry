@@ -6,7 +6,7 @@
 #   python3 -I workbench/references/xorshift.py
 import os
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "xorshift", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "math", "random", "xorshift", "checks")
 MASK = 0xFFFFFFFF
 
 

@@ -1,6 +1,6 @@
 # Эталоны для деления bignum (magnitude.split — столбиком по цифрам 2^14):
 # частное и остаток считает сам Python — его целые произвольной длины точные.
-# Пишет registry/libraries/bignum/checks/split_cases.saltic — группу CASES:
+# Пишет registry/libraries/math/numbers/bignum/checks/split_cases.saltic — группу CASES:
 # [имя случая, делимое, делитель, частное, остаток], всё десятичным текстом.
 # Случаи: делитель в одну цифру и в две; делимое меньше делителя; степени
 # BASE и BASE^k − 1; цифры, прижатые к краям (0, 1, BASE/2, BASE − 1), —
@@ -14,7 +14,7 @@ import sys
 
 sys.set_int_max_str_digits(0)
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "bignum", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "math", "numbers", "bignum", "checks")
 rng = random.Random(2026_11_25)
 BASE = 1 << 14
 EDGES = [0, 1, BASE // 2, BASE - 1]

@@ -1,6 +1,6 @@
 # Эталоны для tcp (свой TCP): сегменты по RFC 9293, 3.1, собранные
 # независимо — struct и своя контрольная сумма над псевдозаголовком IPv4.
-# Пишет registry/libraries/tcp/checks/cases.saltic — группу CASES:
+# Пишет registry/libraries/network/transport/tcp/checks/cases.saltic — группу CASES:
 # [hex сегмента, IP отправителя, IP получателя, порт отправителя, порт получателя,
 #  номер, подтверждение, флаги, окно, MSS (0 — нет опции), hex данных].
 #   python3 workbench/references/tcp.py
@@ -8,7 +8,7 @@ import os
 import random
 import struct
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "tcp", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "network", "transport", "tcp", "checks")
 rng = random.Random(2026_11_24)
 FIN, SYN, RST, PSH, ACK = 1, 2, 4, 8, 16
 

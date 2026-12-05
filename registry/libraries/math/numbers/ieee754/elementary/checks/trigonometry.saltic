@@ -1,0 +1,323 @@
+-- trigonometry — проверки sin, cos, tan, asin, acos, atan, atan2 (elementary)
+-- бит в бит. ROWS — особые случаи IEEE (±0, ±∞, NaN, вне [−1, 1], atan2 со
+-- всеми знаками нулей и бесконечностей), π, π/2, π/4 в hex и кратчайшие
+-- записи, которые печатают V8 и Python: sin(1), cos(1), tan(1), sin(π) =
+-- 1.2246467991473532e−16, cos(π/2), tan(π/2), tan(π/4), sin(π/6), cos(π/3),
+-- sin(1e22), sin(1e300), cos(MAX); cos(1e22), asin(0.5) — сверены по точной
+-- десятичной записи. Сверка с эталоном oracle (ряды прямо от x, Эйлер для atan)
+-- на k · 0.37, малых, k / 32 и парах atan2; большие x = 1.37 · 2^9k до 2^1022 —
+-- тождества sin 2x = 2 sin x cos x и cos 2x = cos²x − sin²x с допуском
+-- 2^−45 (float32 — 2^−18). Запуск — из корня реестра.
+--
+-- Sweep { tables, numbers, angles, order, math, wide, bits } — сверка
+--     computed(name, x, y) -> Float функции name (y — только у atan2)
+--     expected(layout, name, x, y) -> hex эталона
+--     table(exam, layout, rows, label) — строки «имя x [y] ответ»
+--     swept(exam, layout, name, inputs, label) — x против эталона
+--     pairs(exam, layout, inputs, label) — atan2 на всех парах inputs
+--     doubled(exam, layout, start, label) — тождества двойного угла
+--     close(a, b, tolerance) -> yes, если |a − b| ≤ tolerance
+-- program() -> none; TestsFailed
+-- ROWS64 / ROWS32 — таблицы
+
+use core.str
+use core.group
+use craft.mantis
+use registry.libraries.math.numbers.bignum.magnitude
+use registry.libraries.math.numbers.ieee754.ieee754
+use registry.libraries.math.numbers.ieee754.float
+use registry.libraries.math.numbers.ieee754.coder
+use registry.libraries.math.numbers.ieee754.comparison
+use registry.libraries.math.numbers.ieee754.arithmetic
+use registry.libraries.math.numbers.ieee754.elementary.fixed
+use registry.libraries.math.numbers.bignum.extraction
+use registry.libraries.math.numbers.ieee754.elementary.trigonometry
+use registry.libraries.math.numbers.ieee754.elementary.checks.oracle
+
+ROWS64 = [
+    "sin 0000000000000000 0000000000000000",
+    "sin 8000000000000000 8000000000000000",
+    "sin 7FF0000000000000 NAN",
+    "sin FFF0000000000000 NAN",
+    "sin 7FF8000000000000 NAN",
+    "sin 0000000000000001 0000000000000001",
+    "sin 8000000000000001 8000000000000001",
+    "sin 3FF0000000000000 =0.8414709848078965",
+    "sin 400921FB54442D18 =1.2246467991473532e-16",
+    "sin =0.5235987755982988 =0.49999999999999994",
+    "sin =1e22 =-0.8522008497671888",
+    "sin =1e300 =-0.8178819121159085",
+    "cos 0000000000000000 3FF0000000000000",
+    "cos 8000000000000000 3FF0000000000000",
+    "cos 7FF0000000000000 NAN",
+    "cos 7FF8000000000000 NAN",
+    "cos 0000000000000001 3FF0000000000000",
+    "cos 3FF0000000000000 =0.5403023058681398",
+    "cos 3FF921FB54442D18 =6.123233995736766e-17",
+    "cos 400921FB54442D18 BFF0000000000000",
+    "cos =1.0471975511965976 =0.5000000000000001",
+    "cos =1e22 =0.523214785395139",
+    "cos 7FEFFFFFFFFFFFFF =-0.9999876894265599",
+    "tan 0000000000000000 0000000000000000",
+    "tan 8000000000000000 8000000000000000",
+    "tan 7FF0000000000000 NAN",
+    "tan 0000000000000001 0000000000000001",
+    "tan 3FF0000000000000 =1.5574077246549023",
+    "tan 3FF921FB54442D18 =16331239353195370",
+    "tan 3FE921FB54442D18 =0.9999999999999999",
+    "asin 3FF0000000000000 3FF921FB54442D18",
+    "asin BFF0000000000000 BFF921FB54442D18",
+    "asin 0000000000000000 0000000000000000",
+    "asin 8000000000000000 8000000000000000",
+    "asin 3FF0000000000001 NAN",
+    "asin BFF0000000000001 NAN",
+    "asin 7FF0000000000000 NAN",
+    "asin 7FF8000000000000 NAN",
+    "asin 0000000000000001 0000000000000001",
+    "asin 3FE0000000000000 =0.5235987755982989",
+    "acos 3FF0000000000000 0000000000000000",
+    "acos BFF0000000000000 400921FB54442D18",
+    "acos 0000000000000000 3FF921FB54442D18",
+    "acos 8000000000000000 3FF921FB54442D18",
+    "acos 3FF0000000000001 NAN",
+    "acos FFF0000000000000 NAN",
+    "acos 7FF8000000000000 NAN",
+    "atan 0000000000000000 0000000000000000",
+    "atan 8000000000000000 8000000000000000",
+    "atan 7FF0000000000000 3FF921FB54442D18",
+    "atan FFF0000000000000 BFF921FB54442D18",
+    "atan 3FF0000000000000 3FE921FB54442D18",
+    "atan 7FF8000000000000 NAN",
+    "atan 0000000000000001 0000000000000001",
+    "atan 7FEFFFFFFFFFFFFF 3FF921FB54442D18",
+    "atan2 0000000000000000 0000000000000000 0000000000000000",
+    "atan2 0000000000000000 8000000000000000 400921FB54442D18",
+    "atan2 8000000000000000 0000000000000000 8000000000000000",
+    "atan2 8000000000000000 8000000000000000 C00921FB54442D18",
+    "atan2 0000000000000000 BFF0000000000000 400921FB54442D18",
+    "atan2 8000000000000000 BFF0000000000000 C00921FB54442D18",
+    "atan2 0000000000000000 3FF0000000000000 0000000000000000",
+    "atan2 8000000000000000 3FF0000000000000 8000000000000000",
+    "atan2 3FF0000000000000 0000000000000000 3FF921FB54442D18",
+    "atan2 3FF0000000000000 8000000000000000 3FF921FB54442D18",
+    "atan2 BFF0000000000000 0000000000000000 BFF921FB54442D18",
+    "atan2 7FF0000000000000 7FF0000000000000 3FE921FB54442D18",
+    "atan2 7FF0000000000000 FFF0000000000000 =2.356194490192345",
+    "atan2 FFF0000000000000 7FF0000000000000 BFE921FB54442D18",
+    "atan2 FFF0000000000000 FFF0000000000000 =-2.356194490192345",
+    "atan2 7FF0000000000000 3FF0000000000000 3FF921FB54442D18",
+    "atan2 3FF0000000000000 7FF0000000000000 0000000000000000",
+    "atan2 3FF0000000000000 FFF0000000000000 400921FB54442D18",
+    "atan2 BFF0000000000000 FFF0000000000000 C00921FB54442D18",
+    "atan2 BFF0000000000000 7FF0000000000000 8000000000000000",
+    "atan2 7FF8000000000000 3FF0000000000000 NAN",
+    "atan2 3FF0000000000000 7FF8000000000000 NAN",
+    "atan2 3FF0000000000000 3FF0000000000000 3FE921FB54442D18",
+    "atan2 3FF0000000000000 BFF0000000000000 =2.356194490192345",
+    "atan2 0000000000000001 7FEFFFFFFFFFFFFF 0000000000000000",
+    "atan2 7FEFFFFFFFFFFFFF 0000000000000001 3FF921FB54442D18"
+]
+
+ROWS32 = [
+    "sin 00000000 00000000",
+    "sin 7F800000 NAN",
+    "cos 00000000 3F800000",
+    "atan 7F800000 3FC90FDB",
+    "asin 3F800000 3FC90FDB",
+    "acos BF800000 40490FDB",
+    "atan 3F800000 3F490FDB",
+    "atan2 00000000 80000000 40490FDB",
+    "atan2 80000000 BF800000 C0490FDB"
+]
+
+Sweep = Box {
+    tables = Oracle {},
+    numbers = Arithmetic {},
+    angles = Trigonometry {},
+    order = Comparison {},
+    math = Magnitude {},
+    wide = Fixed {},
+    roots = Extraction {},
+    bits = Coder {}
+
+    skill computed(name, x, y) {
+        pick {
+            (name == "sin") {
+                out angles.sine(x)
+            }
+            (name == "cos") {
+                out angles.cosine(x)
+            }
+            (name == "tan") {
+                out angles.tangent(x)
+            }
+            (name == "asin") {
+                out angles.arcsine(x)
+            }
+            (name == "acos") {
+                out angles.arccosine(x)
+            }
+            (name == "atan") {
+                out angles.arctangent(x)
+            }
+        }
+        out angles.arctangent_of(x, y)
+    }
+
+    skill expected(layout, name, x, y) {
+        @top = tables.exact_of(x)
+        @unit = math.two_to(oracle.DEPTH)
+        (name == "atan2") {
+            @angle = tables.ratio_angle(top, tables.exact_of(y))
+            (y.negative == yes) {
+                angle = math.difference(tables.half_circle(), angle)
+            }
+            out tables.oracle_hex(layout, angle, x.negative)
+        }
+        (name == "atan") {
+            out tables.oracle_hex(layout, tables.ratio_angle(top, unit), x.negative)
+        }
+        (name == "asin") {
+            @root = roots.integer_root(math.difference(math.two_to(2 * oracle.DEPTH), math.product(top, top)), 2)
+            out tables.oracle_hex(layout, tables.ratio_angle(top, root), x.negative)
+        }
+        (name == "acos") {
+            @root = roots.integer_root(math.difference(math.two_to(2 * oracle.DEPTH), math.product(top, top)), 2)
+            @angle = tables.ratio_angle(root, top)
+            (x.negative == yes) {
+                angle = math.difference(tables.half_circle(), angle)
+            }
+            out tables.oracle_hex(layout, angle, no)
+        }
+        @both = tables.sine_cosine(top)
+        @sine_negative = ((group.get(both, 1) == x.negative) == no)
+        (name == "sin") {
+            out tables.oracle_hex(layout, group.get(both, 0), sine_negative)
+        }
+        (name == "cos") {
+            out tables.oracle_hex(layout, group.get(both, 2), group.get(both, 3))
+        }
+        @ratio = wide.fixed_quotient(group.get(both, 0), group.get(both, 2), oracle.DEPTH)
+        out tables.oracle_hex(layout, ratio, ((sine_negative == group.get(both, 3)) == no))
+    }
+
+    skill table(exam, layout, rows, label) {
+        drum (rows) {
+            @parts = str.split(group.get(rows, beat), " ")
+            @name = group.get(parts, 0)
+            @x = group.get(parts, 1)
+            @last = group.get(parts, group.count(parts) - 1)
+            @y = tables.token_number(layout, last)
+            (group.count(parts) == 4) {
+                y = tables.token_number(layout, group.get(parts, 2))
+            }
+            @got = tables.shown_hex(computed(name, tables.token_number(layout, x), y))
+            exam.equal("{label} {name} {x}", got, tables.shown_hex(tables.token_number(layout, last)))
+        }
+    }
+
+    skill swept(exam, layout, name, inputs, label) {
+        drum (inputs) {
+            @x = group.get(inputs, beat)
+            @shown = tables.shown_hex(x)
+            exam.equal("{label} {name} {shown} ~ эталон", tables.shown_hex(computed(name, x, x)), expected(layout, name, x, x))
+        }
+    }
+
+    skill pairs(exam, layout, inputs, label) {
+        drum (inputs) {
+            @y = group.get(inputs, beat)
+            @y_shown = tables.shown_hex(y)
+            drum (inputs) {
+                @x = group.get(inputs, beat)
+                @x_shown = tables.shown_hex(x)
+                exam.equal("{label} atan2 {y_shown} {x_shown} ~ эталон", tables.shown_hex(computed("atan2", y, x)), expected(layout, "atan2", y, x))
+            }
+        }
+    }
+
+    skill close(a, b, tolerance) {
+        @gap = numbers.difference(a, b)
+        (gap.negative == yes) {
+            gap = gap.negated()
+        }
+        out order.less_or_equal(gap, tolerance)
+    }
+
+    skill doubled(exam, layout, start, label) {
+        @tolerance = bits.rounded(layout, no, [1], -45)
+        (layout.fraction_bits < 30) {
+            tolerance = bits.rounded(layout, no, [1], -18)
+        }
+        @two = numbers.integer(layout, 2)
+        @x = start
+        @leap = numbers.integer(layout, 512)
+        drum ((layout.bias() - 1) / 9) {
+            @sine = angles.sine(x)
+            @cosine = angles.cosine(x)
+            @wide_x = numbers.product(x, two)
+            @shown = tables.shown_hex(wide_x)
+            @twice = numbers.product(two, numbers.product(sine, cosine))
+            exam.confirms("{label} sin 2x = 2 sin x cos x, 2x = {shown}", close(angles.sine(wide_x), twice, tolerance))
+            @squares = numbers.difference(numbers.product(cosine, cosine), numbers.product(sine, sine))
+            exam.confirms("{label} cos 2x = cos²x − sin²x, 2x = {shown}", close(angles.cosine(wide_x), squares, tolerance))
+            x = numbers.product(x, leap)
+        }
+    }
+}
+
+program() {
+    @formats = Ieee754 {}
+    @exam = Mantis {}
+    @sweep = Sweep {}
+    @reader = Oracle {}
+    @numbers = Arithmetic {}
+    sweep.table(exam, formats.double(), ROWS64, "f64")
+    sweep.table(exam, formats.single(), ROWS32, "f32")
+    @layouts = [formats.double(), formats.single()]
+    @labels = ["f64", "f32"]
+    drum (2) {
+        @layout = group.get(layouts, beat)
+        @label = group.get(labels, beat)
+        @step = reader.token_number(layout, "=0.37")
+        @slope = reader.token_number(layout, "=0.0307")
+        @grid = []
+        @small = []
+        @inside = []
+        @thirty_second = numbers.integer(layout, 32)
+        drum (61) {
+            @k = beat - 30
+            ((k == 0) == no) {
+                grid = group.add(grid, numbers.product(numbers.integer(layout, k), step))
+                inside = group.add(inside, numbers.ratio(numbers.integer(layout, k), thirty_second))
+                inside = group.add(inside, numbers.product(numbers.integer(layout, k), slope))
+            }
+        }
+        @tiny = step
+        @two = numbers.integer(layout, 2)
+        drum (40) {
+            tiny = numbers.ratio(tiny, two)
+            small = group.add(small, tiny)
+            small = group.add(small, tiny.negated())
+        }
+        @few = []
+        drum (13) {
+            @k = beat - 6
+            ((k == 0) == no) {
+                few = group.add(few, numbers.product(numbers.integer(layout, k), step))
+            }
+        }
+        sweep.swept(exam, layout, "sin", grid, label)
+        sweep.swept(exam, layout, "sin", small, label)
+        sweep.swept(exam, layout, "cos", grid, label)
+        sweep.swept(exam, layout, "tan", grid, label)
+        sweep.swept(exam, layout, "tan", small, label)
+        sweep.swept(exam, layout, "asin", inside, label)
+        sweep.swept(exam, layout, "acos", inside, label)
+        sweep.swept(exam, layout, "atan", grid, label)
+        sweep.swept(exam, layout, "atan", small, label)
+        sweep.pairs(exam, layout, few, label)
+        sweep.doubled(exam, layout, reader.token_number(layout, "=1.37"), label)
+    }
+    out exam.done()
+}

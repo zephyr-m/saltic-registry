@@ -1,13 +1,13 @@
 # Эталоны для wire: контрольная сумма интернета (RFC 1071) — пример из самого
 # RFC 1071 (раздел 3) и случайные буферы 0…300 байт (чётные и нечётные), плюс
-# числа 16 и 32 бита struct «!H» / «!I». Пишет registry/libraries/wire/checks/cases.saltic:
+# числа 16 и 32 бита struct «!H» / «!I». Пишет registry/libraries/data/encoding/wire/checks/cases.saltic:
 # SUMS — [hex буфера, контрольная сумма]; NUMBERS — [hex 4 байтов, слово с 0, длинное].
 #   python3 -I workbench/references/wire.py
 import os
 import random
 import struct
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "wire", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "data", "encoding", "wire", "checks")
 rng = random.Random(2026_11_24)
 
 

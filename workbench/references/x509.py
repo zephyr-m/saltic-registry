@@ -16,7 +16,7 @@
 #   python3 -I workbench/references/x509.py
 import os, ssl, subprocess, tempfile, time
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "x509", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "crypto", "trust", "x509", "checks")
 BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 
 def walk(data, at):

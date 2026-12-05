@@ -5,7 +5,7 @@
 #   python3 workbench/references/x25519.py
 import os, random, subprocess, tempfile
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "x25519", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "crypto", "keys", "x25519", "checks")
 rng = random.Random(2026_11_22)
 PRIVATE = bytes.fromhex("302e020100300506032b656e04220420")
 PUBLIC = bytes.fromhex("302a300506032b656e032100")

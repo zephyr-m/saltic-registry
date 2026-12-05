@@ -3,7 +3,7 @@
 # (Миллер — Рабин на random.Random с зерном) — 2048, 1025 (emLen на байт
 # короче n), 1024, 256 бит (для ошибок длины). И тест-векторы Wycheproof —
 # по ним же проверяется сам эталон: valid → он принимает, invalid → отвергает.
-# Пишет в registry/libraries/rsa/checks/:
+# Пишет в registry/libraries/crypto/keys/rsa/checks/:
 #   cases.saltic   — KEYS [имя, n, e, d, p, q, dP, dQ, qInv] (hex),
 #                    SIGNS [ключ, «pkcs1»|«pss», сообщение, соль, подпись],
 #                    VERIFIES [ключ, «pkcs1»|«pss», сообщение, подпись, длина соли, ответ]
@@ -20,7 +20,7 @@
 #   python3 -I workbench/references/rsa.py <папка>
 import hashlib, json, os, random, sys
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "rsa", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "crypto", "keys", "rsa", "checks")
 PREFIXES = {"sha256": bytes([48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]),
             "sha384": bytes([48, 65, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 4, 48]),
             "sha512": bytes([48, 81, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 3, 5, 0, 4, 64])}

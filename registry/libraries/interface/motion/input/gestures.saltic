@@ -1,0 +1,304 @@
+-- gestures — ядро жестов, верхнее над ядром событий os/input/events
+-- (docs/os/EVENTS.md): изменения нижнего ядра → жесты фиксированного словаря
+-- (первая версия, решение автора 17.11.2026): клик, двойной клик, колесо,
+-- набор текста; с 21.11 — нажатие клавиши без знака (стрелки, Home, End,
+-- Delete, страницы) и Ctrl; с 25.11 — перетаскивание левой и средней.
+-- Программа своих жестов не задаёт, словарь пополняет автор.
+-- Канал не важен: мышь, другая машина или агент дают те же изменения.
+-- Имена нижнего ядра — POINTER_X / POINTER_Y (место, events.pair),
+-- POINTER_LEFT (счётчик нажатий левой, events.bump), POINTER_WHEEL (сумма
+-- шагов колеса: вниз — плюс), POINTER_WHEEL_X (то же вбок: вправо — плюс; с
+-- 03.12.2026), TYPED (счётчик набранного, знак — в text),
+-- KEY и имя клавиши (key.left… — счётчик нажатий, events.bump), CTRL (1 —
+-- зажат, 0 — отпущен), POINTER_LEFT_HELD / POINTER_MIDDLE_HELD (кнопка: 1 —
+-- зажата, 0 — отпущена). Знак, набранный с зажатым Ctrl, — не набор, а нажатие
+-- PRESS с этим знаком (Ctrl+S — PRESS «s», ctrl yes); у клика тоже есть ctrl.
+-- HELD и подпись клавиши (held.Ctrl, held.S… — 1 зажата, 0 отпущена; с
+-- 04.12.2026, призраки клавиш Infinity Mind) — любая клавиша, и Shift, Alt, Super.
+-- Место жеста — где был указатель в момент изменения; что под ним, решает
+-- программа (jtml.hit) — переезд попадания сюда ещё впереди.
+--
+-- Kind — CLICK, DOUBLE, WHEEL, TYPE, PRESS, DRAG (указатель сдвинулся с зажатой кнопкой),
+--     MIDDLE (щелчок средней: отпущена без сдвига; с 02.12.2026), HOLD (клавиша
+--     зажата — amount 1 или отпущена — amount 0, подпись в text; с 04.12.2026),
+--     RIGHT (нажата правая кнопка — из POINTER_RIGHT, счётчика нажатий; с 04.12.2026)
+-- Gesture { kind, x, y, amount, text, ctrl, time, dx, dy } — amount — шагов колеса,
+--     text — знак набора, имя клавиши нажатия (left, right, up, down, home, end,
+--     delete, page_up, page_down — без KEY) или кнопка тяги (left, middle);
+--     ctrl — зажат ли Ctrl; dx, dy — сдвиг тяги от прошлого места; across — колесо
+--     вбок (WHEEL из POINTER_WHEEL_X)
+-- Drained { core, gestures } — ядро без прочитанного и жесты по порядку
+-- Reader { x, y, wheel, wheel_x, ctrl, left_held, middle_held, middle_moved, last_time, last_x,
+--     last_y } —
+--     хозяин модуля (закон 22), что ядро жестов помнит: read(change) -> [Gesture]
+--     (клик — один, клик рядом и вскоре после прошлого — ещё и двойной); drain(kernel)
+--     -> Drained; dragged(dx, dy, time) -> тяга каждой зажатой кнопки; apart(a, b) -> |a − b|
+-- DOUBLE_TIME — мс между кликами двойного; NEAR — на сколько точек можно
+--     сдвинуться между ними
+
+use core.str
+use core.group
+use registry.libraries.interface.motion.input.events
+
+POINTER_X = "pointer.x"
+POINTER_Y = "pointer.y"
+POINTER_LEFT = "pointer.left"
+POINTER_WHEEL = "pointer.wheel"
+POINTER_WHEEL_X = "pointer.wheel.x"
+POINTER_LEFT_HELD = "pointer.left.held"
+POINTER_MIDDLE_HELD = "pointer.middle.held"
+TYPED = "keyboard.typed"
+KEY = "key."
+CTRL = "key.ctrl"
+HELD = "held."
+POINTER_RIGHT = "pointer.right"
+DOUBLE_TIME = 400
+NEAR = 4
+
+Kind = enum {
+    CLICK,
+    DOUBLE,
+    WHEEL,
+    TYPE,
+    PRESS,
+    DRAG,
+    MIDDLE,
+    HOLD,
+    RIGHT
+}
+
+Gesture = Box {
+    kind = Kind.CLICK,
+    x = 0,
+    y = 0,
+    amount = 0,
+    text = "",
+    ctrl = no,
+    time = 0,
+    dx = 0,
+    dy = 0,
+    across = no
+}
+
+Drained = Box {
+    core = events.Core {},
+    gestures = []
+}
+
+Reader = Box {
+    x = 0,
+    y = 0,
+    wheel = 0,
+    wheel_x = 0,
+    ctrl = no,
+    left_held = no,
+    middle_held = no,
+    middle_moved = no,
+    last_time = -1000000,
+    last_x = -1000,
+    last_y = -1000,
+    events_ops = events.Events {}
+
+    skill read(change) {
+        pick {
+            (change.id == POINTER_X) {
+                @moved = change.number - x
+                x = change.number
+                out dragged(moved, 0, change.time)
+            }
+            (change.id == POINTER_Y) {
+                @moved = change.number - y
+                y = change.number
+                out dragged(0, moved, change.time)
+            }
+            (change.id == POINTER_LEFT_HELD) {
+                left_held = (change.number == 1)
+                out []
+            }
+            (change.id == POINTER_MIDDLE_HELD) {
+                middle_held = (change.number == 1)
+                (middle_held == yes) {
+                    middle_moved = no
+                    out []
+                }
+                (middle_moved == yes) {
+                    out []
+                }
+                out [
+                    Gesture {
+                        kind = Kind.MIDDLE,
+                        x = x,
+                        y = y,
+                        ctrl = ctrl,
+                        time = change.time
+                    }
+                ]
+            }
+            (change.id == POINTER_RIGHT) {
+                out [
+                    Gesture {
+                        kind = Kind.RIGHT,
+                        x = x,
+                        y = y,
+                        ctrl = ctrl,
+                        time = change.time
+                    }
+                ]
+            }
+            (change.id == POINTER_LEFT) {
+                @made = [
+                    Gesture {
+                        kind = Kind.CLICK,
+                        x = x,
+                        y = y,
+                        ctrl = ctrl,
+                        time = change.time
+                    }
+                ]
+                @quick = (change.time - last_time <= DOUBLE_TIME)
+                (apart(x, last_x) > NEAR) {
+                    quick = no
+                }
+                (apart(y, last_y) > NEAR) {
+                    quick = no
+                }
+                last_time = change.time
+                last_x = x
+                last_y = y
+                (quick == yes) {
+                    made = group.add(made, Gesture {
+                        kind = Kind.DOUBLE,
+                        x = x,
+                        y = y,
+                        time = change.time
+                    })
+                    last_time = -1000000
+                }
+                out made
+            }
+            (change.id == POINTER_WHEEL) {
+                @step = change.number - wheel
+                wheel = change.number
+                out [Gesture {
+                    kind = Kind.WHEEL,
+                    x = x,
+                    y = y,
+                    amount = step,
+                    ctrl = ctrl,
+                    time = change.time
+                }]
+            }
+            (change.id == POINTER_WHEEL_X) {
+                @step_x = change.number - wheel_x
+                wheel_x = change.number
+                out [Gesture {
+                    kind = Kind.WHEEL,
+                    x = x,
+                    y = y,
+                    amount = step_x,
+                    ctrl = ctrl,
+                    time = change.time,
+                    across = yes
+                }]
+            }
+            (change.id == CTRL) {
+                ctrl = (change.number == 1)
+                out []
+            }
+        }
+        (str.starts_with(change.id, HELD) == yes) {
+            out [Gesture {
+                kind = Kind.HOLD,
+                x = x,
+                y = y,
+                amount = change.number,
+                text = str.slice(change.id, str.bytes(HELD), str.bytes(change.id)),
+                ctrl = ctrl,
+                time = change.time
+            }]
+        }
+        (str.starts_with(change.id, KEY) == yes) {
+            out [
+                Gesture {
+                    kind = Kind.PRESS,
+                    x = x,
+                    y = y,
+                    text = str.slice(change.id, str.bytes(KEY), str.bytes(change.id)),
+                    ctrl = ctrl,
+                    time = change.time
+                }
+            ]
+        }
+        (change.id == TYPED) {
+            @kind = Kind.TYPE
+            (ctrl == yes) {
+                kind = Kind.PRESS
+            }
+            out [
+                Gesture {
+                    kind = kind,
+                    x = x,
+                    y = y,
+                    text = change.text,
+                    ctrl = ctrl,
+                    time = change.time
+                }
+            ]
+        }
+        out []
+    }
+
+    skill dragged(dx, dy, time) {
+        @made = []
+        ((dx == 0) ○ (dy == 0)) {
+            out made
+        }
+        (left_held == yes) {
+            made = group.add(made, Gesture {
+                kind = Kind.DRAG,
+                x = x,
+                y = y,
+                text = "left",
+                ctrl = ctrl,
+                time = time,
+                dx = dx,
+                dy = dy
+            })
+        }
+        (middle_held == yes) {
+            middle_moved = yes
+            made = group.add(made, Gesture {
+                kind = Kind.DRAG,
+                x = x,
+                y = y,
+                text = "middle",
+                ctrl = ctrl,
+                time = time,
+                dx = dx,
+                dy = dy
+            })
+        }
+        out made
+    }
+
+    skill drain(kernel) {
+        @rest = kernel
+        @made = []
+        drum (kernel.queue) {
+            @taken = events_ops.events_take(rest)
+            rest = taken.core
+            made = group.concat(made, read(taken.change))
+        }
+        out Drained {
+            core = rest,
+            gestures = made
+        }
+    }
+
+    skill apart(a, b) {
+        (a > b) {
+            out a - b
+        }
+        out b - a
+    }
+}
