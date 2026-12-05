@@ -1,10 +1,8 @@
--- hello — приветствия TLS 1.3 (RFC 8446 §4.1), ребёнок tls13: ClientHello с
--- наборами TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 (с tls13 12) и
--- TLS_CHACHA20_POLY1305_SHA256 (с tls13 14), группами X25519 и secp256r1,
--- подписями — что trust проверяет (SIGNATURES), версией 1.3, именем сервера
--- (SNI) и ALPN (RFC 7301, с tls13 14); разбор ServerHello — группа, ключ
--- сервера и набор; HelloRetryRequest (§4.1.4) — группа, cookie и набор;
--- EncryptedExtensions — протокол ALPN. С tls13 15 предлагает и TLS 1.2 (older):
+-- hello — приветствия TLS 1.3 (RFC 8446 §4.1), ребёнок tls13: ClientHello с наборами
+-- AES_128_GCM, AES_256_GCM (с 12), CHACHA20_POLY1305 (с 14), группами X25519, secp256r1
+-- и secp384r1 (с 16), подписями trust (SIGNATURES), версией 1.3, SNI и ALPN (с 14);
+-- разбор ServerHello — группа, ключ и набор; HelloRetryRequest — группа, cookie и
+-- набор; EncryptedExtensions — ALPN. С tls13 15 предлагает и TLS 1.2 (older):
 -- 0x0303, наборы TWELVE, ec_point_formats, EMS, пустой renegotiation_info.
 --
 -- Hello { net, older } — net — wire.Wire (16 бит старшим вперёд); older — yes:
@@ -22,7 +20,8 @@
 --         HelloRetryRequest), NotTls13, UnsupportedSuite, UnsupportedGroup
 --     selected(message, offered) -> протокол ALPN из EncryptedExtensions или
 --         «» (сервер не выбрал); не из offered — UnofferedProtocol; BadHello
---     width(kind) -> байт доли группы (X25519 — 32, secp256r1 — 65); UnsupportedGroup
+--     width(kind) -> байт доли группы (X25519 — 32, secp256r1 — 65, secp384r1 — 97);
+--         UnsupportedGroup; secret_width(kind) -> байт секрета (48 у secp384r1, иначе 32)
 -- Внутри: short(n) -> 2 байта; extension(kind, data) -> расширение;
 --     fields(message) -> [версия, группа, доля, cookie, набор]; RETRY — random
 --     HelloRetryRequest; SUITE, SUITE384, CHACHA — наборы 0x1301, 0x1302,
@@ -42,6 +41,7 @@ CHACHA = 4867
 SIGNATURES = [0, 16, 4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1]
 X25519 = 29
 SECP256R1 = 23
+SECP384R1 = 24
 VERSION = 772
 KEY_SHARE = 51
 VERSIONS = 43
@@ -72,14 +72,24 @@ Hello = Box {
         (kind == SECP256R1) {
             out 65
         }
+        (kind == SECP384R1) {
+            out 97
+        }
         out error.UnsupportedGroup
+    }
+
+    skill secret_width(kind) {
+        (kind == SECP384R1) {
+            out 48
+        }
+        out 32
     }
 
     skill client(random, session, kind, public, host, cookie, protocols) {
         @name = str.to_bytes(host)
         @size = bytes.count(name)
         @named = extension(0, bytes.joined([short(size + 3), bytes.from_group([0]), short(size), name]))
-        @groups = extension(10, bytes.from_group([0, 4, 0, X25519, 0, SECP256R1]))
+        @groups = extension(10, bytes.from_group([0, 6, 0, X25519, 0, SECP256R1, 0, SECP384R1]))
         @signatures = extension(13, bytes.from_group(SIGNATURES))
         @versions = extension(VERSIONS, bytes.from_group([2, VERSION / 256, VERSION % 256]))
         (older) {

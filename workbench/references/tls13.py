@@ -4,7 +4,7 @@
 # derived), SHA-384 — с openssl kdf 3.6 (early secret, derived, «traffic upd»,
 # «key»). KeyUpdate (§7.2) — секрет N+1 = Expand-Label(N, «traffic upd», «», Hash.length).
 # ClientHello собран по RFC 8446 §4.1.2 на struct (наборы 0x1301 и 0x1302,
-# группы X25519 и secp256r1, доля одной группы, cookie, подписи 8 схем), ServerHello и
+# группы X25519, secp256r1 и secp384r1 (с tls13 16), доля одной группы, cookie, подписи 8 схем), ServerHello и
 # HelloRetryRequest — разобранные эталонные ответы (обычные, не 1.3, чужой шифр
 # и группа); пример RFC 8448 §5 «HelloRetryRequest» (X25519 → P-256 с cookie)
 # — байты из RFC, сверены здесь: длины, ECDH P-256 на целых Python по SEC 1
@@ -94,7 +94,7 @@ def names(protocols):
 def client(rand, session, group, public, host, cookie, protocols=HTTP):
     name = host.encode()
     exts = ext(0, struct.pack(">HBH", len(name) + 3, 0, len(name)) + name)
-    exts += ext(10, struct.pack(">HHH", 4, 0x001d, 0x0017))
+    exts += ext(10, struct.pack(">HHHH", 6, 0x001d, 0x0017, 0x0018))
     exts += ext(13, struct.pack(">9H", 16, 0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601))
     exts += ext(43, bytes([2]) + struct.pack(">H", 0x0304))
     exts += ext(51, struct.pack(">HHH", len(public) + 4, group, len(public)) + public)
@@ -205,11 +205,14 @@ rows.append(["server", HRR.hex(), "", "", "", "Retry"])
 rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0303, 0x001d, noise(32)).hex(), "", "", "", "NotTls13"])
 r, s, key = noise(32), noise(32), noise(32)
 rows.append(["server", server(r, s, 0x1303, 0x0304, 0x001d, key).hex(), "29", key.hex(), "4867", ""])
-rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0304, 0x0018, noise(97)).hex(), "", "", "", "UnsupportedGroup"])
+r, s, key = noise(32), noise(32), noise(97)
+rows.append(["server", server(r, s, 0x1301, 0x0304, 0x0018, key).hex(), "24", key.hex(), "4865", ""])
+rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0304, 0x0019, noise(133)).hex(), "", "", "", "UnsupportedGroup"])
 rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0304, 0x0017, noise(32)).hex(), "", "", "", "BadHello"])
 rows.append(["retry", HRR.hex(), "23", COOKIE.hex(), "4865", ""])
 rows.append(["retry", hrr(0x1301, 0x0304, 0x0017, b"").hex(), "23", "", "4865", ""])
-rows.append(["retry", hrr(0x1301, 0x0304, 0x0018, b"").hex(), "", "", "", "UnsupportedGroup"])
+rows.append(["retry", hrr(0x1301, 0x0304, 0x0018, b"").hex(), "24", "", "4865", ""])
+rows.append(["retry", hrr(0x1301, 0x0304, 0x0019, b"").hex(), "", "", "", "UnsupportedGroup"])
 rows.append(["retry", hrr(0x1301, 0x0303, 0x0017, b"").hex(), "", "", "", "NotTls13"])
 rows.append(["retry", hrr(0x1303, 0x0304, 0x0017, b"").hex(), "23", "", "4867", ""])
 rows.append(["retry", SH2.hex(), "", "", "", "BadHello"])
