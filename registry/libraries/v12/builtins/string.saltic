@@ -8,15 +8,17 @@
 -- просьба "string" или "number"), потом метод работает с простыми
 -- значениями (string_run; методы — string_methods). Кадр — StringFrame.
 --
--- StringFrame { name, receiver, args, spec, position, constructing }
+-- StringFrame { name, receiver, args, spec, position, constructing, phase, at,
+--     found, source } — replace с функцией: "call" — ждём её ответ, "text" — его
+--     строку; где нашли, что нашли, в какой строке
 -- Strings { kinds, weaving, js, problem, frames, kind_out, callee_out,
---     receiver_out, args_out, value_out, methods }
+--     receiver_out, args_out, value_out, methods, array_shape }
 --     string_called(room, name, receiver, args, constructing, shape) ->
 --         NeedsCall или итог; TypeError (shape — String.prototype)
 --     string_resumed(room, got, shape) — дальше; frame_dropped()
 --     string_wrapped(room, v, shape) -> номер обёртки строки v
 -- Внутри: spec_of(name); need_at(spec, p) -> знак позиции p (-1 — this);
---     coerce_step(room, shape); string_run(room, shape)
+--     coerce_step(room, shape); string_run(room, shape); replace_done(got)
 
 use core.str
 use core.group
@@ -31,7 +33,11 @@ StringFrame = Box {
     args = [],
     spec = "",
     position = -1,
-    constructing = no
+    constructing = no,
+    phase = "",
+    at = 0,
+    found = strand.Strand {},
+    source = strand.Strand {}
 }
 
 Strings = Box {
@@ -45,7 +51,8 @@ Strings = Box {
     receiver_out = datum.Value {},
     args_out = [],
     value_out = datum.Value {},
-    methods = string_methods.StringMethods {}
+    methods = string_methods.StringMethods {},
+    array_shape = -1
 
     skill string_wrapped(room, v, shape) {
         @made = room.created(shape)
@@ -122,7 +129,11 @@ Strings = Box {
                 problem = "метод строки у undefined или null"
                 out error.TypeError
             }
-            (((v.kind == datum.Kind.OBJECT) ○ ((need == "-") == no)) == yes) {
+            @passed = ((need == "?") ○ (v.kind == datum.Kind.OBJECT))
+            (passed == yes) {
+                passed = ((room.callable_of(v.handle) == -1) == no)
+            }
+            ((((v.kind == datum.Kind.OBJECT) ○ ((need == "-") == no)) ○ (passed == no)) == yes) {
                 kind_out = "string"
                 (need == "n") {
                     kind_out = "number"
@@ -137,6 +148,18 @@ Strings = Box {
 
     skill string_resumed(room, got, shape) {
         @frame = group.get(frames, group.count(frames) - 1)
+        (frame.phase == "call") {
+            (got.kind == datum.Kind.OBJECT) {
+                frame.phase = "text"
+                kind_out = "string"
+                value_out = kinds.copied(got)
+                out error.NeedsCall
+            }
+            out replace_done(got)
+        }
+        (frame.phase == "text") {
+            out replace_done(got)
+        }
         @p = frame.position
         pick {
             (p == -1) {
@@ -153,6 +176,28 @@ Strings = Box {
     skill string_run(room, shape) {
         @frame = group.get(frames, group.count(frames) - 1)
         @name = frame.name
+        (name == "String.prototype.replace") {
+            @swap = kinds.argument_at(frame.args, 1)
+            @callable = ((swap.kind == datum.Kind.OBJECT) ○ ((room.callable_of(swap.handle) == -1) == no))
+            (callable == yes) {
+                @s = kinds.as_words(frame.receiver)
+                @pattern = kinds.as_words(kinds.argument_at(frame.args, 0))
+                @at = weaving.sought(s, pattern, 0)
+                (at < 0) {
+                    frame_dropped()
+                    out kinds.words_of(s)
+                }
+                frame.phase = "call"
+                frame.at = at
+                frame.found = pattern
+                frame.source = s
+                kind_out = "call"
+                callee_out = kinds.copied(swap)
+                receiver_out = kinds.undefined_of()
+                args_out = [kinds.words_of(pattern), kinds.figure_of(js.small(at)), kinds.words_of(s)]
+                out error.NeedsCall
+            }
+        }
         @receiver = kinds.copied(frame.receiver)
         @args = []
         drum (frame.args) {
@@ -189,11 +234,21 @@ Strings = Box {
             problem = "{name}: this — не строка"
             out error.TypeError
         }
-        @made = methods.method_run(room, name, receiver, args) rescue |err| {
+        @made = methods.method_run(room, name, receiver, args, array_shape) rescue |err| {
             problem = methods.problem
             out err
         }
         out made
+    }
+
+    skill replace_done(got) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        @s = frame.source
+        @front = weaving.sliced(s, 0, frame.at)
+        @back = weaving.sliced(s, frame.at + weaving.extent(frame.found), weaving.extent(s))
+        @made = weaving.concatenated(weaving.concatenated(front, kinds.as_words(got)), back)
+        frame_dropped()
+        out kinds.words_of(made)
     }
 
     skill frame_dropped() {
