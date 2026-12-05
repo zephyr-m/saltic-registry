@@ -6,14 +6,16 @@
 -- строчными (core.str.lower), основа — первые STEM букв: «пакеты» и «пакетов»
 -- — одно, «карта» и «карты» — одно; слова короче SHORT букв не считаются.
 --
--- Bm25 { postings, lengths, total } — слово → [документ, частота, …] (core.dict),
---     длины документов в словах, сумма длин
+-- Bm25 { postings, lengths, total, terms } — слово → [документ, частота, …] (core.dict),
+--     длины документов в словах, сумма длин, слова в порядке появления
+--     saved() -> текст индекса («bm25», сумма, длины; строка на слово); loaded(text)
+--         — прочитать его назад (с bm25 2); BadIndex
 --     stems(text) -> основы слов текста по порядку
 --     added(text) -> номер документа (с 0)
 --     ranked(query, limit) -> номера limit лучших документов, лучшие первыми;
 --     joined(numbers) -> «1,2,3» (str.join на числах падает — дыра языка);
 --         scores — их оценки (×1000·Q8) в том же порядке
--- Внутри: log2_q8(top, bottom) -> log₂(top / bottom) ×256; stem(word);
+-- Внутри: numbers_of(text) -> числа из «1,2,3»; log2_q8(top, bottom) -> log₂(top / bottom) ×256; stem(word);
 --     placed_doc(order, values, doc, value, limit) — вставка по убыванию;
 --     STEM, SHORT, K1 (×1000), B (×1000)
 
@@ -30,7 +32,8 @@ Bm25 = Box {
     postings = dict.new(),
     lengths = [],
     total = 0,
-    scores = []
+    scores = [],
+    terms = []
 
     skill joined(numbers) {
         @made = ""
@@ -46,6 +49,63 @@ Bm25 = Box {
         out made
     }
 
+
+    skill numbers_of(text) {
+        @made = []
+        @value = 0
+        @digits = 0
+        @size = str.bytes(text)
+        drum (size + 1) {
+            @code = 44
+            (beat < size) {
+                code = str.byte(text, beat)
+            }
+            ((code == 44) == no) {
+                value = value * 10 + code - 48
+                digits = digits + 1
+            }
+            (((code == 44) ○ (digits > 0)) == yes) {
+                made = group.add(made, value)
+                value = 0
+                digits = 0
+            }
+        }
+        out made
+    }
+
+    skill saved() {
+        @lines = []
+        @sizes = joined(lengths)
+        lines = group.add(lines, "bm25\t{total}\t{sizes}")
+        drum (terms) {
+            @one = group.get(terms, beat)
+            @list = joined(dict.get(postings, one))
+            lines = group.add(lines, "{one}\t{list}")
+        }
+        out str.join(lines, "\n")
+    }
+
+    skill loaded(text) {
+        @lines = str.lines(text)
+        @head = str.split(group.get(lines, 0), "\t")
+        ((group.get(head, 0) == "bm25") == no) {
+            out error.BadIndex
+        }
+        @sum = numbers_of(group.get(head, 1))
+        total = group.get(sum, 0)
+        lengths = numbers_of(group.get(head, 2))
+        postings = dict.new()
+        terms = []
+        drum (group.count(lines) - 1) {
+            @parts = str.split(group.get(lines, beat + 1), "\t")
+            (group.count(parts) == 2) {
+                @one = group.get(parts, 0)
+                terms = group.add(terms, one)
+                dict.set(postings, one, numbers_of(group.get(parts, 1)))
+            }
+        }
+        out none
+    }
     skill stem(word) {
         (str.count(word) <= STEM) {
             out word
@@ -103,6 +163,9 @@ Bm25 = Box {
             @list = []
             (dict.has(postings, one) == yes) {
                 list = dict.get(postings, one)
+            }
+            (dict.has(postings, one) == no) {
+                terms = group.add(terms, one)
             }
             dict.set(postings, one, group.add(group.add(list, doc), dict.get(counts, one)))
         }
