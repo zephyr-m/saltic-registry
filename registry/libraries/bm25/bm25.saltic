@@ -1,0 +1,202 @@
+-- bm25 — словесный поиск Okapi BM25 (решение автора 06.12.2026: гибрид с векторами
+-- вместо медленного реранкера; основа любого поиска, и браузера тоже). Всё в
+-- целых, без дробных: idf = log₂((N + 1) / (df + ½)) в фиксированной точке Q8
+-- (целый логарифм возведением в квадрат), доля частоты — ×1000 с k1 = 1.2 и b = 0.75.
+-- Слова — буквы и цифры (UTF-8 буквы любых языков, «_» и прочее — разделители),
+-- строчными (core.str.lower), основа — первые STEM букв: «пакеты» и «пакетов»
+-- — одно, «карта» и «карты» — одно; слова короче SHORT букв не считаются.
+--
+-- Bm25 { postings, lengths, total } — слово → [документ, частота, …] (core.dict),
+--     длины документов в словах, сумма длин
+--     stems(text) -> основы слов текста по порядку
+--     added(text) -> номер документа (с 0)
+--     ranked(query, limit) -> номера limit лучших документов, лучшие первыми;
+--     joined(numbers) -> «1,2,3» (str.join на числах падает — дыра языка);
+--         scores — их оценки (×1000·Q8) в том же порядке
+-- Внутри: log2_q8(top, bottom) -> log₂(top / bottom) ×256; stem(word);
+--     placed_doc(order, values, doc, value, limit) — вставка по убыванию;
+--     STEM, SHORT, K1 (×1000), B (×1000)
+
+use core.str
+use core.group
+use core.dict
+
+STEM = 4
+SHORT = 3
+K1 = 1200
+B = 750
+
+Bm25 = Box {
+    postings = dict.new(),
+    lengths = [],
+    total = 0,
+    scores = []
+
+    skill joined(numbers) {
+        @made = ""
+        drum (numbers) {
+            @one = group.get(numbers, beat)
+            (beat == 0) {
+                made = "{one}"
+            }
+            (beat > 0) {
+                made = "{made},{one}"
+            }
+        }
+        out made
+    }
+
+    skill stem(word) {
+        (str.count(word) <= STEM) {
+            out word
+        }
+        @made = ""
+        drum (STEM) {
+            @piece = str.letter(word, beat)
+            made = "{made}{piece}"
+        }
+        out made
+    }
+
+    skill stems(text) {
+        @low = str.lower(text)
+        @found = []
+        @start = -1
+        @size = str.bytes(low)
+        drum (size + 1) {
+            @code = 32
+            (beat < size) {
+                code = str.byte(low, beat)
+            }
+            @letter = ((((code >= 97) ○ (code <= 122)) ○○ ((code >= 48) ○ (code <= 57))) ○○ (code >= 128))
+            (((letter == yes) ○ (start < 0)) == yes) {
+                start = beat
+            }
+            (((letter == no) ○ (start >= 0)) == yes) {
+                @word = str.slice(low, start, beat)
+                (str.count(word) >= SHORT) {
+                    found = group.add(found, stem(word))
+                }
+                start = -1
+            }
+        }
+        out found
+    }
+
+    skill added(text) {
+        @doc = group.count(lengths)
+        @words = stems(text)
+        @counts = dict.new()
+        @order = []
+        drum (words) {
+            @one = group.get(words, beat)
+            (dict.has(counts, one) == yes) {
+                dict.set(counts, one, dict.get(counts, one) + 1)
+            }
+            (dict.has(counts, one) == no) {
+                dict.set(counts, one, 1)
+                order = group.add(order, one)
+            }
+        }
+        drum (order) {
+            @one = group.get(order, beat)
+            @list = []
+            (dict.has(postings, one) == yes) {
+                list = dict.get(postings, one)
+            }
+            dict.set(postings, one, group.add(group.add(list, doc), dict.get(counts, one)))
+        }
+        lengths = group.add(lengths, group.count(words))
+        total = total + group.count(words)
+        out doc
+    }
+
+    skill log2_q8(top, bottom) {
+        @whole = 0
+        @value = top
+        @base = bottom
+        drum (64) {
+            (value < base * 2) {
+                leave
+            }
+            base = base * 2
+            whole = whole + 1
+        }
+        @fraction = 0
+        @x = value * 65536 / base
+        drum (8) {
+            x = x * x / 65536
+            fraction = fraction * 2
+            (x >= 131072) {
+                x = x / 2
+                fraction = fraction + 1
+            }
+        }
+        out whole * 256 + fraction
+    }
+
+    skill placed_doc(order, values, doc, value, limit) {
+        @at = group.count(order)
+        drum (group.count(order)) {
+            (value > group.get(values, beat)) {
+                at = beat
+                leave
+            }
+        }
+        @docs = group.concat(group.add(group.slice(order, 0, at), doc), group.slice(order, at, group.count(order)))
+        @marks = group.concat(group.add(group.slice(values, 0, at), value), group.slice(values, at, group.count(values)))
+        (group.count(docs) > limit) {
+            docs = group.slice(docs, 0, limit)
+            marks = group.slice(marks, 0, limit)
+        }
+        scores = marks
+        out docs
+    }
+
+    skill ranked(query, limit) {
+        @count = group.count(lengths)
+        (count == 0) {
+            scores = []
+            out []
+        }
+        @average = total * 1000 / count
+        @sums = dict.new()
+        @touched = []
+        @words = stems(query)
+        drum (words) {
+            @one = group.get(words, beat)
+            (dict.has(postings, one) == yes) {
+                @list = dict.get(postings, one)
+                @df = group.count(list) / 2
+                @idf = log2_q8((count + 1) * 2, df * 2 + 1)
+                drum (df) {
+                    @doc = group.get(list, beat * 2)
+                    @tf = group.get(list, beat * 2 + 1)
+                    @size = group.get(lengths, doc)
+                    @norm = 1000 - B + B * size * 1000 / average
+                    @part = tf * (K1 + 1000) * 1000 / (tf * 1000 + K1 * norm / 1000)
+                    @key = "{doc}"
+                    (dict.has(sums, key) == no) {
+                        dict.set(sums, key, 0)
+                        touched = group.add(touched, doc)
+                    }
+                    dict.set(sums, key, dict.get(sums, key) + idf * part)
+                }
+            }
+        }
+        @order = []
+        scores = []
+        drum (touched) {
+            @doc = group.get(touched, beat)
+            @value = dict.get(sums, "{doc}")
+            @worst = 0
+            (group.count(scores) > 0) {
+                worst = group.get(scores, group.count(scores) - 1)
+            }
+            (((group.count(order) < limit) ○○ (value > worst)) == yes) {
+                order = placed_doc(order, scores, doc, value, limit)
+            }
+        }
+        out order
+    }
+}
