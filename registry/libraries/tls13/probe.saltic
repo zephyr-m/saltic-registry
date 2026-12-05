@@ -1,22 +1,56 @@
 -- probe — живая проба tls13 (не проверка: нужна сеть или сервер): из папки
 -- пакета `saltic probe.saltic <бинарник>`, потом `<бинарник> <хост> <порт> <путь>` —
 -- рукопожатие (ALPN — с tls13 14, версия TLS — с tls13 15), GET <путь> с Host и
--- ответ целиком. Локально: openssl s_server
+-- ответ целиком. `<бинарник> sites 443 /` — обход всех сайтов из SITES (строка
+-- на сайт: версия, время рукопожатия, строка статуса; в конце — сколько из
+-- скольких; 05.12.2026: 22 из 22, mail.ru — TLS 1.2). Локально: openssl s_server
 -- -accept 127.0.0.1:4433 -cert … -key … -tls1_3 -ciphersuites
 -- TLS_AES_128_GCM_SHA256 -groups X25519 -www, хост 127.0.0.1 порт 4433 путь /.
+-- SITES — список сайтов пробника, по имени на строку
 
 use io
+use io.file
 use core.str
 use core.time
 use core.group
 use craft.text.parse
 use tls13
 
+SITES = "sites.txt"
+
 program(host, port, path) {
+    @digits = Parse {}
+    @number = digits.parse_number(port)
+    (host == "sites") {
+        @names = group.without(str.lines(file.read(SITES)), "")
+        @opened = 0
+        drum (names) {
+            @site = group.get(names, beat)
+            @started = time.now()
+            @tls = Tls13 {}
+            @reached = yes
+            tls.connect(site, number) rescue |err| {
+                io.show("{site}: не открылся — {err}")
+                reached = no
+            }
+            @shaken = time.now() - started
+            @version = tls.version
+            (reached == yes) {
+                tls.send(str.to_bytes("GET {path} HTTP/1.1\r\nHost: {site}\r\nConnection: close\r\n\r\n"))
+                @answer = str.from_bytes(tls.incoming())
+                @status = group.get(str.lines(answer), 0)
+                io.show("{site}: TLS {version}, {shaken} мс — {status}")
+                tls.close()
+                opened = opened + 1
+            }
+        }
+        @total = group.count(names)
+        io.show("открылось {opened} из {total}")
+        out none
+    }
     @started = time.now()
-    @tls = tls13.Tls13 {}
-    @digits = parse.Parse {}
-    tls.connect(host, digits.parse_number(port))
+    @tls = Tls13 {}
+    tls.connect(host, number)
     @shaken = time.now() - started
     @chain = group.count(tls.certificates)
     @chosen = tls.protocol
