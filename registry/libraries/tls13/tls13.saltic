@@ -1,34 +1,34 @@
 -- tls13 — клиент TLS 1.3 (RFC 8446) на своих кирпичах (решение автора 04.12.2026:
 -- «Saltic всё сам», путь к бирже): имя → адрес (dns), TCP (tcp_linux), 1-RTT, SNI;
--- наборы TLS_AES_128_GCM_SHA256 и TLS_AES_256_GCM_SHA384 (с tls13 12, 05.12.2026:
--- расписание на SHA-384, AES-256-GCM); группы X25519 и secp256r1 (с tls13 11): на
--- HelloRetryRequest — второй ClientHello с долей выбранной группы, переписка с
--- message_hash; KeyUpdate сервера (с tls13 12, §4.6.3) — новые ключи приёма, на
--- request_update — свой KeyUpdate и новые ключи отправки. Ключевое расписание —
--- schedule, записи — record, приветствия — hello; Finished сервера проверяется.
--- Сервер удостоверяет trust: подпись CertificateVerify, цепочка certificates (DER,
--- первым — его) до корня системы (ROOTS) или своего (guard.anchored до connect),
--- имя хоста, сроки (guard.instant). Случайные байты — core.process.random.
+-- наборы TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 (с tls13 12) и
+-- TLS_CHACHA20_POLY1305_SHA256 (с tls13 14); группы X25519 и secp256r1 (с tls13
+-- 11): на HelloRetryRequest — второй ClientHello, переписка с message_hash;
+-- KeyUpdate сервера (§4.6.3); ALPN (RFC 7301, с tls13 14); чтение с пределом
+-- patience (с tls13 14). Ключевое расписание — schedule, записи — record,
+-- приветствия — hello; Finished сервера проверяется. Сервер удостоверяет trust:
+-- подпись CertificateVerify, цепочка до корня системы (ROOTS) или своего
+-- (guard.anchored до connect), имя хоста, сроки. Случайное — core.process.random.
 --
 -- Tls13 { link, pending, inbox, transcript, sending, receiving, upstream,
---     downstream, sent, got, certificates, guard } — TCP, непрочитанные байты,
---     недочитанные сообщения рукопожатия, переписка, ключи и секреты потоков
---     приложения (наш, сервера), номера записей, цепочка, trust.Trust с корнями
---     connect(host, port) — открыть и пожать руки; ошибки dns, tcp_linux, hello,
---         ecdsa, trust, schedule, NoCertificate, BadFinished, Alert,
---         UnexpectedRecord; второй HelloRetryRequest — Retry; HelloRetryRequest с
---         посланной группой или ServerHello с чужой — UnsupportedGroup; набор
---         ServerHello не тот, что в HelloRetryRequest, — UnsupportedSuite
---     send(data); incoming() -> следующий кусок данных приложения; сервер
+--     downstream, sent, got, certificates, guard, protocols, protocol, patience }
+--     — TCP, непрочитанные байты, недочитанные сообщения рукопожатия, переписка,
+--     ключи и секреты потоков приложения, номера записей, цепочка, trust.Trust;
+--     protocols — что предложить в ALPN (PROTOCOLS; [] — без ALPN), protocol —
+--     что выбрал сервер («» — ничего); patience — мс ожидания каждого чтения
+--     (PATIENCE; 0 — без предела; tcp_linux.waiting), тишина дольше — Timeout
+--     connect(host, port) — открыть и пожать руки; ошибки dns, tcp_linux, hello
+--         (UnofferedProtocol — ALPN не из предложенных), ecdsa, trust, schedule,
+--         NoCertificate, BadFinished, Alert, UnexpectedRecord, Retry, Timeout,
+--         UnsupportedGroup, UnsupportedSuite
+--     send(data); incoming() -> следующий кусок данных приложения (Timeout); сервер
 --         закрыл — Closed; KeyUpdate не 0/1 — BadKeyUpdate; close()
 --     waiting(ms) -> yes, если incoming есть с чего начать (tcp_linux.waiting)
 -- Внутри: fresh(count); pull(count); take(count); next_record() -> [тип,
---     заголовок, тело]; message() — сообщение рукопожатия; heard() — хеш
---     переписки; chain(message); offered(kind, secret), agreed(kind, secret,
---     key) — доля и общий секрет группы; handshake(host); posted() — сообщения
---     после рукопожатия (NewSessionTicket — мимо); rekeyed(request) — KeyUpdate
+--     заголовок, тело]; message(); heard() — хеш переписки; chain(message);
+--     offered(kind, secret), agreed(kind, secret, key) — доля и общий секрет;
+--     handshake(host); posted() — после рукопожатия; rekeyed(request) — KeyUpdate
 -- CHUNK, PIECE — байт чтения и записи; HANDSHAKE, CHANGE, ALERT, APPLICATION;
---     FINISHED, CERTIFICATE, VERIFY, KEY_UPDATE — типы сообщений; ROOTS
+--     FINISHED, CERTIFICATE, VERIFY, KEY_UPDATE, ENCRYPTED — типы сообщений; ROOTS
 
 use core.bytes
 use core.group
@@ -53,6 +53,9 @@ FINISHED = 20
 CERTIFICATE = 11
 VERIFY = 15
 KEY_UPDATE = 24
+ENCRYPTED = 8
+PROTOCOLS = ["http/1.1"]
+PATIENCE = 30000
 ROOTS = "/etc/ssl/certs/ca-certificates.crt"
 
 Tls13 = Box {
@@ -74,7 +77,10 @@ Tls13 = Box {
     curve = x25519.X25519 {},
     prime = ecdsa.Ecdsa {},
     names = dns.Dns {},
-    guard = trust.Trust {}
+    guard = trust.Trust {},
+    protocols = PROTOCOLS,
+    protocol = "",
+    patience = PATIENCE
 
     skill fresh(count) {
         @made = bytes.new(count)
@@ -86,6 +92,9 @@ Tls13 = Box {
         drum (count + 1) {
             (bytes.count(pending) >= count) {
                 leave
+            }
+            ((patience > 0) ○ (link.waiting(patience) == no)) {
+                out error.Timeout
             }
             pending = bytes.joined([pending, link.receive(CHUNK)])
         }
@@ -177,7 +186,7 @@ Tls13 = Box {
         @session = fresh(32)
         @chosen = hello.X25519
         @secret = fresh(32)
-        @ours = greet.client(random, session, chosen, offered(chosen, secret), host, bytes.new(0))
+        @ours = greet.client(random, session, chosen, offered(chosen, secret), host, bytes.new(0), protocols)
         transcript = [ours]
         link.send(layer.plain(HANDSHAKE, ours))
         @theirs = message()
@@ -191,7 +200,7 @@ Tls13 = Box {
             suite = group.get(asked, 2)
             plan.suited(suite)
             secret = fresh(32)
-            @again = greet.client(random, session, chosen, offered(chosen, secret), host, group.get(asked, 1))
+            @again = greet.client(random, session, chosen, offered(chosen, secret), host, group.get(asked, 1), protocols)
             transcript = [plan.rehashed(ours), theirs, again]
             link.send(layer.plain(HANDSHAKE, again))
             theirs = message()
@@ -208,6 +217,7 @@ Tls13 = Box {
             out error.UnsupportedSuite
         }
         plan.suited(group.get(answer, 2))
+        layer.suited(group.get(answer, 2))
         @early = plan.handshake(agreed(chosen, secret, group.get(answer, 1)))
         @first = heard()
         @client_side = plan.traffic(early, "c hs traffic", first)
@@ -224,6 +234,9 @@ Tls13 = Box {
                 }
                 transcript = group.add(transcript, next)
                 leave
+            }
+            (kind == ENCRYPTED) {
+                protocol = greet.selected(next, protocols)
             }
             (kind == CERTIFICATE) {
                 certificates = chain(next)

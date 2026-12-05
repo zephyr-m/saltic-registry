@@ -1,29 +1,41 @@
 -- record — записи TLS 1.3 (RFC 8446 §5), ребёнок tls13: открытая запись
--- (тип, 0x0303, длина, данные) и защищённая AES-GCM (ключ 16 байт — AES-128,
--- 32 — AES-256, набор 0x1302 с tls13 12): внутри — данные, настоящий тип и
+-- (тип, 0x0303, длина, данные) и защищённая AEAD набора: AES-GCM (ключ 16
+-- байт — AES-128, 32 — AES-256, набор 0x1302 с tls13 12) или ChaCha20-Poly1305
+-- (набор 0x1303, RFC 8439, с tls13 14): внутри — данные, настоящий тип и
 -- нули; снаружи тип 23; nonce — вектор потока xor номер записи (8 байт старшим
 -- вперёд справа); дополнительные данные — заголовок записи.
 --
--- Record { aead } — aead — aes.gcm.Gcm
+-- Record { galois, poly, chacha } — galois — aes.gcm.Gcm, poly — chacha.aead.Aead,
+--     chacha — yes, если набор 0x1303 (иначе AES-GCM)
+--     suited(suite) — шифр записей набора suite (CHACHA — ChaCha20-Poly1305)
 --     plain(kind, payload) -> открытая запись
 --     sealed(keys, number, kind, payload) -> защищённая запись (keys — [ключ, вектор])
---     unsealed(keys, number, head, body) -> [тип, данные]; Forged (gcm), BadRecord
+--     unsealed(keys, number, head, body) -> [тип, данные]; Forged (gcm, aead), BadRecord
 --     nonce(vector, number) -> nonce записи
--- HEAD — байт заголовка; TAG — байт метки GCM; MOST — предел данных записи
---     (2^14 + 256 у защищённой); APPLICATION — тип 23
+-- HEAD — байт заголовка; TAG — байт метки AEAD; MOST — предел данных записи
+--     (2^14 + 256 у защищённой); APPLICATION — тип 23; CHACHA —
+--     TLS_CHACHA20_POLY1305_SHA256
 
 use core.num
 use core.bytes
 use core.group
 use tarantul.aes.gcm
+use tarantul.chacha.aead
 
 HEAD = 5
 TAG = 16
 MOST = 16640
 APPLICATION = 23
+CHACHA = 4867
 
 Record = Box {
-    aead = gcm.Gcm {}
+    galois = gcm.Gcm {},
+    poly = Aead {},
+    chacha = no
+
+    skill suited(suite) {
+        chacha = (suite == CHACHA)
+    }
 
     skill plain(kind, payload) {
         @size = bytes.count(payload)
@@ -45,15 +57,25 @@ Record = Box {
         @inner = bytes.joined([payload, bytes.from_group([kind])])
         @size = bytes.count(inner) + TAG
         @head = bytes.from_group([APPLICATION, 3, 3, size / 256, size % 256])
-        @cipher = aead.seal(group.get(keys, 0), nonce(group.get(keys, 1), number), head, inner)
-        out bytes.joined([head, cipher])
+        @once = nonce(group.get(keys, 1), number)
+        (chacha) {
+            out bytes.joined([head, poly.seal(group.get(keys, 0), once, head, inner)])
+        }
+        out bytes.joined([head, galois.seal(group.get(keys, 0), once, head, inner)])
     }
 
     skill unsealed(keys, number, head, body) {
         (bytes.count(body) > MOST) {
             out error.BadRecord
         }
-        @inner = aead.open(group.get(keys, 0), nonce(group.get(keys, 1), number), head, body)
+        @once = nonce(group.get(keys, 1), number)
+        @inner = bytes.new(0)
+        (chacha) {
+            inner = poly.open(group.get(keys, 0), once, head, body)
+        }
+        (chacha == no) {
+            inner = galois.open(group.get(keys, 0), once, head, body)
+        }
         @end = bytes.count(inner)
         drum (bytes.count(inner) + 1) {
             (end == 0) {

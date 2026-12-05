@@ -10,11 +10,16 @@
 -- секреты c/s hs traffic; nonce записи (номера до 2^40) — против эталона на
 -- Python hmac и struct (cases.saltic, делает workbench/references/tls13.py);
 -- запись туда и обратно (sealed → unsealed) с ключом 16 и 32 байта и подделка —
--- Forged. Живое рукопожатие — проба с openssl s_server (паспорт).
+-- Forged; с tls13 14 — набор 0x1303 (2 расписания, ServerHello и
+-- HelloRetryRequest), ClientHello с ALPN (http/1.1, h2 и http/1.1, без ALPN),
+-- EncryptedExtensions — выбор ALPN (9: свой, чужой — UnofferedProtocol, битый —
+-- BadHello), запись ChaCha20-Poly1305 туда и обратно. Живое рукопожатие — проба
+-- с openssl s_server (паспорт).
 --
 -- Checks { plan, greet, wire, code, numbers, prime } — check(row) -> «» или что
 --     не сошлось; planned(row) — расписание; renewed_of(row) — KeyUpdate;
---     greeted(row) — ServerHello и HelloRetryRequest; replayed(row) — RFC 8448 §5
+--     greeted(row) — ServerHello и HelloRetryRequest; replayed(row) — RFC 8448 §5;
+--     listed(text) -> протоколы из «a,b»; chose(row) — ALPN; suited(suite) — шифр записи
 -- program() -> none; TestsFailed; Внутри: trip(keys) -> «» или что не сошлось
 
 use io
@@ -137,8 +142,8 @@ Checks = Box {
                 out renewed_of(row)
             }
             (kind == "client") {
-                @made = greet.client(code.decode(group.get(row, 1)), code.decode(group.get(row, 2)), numbers.parse_number(group.get(row, 3)), code.decode(group.get(row, 4)), group.get(row, 5), code.decode(group.get(row, 6)))
-                (code.encode(made) == group.get(row, 7)) {
+                @made = greet.client(code.decode(group.get(row, 1)), code.decode(group.get(row, 2)), numbers.parse_number(group.get(row, 3)), code.decode(group.get(row, 4)), group.get(row, 5), code.decode(group.get(row, 6)), listed(group.get(row, 7)))
+                (code.encode(made) == group.get(row, 8)) {
                     out ""
                 }
                 out "ClientHello"
@@ -153,6 +158,9 @@ Checks = Box {
                 }
                 out "message_hash"
             }
+            (kind == "alpn") {
+                out chose(row)
+            }
             (kind == "rfc8448") {
                 out replayed(row)
             }
@@ -162,6 +170,29 @@ Checks = Box {
             out ""
         }
         out "nonce"
+    }
+
+    skill listed(text) {
+        (text == "") {
+            out []
+        }
+        out str.split(text, ",")
+    }
+
+    skill chose(row) {
+        @answer = ""
+        @found = greet.selected(code.decode(group.get(row, 1)), listed(group.get(row, 2))) rescue |err| {
+            answer = "{err}"
+            ""
+        }
+        (((found == group.get(row, 3)) ○ (answer == group.get(row, 4))) == no) {
+            out "ALPN: «{found}» {answer}"
+        }
+        out ""
+    }
+
+    skill suited(suite) {
+        wire.suited(suite)
     }
 
     skill trip(keys) {
@@ -203,11 +234,17 @@ program() {
             io.show("tls13: ключ {beat} — {missed}")
         }
     }
+    probe.suited(record.CHACHA)
+    @poly = probe.trip(long)
+    ((poly == "") == no) {
+        wrong = wrong + 1
+        io.show("tls13: ChaCha20-Poly1305 — {poly}")
+    }
     (wrong > 0) {
         io.show("tls13: не сошлось {wrong}")
         out error.TestsFailed
     }
-    @total = group.count(cases.CASES) + 4
+    @total = group.count(cases.CASES) + 6
     io.show("tls13: {total} случаев сошлись")
     out none
 }

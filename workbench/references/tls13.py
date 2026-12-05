@@ -9,13 +9,17 @@
 # и группа); пример RFC 8448 §5 «HelloRetryRequest» (X25519 → P-256 с cookie)
 # — байты из RFC, сверены здесь: длины, ECDH P-256 на целых Python по SEC 1
 # (секрет и открытый ключ клиента, общий секрет), хеш переписки с
-# message_hash (§4.4.1) и секреты c/s hs traffic. Пишет cases.saltic — группу CASES:
+# message_hash (§4.4.1) и секреты c/s hs traffic. С tls13 14: набор 0x1303
+# (ChaCha20-Poly1305, SHA-256, ключ 32) в ClientHello и расписании, ALPN (RFC
+# 7301, расширение 16) в ClientHello и EncryptedExtensions. Пишет cases.saltic — группу CASES:
 #   [«schedule», набор, hex общего секрета, hex H(CH..SH), hex H(CH..sFin),
 #    c hs, s hs, c ap, s ap, ключ и iv клиента hs, ключ и iv сервера hs,
 #    ключ и iv клиента ap, ключ и iv сервера ap, finished клиента от H(CH..sFin)]
 #   [«renew», набор, hex секрета, hex следующего, hex его ключа, hex его iv]
 #   [«client», hex random, hex session, группа, hex открытого ключа, имя хоста,
-#    hex cookie или «», hex ClientHello]
+#    hex cookie или «», протоколы ALPN через запятую или «», hex ClientHello]
+#   [«alpn», hex EncryptedExtensions, предложенные через запятую или «»,
+#    выбранный или «», ошибка или «»]
 #   [«server», hex ServerHello, группа или «», hex открытого ключа сервера или «», набор или «», ошибка или «»]
 #   [«retry», hex HelloRetryRequest, группа или «», hex cookie или «», набор или «», ошибка или «»]
 #   [«rehash», набор, hex ClientHello, hex message_hash]
@@ -30,8 +34,9 @@ rng = random.Random(2026_12_04)
 EMPTY = hashlib.sha256(b"").digest()
 RETRY = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
 
-# набор → [хеш, байт хеша, байт ключа AES-GCM]
-SUITES = {0x1301: [hashlib.sha256, 32, 16], 0x1302: [hashlib.sha384, 48, 32]}
+# набор → [хеш, байт хеша, байт ключа записи]
+SUITES = {0x1301: [hashlib.sha256, 32, 16], 0x1302: [hashlib.sha384, 48, 32], 0x1303: [hashlib.sha256, 32, 32]}
+HTTP = ["http/1.1"]
 
 def extract(salt, ikm, suite=0x1301):
     algo, width, _ = SUITES[suite]
@@ -83,7 +88,10 @@ def noise(n):
 def ext(kind, data):
     return struct.pack(">HH", kind, len(data)) + data
 
-def client(rand, session, group, public, host, cookie):
+def names(protocols):
+    return b"".join(bytes([len(p.encode())]) + p.encode() for p in protocols)
+
+def client(rand, session, group, public, host, cookie, protocols=HTTP):
     name = host.encode()
     exts = ext(0, struct.pack(">HBH", len(name) + 3, 0, len(name)) + name)
     exts += ext(10, struct.pack(">HHH", 4, 0x001d, 0x0017))
@@ -92,8 +100,17 @@ def client(rand, session, group, public, host, cookie):
     exts += ext(51, struct.pack(">HHH", len(public) + 4, group, len(public)) + public)
     if cookie:
         exts += ext(44, cookie)
-    body = struct.pack(">H", 0x0303) + rand + bytes([len(session)]) + session + struct.pack(">HHH", 4, 0x1301, 0x1302) + bytes([1, 0]) + struct.pack(">H", len(exts)) + exts
+    if protocols:
+        exts += ext(16, struct.pack(">H", len(names(protocols))) + names(protocols))
+    body = struct.pack(">H", 0x0303) + rand + bytes([len(session)]) + session + struct.pack(">HHHH", 6, 0x1301, 0x1302, 0x1303) + bytes([1, 0]) + struct.pack(">H", len(exts)) + exts
     return bytes([1]) + len(body).to_bytes(3, "big") + body
+
+def encrypted(exts):
+    body = struct.pack(">H", len(exts)) + exts
+    return bytes([8]) + len(body).to_bytes(3, "big") + body
+
+def alpn(protocols):
+    return ext(16, struct.pack(">H", len(names(protocols))) + names(protocols))
 
 def hello(rand, session, suite, exts):
     body = struct.pack(">H", 0x0303) + rand + bytes([len(session)]) + session + struct.pack(">H", suite) + bytes([0]) + struct.pack(">H", len(exts)) + exts
@@ -175,25 +192,26 @@ for _ in range(6):
     rows.append(["schedule", "4865", shared.hex(), h1.hex(), h2.hex()] + [v.hex() for v in schedule(shared, h1, h2)])
 for host in ["example.com", "api.binance.com", "localhost"]:
     r, s, p = noise(32), noise(32), noise(32)
-    rows.append(["client", r.hex(), s.hex(), "29", p.hex(), host, "", client(r, s, 0x001d, p, host, b"").hex()])
+    rows.append(["client", r.hex(), s.hex(), "29", p.hex(), host, "", ",".join(HTTP), client(r, s, 0x001d, p, host, b"").hex()])
 for host, cookie in [("microsoft.com", COOKIE), ("server", b"")]:
     r, s = noise(32), noise(32)
     p = encoded(times(rng.randrange(1, 2 ** 255), G))
-    rows.append(["client", r.hex(), s.hex(), "23", p.hex(), host, cookie.hex(), client(r, s, 0x0017, p, host, cookie).hex()])
+    rows.append(["client", r.hex(), s.hex(), "23", p.hex(), host, cookie.hex(), ",".join(HTTP), client(r, s, 0x0017, p, host, cookie).hex()])
 key = noise(32)
 rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0304, 0x001d, key).hex(), "29", key.hex(), "4865", ""])
 rows.append(["server", SH2.hex(), "23", SERVER_PUBLIC.hex(), "4865", ""])
 rows.append(["server", server(RETRY, noise(32), 0x1301, 0x0304, 0x001d, noise(32)).hex(), "", "", "", "Retry"])
 rows.append(["server", HRR.hex(), "", "", "", "Retry"])
 rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0303, 0x001d, noise(32)).hex(), "", "", "", "NotTls13"])
-rows.append(["server", server(noise(32), noise(32), 0x1303, 0x0304, 0x001d, noise(32)).hex(), "", "", "", "UnsupportedSuite"])
+r, s, key = noise(32), noise(32), noise(32)
+rows.append(["server", server(r, s, 0x1303, 0x0304, 0x001d, key).hex(), "29", key.hex(), "4867", ""])
 rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0304, 0x0018, noise(97)).hex(), "", "", "", "UnsupportedGroup"])
 rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0304, 0x0017, noise(32)).hex(), "", "", "", "BadHello"])
 rows.append(["retry", HRR.hex(), "23", COOKIE.hex(), "4865", ""])
 rows.append(["retry", hrr(0x1301, 0x0304, 0x0017, b"").hex(), "23", "", "4865", ""])
 rows.append(["retry", hrr(0x1301, 0x0304, 0x0018, b"").hex(), "", "", "", "UnsupportedGroup"])
 rows.append(["retry", hrr(0x1301, 0x0303, 0x0017, b"").hex(), "", "", "", "NotTls13"])
-rows.append(["retry", hrr(0x1303, 0x0304, 0x0017, b"").hex(), "", "", "", "UnsupportedSuite"])
+rows.append(["retry", hrr(0x1303, 0x0304, 0x0017, b"").hex(), "23", "", "4867", ""])
 rows.append(["retry", SH2.hex(), "", "", "", "BadHello"])
 for first in [CH1, client(noise(32), noise(32), 0x001d, noise(32), "example.com", b"")]:
     rows.append(["rehash", "4865", first.hex(), message_hash(first).hex()])
@@ -218,6 +236,25 @@ cookie = noise(40)
 rows.append(["retry", hrr(0x1302, 0x0304, 0x0017, cookie).hex(), "23", cookie.hex(), "4866", ""])
 rows.append(["server", server(noise(32), noise(32), 0x1304, 0x0304, 0x001d, noise(32)).hex(), "", "", "", "UnsupportedSuite"])
 rows.append(["rehash", "4866", CH1.hex(), message_hash(CH1, 0x1302).hex()])
+# с tls13 14: набор 0x1303 (ChaCha20-Poly1305) и ALPN; без rng — переписки
+# первых двух строк 0x1301 (секреты те же, ключи по 32 байта — сверены с openssl
+# kdf 3.6 TLS13-KDF), random, session и доля — счётом байтов
+for base in rows[:2]:
+    shared, h1, h2 = (bytes.fromhex(v) for v in base[2:5])
+    rows.append(["schedule", "4867", base[2], base[3], base[4]] + [v.hex() for v in schedule(shared, h1, h2, 0x1303)])
+rows.append(["retry", hello(RETRY, bytes(32), 0x1304, ext(43, struct.pack(">H", 0x0304)) + ext(51, struct.pack(">H", 0x0017))).hex(), "", "", "", "UnsupportedSuite"])
+for host, protocols in [("example.com", ["h2", "http/1.1"]), ("api.binance.com", [])]:
+    r, s, p = bytes(range(32)), bytes(range(32, 64)), bytes(range(64, 96))
+    rows.append(["client", r.hex(), s.hex(), "29", p.hex(), host, "", ",".join(protocols), client(r, s, 0x001d, p, host, b"", protocols).hex()])
+rows.append(["alpn", encrypted(alpn(["h2"])).hex(), "h2,http/1.1", "h2", ""])
+rows.append(["alpn", encrypted(ext(0, b"") + ext(10, struct.pack(">HH", 2, 0x001d)) + alpn(HTTP)).hex(), "http/1.1", "http/1.1", ""])
+rows.append(["alpn", encrypted(b"").hex(), "http/1.1", "", ""])
+rows.append(["alpn", encrypted(ext(0, b"")).hex(), "h2,http/1.1", "", ""])
+rows.append(["alpn", encrypted(alpn(["spdy/3.1"])).hex(), "h2,http/1.1", "", "UnofferedProtocol"])
+rows.append(["alpn", encrypted(alpn(["h2"])).hex(), "", "", "UnofferedProtocol"])
+rows.append(["alpn", encrypted(alpn(["h2", "http/1.1"])).hex(), "h2,http/1.1", "", "BadHello"])
+rows.append(["alpn", encrypted(ext(16, struct.pack(">H", 0))).hex(), "h2", "", "BadHello"])
+rows.append(["alpn", encrypted(alpn(["h2"]))[:-2].hex(), "h2", "", "BadHello"])
 
 lines = ["-- cases — эталоны для tls13 (делает workbench/references/tls13.py, руками не править).", "", "CASES = ["]
 for i, row in enumerate(rows):
