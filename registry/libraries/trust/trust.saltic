@@ -13,9 +13,10 @@
 -- Trust { roots, missing } — разобранные корни, OID или схема, которые не поддержаны
 --     load(path) -> сколько корней прочитано из PEM (ca-certificates.crt)
 --     anchored(der) — добавить свой корень (проверки, локальный сервер)
---     spoken(der, scheme, signature, hashed) -> yes — CertificateVerify верна
---         (scheme: 1027 / 1283 — ECDSA P-256 SHA-256 / P-384 SHA-384, 2052 / 2053 /
---         2054 — RSA-PSS SHA-256 / 384 / 512); BadServerSignature (и чужой ключ), Unsupported
+--     attested(der, scheme, signature, data) -> yes — data подписаны ключом der по
+--         схеме (ECDSA, RSA PKCS1, RSA-PSS; ключ той же семьи; TLS 1.2); spoken(der,
+--         scheme, signature, hashed) -> yes — CertificateVerify 1.3: 1027 / 1283, 2052–2054,
+--         кривая по схеме, PKCS1 — Unsupported; BadServerSignature, Unsupported
 --     vouched(chain, host, now) -> yes — цепочка DER (первым — сервер) ведёт к
 --         корню (now — «ГГГГММДДЧЧММССZ»); WrongHost, Expired, BadUsage (лист),
 --         BadChain (подпись, не CA, keyUsage, pathlen), UntrustedRoot, Unsupported
@@ -27,8 +28,8 @@
 --     непонятого или «»; served(leaf) — правила листа; entitled(one, below) -> yes,
 --     если CA вправе подписывать (keyCertSign, pathlen ≥ below — промежуточных ниже)
 -- OID_*, UNDERSTOOD (понятые расширения), USAGE_* (биты keyUsage); SIGNATURES —
---     [OID, вид, байт хеша]; SCHEMES — [схема, вид, байт хеша, ключ или кривая];
---     PAD, LABEL — пролог CertificateVerify; DEPTH — длина цепочки
+--     [OID, вид, байт хеша]; SCHEMES — [схема, вид, байт хеша, ключ или кривая]; PAD,
+--     LABEL — пролог CertificateVerify; DEPTH — длина цепочки
 
 use core.str
 use core.time
@@ -63,6 +64,9 @@ SIGNATURES = [
 SCHEMES = [
     [1027, "ecdsa", 32, OID_P256],
     [1283, "ecdsa", 48, OID_P384],
+    [1025, "rsa", 32, OID_RSA],
+    [1281, "rsa", 48, OID_RSA],
+    [1537, "rsa", 64, OID_RSA],
     [2052, "pss", 32, OID_RSA],
     [2053, "pss", 48, OID_RSA],
     [2054, "pss", 64, OID_RSA]
@@ -176,24 +180,46 @@ Trust = Box {
         out bytes.joined([spaces, str.to_bytes(LABEL), bytes.new(1), hashed])
     }
 
-    skill spoken(der, scheme, signature, hashed) {
+    skill attested(der, scheme, signature, data) {
         @holder = parser.certificate(der)
         @method = method_of(SCHEMES, scheme)
         (group.count(method) == 0) {
             missing = "схема {scheme}"
             out error.Unsupported
         }
-        @owner = group.get(method, 2)
-        (((holder.key_kind == owner) ○○ ((holder.key_kind == OID_EC) ○ (holder.key_curve == owner))) == no) {
+        @kind = group.get(method, 0)
+        @family = OID_RSA
+        (kind == "ecdsa") {
+            family = OID_EC
+        }
+        ((holder.key_kind == family) == no) {
             out error.BadServerSignature
         }
         hash = digest.Hasher {
             width = group.get(method, 1)
         }
-        (checked(holder, group.get(method, 0), hash.digest(spoken_text(hashed)), signature) == no) {
+        (checked(holder, kind, hash.digest(data), signature) == no) {
             out error.BadServerSignature
         }
         out yes
+    }
+
+    skill spoken(der, scheme, signature, hashed) {
+        @method = method_of(SCHEMES, scheme)
+        (group.count(method) == 0) {
+            missing = "схема {scheme}"
+            out error.Unsupported
+        }
+        (group.get(method, 0) == "rsa") {
+            missing = "схема {scheme} (PKCS1 в CertificateVerify запрещена)"
+            out error.Unsupported
+        }
+        @holder = parser.certificate(der)
+        @owner = group.get(method, 2)
+        (((holder.key_kind == owner) ○○ ((holder.key_kind == OID_EC) ○ (holder.key_curve == owner))) == no) {
+            out error.BadServerSignature
+        }
+        out attested(der, scheme, signature, spoken_text(hashed))
     }
 
     skill instant() {

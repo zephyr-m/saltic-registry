@@ -22,9 +22,10 @@
 --     concluded(head, body) — Finished сервера; BadFinished, Forged
 --     framed(kind, payload) -> защищённая запись; unframed(head, body) -> [тип, данные]
 -- Внутри: spoke(scheme, signature, params) — подпись ServerKeyExchange ключом листа
---     (trust.checked); BadServerSignature; heard() -> хеш переписки; primed(secret)
+--     (trust.attested; ECDSA — схема xx03, должна совпасть с набором);
+--     BadServerSignature; heard() -> хеш переписки; primed(secret)
 --     — главный секрет и ключи записей
--- SCHEMES — [схема, вид, байт хеша] (что предлагает hello.SIGNATURES); HANDSHAKE,
+-- HANDSHAKE,
 --     CHANGE — типы записей; CERTIFICATE, EXCHANGE, DONE — типы сообщений; VERIFY —
 --     байт verify_data
 
@@ -35,19 +36,7 @@ use legacy.greeting
 use legacy.prf
 use legacy.sealing
 use tarantul.trust.trust
-use tarantul.x509.x509
-use tarantul.digest.digest
 
-SCHEMES = [
-    [1027, "ecdsa", 32],
-    [1283, "ecdsa", 48],
-    [1025, "rsa", 32],
-    [1281, "rsa", 48],
-    [1537, "rsa", 64],
-    [2052, "pss", 32],
-    [2053, "pss", 48],
-    [2054, "pss", 64]
-]
 HANDSHAKE = 22
 CHANGE = 20
 CERTIFICATE = 11
@@ -61,7 +50,6 @@ Legacy = Box {
     seal = Sealing {},
     layer = Record {},
     signer = Trust {},
-    reader = X509 {},
     suite = 0,
     row = [],
     mine = bytes.new(0),
@@ -97,35 +85,14 @@ Legacy = Box {
     }
 
     skill spoke(scheme, signature, params) {
-        @method = []
-        drum (SCHEMES) {
-            @line = group.get(SCHEMES, beat)
-            (group.get(line, 0) == scheme) {
-                method = line
-            }
-        }
-        (group.count(method) == 0) {
+        @ecdsa = ((scheme % 256) == 3)
+        ((ecdsa == (group.get(row, 1) == "ecdsa")) == no) {
             out error.BadServerSignature
         }
-        @way = group.get(method, 1)
-        @owner = trust.OID_RSA
-        (way == "ecdsa") {
-            owner = trust.OID_EC
-        }
-        @holder = reader.certificate(group.get(certificates, 0))
-        (((way == "ecdsa") == (group.get(row, 1) == "ecdsa")) == no) {
+        signer.attested(group.get(certificates, 0), scheme, signature, bytes.joined([mine, theirs, params])) rescue |err| {
             out error.BadServerSignature
         }
-        ((holder.key_kind == owner) == no) {
-            out error.BadServerSignature
-        }
-        @hash = digest.Hasher {
-            width = group.get(method, 2)
-        }
-        @hashed = hash.digest(bytes.joined([mine, theirs, params]))
-        (signer.checked(holder, way, hashed, signature) == no) {
-            out error.BadServerSignature
-        }
+        out none
     }
 
     skill noted(message) {
