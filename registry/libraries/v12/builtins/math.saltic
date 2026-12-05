@@ -1,0 +1,267 @@
+-- math — объект Math V12 (ES5.1 §15.8): не функция, не конструктор, [[Class]]
+-- Math; константы E, LN10, LN2, LOG2E, LOG10E, PI, SQRT1_2, SQRT2 — только
+-- чтение, не перечисляются. Функции: abs, acos, asin, atan, atan2, ceil, cos,
+-- exp, floor, log, max, min, pow, random, round, sin, sqrt, tan. Считает пакет
+-- ieee754 — точно округлённо, бит в бит на всех целях. Каждый аргумент — ToNumber
+-- слева направо; объект превращает машина — протокол «позови и верни»
+-- (просьба "number", кадр MathFrame ждёт ответа). pow — как ES, не как IEEE:
+-- y = NaN — NaN, |x| = 1 и y = ±∞ — NaN. round — floor(x + 0.5) точно, без
+-- двойного округления; от −0.5 до −0 — −0. random — 52 случайных бита ядра ОС.
+--
+-- MathFrame { name, given, at } — функция, аргументы, кого ждём
+-- Maths { kinds, js, sizes, exact, whole, growth, powers, angles, order,
+--     encoder, frames, value_out } — значения, числа V12, ieee754 (формат,
+--     действия, целая часть, exp/log, pow, тригонометрия, сравнения, биты)
+--     math_constants(room, holder) — константы Math
+--     math_called(room, name, args) -> итог или NeedsCall (объект — в value_out)
+--     math_resumed(room, got) -> дальше с числом got; frame_dropped()
+-- Внутри: math_run(name, numbers) -> datum.Value; rounded_js(f) — round по ES;
+--     extreme(numbers, most) — max / min; random_value()
+
+use core.str
+use core.group
+use core.bytes
+use core.process
+use matter.datum
+use matter.numeric
+use tarantul.ieee754.ieee754
+use tarantul.ieee754.float
+use tarantul.ieee754.arithmetic
+use tarantul.ieee754.arithmetic.whole
+use tarantul.ieee754.elementary
+use tarantul.ieee754.elementary.power
+use tarantul.ieee754.elementary.trigonometry
+use tarantul.ieee754.comparison
+use tarantul.ieee754.coder
+use matter.strand
+
+UNIT = 4503599627370496
+
+MathFrame = Box {
+    name = "",
+    given = [],
+    at = 0
+}
+
+Maths = Box {
+    kinds = datum.Values {},
+    js = numeric.Numbers {},
+    weaving = strand.Strands {},
+    sizes = Ieee754 {},
+    exact = Arithmetic {},
+    whole = Whole {},
+    growth = Elementary {},
+    powers = Power {},
+    angles = Trigonometry {},
+    order = Comparison {},
+    encoder = Coder {},
+    frames = [],
+    value_out = datum.Value {}
+
+    skill math_constants(room, holder) {
+        @names = ["E", "LN10", "LN2", "LOG2E", "LOG10E", "PI", "SQRT1_2", "SQRT2"]
+        @texts = ["2.718281828459045", "2.302585092994046", "0.6931471805599453", "1.4426950408889634", "0.4342944819032518", "3.141592653589793", "0.7071067811865476", "1.4142135623730951"]
+        drum (names) {
+            @key = weaving.woven(group.get(names, beat))
+            room.put(holder, key, kinds.figure_of(js.decimal_value(group.get(texts, beat))))
+            room.marked(holder, key, no, no, no)
+        }
+        out none
+    }
+
+    skill math_called(room, name, args) {
+        @given = []
+        drum (args) {
+            given = group.add(given, kinds.copied(group.get(args, beat)))
+        }
+        frames = group.add(frames, MathFrame {
+            name = name,
+            given = given,
+            at = 0
+        })
+        out math_resumed(room, kinds.undefined_of())
+    }
+
+    skill math_resumed(room, got) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        @given = frame.given
+        @at = frame.at
+        (at > 0) {
+            given = group.replaced(given, at - 1, kinds.figure_of(kinds.as_number(got)))
+        }
+        drum (group.count(given) - at) {
+            @v = group.get(given, at)
+            (v.kind == datum.Kind.OBJECT) {
+                frames = group.replaced(frames, group.count(frames) - 1, MathFrame {
+                    name = frame.name,
+                    given = given,
+                    at = at + 1
+                })
+                value_out = kinds.copied(v)
+                out error.NeedsCall
+            }
+            given = group.replaced(given, at, kinds.figure_of(kinds.as_number(v)))
+            at = at + 1
+        }
+        @name = frame.name
+        frame_dropped()
+        @numbers = []
+        drum (given) {
+            @v = group.get(given, beat)
+            numbers = group.add(numbers, v.figure)
+        }
+        out math_run(name, numbers)
+    }
+
+    skill frame_dropped() {
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        out none
+    }
+
+    skill math_run(name, numbers) {
+        @short = str.slice(name, 5, str.bytes(name))
+        (short == "max") {
+            out kinds.figure_of(extreme(numbers, yes))
+        }
+        (short == "min") {
+            out kinds.figure_of(extreme(numbers, no))
+        }
+        (short == "random") {
+            out kinds.figure_of(random_value())
+        }
+        @first = js.nan()
+        (group.count(numbers) > 0) {
+            first = group.get(numbers, 0)
+        }
+        @second = js.nan()
+        (group.count(numbers) > 1) {
+            second = group.get(numbers, 1)
+        }
+        (short == "pow") {
+            (js.is_nan(second) == yes) {
+                out kinds.figure_of(js.nan())
+            }
+            @y = js.wide_of(second)
+            @one = (js.same_value(js.small(1), first) ○○ js.same_value(js.small(-1), first))
+            ((one == yes) ○ (y.kind == float.Kind.INFINITE)) {
+                out kinds.figure_of(js.nan())
+            }
+            out kinds.figure_of(js.floating(powers.powered(js.wide_of(first), y)))
+        }
+        (short == "atan2") {
+            out kinds.figure_of(js.floating(angles.arctangent_of(js.wide_of(first), js.wide_of(second))))
+        }
+        (((short == "abs") ○ (first.exact == yes)) == yes) {
+            out kinds.figure_of(js.small(num_abs(first.whole)))
+        }
+        ((((short == "floor") ○○ (short == "ceil")) ○○ (short == "round")) ○ (first.exact == yes)) {
+            out kinds.figure_of(js.small(first.whole))
+        }
+        @f = js.wide_of(first)
+        pick {
+            (short == "abs") {
+                (f.negative == yes) {
+                    f = f.negated()
+                }
+            }
+            (short == "floor") {
+                f = whole.floored(f)
+            }
+            (short == "ceil") {
+                f = whole.ceiled(f)
+            }
+            (short == "round") {
+                f = rounded_js(f)
+            }
+            (short == "sqrt") {
+                f = exact.square_root(f)
+            }
+            (short == "exp") {
+                f = growth.exponential(f)
+            }
+            (short == "log") {
+                f = growth.natural_logarithm(f)
+            }
+            (short == "sin") {
+                f = angles.sine(f)
+            }
+            (short == "cos") {
+                f = angles.cosine(f)
+            }
+            (short == "tan") {
+                f = angles.tangent(f)
+            }
+            (short == "asin") {
+                f = angles.arcsine(f)
+            }
+            (short == "acos") {
+                f = angles.arccosine(f)
+            }
+            (short == "atan") {
+                f = angles.arctangent(f)
+            }
+        }
+        out kinds.figure_of(js.floating(f))
+    }
+
+    skill num_abs(n) {
+        (n < 0) {
+            out 0 - n
+        }
+        out n
+    }
+
+    skill rounded_js(f) {
+        ((f.kind == float.Kind.FINITE) == no) {
+            out f
+        }
+        @low = whole.floored(f)
+        @rest = exact.difference(f, low)
+        @half = encoder.unhexed(f.layout, "3FE0000000000000")
+        @result = low
+        (order.less(rest, half) == no) {
+            result = exact.sum(low, exact.integer(f.layout, 1))
+        }
+        (((result.kind == float.Kind.ZERO) ○ (f.negative == yes)) == yes) {
+            @zero = exact.integer(f.layout, 0)
+            out zero.negated()
+        }
+        out result
+    }
+
+    skill extreme(numbers, most) {
+        @best = js.infinite(most)
+        drum (numbers) {
+            @n = group.get(numbers, beat)
+            (js.is_nan(n) == yes) {
+                out js.nan()
+            }
+            @better = js.lesser(best, n)
+            (most == no) {
+                better = js.lesser(n, best)
+            }
+            (js.same_value(best, n) == yes) {
+                @w = js.wide_of(n)
+                better = ((w.kind == float.Kind.ZERO) ○ (w.negative == no))
+                (most == no) {
+                    better = ((w.kind == float.Kind.ZERO) ○ (w.negative == yes))
+                }
+            }
+            (better == yes) {
+                best = n
+            }
+        }
+        out best
+    }
+
+    skill random_value() {
+        @made = bytes.new(7)
+        process.random(made)
+        @n = 0
+        drum (6) {
+            n = n * 256 + bytes.get(made, beat)
+        }
+        n = n * 16 + bytes.get(made, 6) % 16
+        out js.divided(js.small(n), js.small(UNIT))
+    }
+}
