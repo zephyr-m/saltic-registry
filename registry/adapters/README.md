@@ -17,7 +17,7 @@
 
 `<имя>.passport.json` — объект JSON (решение автора 17.11.2026): ключи —
 английские, это формат; значения — по-русски, это текст для человека. Читает
-`workbench/passport.saltic` (сверка и tarantul). Поля — как у всех паспортов:
+`workbench/tarantul/passport.saltic` (сверка и tarantul). Поля — как у всех паспортов:
 `title` (что это), `saltic_version` (в составе какого Saltic вышел),
 `author`, `role` (`adapter`), `lifetime`, `deadline`, `effects`, `hardware`,
 `protocols`, `architectures`, `primitives`, `depends_on`, `environment`,
@@ -36,7 +36,7 @@
 
 ## Сверка — `just registry`
 
-Проверяет каждый адаптер списка (устройство — `workbench/registry.saltic`):
+Проверяет каждый адаптер списка (устройство — `workbench/check/registry.saltic`):
 
 1. паспорт есть, все поля на месте, роль — «адаптер»;
 2. архитектуры из паспорта известны, и адаптер лежит в папке своей платформы;
