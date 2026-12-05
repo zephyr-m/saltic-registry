@@ -1,5 +1,6 @@
--- arithmetic — четыре действия IEEE 754: сначала точный результат на цифрах
--- bignum, потом одно округление (coder.rounded) — ровно как требует стандарт.
+-- arithmetic — действия IEEE 754: четыре, остаток, корень и целая часть.
+-- Сначала точный результат на цифрах bignum, потом одно округление
+-- (coder.rounded) — ровно как требует стандарт.
 -- Особые случаи: NaN заразен; ∞ − ∞, 0 · ∞, 0 / 0, ∞ / ∞ — NaN; x / 0 — ∞ со
 -- знаком; x + (−x) — +0; −0 + −0 — −0.
 --
@@ -8,6 +9,12 @@
 --     modulo(a, b) -> float.Float — остаток от деления с отбрасыванием дроби
 --         частного, как fmod в C и % в JS: знак — у делимого, всегда точен;
 --         x % 0, ∞ % x и NaN — NaN; x % ∞ — x; ±0 % y — ±0
+--     square_root(a) -> float.Float — корень, одно округление (целый корень
+--         Ньютоном на цифрах bignum, остаток — липкий бит); √−0 = −0, √+∞ = +∞,
+--         корень отрицательного и NaN — NaN
+--     truncated(a) / floored(a) / ceiled(a) -> float.Float — целое к нулю / вниз /
+--         вверх; знак нуля сохраняется (floor(−0.5) = −1, ceil(−0.5) = −0),
+--         ±∞, NaN и целые (от 2^52 у float64, 2^23 у float32) — как есть
 --     integer(layout, n) -> float.Float ближайшее к целому n
 --     either_nan(a, b) -> yes, если хоть одно — NaN; signed(a, b) -> знак
 --         произведения и частного
@@ -159,5 +166,79 @@ Arithmetic = Box {
         @right = math.shifted_bits(b.significand, b.exponent - low)
         @parts = math.split(left, right)
         out encoder.rounded(a.layout, a.negative, group.get(parts, 1), low)
+    }
+
+    skill square_root(a) {
+        pick {
+            (a.kind == float.Kind.NAN) {
+                out encoder.nan_of(a.layout)
+            }
+            (a.kind == float.Kind.ZERO) {
+                out a
+            }
+            (a.negative == yes) {
+                out encoder.nan_of(a.layout)
+            }
+            (a.kind == float.Kind.INFINITE) {
+                out a
+            }
+        }
+        @significand = a.significand
+        @exponent = a.exponent
+        (((exponent % 2) == 0) == no) {
+            significand = math.shifted_bits(significand, 1)
+            exponent = exponent - 1
+        }
+        @spare = 2 * (a.layout.fraction_bits + 3)
+        @whole = math.shifted_bits(significand, spare)
+        @guess = math.two_to((math.bits(whole) + 1) / 2)
+        always {
+            @parts = math.split(whole, guess)
+            @halves = math.cut_bits(math.sum(guess, group.get(parts, 0)), 1)
+            @next = group.get(halves, 0)
+            (math.order(next, guess) >= 0) {
+                leave
+            }
+            guess = next
+        }
+        @sticky = 0
+        ((math.order(math.product(guess, guess), whole) == 0) == no) {
+            sticky = 1
+        }
+        @doubled = math.sum(math.scaled(guess, 2), math.of(sticky))
+        out encoder.rounded(a.layout, no, doubled, (exponent - spare) / 2 - 1)
+    }
+
+    skill truncated(a) {
+        ((a.kind == float.Kind.FINITE) == no) {
+            out a
+        }
+        (a.exponent >= 0) {
+            out a
+        }
+        @parts = math.cut_bits(a.significand, 0 - a.exponent)
+        out encoder.rounded(a.layout, a.negative, group.get(parts, 0), 0)
+    }
+
+    skill floored(a) {
+        @whole = truncated(a)
+        ((a.kind == float.Kind.FINITE) ○ (a.negative == yes)) {
+            @rest = difference(a, whole)
+            ((rest.kind == float.Kind.ZERO) == no) {
+                out sum(whole, integer(a.layout, -1))
+            }
+        }
+        out whole
+    }
+
+    skill ceiled(a) {
+        @whole = truncated(a)
+        ((a.kind == float.Kind.FINITE) ○ (a.negative == no)) {
+            @rest = difference(a, whole)
+            ((rest.kind == float.Kind.ZERO) == no) {
+                out sum(whole, integer(a.layout, 1))
+            }
+        }
+        out whole
     }
 }
