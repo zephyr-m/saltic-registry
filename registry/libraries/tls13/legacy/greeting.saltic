@@ -1,0 +1,207 @@
+-- greeting — сообщения рукопожатия TLS 1.2 (RFC 5246 §7.4, RFC 8422 ECDHE), ребёнок
+-- legacy (с tls13 15, 05.12.2026): разбор ServerHello (версия 0x0303, метка понижения
+-- RFC 8446 §4.1.3, набор из SUITES, extended_master_secret RFC 7627 обязателен,
+-- renegotiation_info только пустой, ALPN — hello.picked), Certificate (список DER
+-- без расширений), ServerKeyExchange (named_curve X25519 или secp256r1, параметры и
+-- подпись), сборка ClientKeyExchange и Finished. Сообщения — с заголовком
+-- рукопожатия (тип, 3 байта длины).
+--
+-- Greeting { net, greet } — wire.Wire и hello.Hello (ширина доли, ALPN)
+--     dated(message) -> yes, если ServerHello без supported_versions (ответ TLS 1.2)
+--     accepted(message, offered) -> [набор, server_random, протокол ALPN или «»];
+--         BadHello, NotTls12, Downgrade, UnsupportedSuite, NoExtendedMaster,
+--         BadRenegotiation, UnofferedProtocol
+--     certified(message) -> цепочка DER (первым — сервер); BadHello
+--     exchanged(message) -> [группа, точка сервера, схема, подпись, параметры];
+--         BadHello, UnsupportedGroup
+--     sharing(public) -> ClientKeyExchange; closing(data) -> Finished
+--     described(suite) -> строка SUITES; UnsupportedSuite
+-- Внутри: parted(message) -> [версия, random, набор, сжатие, [[код, данные]…]]; BadHello
+-- SUITES — [набор, подпись «ecdsa» / «rsa», байт хеша PRF, байт ключа, байт
+--     вектора]; DOWNGRADE — «DOWNGRD» в конце server_random; EXTENDED,
+--     RENEGOTIATION, VERSIONS, ALPN — номера расширений; TWELVE — 0x0303;
+--     EXCHANGE, CERTIFICATE, CLIENT_EXCHANGE, FINISHED — типы сообщений
+
+use core.bytes
+use core.group
+use hello
+use tarantul.wire.wire
+
+SUITES = [
+    [49195, "ecdsa", 32, 16, 4],
+    [49199, "rsa", 32, 16, 4],
+    [49196, "ecdsa", 48, 32, 4],
+    [49200, "rsa", 48, 32, 4],
+    [52393, "ecdsa", 32, 32, 12],
+    [52392, "rsa", 32, 32, 12]
+]
+DOWNGRADE = [68, 79, 87, 78, 71, 82, 68]
+EXTENDED = 23
+RENEGOTIATION = 65281
+VERSIONS = 43
+ALPN = 16
+TWELVE = 771
+CERTIFICATE = 11
+EXCHANGE = 12
+CLIENT_EXCHANGE = 16
+FINISHED = 20
+
+Greeting = Box {
+    net = Wire {},
+    greet = Hello {}
+
+    skill parted(message) {
+        @total = bytes.count(message)
+        ((total < 42) ○○ ((bytes.get(message, 0) == 2) == no) ○○ ((4 + net.triple(message, 1) == total) == no)) {
+            out error.BadHello
+        }
+        @at = 39 + bytes.get(message, 38)
+        (at + 3 > total) {
+            out error.BadHello
+        }
+        @found = []
+        @end = at + 3
+        (end < total) {
+            (at + 5 > total) {
+                out error.BadHello
+            }
+            end = at + 5 + net.word(message, at + 3)
+            ((end == total) == no) {
+                out error.BadHello
+            }
+        }
+        @place = at + 5
+        drum (total) {
+            (place + 4 > end) {
+                leave
+            }
+            @size = net.word(message, place + 2)
+            (place + 4 + size > end) {
+                out error.BadHello
+            }
+            found = group.add(found, [net.word(message, place), bytes.slice(message, place + 4, place + 4 + size)])
+            place = place + 4 + size
+        }
+        ((place == end) ○○ (end == at + 3)) {
+            out [net.word(message, 4), bytes.slice(message, 6, 38), net.word(message, at), bytes.get(message, at + 2), found]
+        }
+        out error.BadHello
+    }
+
+    skill dated(message) {
+        @found = parted(message)
+        @listed = group.get(found, 4)
+        drum (listed) {
+            (group.get(group.get(listed, beat), 0) == VERSIONS) {
+                out no
+            }
+        }
+        out yes
+    }
+
+    skill described(suite) {
+        drum (SUITES) {
+            @row = group.get(SUITES, beat)
+            (group.get(row, 0) == suite) {
+                out row
+            }
+        }
+        out error.UnsupportedSuite
+    }
+
+    skill accepted(message, offered) {
+        @found = parted(message)
+        (((group.get(found, 0) == TWELVE) ○ (group.get(found, 3) == 0)) == no) {
+            out error.NotTls12
+        }
+        @random = group.get(found, 1)
+        @marked = yes
+        drum (DOWNGRADE) {
+            ((bytes.get(random, 24 + beat) == group.get(DOWNGRADE, beat)) == no) {
+                marked = no
+            }
+        }
+        (marked) {
+            out error.Downgrade
+        }
+        @suite = group.get(found, 2)
+        described(suite)
+        @extended = no
+        @protocol = ""
+        @listed = group.get(found, 4)
+        drum (listed) {
+            @code = group.get(group.get(listed, beat), 0)
+            @data = group.get(group.get(listed, beat), 1)
+            (code == EXTENDED) {
+                ((bytes.count(data) == 0) == no) {
+                    out error.BadHello
+                }
+                extended = yes
+            }
+            ((code == RENEGOTIATION) ○ (((bytes.count(data) == 1) ○ (bytes.get(data, 0) == 0)) == no)) {
+                out error.BadRenegotiation
+            }
+            (code == ALPN) {
+                protocol = greet.picked(data, offered)
+            }
+        }
+        (extended == no) {
+            out error.NoExtendedMaster
+        }
+        out [suite, random, protocol]
+    }
+
+    skill certified(message) {
+        @total = bytes.count(message)
+        ((total < 7) ○○ ((bytes.get(message, 0) == CERTIFICATE) == no) ○○ ((7 + net.triple(message, 4) == total) == no)) {
+            out error.BadHello
+        }
+        @found = []
+        @at = 7
+        drum (total) {
+            (at == total) {
+                leave
+            }
+            (at + 3 > total) {
+                out error.BadHello
+            }
+            @size = net.triple(message, at)
+            ((size == 0) ○○ (at + 3 + size > total)) {
+                out error.BadHello
+            }
+            found = group.add(found, bytes.slice(message, at + 3, at + 3 + size))
+            at = at + 3 + size
+        }
+        out found
+    }
+
+    skill exchanged(message) {
+        @total = bytes.count(message)
+        ((total < 12) ○○ ((bytes.get(message, 0) == EXCHANGE) == no) ○○ ((4 + net.triple(message, 1) == total) == no) ○○ ((bytes.get(message, 4) == 3) == no)) {
+            out error.BadHello
+        }
+        @kind = net.word(message, 5)
+        @size = bytes.get(message, 7)
+        ((size == greet.width(kind)) == no) {
+            out error.BadHello
+        }
+        @at = 8 + size
+        (at + 4 > total) {
+            out error.BadHello
+        }
+        @length = net.word(message, at + 2)
+        ((at + 4 + length == total) == no) {
+            out error.BadHello
+        }
+        out [kind, bytes.slice(message, 8, at), net.word(message, at), bytes.slice(message, at + 4, total), bytes.slice(message, 4, at)]
+    }
+
+    skill sharing(public) {
+        @size = bytes.count(public)
+        out bytes.joined([bytes.from_group([CLIENT_EXCHANGE, 0, 0, size + 1, size]), public])
+    }
+
+    skill closing(data) {
+        out bytes.joined([bytes.from_group([FINISHED, 0, 0, bytes.count(data)]), data])
+    }
+}

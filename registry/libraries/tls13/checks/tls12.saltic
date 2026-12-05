@@ -1,0 +1,239 @@
+-- tls12 — проверка TLS 1.2 (legacy, с tls13 15) без сети: 4 переписки openssl
+-- s_client / s_server 3.6 (replays.RECORDED — наборы c02b, c030, cca8, cca9; подписи
+-- ServerKeyExchange 0403, 0805, 0401, 0503 — ECDSA P-256 / P-384, RSA-PSS, PKCS1)
+-- проходят Legacy: ServerHello, Certificate, ServerKeyExchange (подпись проверена),
+-- ServerHelloDone; Finished клиента и сервера — PRF с главным секретом из keylog;
+-- PRF — 5 векторов openssl kdf TLS1-PRF (EMS на SHA-256 и SHA-384, key expansion,
+-- server finished); ServerHello — набор, ALPN и 7 отказов (UnofferedProtocol,
+-- Downgrade, NoExtendedMaster, BadRenegotiation, UnsupportedSuite, NotTls12,
+-- BadHello); dated — 1.2 и 1.3; испорченная подпись, набор ECDSA при ключе RSA и
+-- чужой порядок — отказы; ClientHello с TLS 1.2 байт в байт; записи GCM (16 и 32
+-- байта) и ChaCha20-Poly1305 туда и обратно, явный nonce, AAD, подделка — Forged.
+--
+-- Tls12 { code, numbers, greet, words, mixer } — check(row)-подобные навыки -> «»
+--     или что не сошлось: replayed(row), pseudo(row), greeted(row), spoiled(row),
+--     travelled(suite, keys); listed(text) -> протоколы из «a,b»
+-- program() -> none; TestsFailed
+
+use io
+use core.str
+use core.bytes
+use core.group
+use craft.text.parse
+use hello
+use legacy
+use legacy.greeting
+use legacy.prf
+use legacy.sealing
+use checks.replays
+use tarantul.hex.hex
+
+Tls12 = Box {
+    code = Hex {},
+    numbers = Parse {},
+    greet = Hello {},
+    words = Greeting {},
+    mixer = Prf {}
+
+    skill listed(text) {
+        (text == "") {
+            out []
+        }
+        out str.split(text, ",")
+    }
+
+    skill replayed(row) {
+        @told = []
+        drum (6) {
+            told = group.add(told, code.decode(group.get(row, 2 + beat)))
+        }
+        @first = group.get(told, 0)
+        @old = Legacy {}
+        old.begun(bytes.slice(first, 6, 38), first, group.get(told, 1), ["http/1.1"])
+        @suite = old.suite
+        (("{suite}" == group.get(row, 1)) == no) {
+            out "набор {suite}"
+        }
+        old.noted(group.get(told, 2))
+        old.noted(group.get(told, 3))
+        (old.noted(group.get(told, 4)) == no) {
+            out "ServerHelloDone не узнан"
+        }
+        mixer.widened(group.get(old.row, 2))
+        @master = code.decode(group.get(row, 10))
+        @mine = words.closing(mixer.expanded(master, "client finished", mixer.hashed(bytes.joined(told)), 12))
+        ((code.encode(mine) == group.get(row, 8)) == no) {
+            out "Finished клиента"
+        }
+        told = group.add(told, mine)
+        @theirs = words.closing(mixer.expanded(master, "server finished", mixer.hashed(bytes.joined(told)), 12))
+        ((code.encode(theirs) == group.get(row, 9)) == no) {
+            out "Finished сервера"
+        }
+        out ""
+    }
+
+    skill pseudo(row) {
+        mixer.widened(numbers.parse_number(group.get(row, 0)))
+        @made = mixer.expanded(code.decode(group.get(row, 1)), group.get(row, 2), code.decode(group.get(row, 3)), numbers.parse_number(group.get(row, 4)))
+        ((code.encode(made) == group.get(row, 5)) == no) {
+            out "PRF"
+        }
+        out ""
+    }
+
+    skill greeted(row) {
+        @answer = ""
+        @found = words.accepted(code.decode(group.get(row, 0)), listed(group.get(row, 1))) rescue |err| {
+            answer = "{err}"
+            [0, bytes.new(0), ""]
+        }
+        ((answer == group.get(row, 4)) == no) {
+            out "ServerHello: «{answer}»"
+        }
+        (answer == "") {
+            @suite = group.get(found, 0)
+            @protocol = group.get(found, 2)
+            ((("{suite}" == group.get(row, 2)) ○ (protocol == group.get(row, 3))) == no) {
+                out "ServerHello: набор {suite}, ALPN «{protocol}»"
+            }
+        }
+        out ""
+    }
+
+    skill spoiled(row) {
+        @first = code.decode(group.get(row, 0))
+        @old = Legacy {}
+        old.begun(bytes.slice(first, 6, 38), first, code.decode(group.get(row, 1)), ["http/1.1"])
+        @answer = ""
+        old.noted(code.decode(group.get(row, 2))) rescue |err| {
+            answer = "{err}"
+            no
+        }
+        (answer == "") {
+            old.noted(code.decode(group.get(row, 3))) rescue |err| {
+                answer = "{err}"
+                no
+            }
+        }
+        ((answer == group.get(row, 4)) == no) {
+            out "отказ «{answer}»"
+        }
+        out ""
+    }
+
+    skill travelled(suite, keys) {
+        @seal = Sealing {}
+        seal.suited(suite)
+        @message = code.decode("474554202f20485454502f312e310d0a")
+        @made = seal.sealed(keys, 5, 23, message)
+        @head = bytes.slice(made, 0, 5)
+        @body = bytes.slice(made, 5, bytes.count(made))
+        ((code.encode(bytes.slice(head, 0, 3)) == "170303") == no) {
+            out "заголовок записи"
+        }
+        @explicit = code.encode(bytes.slice(body, 0, 8))
+        ((seal.chacha == no) ○ ((explicit == "0000000000000005") == no)) {
+            out "явный nonce GCM {explicit}"
+        }
+        @back = seal.unsealed(keys, 5, head, body)
+        (((group.get(back, 0) == 23) ○ (bytes.same(group.get(back, 1), message) == yes)) == no) {
+            out "запись туда и обратно не сошлась"
+        }
+        @forged = "прошло"
+        seal.unsealed(keys, 6, head, body) rescue |err| {
+            forged = "{err}"
+            []
+        }
+        ((forged == "Forged") == no) {
+            out "чужой номер записи — {forged}, ждали Forged"
+        }
+        @other = bytes.joined([bytes.from_group([22]), bytes.slice(head, 1, 5)])
+        forged = "прошло"
+        seal.unsealed(keys, 5, other, body) rescue |err| {
+            forged = "{err}"
+            []
+        }
+        ((forged == "Forged") == no) {
+            out "чужой тип записи — {forged}, ждали Forged"
+        }
+        out ""
+    }
+}
+
+program() {
+    @probe = Tls12 {}
+    @code = Hex {}
+    @numbers = Parse {}
+    @wrong = 0
+    @total = 0
+    @kinds = [replays.RECORDED, replays.PRFS, replays.HELLOS, replays.BROKEN]
+    drum (kinds) {
+        @rows = group.get(kinds, beat)
+        @kind = beat
+        drum (rows) {
+            @row = group.get(rows, beat)
+            @missed = ""
+            (kind == 0) {
+                missed = probe.replayed(row)
+            }
+            (kind == 1) {
+                missed = probe.pseudo(row)
+            }
+            (kind == 2) {
+                missed = probe.greeted(row)
+            }
+            (kind == 3) {
+                missed = probe.spoiled(row)
+            }
+            total = total + 1
+            ((missed == "") == no) {
+                wrong = wrong + 1
+                io.show("tls12: набор {kind}, случай {beat} — не сошлось: {missed}")
+            }
+        }
+    }
+    @words = Greeting {}
+    drum (replays.DATED) {
+        @row = group.get(replays.DATED, beat)
+        @dated = words.dated(code.decode(group.get(row, 0)))
+        total = total + 1
+        (("{dated}" == group.get(row, 1)) == no) {
+            wrong = wrong + 1
+            io.show("tls12: dated {beat} — {dated}")
+        }
+    }
+    @greet = Hello {}
+    @row = replays.CLIENT
+    @made = greet.client(code.decode(group.get(row, 0)), code.decode(group.get(row, 1)), numbers.parse_number(group.get(row, 2)), code.decode(group.get(row, 3)), group.get(row, 4), code.decode(group.get(row, 5)), probe.listed(group.get(row, 6)))
+    total = total + 1
+    ((code.encode(made) == group.get(row, 7)) == no) {
+        wrong = wrong + 1
+        io.show("tls12: ClientHello с TLS 1.2 не сошёлся")
+    }
+    @seal = Sealing {}
+    total = total + 1
+    ((code.encode(seal.additional(7, 23, 5)) == "00000000000000071703030005") == no) {
+        wrong = wrong + 1
+        io.show("tls12: дополнительные данные записи")
+    }
+    @short = [code.decode("000102030405060708090a0b0c0d0e0f"), code.decode("a0a1a2a3")]
+    @long = [code.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), code.decode("a0a1a2a3")]
+    @poly = [code.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), code.decode("a0a1a2a3a4a5a6a7a8a9aaab")]
+    @trips = [[49195, short], [49200, long], [52392, poly]]
+    drum (trips) {
+        @trip = group.get(trips, beat)
+        @missed = probe.travelled(group.get(trip, 0), group.get(trip, 1))
+        total = total + 1
+        ((missed == "") == no) {
+            wrong = wrong + 1
+            io.show("tls12: запись {beat} — {missed}")
+        }
+    }
+    (wrong > 0) {
+        io.show("tls12: не сошлось {wrong} из {total}")
+        out error.TestsFailed
+    }
+    io.show("tls12: {total} случаев сошлись")
+    out none
+}

@@ -1,0 +1,47 @@
+-- prf — псевдослучайная функция TLS 1.2 (RFC 5246 §5), ребёнок legacy (с tls13 15,
+-- 05.12.2026): P_hash на HMAC хеша набора (SHA-256, у наборов *_SHA384 — SHA-384;
+-- digest.Hasher по ширине) и главный секрет по RFC 7627 (extended master secret —
+-- от хеша переписки по ClientKeyExchange включительно).
+--
+-- Prf { hash } — digest.Hasher набора (ширина 32 или 48)
+--     widened(width) — хеш PRF и переписки шириной width байт
+--     hashed(message) -> хеш переписки
+--     expanded(secret, label, seed, length) -> PRF(secret, label, seed) length байт
+--     mastered(premaster, summary) -> главный секрет 48 байт (EMS)
+-- MASTER — байт главного секрета
+
+use core.str
+use core.bytes
+use core.group
+use tarantul.digest.digest
+
+MASTER = 48
+
+Prf = Box {
+    hash = digest.Hasher {}
+
+    skill widened(width) {
+        hash = digest.Hasher {
+            width = width
+        }
+    }
+
+    skill hashed(message) {
+        out hash.digest(message)
+    }
+
+    skill expanded(secret, label, seed, length) {
+        @salt = bytes.joined([str.to_bytes(label), seed])
+        @step = salt
+        @made = []
+        drum ((length + hash.width - 1) / hash.width) {
+            step = hash.hmac(secret, step)
+            made = group.add(made, hash.hmac(secret, bytes.joined([step, salt])))
+        }
+        out bytes.slice(bytes.joined(made), 0, length)
+    }
+
+    skill mastered(premaster, summary) {
+        out expanded(premaster, "extended master secret", summary, MASTER)
+    }
+}

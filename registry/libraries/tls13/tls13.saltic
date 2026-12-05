@@ -4,29 +4,29 @@
 -- TLS_CHACHA20_POLY1305_SHA256 (с tls13 14); группы X25519 и secp256r1 (с tls13
 -- 11): на HelloRetryRequest — второй ClientHello, переписка с message_hash;
 -- KeyUpdate сервера (§4.6.3); ALPN (RFC 7301, с tls13 14); чтение с пределом
--- patience (с tls13 14). Ключевое расписание — schedule, записи — record,
+-- patience (с tls13 14). С tls13 15 — и TLS 1.2 (legacy): ответ без
+-- supported_versions ведёт туда. Расписание — schedule, записи — record,
 -- приветствия — hello; Finished сервера проверяется. Сервер удостоверяет trust:
--- подпись CertificateVerify, цепочка до корня системы (ROOTS) или своего
--- (guard.anchored до connect), имя хоста, сроки. Случайное — core.process.random.
+-- подпись, цепочка до корня системы (ROOTS) или своего (guard.anchored), имя, сроки.
 --
 -- Tls13 { link, pending, inbox, transcript, sending, receiving, upstream,
---     downstream, sent, got, certificates, guard, protocols, protocol, patience }
---     — TCP, непрочитанные байты, недочитанные сообщения рукопожатия, переписка,
---     ключи и секреты потоков приложения, номера записей, цепочка, trust.Trust;
---     protocols — что предложить в ALPN (PROTOCOLS; [] — без ALPN), protocol —
---     что выбрал сервер («» — ничего); patience — мс ожидания каждого чтения
---     (PATIENCE; 0 — без предела; tcp_linux.waiting), тишина дольше — Timeout
---     connect(host, port) — открыть и пожать руки; ошибки dns, tcp_linux, hello
---         (UnofferedProtocol — ALPN не из предложенных), ecdsa, trust, schedule,
---         NoCertificate, BadFinished, Alert, UnexpectedRecord, Retry, Timeout,
---         UnsupportedGroup, UnsupportedSuite
+--     downstream, sent, got, certificates, guard, protocols, protocol, patience,
+--     version, old } — TCP, непрочитанные байты, недочитанные сообщения
+--     рукопожатия, переписка, ключи и секреты потоков, номера записей, цепочка,
+--     trust.Trust; protocols — что предложить в ALPN (PROTOCOLS; [] — без ALPN),
+--     protocol — что выбрал сервер («»); patience — мс ожидания чтения (PATIENCE;
+--     0 — без предела), тишина дольше — Timeout; version — «1.3» или «1.2» (что
+--     выбрал сервер, с tls13 15); old — legacy.Legacy (состояние TLS 1.2)
+--     connect(host, port) — открыть и пожать руки; ошибки dns, tcp_linux, hello,
+--         legacy, ecdsa, trust, schedule, NoCertificate, BadFinished, Alert,
+--         UnexpectedRecord, Retry, Timeout, UnsupportedGroup, UnsupportedSuite
 --     send(data); incoming() -> следующий кусок данных приложения (Timeout); сервер
 --         закрыл — Closed; KeyUpdate не 0/1 — BadKeyUpdate; close()
 --     waiting(ms) -> yes, если incoming есть с чего начать (tcp_linux.waiting)
 -- Внутри: fresh(count); pull(count); take(count); next_record() -> [тип,
---     заголовок, тело]; message(); heard() — хеш переписки; chain(message);
---     offered(kind, secret), agreed(kind, secret, key) — доля и общий секрет;
---     handshake(host); posted() — после рукопожатия; rekeyed(request) — KeyUpdate
+--     заголовок, тело]; message(); heard(); chain(message); offered(kind, secret),
+--     agreed(kind, secret, key); handshake(host); bargained(host, random, ours,
+--     theirs) — рукопожатие TLS 1.2; posted(); rekeyed(request) — KeyUpdate
 -- CHUNK, PIECE — байт чтения и записи; HANDSHAKE, CHANGE, ALERT, APPLICATION;
 --     FINISHED, CERTIFICATE, VERIFY, KEY_UPDATE, ENCRYPTED — типы сообщений; ROOTS
 
@@ -42,6 +42,7 @@ use tarantul.ecdsa.ecdsa
 use tarantul.tcp_linux.tcp_linux
 use tarantul.trust.trust
 use tarantul.wire.wire
+use legacy
 
 CHUNK = 16384
 PIECE = 16384
@@ -80,7 +81,9 @@ Tls13 = Box {
     guard = trust.Trust {},
     protocols = PROTOCOLS,
     protocol = "",
-    patience = PATIENCE
+    patience = PATIENCE,
+    version = "1.3",
+    old = Legacy {}
 
     skill fresh(count) {
         @made = bytes.new(count)
@@ -182,6 +185,7 @@ Tls13 = Box {
     }
 
     skill handshake(host) {
+        version = "1.3"
         @random = fresh(32)
         @session = fresh(32)
         @chosen = hello.X25519
@@ -190,6 +194,9 @@ Tls13 = Box {
         transcript = [ours]
         link.send(layer.plain(HANDSHAKE, ours))
         @theirs = message()
+        (old.dated(theirs)) {
+            out bargained(host, random, ours, theirs)
+        }
         @suite = 0
         (greet.retried(theirs)) {
             @asked = greet.retry(theirs)
@@ -265,6 +272,46 @@ Tls13 = Box {
         got = 0
     }
 
+    skill bargained(host, random, ours, theirs) {
+        version = "1.2"
+        old.begun(random, ours, theirs, protocols)
+        protocol = old.protocol
+        drum (CHUNK) {
+            (old.noted(message())) {
+                leave
+            }
+        }
+        ((bytes.count(inbox) == 0) == no) {
+            out error.UnexpectedRecord
+        }
+        certificates = old.certificates
+        guard.vouched(certificates, host, guard.instant())
+        @secret = fresh(32)
+        @kind = old.chosen
+        link.send(old.answered(offered(kind, secret), agreed(kind, secret, old.point)))
+        @changed = no
+        drum (CHUNK) {
+            @piece = next_record()
+            @type = group.get(piece, 0)
+            (type == ALERT) {
+                out error.Alert
+            }
+            (type == CHANGE) {
+                (changed) {
+                    out error.UnexpectedRecord
+                }
+                changed = yes
+            }
+            ((type == CHANGE) == no) {
+                (((type == HANDSHAKE) ○ (changed == yes)) == no) {
+                    out error.UnexpectedRecord
+                }
+                old.concluded(group.get(piece, 1), group.get(piece, 2))
+                leave
+            }
+        }
+    }
+
     skill rekeyed(request) {
         (request > 1) {
             out error.BadKeyUpdate
@@ -332,32 +379,46 @@ Tls13 = Box {
             (to > total) {
                 to = total
             }
-            link.send(layer.sealed(sending, sent, APPLICATION, bytes.slice(data, from, to)))
-            sent = sent + 1
+            @part = bytes.slice(data, from, to)
+            (version == "1.2") {
+                link.send(old.framed(APPLICATION, part))
+            }
+            (version == "1.3") {
+                link.send(layer.sealed(sending, sent, APPLICATION, part))
+                sent = sent + 1
+            }
         }
     }
 
     skill incoming() {
         drum (CHUNK) {
             @piece = next_record()
-            (group.get(piece, 0) == APPLICATION) {
-                @inner = layer.unsealed(receiving, got, group.get(piece, 1), group.get(piece, 2))
+            @outer = group.get(piece, 0)
+            @inner = [0, bytes.new(0)]
+            ((version == "1.2") ○ ((outer == APPLICATION) ○○ (outer == ALERT) ○○ (outer == HANDSHAKE))) {
+                inner = old.unframed(group.get(piece, 1), group.get(piece, 2))
+            }
+            ((version == "1.3") ○ (outer == APPLICATION)) {
+                inner = layer.unsealed(receiving, got, group.get(piece, 1), group.get(piece, 2))
                 got = got + 1
-                @kind = group.get(inner, 0)
-                (kind == APPLICATION) {
-                    out group.get(inner, 1)
+            }
+            ((version == "1.2") ○ (group.get(inner, 0) == 0)) {
+                out error.UnexpectedRecord
+            }
+            @kind = group.get(inner, 0)
+            (kind == APPLICATION) {
+                out group.get(inner, 1)
+            }
+            (kind == ALERT) {
+                @body = group.get(inner, 1)
+                (bytes.get(body, 1) == 0) {
+                    out error.Closed
                 }
-                (kind == ALERT) {
-                    @body = group.get(inner, 1)
-                    (bytes.get(body, 1) == 0) {
-                        out error.Closed
-                    }
-                    out error.Alert
-                }
-                (kind == HANDSHAKE) {
-                    inbox = bytes.joined([inbox, group.get(inner, 1)])
-                    posted()
-                }
+                out error.Alert
+            }
+            ((kind == HANDSHAKE) ○ (version == "1.3")) {
+                inbox = bytes.joined([inbox, group.get(inner, 1)])
+                posted()
             }
         }
         out error.UnexpectedRecord
@@ -371,7 +432,13 @@ Tls13 = Box {
     }
 
     skill close() {
-        link.send(layer.sealed(sending, sent, ALERT, bytes.from_group([1, 0]))) rescue |err| { none }
+        @farewell = bytes.from_group([1, 0])
+        (version == "1.2") {
+            link.send(old.framed(ALERT, farewell)) rescue |err| { none }
+        }
+        (version == "1.3") {
+            link.send(layer.sealed(sending, sent, ALERT, farewell)) rescue |err| { none }
+        }
         link.close()
     }
 }

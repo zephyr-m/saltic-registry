@@ -1,0 +1,78 @@
+-- sealing — защищённые записи TLS 1.2 (RFC 5246 §6.2.3.3), ребёнок legacy (с tls13
+-- 15, 05.12.2026): AES-GCM по RFC 5288 — nonce = 4 байта соли ‖ 8 байт явного
+-- nonce (номер записи), явный nonce впереди тела; ChaCha20-Poly1305 по RFC 7905 —
+-- nonce = вектор 12 байт xor номер (record.nonce), явного нет. Дополнительные
+-- данные — номер (8 байт), тип, 0x0303, длина открытых данных. Тип записи
+-- снаружи — настоящий (в отличие от 1.3).
+--
+-- Sealing { galois, poly, layer, chacha } — aes.gcm.Gcm, chacha.aead.Aead,
+--     record.Record (nonce, номер байтами), chacha — yes у наборов cca8 / cca9
+--     suited(suite) — шифр записей набора (CHACHA — ChaCha20-Poly1305)
+--     sealed(keys, number, kind, payload) -> запись (keys — [ключ, вектор])
+--     unsealed(keys, number, head, body) -> [тип, данные]; Forged, BadRecord
+--     additional(number, kind, size) -> дополнительные данные AEAD
+-- TAG — байт метки; EXPLICIT — байт явного nonce GCM; MOST — предел тела
+--     (2^14 + 2048); PLAIN — предел открытых данных (2^14); CHACHA — cca8, cca9
+
+use core.bytes
+use core.group
+use record
+use tarantul.aes.gcm
+use tarantul.chacha.aead
+
+TAG = 16
+EXPLICIT = 8
+MOST = 18432
+PLAIN = 16384
+CHACHA = [52392, 52393]
+
+Sealing = Box {
+    galois = Gcm {},
+    poly = Aead {},
+    layer = Record {},
+    chacha = no
+
+    skill suited(suite) {
+        chacha = group.contains(CHACHA, suite)
+    }
+
+    skill additional(number, kind, size) {
+        out bytes.joined([layer.nonce(bytes.new(EXPLICIT), number), bytes.from_group([kind, 3, 3, size / 256, size % 256])])
+    }
+
+    skill sealed(keys, number, kind, payload) {
+        @aad = additional(number, kind, bytes.count(payload))
+        @body = bytes.new(0)
+        (chacha) {
+            body = poly.seal(group.get(keys, 0), layer.nonce(group.get(keys, 1), number), aad, payload)
+        }
+        (chacha == no) {
+            @explicit = layer.nonce(bytes.new(EXPLICIT), number)
+            @once = bytes.joined([group.get(keys, 1), explicit])
+            body = bytes.joined([explicit, galois.seal(group.get(keys, 0), once, aad, payload)])
+        }
+        @size = bytes.count(body)
+        out bytes.joined([bytes.from_group([kind, 3, 3, size / 256, size % 256]), body])
+    }
+
+    skill unsealed(keys, number, head, body) {
+        @total = bytes.count(body)
+        @kind = bytes.get(head, 0)
+        (total > MOST) {
+            out error.BadRecord
+        }
+        (chacha) {
+            ((total < TAG) ○○ (total - TAG > PLAIN)) {
+                out error.BadRecord
+            }
+            @aad = additional(number, kind, total - TAG)
+            out [kind, poly.open(group.get(keys, 0), layer.nonce(group.get(keys, 1), number), aad, body)]
+        }
+        ((total < EXPLICIT + TAG) ○○ (total - EXPLICIT - TAG > PLAIN)) {
+            out error.BadRecord
+        }
+        @once = bytes.joined([group.get(keys, 1), bytes.slice(body, 0, EXPLICIT)])
+        @extra = additional(number, kind, total - EXPLICIT - TAG)
+        out [kind, galois.open(group.get(keys, 0), once, extra, bytes.slice(body, EXPLICIT, total))]
+    }
+}
