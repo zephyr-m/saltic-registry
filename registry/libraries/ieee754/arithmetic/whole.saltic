@@ -1,19 +1,24 @@
--- whole — округление к ближайшему целому, при равенстве — к чётному
+-- whole — целая часть числа IEEE 754. rounded_even — к ближайшему, при
+-- равенстве — к чётному
 -- (roundToIntegralTiesToEven IEEE 754, roundeven в C): 0.5 → +0, 1.5 → 2,
 -- 2.5 → 2, −0.5 → −0; знак нуля сохраняется, ±∞, NaN и целые — как есть.
--- Соседи — truncated / floored / ceiled у arithmetic.
+-- truncated / floored / ceiled — к нулю / вниз / вверх: знак нуля сохраняется
+-- (floor(−0.5) = −1, ceil(−0.5) = −0); ±∞, NaN и целые (от 2^52 у float64, 2^23
+-- у float32) — как есть (переехали из arithmetic 05.12.2026).
 --
--- Whole { math, encoder } — math — magnitude.Magnitude, encoder — coder.Coder
---     rounded_even(a) -> float.Float — ближайшее целое
+-- Whole { math, encoder, exact } — magnitude.Magnitude, coder.Coder, Arithmetic
+--     rounded_even(a) / truncated(a) / floored(a) / ceiled(a) -> float.Float
 
 use core.group
 use registry.libraries.bignum.magnitude
 use registry.libraries.ieee754.float
 use registry.libraries.ieee754.coder
+use registry.libraries.ieee754.arithmetic
 
 Whole = Box {
     math = Magnitude {},
-    encoder = Coder {}
+    encoder = Coder {},
+    exact = Arithmetic {}
 
     skill rounded_even(a) {
         ((a.kind == float.Kind.FINITE) == no) {
@@ -34,5 +39,38 @@ Whole = Box {
             kept = math.sum(kept, [1])
         }
         out encoder.rounded(a.layout, a.negative, kept, 0)
+    }
+
+    skill truncated(a) {
+        ((a.kind == float.Kind.FINITE) == no) {
+            out a
+        }
+        (a.exponent >= 0) {
+            out a
+        }
+        @parts = math.cut_bits(a.significand, 0 - a.exponent)
+        out encoder.rounded(a.layout, a.negative, group.get(parts, 0), 0)
+    }
+
+    skill floored(a) {
+        @whole = truncated(a)
+        ((a.kind == float.Kind.FINITE) ○ (a.negative == yes)) {
+            @rest = exact.difference(a, whole)
+            ((rest.kind == float.Kind.ZERO) == no) {
+                out exact.sum(whole, exact.integer(a.layout, -1))
+            }
+        }
+        out whole
+    }
+
+    skill ceiled(a) {
+        @whole = truncated(a)
+        ((a.kind == float.Kind.FINITE) ○ (a.negative == no)) {
+            @rest = exact.difference(a, whole)
+            ((rest.kind == float.Kind.ZERO) == no) {
+                out exact.sum(whole, exact.integer(a.layout, 1))
+            }
+        }
+        out whole
     }
 }
