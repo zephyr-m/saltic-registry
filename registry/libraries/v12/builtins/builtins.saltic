@@ -2,7 +2,8 @@
 -- на Saltic, без JS внутри движка). Родная функция — объект комнаты с
 -- callable = -2 и именем в Room.builtin; это имя ведёт к модулю: object —
 -- Object и Object.prototype, errors — ошибки как объекты JS, function —
--- Function.prototype, array — Array и методы без колбэков; дальше —
+-- Function.prototype, array (+ arraylike, array_walks, array_sort) — Array и
+-- все методы ES5; дальше —
 -- string, number, math, json, date, globals. Глобальный eval
 -- — родной, исполняет машина (runner.eval_run).
 --
@@ -30,6 +31,8 @@ use builtins.object
 use builtins.errors
 use builtins.function
 use builtins.array
+use builtins.array_walks
+use builtins.array_sort
 
 Builtins = Box {
     kinds = datum.Values {},
@@ -41,6 +44,8 @@ Builtins = Box {
     failures = errors.Errors {},
     functions = function.Functions {},
     arrays = array.Arrays {},
+    walks = array_walks.Walks {},
+    sorts = array_sort.Sorts {},
     function_shape = -1,
     array_shape = -1,
     asked_callee = datum.Value {},
@@ -88,7 +93,7 @@ Builtins = Box {
         room.put_hidden(maker_array, weaving.woven("prototype"), kinds.handle_of(array_shape))
         room.put_hidden(array_shape, weaving.woven("constructor"), kinds.handle_of(maker_array))
         planted(room, maker_array, "isArray", "Array.isArray")
-        @methods = ["push", "pop", "shift", "unshift", "slice", "splice", "concat", "reverse", "indexOf", "lastIndexOf", "join", "toString"]
+        @methods = ["push", "pop", "shift", "unshift", "slice", "splice", "concat", "reverse", "indexOf", "lastIndexOf", "join", "toString", "forEach", "map", "filter", "every", "some", "reduce", "reduceRight", "sort"]
         drum (methods) {
             @method = group.get(methods, beat)
             planted(room, array_shape, method, "Array.prototype.{method}")
@@ -131,6 +136,30 @@ Builtins = Box {
                     out error.NeedsCall
                 }
                 problem = functions.problem
+                out err
+            }
+            out made
+        }
+        (walks.walk_named(name) == yes) {
+            @made = walks.walk_called(room, name, receiver, args, array_shape) rescue |err| {
+                (err == error.NeedsCall) {
+                    request_taken(walks.kind_out, walks.callee_out, walks.receiver_out, walks.args_out, walks.value_out)
+                    waiting = group.add(waiting, "walk")
+                    out error.NeedsCall
+                }
+                problem = walks.problem
+                out err
+            }
+            out made
+        }
+        (name == "Array.prototype.sort") {
+            @made = sorts.sort_called(room, receiver, args) rescue |err| {
+                (err == error.NeedsCall) {
+                    request_taken(sorts.kind_out, sorts.callee_out, sorts.receiver_out, sorts.args_out, sorts.value_out)
+                    waiting = group.add(waiting, "sort")
+                    out error.NeedsCall
+                }
+                problem = sorts.problem
                 out err
             }
             out made
@@ -192,6 +221,34 @@ Builtins = Box {
 
     skill resumed(room, got) {
         @kind = group.get(waiting, group.count(waiting) - 1)
+        (kind == "walk") {
+            @made = walks.walk_resumed(room, got) rescue |err| {
+                (err == error.NeedsCall) {
+                    request_taken(walks.kind_out, walks.callee_out, walks.receiver_out, walks.args_out, walks.value_out)
+                    out error.NeedsCall
+                }
+                waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+                problem = walks.problem
+                out err
+            }
+            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+            answer = made
+            out none
+        }
+        (kind == "sort") {
+            @made = sorts.sort_resumed(room, got) rescue |err| {
+                (err == error.NeedsCall) {
+                    request_taken(sorts.kind_out, sorts.callee_out, sorts.receiver_out, sorts.args_out, sorts.value_out)
+                    out error.NeedsCall
+                }
+                waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+                problem = sorts.problem
+                out err
+            }
+            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+            answer = made
+            out none
+        }
         (kind == "array") {
             @made = arrays.array_resumed(room, got) rescue |err| {
                 (err == error.NeedsCall) {
@@ -220,6 +277,12 @@ Builtins = Box {
             @kind = group.get(waiting, group.count(waiting) - 1)
             (kind == "array") {
                 arrays.frame_dropped()
+            }
+            (kind == "walk") {
+                walks.frame_dropped()
+            }
+            (kind == "sort") {
+                sorts.frame_dropped()
             }
             waiting = group.slice(waiting, 0, group.count(waiting) - 1)
         }
