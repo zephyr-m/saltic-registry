@@ -1,0 +1,326 @@
+-- statements — инструкции ES5 (ECMA-262 §12–§13): по первому слову — блок,
+-- var, function, if, while, do, for и for-in, continue, break, return, throw,
+-- try, switch, with, debugger, метка, выражение. После return, break,
+-- continue и throw перевод строки сам ставит «;». Выражения разбирает
+-- expressions; курсор (cursor.Cursor) приходит параметром flow.
+--
+-- Statements { forms } — forms — expressions.Expressions
+--     sentence(flow) -> node.Node инструкции; block(flow) -> "block";
+--     function_of(flow, kind) — после слова function (или имени get / set):
+--         "function" (объявление, имя обязательно) или
+--         "lambda" (выражение) с детьми "params" и "block"
+-- Внутри: declared(flow, no_in) — var (no_in — в начале for); looped(flow) —
+--     for и for-in; tried(flow) — try; switched(flow) — switch; jumped(flow,
+--     word) — continue / break; returned(flow) — return
+
+use core.str
+use core.group
+use syntax.token
+use syntax.expressions
+
+Statements = Box {
+    forms = expressions.Expressions {}
+
+    skill sentence(flow) {
+        @here = flow.current()
+        @word = here.text
+        (here.kind == token.Kind.PUNCT) {
+            (word == "\{") {
+                out block(flow)
+            }
+            (word == ";") {
+                flow.next()
+                out flow.noded("empty", "", [])
+            }
+        }
+        (here.kind == token.Kind.KEYWORD) {
+            pick {
+                (word == "var") {
+                    flow.next()
+                    @list = declared(flow, no)
+                    flow.finished()
+                    out list
+                }
+                (word == "function") {
+                    flow.next()
+                    out function_of(flow, "function")
+                }
+                (word == "if") {
+                    flow.next()
+                    flow.required("(")
+                    @test = forms.phrase(flow, no)
+                    flow.required(")")
+                    @then = sentence(flow)
+                    (flow.is(token.Kind.KEYWORD, "else") == yes) {
+                        flow.next()
+                        @other = sentence(flow)
+                        out flow.noded("if", "", [test, then, other])
+                    }
+                    out flow.noded("if", "", [test, then])
+                }
+                (word == "while") {
+                    flow.next()
+                    flow.required("(")
+                    @test = forms.phrase(flow, no)
+                    flow.required(")")
+                    @body = sentence(flow)
+                    out flow.noded("while", "", [test, body])
+                }
+                (word == "do") {
+                    flow.next()
+                    @body = sentence(flow)
+                    (flow.is(token.Kind.KEYWORD, "while") == no) {
+                        out flow.failed("после do ожидалось while")
+                    }
+                    flow.next()
+                    flow.required("(")
+                    @test = forms.phrase(flow, no)
+                    flow.required(")")
+                    (flow.is(token.Kind.PUNCT, ";") == yes) {
+                        flow.next()
+                    }
+                    out flow.noded("do", "", [body, test])
+                }
+                (word == "for") {
+                    out looped(flow)
+                }
+                ((word == "continue") ○○ (word == "break")) {
+                    out jumped(flow, word)
+                }
+                (word == "return") {
+                    out returned(flow)
+                }
+                (word == "throw") {
+                    flow.next()
+                    @after = flow.current()
+                    (after.fresh_line == yes) {
+                        out flow.failed("после throw не может быть перевода строки")
+                    }
+                    @value = forms.phrase(flow, no)
+                    flow.finished()
+                    out flow.noded("throw", "", [value])
+                }
+                (word == "try") {
+                    out tried(flow)
+                }
+                (word == "switch") {
+                    out switched(flow)
+                }
+                (word == "with") {
+                    flow.next()
+                    flow.required("(")
+                    @scope = forms.phrase(flow, no)
+                    flow.required(")")
+                    @body = sentence(flow)
+                    out flow.noded("with", "", [scope, body])
+                }
+                (word == "debugger") {
+                    flow.next()
+                    flow.finished()
+                    out flow.noded("debugger", "", [])
+                }
+            }
+        }
+        ((here.kind == token.Kind.NAME) ○ ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (flow.ahead_text(1) == ":"))) {
+            flow.next()
+            flow.next()
+            @body = sentence(flow)
+            out flow.noded("label", word, [body])
+        }
+        @value = forms.phrase(flow, no)
+        flow.finished()
+        out flow.noded("expression", "", [value])
+    }
+
+    skill jumped(flow, word) {
+        flow.next()
+        @label = []
+        @after = flow.current()
+        ((after.kind == token.Kind.NAME) ○ (after.fresh_line == no)) {
+            flow.next()
+            label = [flow.noded("name", after.text, [])]
+        }
+        flow.finished()
+        out flow.noded(word, "", label)
+    }
+
+    skill returned(flow) {
+        flow.next()
+        @value = []
+        @after = flow.current()
+        @stops = ((((after.fresh_line == yes) ○○ (after.kind == token.Kind.END)) ○○ (flow.is(token.Kind.PUNCT, ";") == yes)) ○○ (flow.is(token.Kind.PUNCT, "\}") == yes))
+        (stops == no) {
+            value = [forms.phrase(flow, no)]
+        }
+        flow.finished()
+        out flow.noded("return", "", value)
+    }
+
+    skill block(flow) {
+        flow.required("\{")
+        @body = []
+        drum (group.count(flow.tokens)) {
+            (flow.is(token.Kind.PUNCT, "\}") == yes) {
+                leave
+            }
+            @here = flow.current()
+            (here.kind == token.Kind.END) {
+                out flow.failed("блок не закрыт")
+            }
+            body = group.add(body, sentence(flow))
+        }
+        flow.required("\}")
+        out flow.noded("block", "", body)
+    }
+
+    skill declared(flow, no_in) {
+        @items = []
+        drum (group.count(flow.tokens)) {
+            @here = flow.next()
+            ((here.kind == token.Kind.NAME) == no) {
+                out flow.failed("после var ожидалось имя")
+            }
+            @value = []
+            (flow.is(token.Kind.PUNCT, "=") == yes) {
+                flow.next()
+                value = [forms.assigned(flow, no_in)]
+            }
+            items = group.add(items, flow.noded("let", here.text, value))
+            (flow.is(token.Kind.PUNCT, ",") == no) {
+                leave
+            }
+            flow.next()
+        }
+        out flow.noded("var", "", items)
+    }
+
+    skill looped(flow) {
+        flow.next()
+        flow.required("(")
+        @start = flow.noded("empty", "", [])
+        (flow.is(token.Kind.PUNCT, ";") == no) {
+            (flow.is(token.Kind.KEYWORD, "var") == yes) {
+                flow.next()
+                start = declared(flow, yes)
+            }
+            (start.kind == "empty") {
+                start = forms.phrase(flow, yes)
+            }
+        }
+        (flow.is(token.Kind.KEYWORD, "in") == yes) {
+            flow.next()
+            @source = forms.phrase(flow, no)
+            flow.required(")")
+            @body = sentence(flow)
+            out flow.noded("forin", "", [start, source, body])
+        }
+        flow.required(";")
+        @test = flow.noded("empty", "", [])
+        (flow.is(token.Kind.PUNCT, ";") == no) {
+            test = forms.phrase(flow, no)
+        }
+        flow.required(";")
+        @step = flow.noded("empty", "", [])
+        (flow.is(token.Kind.PUNCT, ")") == no) {
+            step = forms.phrase(flow, no)
+        }
+        flow.required(")")
+        @body = sentence(flow)
+        out flow.noded("for", "", [start, test, step, body])
+    }
+
+    skill tried(flow) {
+        flow.next()
+        @parts = [block(flow)]
+        (flow.is(token.Kind.KEYWORD, "catch") == yes) {
+            flow.next()
+            flow.required("(")
+            @here = flow.next()
+            ((here.kind == token.Kind.NAME) == no) {
+                out flow.failed("в catch ожидалось имя")
+            }
+            flow.required(")")
+            parts = group.add(parts, flow.noded("catch", here.text, [block(flow)]))
+        }
+        (flow.is(token.Kind.KEYWORD, "finally") == yes) {
+            flow.next()
+            parts = group.add(parts, flow.noded("finally", "", [block(flow)]))
+        }
+        (group.count(parts) == 1) {
+            out flow.failed("после try ожидалось catch или finally")
+        }
+        out flow.noded("try", "", parts)
+    }
+
+    skill switched(flow) {
+        flow.next()
+        flow.required("(")
+        @subject = forms.phrase(flow, no)
+        flow.required(")")
+        flow.required("\{")
+        @arms = [subject]
+        drum (group.count(flow.tokens)) {
+            (flow.is(token.Kind.PUNCT, "\}") == yes) {
+                leave
+            }
+            @arm = []
+            @kind = "default"
+            pick {
+                (flow.is(token.Kind.KEYWORD, "case") == yes) {
+                    flow.next()
+                    kind = "case"
+                    arm = [forms.phrase(flow, no)]
+                }
+                (flow.is(token.Kind.KEYWORD, "default") == yes) {
+                    flow.next()
+                }
+                {
+                    out flow.failed("в switch ожидалось case или default")
+                }
+            }
+            flow.required(":")
+            drum (group.count(flow.tokens)) {
+                ((((flow.is(token.Kind.KEYWORD, "case") == yes) ○○ (flow.is(token.Kind.KEYWORD, "default") == yes)) ○○ (flow.is(token.Kind.PUNCT, "\}") == yes)) == yes) {
+                    leave
+                }
+                arm = group.add(arm, sentence(flow))
+            }
+            arms = group.add(arms, flow.noded(kind, "", arm))
+        }
+        flow.required("\}")
+        out flow.noded("switch", "", arms)
+    }
+
+    skill function_of(flow, kind) {
+        @start = flow.at - 1
+        @name = ""
+        @here = flow.current()
+        (here.kind == token.Kind.NAME) {
+            flow.next()
+            name = here.text
+        }
+        ((kind == "function") ○ (str.bytes(name) == 0)) {
+            out flow.failed("у объявления function нет имени")
+        }
+        flow.required("(")
+        @params = []
+        drum (group.count(flow.tokens)) {
+            (flow.is(token.Kind.PUNCT, ")") == yes) {
+                leave
+            }
+            @param = flow.next()
+            ((param.kind == token.Kind.NAME) == no) {
+                out flow.failed("ожидалось имя параметра")
+            }
+            params = group.add(params, flow.noded("name", param.text, []))
+            (flow.is(token.Kind.PUNCT, ",") == yes) {
+                flow.next()
+            }
+        }
+        flow.required(")")
+        @body = block(flow)
+        @made = flow.noded(kind, name, [flow.noded("params", "", params), body])
+        made.place = start
+        out made
+    }
+}

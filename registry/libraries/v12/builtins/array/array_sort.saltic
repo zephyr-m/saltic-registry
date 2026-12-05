@@ -1,0 +1,226 @@
+-- array_sort — Array.prototype.sort V12 (ES5.1 §15.4.4.11): слиянием снизу
+-- вверх, устойчиво. Сначала собирает существующие элементы: undefined — в
+-- конец, дырки — после них (их место удаляется). С компаратором каждое
+-- сравнение зовёт машина (протокол «позови и верни»: NeedsCall, ответ — в
+-- sort_resumed; > 0 — правый вперёд). Без компаратора сначала каждый элемент —
+-- строкой (объект — через машину, просьба "string"), сравнение — по кодам
+-- UTF-16 без вызовов. Состояние — кадр SortFrame в стеке frames.
+--
+-- SortFrame { target, total, ordered, list, keys, next_list, next_keys,
+--     waiting_keys, width, lo, mid, hi, i, j, merging, comparator, undefineds }
+--     — объект и длина, есть ли компаратор, элементы и их строки, собираемый
+--     проход, сколько строк ещё ждём, ширина прохода и границы слияния,
+--     компаратор, сколько undefined
+-- Sorts { kinds, weaving, js, problem, frames, kind_out, callee_out,
+--     receiver_out, args_out, value_out, like }
+--     sort_called(room, receiver, args) -> NeedsCall или объект; TypeError
+--     sort_resumed(room, got) -> дальше с ответом машины; frame_dropped()
+-- Внутри: keys_step(room) — строки элементов; sort_step(room) — слияние до
+--     следующего сравнения; taken_from(left) — элемент в проход;
+--     written_back(room) — записать итог в объект
+
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+use builtins.array.arraylike
+
+SortFrame = Box {
+    target = -1,
+    total = 0,
+    ordered = no,
+    list = [],
+    keys = [],
+    next_list = [],
+    next_keys = [],
+    waiting_keys = 0,
+    width = 1,
+    lo = 0,
+    mid = 0,
+    hi = 0,
+    i = 0,
+    j = 0,
+    merging = no,
+    comparator = datum.Value {},
+    undefineds = 0
+}
+
+Sorts = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    problem = "",
+    frames = [],
+    kind_out = "call",
+    callee_out = datum.Value {},
+    receiver_out = datum.Value {},
+    args_out = [],
+    value_out = datum.Value {},
+    like = arraylike.ArrayLike {}
+
+    skill sort_called(room, receiver, args) {
+        ((receiver.kind == datum.Kind.OBJECT) == no) {
+            problem = "sort: this — не объект (строки — шаг 10в)"
+            out error.TypeError
+        }
+        @h = receiver.handle
+        @comparator = kinds.argument_at(args, 0)
+        @ordered = ((comparator.kind == datum.Kind.UNDEFINED) == no)
+        @callable = ((comparator.kind == datum.Kind.OBJECT) ○ ((room.callable_of(comparator.handle) == -1) == no))
+        ((ordered == yes) ○ (callable == no)) {
+            problem = "sort: компаратор — не функция"
+            out error.TypeError
+        }
+        @frame = SortFrame {
+            target = h,
+            total = like.size_of(room, h),
+            ordered = ordered,
+            comparator = comparator
+        }
+        drum (frame.total) {
+            (like.has_at(room, h, beat) == yes) {
+                @v = kinds.copied(like.item_at(room, h, beat))
+                pick {
+                    (v.kind == datum.Kind.UNDEFINED) {
+                        frame.undefineds = frame.undefineds + 1
+                    }
+                    {
+                        frame.list = group.add(frame.list, v)
+                    }
+                }
+            }
+        }
+        frames = group.add(frames, frame)
+        (ordered == no) {
+            out keys_step(room)
+        }
+        out sort_step(room)
+    }
+
+    skill keys_step(room) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        drum (group.count(frame.list) - group.count(frame.keys)) {
+            @v = group.get(frame.list, group.count(frame.keys))
+            (v.kind == datum.Kind.OBJECT) {
+                kind_out = "string"
+                value_out = kinds.copied(v)
+                frame.waiting_keys = 1
+                out error.NeedsCall
+            }
+            frame.keys = group.add(frame.keys, kinds.as_words(v))
+        }
+        out sort_step(room)
+    }
+
+    skill taken_from(left) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        @at = frame.j
+        (left == yes) {
+            at = frame.i
+        }
+        frame.next_list = group.add(frame.next_list, kinds.copied(group.get(frame.list, at)))
+        (frame.ordered == no) {
+            @key = group.get(frame.keys, at)
+            frame.next_keys = group.add(frame.next_keys, strand.Strand {
+                units = key.units
+            })
+        }
+        (left == yes) {
+            frame.i = frame.i + 1
+        }
+        (left == no) {
+            frame.j = frame.j + 1
+        }
+        out none
+    }
+
+    skill sort_step(room) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        @n = group.count(frame.list)
+        drum (64) {
+            (frame.width >= n) {
+                leave
+            }
+            drum (n + 1) {
+                (frame.lo >= n) {
+                    leave
+                }
+                (frame.merging == no) {
+                    frame.mid = frame.lo + frame.width
+                    (frame.mid > n) {
+                        frame.mid = n
+                    }
+                    frame.hi = frame.lo + 2 * frame.width
+                    (frame.hi > n) {
+                        frame.hi = n
+                    }
+                    frame.i = frame.lo
+                    frame.j = frame.mid
+                    frame.merging = yes
+                }
+                drum (2 * n + 1) {
+                    (((frame.i >= frame.mid) ○○ (frame.j >= frame.hi)) == yes) {
+                        leave
+                    }
+                    (frame.ordered == yes) {
+                        kind_out = "call"
+                        callee_out = kinds.copied(frame.comparator)
+                        receiver_out = kinds.undefined_of()
+                        args_out = [kinds.copied(group.get(frame.list, frame.i)), kinds.copied(group.get(frame.list, frame.j))]
+                        out error.NeedsCall
+                    }
+                    taken_from((weaving.precedes(group.get(frame.keys, frame.j), group.get(frame.keys, frame.i)) == no))
+                }
+                drum (frame.mid - frame.i) {
+                    taken_from(yes)
+                }
+                drum (frame.hi - frame.j) {
+                    taken_from(no)
+                }
+                frame.lo = frame.hi
+                frame.merging = no
+            }
+            frame.list = frame.next_list
+            frame.keys = frame.next_keys
+            frame.next_list = []
+            frame.next_keys = []
+            frame.width = frame.width * 2
+            frame.lo = 0
+        }
+        out written_back(room)
+    }
+
+    skill sort_resumed(room, got) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        (frame.waiting_keys == 1) {
+            frame.waiting_keys = 0
+            frame.keys = group.add(frame.keys, kinds.as_words(got))
+            out keys_step(room)
+        }
+        @verdict = kinds.as_number(got)
+        taken_from((js.lesser(js.small(0), verdict) == no))
+        out sort_step(room)
+    }
+
+    skill written_back(room) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        @h = frame.target
+        @count = group.count(frame.list)
+        drum (count) {
+            room.put(h, like.slot_key(beat), group.get(frame.list, beat))
+        }
+        drum (frame.undefineds) {
+            room.put(h, like.slot_key(count + beat), kinds.undefined_of())
+        }
+        drum (frame.total - count - frame.undefineds) {
+            room.erased(h, like.slot_key(count + frame.undefineds + beat))
+        }
+        frame_dropped()
+        out kinds.handle_of(h)
+    }
+
+    skill frame_dropped() {
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        out none
+    }
+}

@@ -1,0 +1,177 @@
+-- registers — регистры машины V12 (ребёнок runner, деление по смыслу: машина =
+-- регистры + разбор команд): стек значений, кадры вызовов, ловушки try,
+-- программа и номер тела, адрес, окружение, this. Здесь же всё, что трогает
+-- только их: положить / снять, войти в кадр и вернуться, поставить и снять
+-- ловушку, размотать до ловушки. Команды и соседей (heap, scoping, calling,
+-- builtins) знает runner.
+--
+-- Registers { kinds, stack, top, plan, body, pc, scope, frames, handlers,
+--     this_now } — datum.Values; стек (top — сколько в нём); программа
+--     (bytecode.Code, тела — в plan.bodies), тело (-1 — программа), адрес,
+--     окружение, кадры (calling.Frame), ловушки (calling.Handler), this
+--     booted(code, place, self) — начать программу
+--     stacked(v) — положить копию; unstacked() -> снять; peeked(depth) ->
+--         под вершиной; gathered(n) -> n аргументов снизу вверх
+--     current_code() -> bytecode.Code тела; step_taken(code) -> команда по
+--         адресу (адрес — дальше); depth() -> сколько кадров
+--     body_added(code) — тело в конец plan.bodies; bodies_count()
+--     framed(constructing, made) — кадр: куда вернуться; went_to(index,
+--         place, self) — войти в тело; returned(v) — вернуться (у new
+--         не-объект → созданный объект)
+--     trap_set(target) / trap_dropped() — ловушка try; unwound(v) -> yes, если
+--         ловушка была: кадры и стек — как при ней, v на стеке, адрес — её
+
+use core.group
+use matter.datum
+use compiling.bytecode
+use machine.calling
+
+Registers = Box {
+    kinds = datum.Values {},
+    stack = [],
+    top = 0,
+    plan = bytecode.Code {},
+    body = -1,
+    pc = 0,
+    scope = -1,
+    frames = [],
+    handlers = [],
+    this_now = datum.Value {}
+
+    skill booted(code, place, self) {
+        plan = code
+        body = -1
+        pc = 0
+        scope = place
+        frames = []
+        handlers = []
+        this_now = kinds.copied(self)
+        out none
+    }
+
+    skill stacked(v) {
+        @kept = kinds.copied(v)
+        (top < group.count(stack)) {
+            stack = group.replaced(stack, top, kept)
+        }
+        (top >= group.count(stack)) {
+            stack = group.add(stack, kept)
+        }
+        top = top + 1
+        out none
+    }
+
+    skill unstacked() {
+        top = top - 1
+        out group.get(stack, top)
+    }
+
+    skill peeked(depth) {
+        out group.get(stack, top - 1 - depth)
+    }
+
+    skill gathered(count) {
+        @args = []
+        drum (count) {
+            args = group.add(args, kinds.copied(peeked(count - 1 - beat)))
+        }
+        top = top - count
+        out args
+    }
+
+    skill current_code() {
+        (body < 0) {
+            out plan
+        }
+        out group.get(plan.bodies, body)
+    }
+
+    skill step_taken(code) {
+        @step = code.step_at(pc)
+        pc = pc + 1
+        out step
+    }
+
+    skill depth() {
+        out group.count(frames)
+    }
+
+    skill body_added(code) {
+        plan.bodies = group.add(plan.bodies, code)
+        out none
+    }
+
+    skill bodies_count() {
+        out group.count(plan.bodies)
+    }
+
+    skill framed(constructing, made) {
+        frames = group.add(frames, calling.Frame {
+            body = body,
+            pc = pc,
+            scope = scope,
+            base = top,
+            this_value = kinds.copied(this_now),
+            constructing = constructing,
+            made = made
+        })
+        out none
+    }
+
+    skill went_to(index, place, self) {
+        body = index
+        pc = 0
+        scope = place
+        this_now = kinds.copied(self)
+        out none
+    }
+
+    skill returned(value) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        body = frame.body
+        pc = frame.pc
+        scope = frame.scope
+        top = frame.base
+        this_now = kinds.copied(frame.this_value)
+        @given = value
+        (((frame.constructing == yes) ○ ((value.kind == datum.Kind.OBJECT) == no)) == yes) {
+            given = kinds.handle_of(frame.made)
+        }
+        stacked(given)
+        out none
+    }
+
+    skill trap_set(target) {
+        handlers = group.add(handlers, calling.Handler {
+            pc = target,
+            top = top,
+            depth = group.count(frames),
+            body = body,
+            scope = scope,
+            this_value = kinds.copied(this_now)
+        })
+        out none
+    }
+
+    skill trap_dropped() {
+        handlers = group.slice(handlers, 0, group.count(handlers) - 1)
+        out none
+    }
+
+    skill unwound(v) {
+        (group.count(handlers) == 0) {
+            out no
+        }
+        @trap = group.get(handlers, group.count(handlers) - 1)
+        handlers = group.slice(handlers, 0, group.count(handlers) - 1)
+        frames = group.slice(frames, 0, trap.depth)
+        body = trap.body
+        scope = trap.scope
+        top = trap.top
+        this_now = kinds.copied(trap.this_value)
+        stacked(v)
+        pc = trap.pc
+        out yes
+    }
+}

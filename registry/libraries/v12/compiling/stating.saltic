@@ -1,0 +1,504 @@
+-- stating — компилятор инструкций V12 в код (bytecode.Code); программу и тела
+-- функций собирает programming. Циклы, switch и метки держат прыжки break /
+-- continue (Loop) и вписывают адреса, когда конец известен. for-in — через
+-- скрытые имена «%keys…» и «%i…» (в JS таких имён не бывает). try: ловушка
+-- TRY_ENTER, catch — своё окружение; finally выполняется при любом выходе —
+-- стражи (Guard) при break / continue / return сами вставляют TRY_EXIT,
+-- CATCH_EXIT и копию finally (у Box один хозяин — узел копируем). Итог
+-- программы — значение последней инструкции-выражения (RESULT). with —
+-- WITH_ENTER (окружение-переходник к объекту) и страж «catch» на выход.
+--
+-- Guard { kind, finale, has_finale } — страж: "try" или "catch" и его finally
+-- Loop { label, switching, breaks, continues, guarded } — метка, это switch
+--     (continue идёт мимо), адреса break и continue, сколько стражей снаружи
+-- Stating { forms, weaving, js, kinds, loops, hidden, pending, guards } —
+--     выражения, строки, числа, значения; открытые циклы; счётчик скрытых имён;
+--     метка для следующего цикла; стражи
+--     stated(code, tree) — одна инструкция (with в строгом — BadSyntax);
+--     strictly(flag), reason(), syntax_said(reason) — строгость и причина;
+--     declared_function(code, tree) —
+--         объявление function: CLOSURE по месту и имя
+-- Внутри: opened(switching) / closed(code, resume) — цикл; leapt(code, tree,
+--     breaking) — break / continue; unguarded(code, floor) — выход через
+--     стражей; trapped — try; withed — with; looped_for / looped_in / looped_while / looped_do
+--     / forked / labelled / branched / declared(code, tree)
+
+use core.str
+use core.group
+use compiling.opcode
+use compiling.bytecode
+use compiling.expressing
+use syntax.node
+use matter.datum
+use matter.numeric
+use matter.strand
+
+Guard = Box {
+    kind = "",
+    finale = node.Node {},
+    has_finale = no
+}
+
+Loop = Box {
+    label = "",
+    switching = no,
+    breaks = [],
+    continues = [],
+    guarded = 0
+}
+
+Stating = Box {
+    forms = expressing.Expressing {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    kinds = datum.Values {},
+    loops = [],
+    hidden = 0,
+    pending = "",
+    guards = []
+
+
+    skill strictly(flag) {
+        forms.strict = flag
+        out none
+    }
+
+
+    skill syntax_said(reason) {
+        out forms.syntax_fault(reason)
+    }
+    skill reason() {
+        out forms.problem
+    }
+    skill declared_function(code, tree) {
+        code.emitted(opcode.Op.DECLARE, forms.name_in(code, tree.text), 0)
+        code.emitted(opcode.Op.CLOSURE, code.closure_index(tree.place), 0)
+        code.emitted(opcode.Op.STORE, forms.name_in(code, tree.text), 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        out none
+    }
+
+    skill opened(switching) {
+        loops = group.add(loops, Loop {
+            label = pending,
+            switching = switching,
+            guarded = group.count(guards)
+        })
+        pending = ""
+        out none
+    }
+
+    skill closed(code, resume) {
+        @last = group.get(loops, group.count(loops) - 1)
+        @end = code.here()
+        drum (last.breaks) {
+            code.patched(group.get(last.breaks, beat), end)
+        }
+        drum (last.continues) {
+            code.patched(group.get(last.continues, beat), resume)
+        }
+        loops = group.slice(loops, 0, group.count(loops) - 1)
+        out none
+    }
+
+    skill leapt(code, tree, breaking) {
+        @wanted = ""
+        (group.count(tree.items) > 0) {
+            @name = group.get(tree.items, 0)
+            wanted = name.text
+        }
+        @count = group.count(loops)
+        drum (count) {
+            @loop = group.get(loops, count - 1 - beat)
+            @fits = ((wanted == "") ○○ (loop.label == wanted))
+            ((breaking == no) ○ (loop.switching == yes)) {
+                fits = no
+            }
+            ((breaking == no) ○ ((wanted == "") == no)) {
+                fits = (loop.label == wanted)
+            }
+            (fits == yes) {
+                unguarded(code, loop.guarded)
+                @at = code.emitted(opcode.Op.JUMP, 0, 0)
+                (breaking == yes) {
+                    loop.breaks = group.add(loop.breaks, at)
+                    out none
+                }
+                loop.continues = group.add(loop.continues, at)
+                out none
+            }
+        }
+        out error.SyntaxError
+    }
+
+    skill stated(code, tree) {
+        @kind = tree.kind
+        (((kind == "empty") ○○ (kind == "debugger")) == yes) {
+            out none
+        }
+        pick {
+            (kind == "expression") {
+                forms.compiled(code, group.get(tree.items, 0))
+                code.emitted(opcode.Op.RESULT, 0, 0)
+            }
+            (kind == "var") {
+                declared(code, tree)
+            }
+            (kind == "block") {
+                drum (tree.items) {
+                    stated(code, group.get(tree.items, beat))
+                }
+            }
+            (kind == "if") {
+                branched(code, tree)
+            }
+            (kind == "while") {
+                looped_while(code, tree)
+            }
+            (kind == "do") {
+                looped_do(code, tree)
+            }
+            (kind == "for") {
+                looped_for(code, tree)
+            }
+            (kind == "forin") {
+                looped_in(code, tree)
+            }
+            (kind == "break") {
+                leapt(code, tree, yes)
+            }
+            (kind == "continue") {
+                leapt(code, tree, no)
+            }
+            (kind == "label") {
+                labelled(code, tree)
+            }
+            (kind == "function") {
+                declared_function(code, tree)
+            }
+            (kind == "return") {
+                (group.count(tree.items) > 0) {
+                    forms.compiled(code, group.get(tree.items, 0))
+                }
+                (group.count(tree.items) == 0) {
+                    code.emitted(opcode.Op.UNDEFINED, 0, 0)
+                }
+                unguarded(code, 0)
+                code.emitted(opcode.Op.RETURN, 0, 0)
+            }
+            (kind == "throw") {
+                forms.compiled(code, group.get(tree.items, 0))
+                code.emitted(opcode.Op.THROW, 0, 0)
+            }
+            (kind == "try") {
+                trapped(code, tree)
+            }
+            (((kind == "with") ○ (forms.strict == yes)) == yes) {
+                out forms.syntax_fault("строгий режим: with запрещён")
+            }
+            (kind == "with") {
+                withed(code, tree)
+            }
+            (kind == "switch") {
+                forked(code, tree)
+            }
+            {
+                out error.Unsupported
+            }
+        }
+        out none
+    }
+
+
+    skill withed(code, tree) {
+        forms.compiled(code, group.get(tree.items, 0))
+        code.emitted(opcode.Op.WITH_ENTER, 0, 0)
+        guards = group.add(guards, Guard {
+            kind = "catch",
+            finale = node.Node {},
+            has_finale = no
+        })
+        stated(code, group.get(tree.items, 1))
+        guards = group.slice(guards, 0, group.count(guards) - 1)
+        code.emitted(opcode.Op.CATCH_EXIT, 0, 0)
+        out none
+    }
+    skill unguarded(code, floor) {
+        @count = group.count(guards)
+        drum (count - floor) {
+            @index = count - 1 - beat
+            @guard = group.get(guards, index)
+            (guard.kind == "try") {
+                code.emitted(opcode.Op.TRY_EXIT, 0, 0)
+            }
+            (guard.kind == "catch") {
+                code.emitted(opcode.Op.CATCH_EXIT, 0, 0)
+            }
+            (guard.has_finale == yes) {
+                @saved = guards
+                guards = group.slice(guards, 0, index)
+                stated(code, guard.finale)
+                guards = saved
+            }
+        }
+        out none
+    }
+
+    skill trapped(code, tree) {
+        @block = group.get(tree.items, 0)
+        @catcher = node.Node {}
+        @finale = node.Node {}
+        @has_catch = no
+        @has_finale = no
+        drum (group.count(tree.items) - 1) {
+            @part = group.get(tree.items, beat + 1)
+            (part.kind == "catch") {
+                catcher = part.cloned()
+                has_catch = yes
+            }
+            (part.kind == "finally") {
+                @inner = group.get(part.items, 0)
+                finale = inner.cloned()
+                has_finale = yes
+            }
+        }
+        @handler = code.emitted(opcode.Op.TRY_ENTER, 0, 0)
+        guards = group.add(guards, Guard {
+            kind = "try",
+            finale = finale.cloned(),
+            has_finale = has_finale
+        })
+        stated(code, block)
+        guards = group.slice(guards, 0, group.count(guards) - 1)
+        code.emitted(opcode.Op.TRY_EXIT, 0, 0)
+        (has_finale == yes) {
+            stated(code, finale.cloned())
+        }
+        @over = code.emitted(opcode.Op.JUMP, 0, 0)
+        code.patched(handler, code.here())
+        @after_catch = -1
+        (has_catch == yes) {
+            code.emitted(opcode.Op.CATCH_ENTER, forms.name_in(code, catcher.text), 0)
+            guards = group.add(guards, Guard {
+                kind = "catch",
+                finale = finale.cloned(),
+                has_finale = has_finale
+            })
+            @inner_handler = -1
+            (has_finale == yes) {
+                inner_handler = code.emitted(opcode.Op.TRY_ENTER, 0, 0)
+                guards = group.add(guards, Guard {
+                    kind = "try"
+                })
+            }
+            stated(code, group.get(catcher.items, 0))
+            (has_finale == yes) {
+                guards = group.slice(guards, 0, group.count(guards) - 1)
+                code.emitted(opcode.Op.TRY_EXIT, 0, 0)
+            }
+            guards = group.slice(guards, 0, group.count(guards) - 1)
+            code.emitted(opcode.Op.CATCH_EXIT, 0, 0)
+            (has_finale == yes) {
+                stated(code, finale.cloned())
+            }
+            after_catch = code.emitted(opcode.Op.JUMP, 0, 0)
+            (has_finale == yes) {
+                code.patched(inner_handler, code.here())
+                code.emitted(opcode.Op.CATCH_EXIT, 0, 0)
+                stated(code, finale.cloned())
+                code.emitted(opcode.Op.THROW, 0, 0)
+            }
+        }
+        (has_catch == no) {
+            stated(code, finale.cloned())
+            code.emitted(opcode.Op.THROW, 0, 0)
+        }
+        code.patched(over, code.here())
+        (after_catch >= 0) {
+            code.patched(after_catch, code.here())
+        }
+        out none
+    }
+
+    skill declared(code, tree) {
+        drum (tree.items) {
+            @one = group.get(tree.items, beat)
+            (group.count(one.items) > 0) {
+                forms.compiled(code, group.get(one.items, 0))
+                code.emitted(opcode.Op.STORE, forms.name_in(code, one.text), 0)
+                code.emitted(opcode.Op.POP, 0, 0)
+            }
+        }
+        out none
+    }
+
+    skill branched(code, tree) {
+        forms.compiled(code, group.get(tree.items, 0))
+        @other = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
+        stated(code, group.get(tree.items, 1))
+        (group.count(tree.items) > 2) {
+            @over = code.emitted(opcode.Op.JUMP, 0, 0)
+            code.patched(other, code.here())
+            stated(code, group.get(tree.items, 2))
+            code.patched(over, code.here())
+            out none
+        }
+        code.patched(other, code.here())
+        out none
+    }
+
+    skill looped_while(code, tree) {
+        @start = code.here()
+        forms.compiled(code, group.get(tree.items, 0))
+        @exit = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
+        opened(no)
+        stated(code, group.get(tree.items, 1))
+        code.emitted(opcode.Op.JUMP, start, 0)
+        code.patched(exit, code.here())
+        out closed(code, start)
+    }
+
+    skill looped_do(code, tree) {
+        @start = code.here()
+        opened(no)
+        stated(code, group.get(tree.items, 0))
+        @resume = code.here()
+        forms.compiled(code, group.get(tree.items, 1))
+        code.emitted(opcode.Op.JUMP_TRUE, start, 0)
+        out closed(code, resume)
+    }
+
+    skill looped_for(code, tree) {
+        @start_part = group.get(tree.items, 0)
+        @test = group.get(tree.items, 1)
+        @step = group.get(tree.items, 2)
+        (start_part.kind == "var") {
+            declared(code, start_part)
+        }
+        (((start_part.kind == "var") ○○ (start_part.kind == "empty")) == no) {
+            forms.compiled(code, start_part)
+            code.emitted(opcode.Op.POP, 0, 0)
+        }
+        @start = code.here()
+        @exit = -1
+        ((test.kind == "empty") == no) {
+            forms.compiled(code, test)
+            exit = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
+        }
+        opened(no)
+        stated(code, group.get(tree.items, 3))
+        @resume = code.here()
+        ((step.kind == "empty") == no) {
+            forms.compiled(code, step)
+            code.emitted(opcode.Op.POP, 0, 0)
+        }
+        code.emitted(opcode.Op.JUMP, start, 0)
+        (exit >= 0) {
+            code.patched(exit, code.here())
+        }
+        out closed(code, resume)
+    }
+
+    skill looped_in(code, tree) {
+        hidden = hidden + 1
+        @keys = forms.name_in(code, "%keys{hidden}")
+        @index = forms.name_in(code, "%i{hidden}")
+        @left = group.get(tree.items, 0)
+        @target = left.text
+        (left.kind == "var") {
+            declared(code, left)
+            @first = group.get(left.items, 0)
+            target = first.text
+        }
+        (((left.kind == "var") ○○ (left.kind == "name")) == no) {
+            out error.Unsupported
+        }
+        @slot = forms.name_in(code, target)
+        code.emitted(opcode.Op.DECLARE, keys, 0)
+        code.emitted(opcode.Op.DECLARE, index, 0)
+        forms.compiled(code, group.get(tree.items, 1))
+        code.emitted(opcode.Op.KEYS, 0, 0)
+        code.emitted(opcode.Op.STORE, keys, 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        code.emitted(opcode.Op.CONSTANT, code.constant(kinds.figure_of(js.small(0))), 0)
+        code.emitted(opcode.Op.STORE, index, 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        @start = code.here()
+        code.emitted(opcode.Op.LOAD, index, 0)
+        code.emitted(opcode.Op.LOAD, keys, 0)
+        forms.text_constant(code, weaving.woven("length"))
+        code.emitted(opcode.Op.GET, 0, 0)
+        code.emitted(opcode.Op.LESS, 0, 0)
+        @exit = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
+        code.emitted(opcode.Op.LOAD, keys, 0)
+        code.emitted(opcode.Op.LOAD, index, 0)
+        code.emitted(opcode.Op.GET, 0, 0)
+        code.emitted(opcode.Op.STORE, slot, 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        code.emitted(opcode.Op.UPDATE_NAME, index, 1)
+        code.emitted(opcode.Op.POP, 0, 0)
+        opened(no)
+        stated(code, group.get(tree.items, 2))
+        code.emitted(opcode.Op.JUMP, start, 0)
+        code.patched(exit, code.here())
+        out closed(code, start)
+    }
+
+    skill labelled(code, tree) {
+        @body = group.get(tree.items, 0)
+        @looping = group.contains(["while", "do", "for", "forin"], body.kind)
+        (looping == yes) {
+            pending = tree.text
+            out stated(code, body)
+        }
+        pending = tree.text
+        opened(yes)
+        stated(code, body)
+        out closed(code, code.here())
+    }
+
+    skill forked(code, tree) {
+        hidden = hidden + 1
+        @subject = forms.name_in(code, "%s{hidden}")
+        code.emitted(opcode.Op.DECLARE, subject, 0)
+        forms.compiled(code, group.get(tree.items, 0))
+        code.emitted(opcode.Op.STORE, subject, 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        @arms = group.slice(tree.items, 1, group.count(tree.items))
+        @entries = []
+        @fallback = -1
+        drum (arms) {
+            @arm = group.get(arms, beat)
+            @entry = -1
+            (arm.kind == "case") {
+                code.emitted(opcode.Op.LOAD, subject, 0)
+                forms.compiled(code, group.get(arm.items, 0))
+                code.emitted(opcode.Op.STRICT_EQUAL, 0, 0)
+                entry = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+            }
+            entries = group.add(entries, entry)
+        }
+        @otherwise = code.emitted(opcode.Op.JUMP, 0, 0)
+        opened(yes)
+        drum (arms) {
+            @arm = group.get(arms, beat)
+            @first = 0
+            (arm.kind == "case") {
+                code.patched(group.get(entries, beat), code.here())
+                first = 1
+            }
+            (arm.kind == "default") {
+                fallback = code.here()
+            }
+            drum (group.count(arm.items) - first) {
+                stated(code, group.get(arm.items, beat + first))
+            }
+        }
+        @end = code.here()
+        code.patched(otherwise, end)
+        (fallback >= 0) {
+            code.patched(otherwise, fallback)
+        }
+        out closed(code, end)
+    }
+}

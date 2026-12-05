@@ -1,0 +1,120 @@
+-- lexer — проверка лексера V12 без чужого кода: деление против регулярки
+-- (после имени, «)», this — деление; после «=», return, «(» — регулярка),
+-- самые длинные знаки (>>>=, !==), числа (.5, 1e10, 0xFF, «1.2.3» — два числа),
+-- строки (экраны \" \x \u, кириллица, эмодзи — две единицы UTF-16), имя
+-- кириллицей, слова языка, перевод строки перед токеном и номер строки (ASI),
+-- ошибки — BadSource. Ожидания — по ECMA-262 §11, написаны руками.
+--
+-- Checks { reading, weaving } — shown(source) -> «вид:текст» через пробел (без
+--     END; у строки — значение через strand.unwoven);
+--     kind_name(kind) -> имя вида; refused(source) -> имя ошибки или "ok"
+-- program() -> none; TestsFailed
+
+use core.str
+use core.group
+use craft.mantis
+
+use matter.strand
+use syntax.lexer
+use syntax.token
+
+Checks = Box {
+    reading = lexer.Lexer {},
+    weaving = strand.Strands {}
+
+    skill kind_name(kind) {
+        pick {
+            (kind == token.Kind.NAME) {
+                out "name"
+            }
+            (kind == token.Kind.KEYWORD) {
+                out "keyword"
+            }
+            (kind == token.Kind.NUMBER) {
+                out "number"
+            }
+            (kind == token.Kind.STRING) {
+                out "string"
+            }
+            (kind == token.Kind.PUNCT) {
+                out "punct"
+            }
+            (kind == token.Kind.REGEX) {
+                out "regex"
+            }
+        }
+        out "end"
+    }
+
+    skill shown(source) {
+        @tokens = reading.read(source)
+        @words = []
+        drum (tokens) {
+            @word = group.get(tokens, beat)
+            @kind = kind_name(word.kind)
+            @body = word.text
+            (word.kind == token.Kind.STRING) {
+                body = weaving.unwoven(strand.Strand {
+                    units = word.units
+                })
+            }
+            (word.kind == token.Kind.END) {
+                leave
+            }
+            words = group.add(words, "{kind}:{body}")
+        }
+        out str.join(words, " ")
+    }
+
+    skill refused(source) {
+        @tokens = reading.read(source) rescue |err| {
+            (err == error.BadSource) {
+                out "BadSource"
+            }
+            out "другая ошибка"
+        }
+        out "ok"
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @probe = Checks {}
+    @reading = lexer.Lexer {}
+
+    exam.equal("целая строка", probe.shown("var x = 0x1F + 'a\\u0416' / 2; // конец"), "keyword:var name:x punct:= number:0x1F punct:+ string:aЖ punct:/ number:2 punct:;")
+    exam.equal("деление после имени", probe.shown("a = b / c / d"), "name:a punct:= name:b punct:/ name:c punct:/ name:d")
+    exam.equal("регулярка после =", probe.shown("x = /a\\/b[/]c/gi;"), "name:x punct:= regex:/a\\/b[/]c/gi punct:;")
+    exam.equal("регулярка после return", probe.shown("return /re/.test(s)"), "keyword:return regex:/re/ punct:. name:test punct:( name:s punct:)")
+    exam.equal("деление после )", probe.shown("(a) / 2"), "punct:( name:a punct:) punct:/ number:2")
+    exam.equal("деление после this", probe.shown("this / 2"), "keyword:this punct:/ number:2")
+    exam.equal("самые длинные знаки", probe.shown("a >>>= b !== c"), "name:a punct:>>>= name:b punct:!== name:c")
+    exam.equal("числа", probe.shown("1 1.5 .5 1e10 1.2e-3 0xFF 1.2.3"), "number:1 number:1.5 number:.5 number:1e10 number:1.2e-3 number:0xFF number:1.2 number:.3")
+    exam.equal("строки", probe.shown("'привет' \"q\\\"q\" 'a\\x41\\u0042' '😀'"), "string:привет string:q\"q string:aAB string:😀")
+    exam.equal("имя кириллицей", probe.shown("привет = 1"), "name:привет punct:= number:1")
+    exam.equal("слова языка", probe.shown("if (this) null"), "keyword:if punct:( keyword:this punct:) keyword:null")
+
+    @smile = reading.read("'😀'")
+    @first = group.get(smile, 0)
+    exam.equal("эмодзи — две единицы UTF-16", group.count(first.units), 2)
+    @broken = reading.read("a\nb")
+    @second = group.get(broken, 1)
+    exam.confirms("перевод строки перед b", second.fresh_line)
+    @flat = reading.read("a /* x */ b")
+    @after = group.get(flat, 1)
+    exam.denies("комментарий без перевода — не перевод", after.fresh_line)
+    @folded = reading.read("a /* \n */ b")
+    @behind = group.get(folded, 1)
+    exam.confirms("комментарий с переводом — перевод", behind.fresh_line)
+    @spaced = reading.read("a\n\nb")
+    @third = group.get(spaced, 1)
+    exam.equal("номер строки", third.line, 3)
+
+    exam.equal("строка не закрыта", probe.refused("'abc"), "BadSource")
+    exam.equal("комментарий не закрыт", probe.refused("/* x"), "BadSource")
+    exam.equal("буква сразу после числа", probe.refused("3in"), "BadSource")
+    exam.equal("непонятный знак", probe.refused("a @ b"), "BadSource")
+    exam.equal("0x без цифр", probe.refused("0x"), "BadSource")
+    exam.done()
+    out none
+}

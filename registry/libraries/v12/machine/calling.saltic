@@ -1,0 +1,166 @@
+-- calling — вызовы V12 (ребёнок runner: машина переросла бы лимит):
+-- функция-объект (номер тела и окружение-замыкание), подготовка входа в
+-- вызов, instanceof, typeof «function». Состояние машины (стек, кадры, адрес)
+-- не трогает: получает комнату (heap.Heap) и код программы и отдаёт ответ —
+-- куда войти (Entry); кадры кладёт и снимает сама машина. Окружение вызова —
+-- объект комнаты с прототипом-замыканием: цепочка областей видимости —
+-- цепочка прототипов.
+--
+-- Frame { body, pc, scope, base, this_value, constructing, made } — кадр
+--     вызова у машины: куда вернуться; base — вершина стека до вызова; у new —
+--     созданный объект
+-- Handler { pc, top, depth, body, scope, this_value } — ловушка try: куда
+--     прыгнуть и что вернуть (вершина стека, число кадров, тело, окружение)
+-- Entry { body, scope, this_value } — куда войти: тело, новое окружение, this
+-- Calling { kinds, weaving, js, problem } — datum.Values, strand.Strands,
+--     numeric.Numbers, причина последнего отказа
+--     kind_name(room, v) -> typeof («function» у функции)
+--     closure_made(room, plan, index, scope, base, maker_shape) -> функция с телом
+--         (прототип — maker_shape, Function.prototype)
+--         index (prototype — объект с прототипом base, Object.prototype;
+--         prototype, constructor и length — неперечисляемые)
+--     entered(room, plan, callee, receiver, args, global, base) -> Entry: параметры,
+--         arguments (прототип base), имя функции-выражения, this (undefined и null →
+--         глобальный объект, у строгой функции — как есть);
+--         не функция — TypeError
+--     descends(room, subject, maker) -> yes/no — instanceof; TypeError
+--     instance_made(room, callee, base) -> объект для new (прототип — prototype
+--         функции, иначе base)
+
+use core.str
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+
+Frame = Box {
+    body = -1,
+    pc = 0,
+    scope = -1,
+    base = 0,
+    this_value = datum.Value {},
+    constructing = no,
+    made = -1
+}
+
+Handler = Box {
+    pc = 0,
+    top = 0,
+    depth = 0,
+    body = -1,
+    scope = -1,
+    this_value = datum.Value {}
+}
+
+Entry = Box {
+    body = -1,
+    scope = -1,
+    this_value = datum.Value {}
+}
+
+Calling = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    problem = ""
+
+    skill kind_name(room, v) {
+        ((v.kind == datum.Kind.OBJECT) ○ ((room.callable_of(v.handle) == -1) == no)) {
+            out "function"
+        }
+        out kinds.type_name(v)
+    }
+
+    skill closure_made(room, plan, index, scope, base, maker_shape) {
+        @made = room.created(maker_shape)
+        room.made_callable(made, index, scope)
+        @shape = group.get(plan.bodies, index)
+        @prototype = room.created(base)
+        room.put_hidden(prototype, weaving.woven("constructor"), kinds.handle_of(made))
+        room.put_hidden(made, weaving.woven("prototype"), kinds.handle_of(prototype))
+        room.put_hidden(made, weaving.woven("length"), kinds.figure_of(js.small(group.count(shape.params))))
+        out kinds.handle_of(made)
+    }
+
+    skill entered(room, plan, callee, receiver, args, global, base) {
+        @index = -1
+        (callee.kind == datum.Kind.OBJECT) {
+            index = room.callable_of(callee.handle)
+        }
+        (index < 0) {
+            problem = "вызов не функции"
+            out error.TypeError
+        }
+        @shape = group.get(plan.bodies, index)
+        @scope = room.created(room.closure_of(callee.handle))
+        @listing = room.created(base)
+        drum (args) {
+            room.put(listing, weaving.phrased(js.small(beat)), group.get(args, beat))
+        }
+        room.put_hidden(listing, weaving.woven("length"), kinds.figure_of(js.small(group.count(args))))
+        room.put(scope, weaving.woven("arguments"), kinds.handle_of(listing))
+        drum (shape.params) {
+            @value = kinds.undefined_of()
+            (beat < group.count(args)) {
+                value = group.get(args, beat)
+            }
+            room.put(scope, group.get(shape.params, beat), value)
+        }
+        (((str.bytes(shape.label) > 0) ○ (room.has_own(scope, weaving.woven(shape.label)) == no)) == yes) {
+            room.put(scope, weaving.woven(shape.label), callee)
+        }
+        @self = kinds.copied(receiver)
+        @empty = ((receiver.kind == datum.Kind.UNDEFINED) ○○ (receiver.kind == datum.Kind.NULL))
+        ((empty == yes) ○ (shape.strict == no)) {
+            self = kinds.handle_of(global)
+        }
+        out Entry {
+            body = index,
+            scope = scope,
+            this_value = self
+        }
+    }
+
+
+    skill instance_made(room, callee, base) {
+        ((callee.kind == datum.Kind.OBJECT) == no) {
+            problem = "new — не у функции"
+            out error.TypeError
+        }
+        @shape = room.looked(callee.handle, weaving.woven("prototype"))
+        @parent = base
+        (shape.kind == datum.Kind.OBJECT) {
+            parent = shape.handle
+        }
+        out room.created(parent)
+    }
+    skill descends(room, subject, maker) {
+        @index = -1
+        (maker.kind == datum.Kind.OBJECT) {
+            index = room.callable_of(maker.handle)
+        }
+        (index == -1) {
+            problem = "справа от instanceof — не функция"
+            out error.TypeError
+        }
+        @shape = room.looked(maker.handle, weaving.woven("prototype"))
+        ((shape.kind == datum.Kind.OBJECT) == no) {
+            problem = "у функции нет prototype"
+            out error.TypeError
+        }
+        ((subject.kind == datum.Kind.OBJECT) == no) {
+            out no
+        }
+        @at = room.prototype_of(subject.handle)
+        drum (group.count(room.rooms) + 1) {
+            (at < 0) {
+                leave
+            }
+            (at == shape.handle) {
+                out yes
+            }
+            at = room.prototype_of(at)
+        }
+        out no
+    }
+}

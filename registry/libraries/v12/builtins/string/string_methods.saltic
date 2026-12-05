@@ -1,0 +1,378 @@
+-- string_methods — методы String.prototype V12 над простыми значениями (ES5.1
+-- §15.5.4): this уже строка, аргументы уже простые (предварительный проход
+-- string.coerce_step; undefined остаётся undefined — у методов он значит своё).
+-- charAt, charCodeAt, concat, indexOf, lastIndexOf, localeCompare (по кодам
+-- UTF-16, без языковых правил), slice, substring, substr (Annex B), split
+-- (строкой; регулярка — шаг 11), toLowerCase / toUpperCase и toLocale… (пока
+-- латиница, латиница-1, греческий, кириллица; ß → SS и прочие особые случаи
+-- Юникода — нет), trim (пробелы и концы строк ES5), replace со строкой-образцом
+-- и строкой-заменой ($$, $&, $`, $'); замена-функция — у string (зовёт
+-- машина); match и search — шаг 11 (RegExp).
+--
+-- StringMethods { kinds, weaving, js, problem }
+--     method_spec(name) -> описание прохода: s, n, «-», «?» (функция — как
+--         есть), «+»
+--     method_run(room, name, receiver, args, shape) -> итог; Unsupported
+--         (shape — Array.prototype для split)
+--     replaced_text(s, at, match, replacement) -> строка с заменой по
+--         шаблону $
+-- Внутри: text_at(args, n) -> строка аргумента; position_of(args, n) ->
+--     ToInteger аргумента; found_last(s, needle, from) -> индекс или -1;
+--     case_unit(u, upper) -> код в другом регистре; case_mapped(s, upper)
+
+use core.str
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+
+StringMethods = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    problem = ""
+
+    skill method_spec(name) {
+        @short = str.slice(name, 17, str.bytes(name))
+        (((short == "charAt") ○○ (short == "charCodeAt")) == yes) {
+            out "sn"
+        }
+        (short == "concat") {
+            out "ss+"
+        }
+        (((short == "indexOf") ○○ (short == "lastIndexOf")) == yes) {
+            out "ssn"
+        }
+        (short == "localeCompare") {
+            out "ss"
+        }
+        ((((short == "slice") ○○ (short == "substring")) ○○ (short == "substr")) == yes) {
+            out "snn"
+        }
+        (short == "split") {
+            out "ssn"
+        }
+        (short == "replace") {
+            out "ss?"
+        }
+        (((short == "match") ○○ (short == "search")) == yes) {
+            out "s-"
+        }
+        out "s"
+    }
+
+    skill text_at(args, n) {
+        out kinds.as_words(kinds.argument_at(args, n))
+    }
+
+    skill position_of(args, n) {
+        out js.integral(kinds.as_number(kinds.argument_at(args, n)))
+    }
+
+    skill found_last(s, needle, from) {
+        @size = weaving.extent(needle)
+        @start = from
+        (start > weaving.extent(s) - size) {
+            start = weaving.extent(s) - size
+        }
+        drum (start + 1) {
+            @at = start - beat
+            (weaving.sought(s, needle, at) == at) {
+                out at
+            }
+        }
+        out -1
+    }
+
+    skill case_unit(u, upper) {
+        @low = no
+        @high = no
+        @shift = 32
+        pick {
+            (((u >= 97) ○ (u <= 122)) == yes) {
+                low = yes
+            }
+            (((u >= 65) ○ (u <= 90)) == yes) {
+                high = yes
+            }
+            ((((u >= 224) ○ (u <= 254)) ○ ((u == 247) == no)) == yes) {
+                low = yes
+            }
+            ((((u >= 192) ○ (u <= 222)) ○ ((u == 215) == no)) == yes) {
+                high = yes
+            }
+            ((((u >= 945) ○ (u <= 969)) ○ ((u == 962) == no)) == yes) {
+                low = yes
+            }
+            ((((u >= 913) ○ (u <= 937)) ○ ((u == 930) == no)) == yes) {
+                high = yes
+            }
+            (((u >= 1072) ○ (u <= 1103)) == yes) {
+                low = yes
+            }
+            (((u >= 1040) ○ (u <= 1071)) == yes) {
+                high = yes
+            }
+            (((u >= 1104) ○ (u <= 1119)) == yes) {
+                low = yes
+                shift = 80
+            }
+            (((u >= 1024) ○ (u <= 1039)) == yes) {
+                high = yes
+                shift = 80
+            }
+        }
+        (((upper == yes) ○ (u == 962)) == yes) {
+            out 931
+        }
+        (((upper == yes) ○ (low == yes)) == yes) {
+            out u - shift
+        }
+        (((upper == no) ○ (high == yes)) == yes) {
+            out u + shift
+        }
+        out u
+    }
+
+    skill case_mapped(s, upper) {
+        @units = []
+        drum (s.units) {
+            units = group.add(units, case_unit(group.get(s.units, beat), upper))
+        }
+        out strand.Strand {
+            units = units
+        }
+    }
+
+    skill replaced_text(s, at, match, replacement) {
+        @made = []
+        @r = replacement.units
+        @count = group.count(r)
+        @k = 0
+        drum (count) {
+            (k < count) {
+                @unit = group.get(r, k)
+                @next = 0
+                (k + 1 < count) {
+                    next = group.get(r, k + 1)
+                }
+                pick {
+                    (((unit == 36) ○ (next == 36)) == yes) {
+                        made = group.add(made, 36)
+                        k = k + 2
+                    }
+                    (((unit == 36) ○ (next == 38)) == yes) {
+                        made = group.concat(made, match.units)
+                        k = k + 2
+                    }
+                    (((unit == 36) ○ (next == 96)) == yes) {
+                        made = group.concat(made, group.slice(s.units, 0, at))
+                        k = k + 2
+                    }
+                    (((unit == 36) ○ (next == 39)) == yes) {
+                        made = group.concat(made, group.slice(s.units, at + weaving.extent(match), group.count(s.units)))
+                        k = k + 2
+                    }
+                    {
+                        made = group.add(made, unit)
+                        k = k + 1
+                    }
+                }
+            }
+        }
+        @front = group.slice(s.units, 0, at)
+        @back = group.slice(s.units, at + weaving.extent(match), group.count(s.units))
+        out strand.Strand {
+            units = group.concat(group.concat(front, made), back)
+        }
+    }
+
+    skill method_run(room, name, receiver, args, shape) {
+        @s = kinds.as_words(receiver)
+        @size = weaving.extent(s)
+        @short = str.slice(name, 17, str.bytes(name))
+        (((short == "charAt") ○○ (short == "charCodeAt")) == yes) {
+            @at = position_of(args, 0)
+            @inside = ((at >= 0) ○ (at < size))
+            (short == "charAt") {
+                (inside == no) {
+                    out kinds.words_of(weaving.woven(""))
+                }
+                out kinds.words_of(weaving.piece_at(s, at))
+            }
+            (inside == no) {
+                out kinds.figure_of(js.nan())
+            }
+            out kinds.figure_of(js.small(weaving.unit_at(s, at)))
+        }
+        (short == "concat") {
+            @made = s
+            drum (args) {
+                made = weaving.concatenated(made, kinds.as_words(group.get(args, beat)))
+            }
+            out kinds.words_of(made)
+        }
+        (short == "indexOf") {
+            @from = position_of(args, 1)
+            (from < 0) {
+                from = 0
+            }
+            out kinds.figure_of(js.small(weaving.sought(s, text_at(args, 0), from)))
+        }
+        (short == "lastIndexOf") {
+            @from = size
+            @given = kinds.as_number(kinds.argument_at(args, 1))
+            (js.is_nan(given) == no) {
+                from = js.integral(given)
+            }
+            (from < 0) {
+                from = 0
+            }
+            out kinds.figure_of(js.small(found_last(s, text_at(args, 0), from)))
+        }
+        (short == "localeCompare") {
+            @other = text_at(args, 0)
+            (weaving.alike(s, other) == yes) {
+                out kinds.figure_of(js.small(0))
+            }
+            (weaving.precedes(s, other) == yes) {
+                out kinds.figure_of(js.small(-1))
+            }
+            out kinds.figure_of(js.small(1))
+        }
+        (short == "slice") {
+            @from = position_of(args, 0)
+            (from < 0) {
+                from = size + from
+            }
+            @to = size
+            @end = kinds.argument_at(args, 1)
+            ((end.kind == datum.Kind.UNDEFINED) == no) {
+                to = position_of(args, 1)
+            }
+            (to < 0) {
+                to = size + to
+            }
+            out kinds.words_of(weaving.sliced(s, from, to))
+        }
+        (short == "substring") {
+            @from = position_of(args, 0)
+            @to = size
+            @end = kinds.argument_at(args, 1)
+            ((end.kind == datum.Kind.UNDEFINED) == no) {
+                to = position_of(args, 1)
+            }
+            (from < 0) {
+                from = 0
+            }
+            (to < 0) {
+                to = 0
+            }
+            (from > to) {
+                @swap = from
+                from = to
+                to = swap
+            }
+            out kinds.words_of(weaving.sliced(s, from, to))
+        }
+        (short == "substr") {
+            @from = position_of(args, 0)
+            (from < 0) {
+                from = size + from
+            }
+            (from < 0) {
+                from = 0
+            }
+            @count = size
+            @wanted = kinds.argument_at(args, 1)
+            ((wanted.kind == datum.Kind.UNDEFINED) == no) {
+                count = position_of(args, 1)
+            }
+            (count <= 0) {
+                out kinds.words_of(weaving.woven(""))
+            }
+            out kinds.words_of(weaving.sliced(s, from, from + count))
+        }
+        (short == "split") {
+            @made = room.created(shape)
+            room.arrayed(made)
+            @limit = 4294967295
+            @bound = kinds.argument_at(args, 1)
+            ((bound.kind == datum.Kind.UNDEFINED) == no) {
+                limit = js.unsigned32(kinds.as_number(bound))
+            }
+            (limit == 0) {
+                out kinds.handle_of(made)
+            }
+            @given = kinds.argument_at(args, 0)
+            (given.kind == datum.Kind.UNDEFINED) {
+                room.put(made, weaving.phrased(js.small(0)), kinds.words_of(s))
+                out kinds.handle_of(made)
+            }
+            @sep = kinds.as_words(given)
+            @n = 0
+            (weaving.extent(sep) == 0) {
+                drum (size) {
+                    (n < limit) {
+                        room.put(made, weaving.phrased(js.small(n)), kinds.words_of(weaving.piece_at(s, beat)))
+                        n = n + 1
+                    }
+                }
+                out kinds.handle_of(made)
+            }
+            @from = 0
+            drum (size + 1) {
+                @at = weaving.sought(s, sep, from)
+                (n < limit) {
+                    pick {
+                        (at < 0) {
+                            room.put(made, weaving.phrased(js.small(n)), kinds.words_of(weaving.sliced(s, from, size)))
+                            n = limit
+                        }
+                        {
+                            room.put(made, weaving.phrased(js.small(n)), kinds.words_of(weaving.sliced(s, from, at)))
+                            n = n + 1
+                            from = at + weaving.extent(sep)
+                        }
+                    }
+                }
+            }
+            out kinds.handle_of(made)
+        }
+        (((short == "toLowerCase") ○○ (short == "toLocaleLowerCase")) == yes) {
+            out kinds.words_of(case_mapped(s, no))
+        }
+        (((short == "toUpperCase") ○○ (short == "toLocaleUpperCase")) == yes) {
+            out kinds.words_of(case_mapped(s, yes))
+        }
+        (short == "trim") {
+            @start = 0
+            drum (size) {
+                ((start < size) ○ (weaving.blank_unit(weaving.unit_at(s, start)) == yes)) {
+                    start = start + 1
+                }
+            }
+            @end = size
+            drum (size) {
+                ((end > start) ○ (weaving.blank_unit(weaving.unit_at(s, end - 1)) == yes)) {
+                    end = end - 1
+                }
+            }
+            out kinds.words_of(weaving.sliced(s, start, end))
+        }
+        (short == "replace") {
+            @pattern = text_at(args, 0)
+            @at = weaving.sought(s, pattern, 0)
+            (at < 0) {
+                out kinds.words_of(s)
+            }
+            out kinds.words_of(replaced_text(s, at, pattern, text_at(args, 1)))
+        }
+        (((short == "match") ○○ (short == "search")) == yes) {
+            problem = "{name} — нужны регулярные выражения (шаг 11)"
+            out error.Unsupported
+        }
+        problem = "нет родной функции {name}"
+        out error.Unsupported
+    }
+}

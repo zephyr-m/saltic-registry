@@ -1,0 +1,199 @@
+-- array_walks — методы массива V12 с колбэком (ES5.1 §15.4.4.16–22): forEach,
+-- map, filter, every, some, reduce, reduceRight. Длина берётся один раз в
+-- начале; дырки пропускаются; колбэк — f(элемент, индекс, объект) с this из
+-- второго аргумента (reduce — f(накопленное, элемент, индекс, объект), this
+-- undefined). Колбэк зовёт машина (протокол «позови и верни»): на каждом
+-- существующем элементе — NeedsCall, ответ — в walk_resumed; состояние — кадр
+-- WalkFrame в стеке frames.
+--
+-- WalkFrame { method, target, total, index, step, current, callback, self,
+--     made, count, held, seen } — метод, объект, длина, следующий индекс и шаг
+--     (reduceRight — назад), индекс у колбэка, колбэк и его this, итог-массив
+--     (map, filter) и сколько в нём (filter), накопленное (reduce), элемент у
+--     колбэка
+-- Walks { kinds, weaving, js, problem, frames, kind_out, callee_out,
+--     receiver_out, args_out, value_out, like }
+--     walk_named(name) -> yes, если метод — обход
+--     walk_called(room, name, receiver, args, shape) -> NeedsCall или итог;
+--         TypeError (не объект, колбэк не функция, reduce пустого без начала)
+--     walk_resumed(room, got) -> дальше с ответом колбэка; frame_dropped()
+-- Внутри: walk_step(room) — до следующего колбэка; walk_finished() — итог
+
+use core.str
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+use builtins.array.arraylike
+
+PREFIX = 16
+
+WalkFrame = Box {
+    method = "",
+    target = -1,
+    total = 0,
+    index = 0,
+    step = 1,
+    current = 0,
+    callback = datum.Value {},
+    self = datum.Value {},
+    made = -1,
+    count = 0,
+    held = datum.Value {},
+    seen = datum.Value {}
+}
+
+Walks = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    problem = "",
+    frames = [],
+    kind_out = "call",
+    callee_out = datum.Value {},
+    receiver_out = datum.Value {},
+    args_out = [],
+    value_out = datum.Value {},
+    like = arraylike.ArrayLike {}
+
+    skill walk_named(name) {
+        @methods = ["forEach", "map", "filter", "every", "some", "reduce", "reduceRight"]
+        (str.starts_with(name, "Array.prototype.") == no) {
+            out no
+        }
+        out group.contains(methods, str.slice(name, PREFIX, str.bytes(name)))
+    }
+
+    skill walk_called(room, name, receiver, args, shape) {
+        ((receiver.kind == datum.Kind.OBJECT) == no) {
+            problem = "метод массива: this — не объект (строки — шаг 10в)"
+            out error.TypeError
+        }
+        @h = receiver.handle
+        @method = str.slice(name, PREFIX, str.bytes(name))
+        @callback = kinds.argument_at(args, 0)
+        @callable = ((callback.kind == datum.Kind.OBJECT) ○ ((room.callable_of(callback.handle) == -1) == no))
+        (callable == no) {
+            problem = "{method}: колбэк — не функция"
+            out error.TypeError
+        }
+        @frame = WalkFrame {
+            method = method,
+            target = h,
+            total = like.size_of(room, h),
+            callback = callback,
+            self = kinds.argument_at(args, 1),
+            held = kinds.undefined_of()
+        }
+        (((method == "map") ○○ (method == "filter")) == yes) {
+            frame.made = like.array_made(room, shape)
+        }
+        (method == "map") {
+            like.span_put(room, frame.made, frame.total)
+        }
+        @folding = ((method == "reduce") ○○ (method == "reduceRight"))
+        (method == "reduceRight") {
+            frame.step = -1
+            frame.index = frame.total - 1
+        }
+        ((folding == yes) ○ (group.count(args) >= 2)) {
+            frame.held = kinds.copied(group.get(args, 1))
+        }
+        ((folding == yes) ○ (group.count(args) < 2)) {
+            @found = no
+            drum (frame.total) {
+                @k = frame.index
+                (found == no) {
+                    frame.index = k + frame.step
+                    (like.has_at(room, h, k) == yes) {
+                        frame.held = kinds.copied(like.item_at(room, h, k))
+                        found = yes
+                    }
+                }
+            }
+            (found == no) {
+                problem = "{method} пустого массива без начального значения"
+                out error.TypeError
+            }
+        }
+        frames = group.add(frames, frame)
+        out walk_step(room)
+    }
+
+    skill walk_step(room) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        @folding = ((frame.method == "reduce") ○○ (frame.method == "reduceRight"))
+        drum (frame.total + 1) {
+            @k = frame.index
+            (((k < 0) ○○ (k >= frame.total)) == yes) {
+                leave
+            }
+            frame.index = k + frame.step
+            (like.has_at(room, frame.target, k) == yes) {
+                @v = kinds.copied(like.item_at(room, frame.target, k))
+                frame.current = k
+                frame.seen = kinds.copied(v)
+                kind_out = "call"
+                callee_out = kinds.copied(frame.callback)
+                receiver_out = kinds.copied(frame.self)
+                args_out = [v, kinds.figure_of(js.small(k)), kinds.handle_of(frame.target)]
+                (folding == yes) {
+                    receiver_out = kinds.undefined_of()
+                    args_out = [kinds.copied(frame.held), kinds.copied(v), kinds.figure_of(js.small(k)), kinds.handle_of(frame.target)]
+                }
+                out error.NeedsCall
+            }
+        }
+        out walk_finished()
+    }
+
+    skill walk_resumed(room, got) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        @method = frame.method
+        @yes_now = kinds.truthy(got)
+        (method == "map") {
+            room.put(frame.made, like.slot_key(frame.current), got)
+        }
+        (((method == "filter") ○ (yes_now == yes)) == yes) {
+            room.put(frame.made, like.slot_key(frame.count), frame.seen)
+            frame.count = frame.count + 1
+        }
+        (((method == "every") ○ (yes_now == no)) == yes) {
+            frame_dropped()
+            out kinds.truth_of(no)
+        }
+        (((method == "some") ○ (yes_now == yes)) == yes) {
+            frame_dropped()
+            out kinds.truth_of(yes)
+        }
+        (((method == "reduce") ○○ (method == "reduceRight")) == yes) {
+            frame.held = kinds.copied(got)
+        }
+        out walk_step(room)
+    }
+
+    skill walk_finished() {
+        @frame = group.get(frames, group.count(frames) - 1)
+        @method = frame.method
+        @made = kinds.undefined_of()
+        (((method == "map") ○○ (method == "filter")) == yes) {
+            made = kinds.handle_of(frame.made)
+        }
+        (method == "every") {
+            made = kinds.truth_of(yes)
+        }
+        (method == "some") {
+            made = kinds.truth_of(no)
+        }
+        (((method == "reduce") ○○ (method == "reduceRight")) == yes) {
+            made = kinds.copied(frame.held)
+        }
+        frame_dropped()
+        out made
+    }
+
+    skill frame_dropped() {
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        out none
+    }
+}

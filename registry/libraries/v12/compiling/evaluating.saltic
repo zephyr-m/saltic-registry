@@ -1,0 +1,86 @@
+-- evaluating — компиляция для eval V12 (ES5.1 §15.1.2.1): текст → разбор
+-- (parser) → код (programming.eval_compiled) со сдвигом номеров тел: тела
+-- функций из eval дописываются в общий список тел программы, номера — с offset.
+-- Строгость — от вызвавшего (прямой eval в строгом коде) или своя директива.
+-- Любой отказ разбора и компиляции — SyntaxError у машины (причина — problem).
+--
+-- Evaluating { reading, compiling, problem, kinds } — parser.Parser,
+--     programming.Programming, причина отказа
+--     eval_code(source, offset, strict) -> bytecode.Code: тело eval (в конце —
+--         RESULT_PUSH и RETURN), в bodies — тела его функций; BadSource,
+--         BadSyntax, Unsupported
+--     eval_scope(room, scope, global, direct, strict) -> окружение eval: прямой —
+--         текущее, косвенный — глобальное; строгий — своё поверх
+--     runnable(code) -> bytecode.Code — копия для машины: команды, константы,
+--         имена, параметры, строгость (словари компиляции и тела не берёт;
+--         у Box один хозяин — тело из кода eval в общий список кладётся копией)
+
+use syntax.parser
+use compiling.programming
+use core.group
+use compiling.opcode
+use compiling.bytecode
+use matter.datum
+use matter.strand
+
+Evaluating = Box {
+    reading = parser.Parser {},
+    compiling = programming.Programming {},
+    problem = "",
+    kinds = datum.Values {}
+
+    skill eval_scope(room, scope, global, direct, strict) {
+        @place = scope
+        (direct == no) {
+            place = global
+        }
+        (strict == yes) {
+            place = room.created(place)
+        }
+        out place
+    }
+
+    skill runnable(code) {
+        @made = bytecode.Code {
+            label = code.label,
+            strict = code.strict
+        }
+        drum (code.steps) {
+            @step = group.get(code.steps, beat)
+            made.steps = group.add(made.steps, opcode.Step {
+                op = step.op,
+                a = step.a,
+                b = step.b
+            })
+        }
+        drum (code.constants) {
+            made.constants = group.add(made.constants, kinds.copied(group.get(code.constants, beat)))
+        }
+        drum (code.names) {
+            @name = group.get(code.names, beat)
+            made.names = group.add(made.names, strand.Strand {
+                units = name.units
+            })
+        }
+        drum (code.params) {
+            @param = group.get(code.params, beat)
+            made.params = group.add(made.params, strand.Strand {
+                units = param.units
+            })
+        }
+        out made
+    }
+
+    skill eval_code(source, offset, strict) {
+        problem = ""
+        @tree = reading.script(source) rescue |err| {
+            problem = reading.problem
+            out err
+        }
+        @made = compiling.eval_compiled(tree, offset, strict) rescue |err| {
+            problem = compiling.reason()
+            out err
+        }
+        out made
+    }
+}
