@@ -1,0 +1,179 @@
+-- number — Number и Number.prototype V12 (ES5.1 §15.7): Number(v) — ToNumber
+-- (без аргумента — 0; объект превращает машина — протокол «позови и верни»,
+-- просьба "number"), new Number(v) — обёртка ([[Class]] Number, значение — во
+-- внутреннем слоте); MAX_VALUE, MIN_VALUE, NaN, NEGATIVE_INFINITY,
+-- POSITIVE_INFINITY — только чтение, не перечисляются. Методы прототипа:
+-- toString (основание 2–36), toLocaleString (как toString), valueOf, toFixed
+-- (0–20), toExponential (0–20), toPrecision (1–21); вне пределов —
+-- RangeError, this не число и не обёртка числа — TypeError. Запись — у
+-- number_text. Кадр — FigureFrame (аргумент-объект ждёт ответа машины).
+--
+-- FigureFrame { name, receiver, constructing }
+-- Figures { kinds, weaving, js, texts, problem, frames, kind_out, value_out }
+--     figure_called(room, name, receiver, args, constructing, shape) ->
+--         NeedsCall или итог; TypeError, RangeError (shape — Number.prototype)
+--     figure_resumed(room, got, shape) — дальше; frame_dropped()
+--     figure_wrapped(room, v, shape) -> номер обёртки числа v
+--     figure_constants(room, maker) — свойства Number
+-- Внутри: figure_run(room, name, receiver, given, constructing, shape);
+--     this_figure(room, name, receiver) -> число this; TypeError
+
+use core.str
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+use builtins.number.number_text
+
+FigureFrame = Box {
+    name = "",
+    receiver = datum.Value {},
+    constructing = no
+}
+
+Figures = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    texts = number_text.NumberTexts {},
+    problem = "",
+    frames = [],
+    kind_out = "number",
+    value_out = datum.Value {}
+
+    skill figure_wrapped(room, v, shape) {
+        @made = room.created(shape)
+        room.class_set(made, "Number")
+        room.slots_put(made, [kinds.copied(v)])
+        out made
+    }
+
+    skill figure_constants(room, maker) {
+        @names = ["MAX_VALUE", "MIN_VALUE", "NaN", "NEGATIVE_INFINITY", "POSITIVE_INFINITY"]
+        @values = [js.decimal_value("1.7976931348623157e308"), js.decimal_value("5e-324"), js.nan(), js.infinite(yes), js.infinite(no)]
+        drum (names) {
+            @key = weaving.woven(group.get(names, beat))
+            room.put(maker, key, kinds.figure_of(group.get(values, beat)))
+            room.marked(maker, key, no, no, no)
+        }
+        out none
+    }
+
+    skill this_figure(room, name, receiver) {
+        (receiver.kind == datum.Kind.NUMBER) {
+            out receiver.figure
+        }
+        (((receiver.kind == datum.Kind.OBJECT) ○ (room.class_of(receiver.handle) == "Number")) == yes) {
+            @inner = group.get(room.slots_of(receiver.handle), 0)
+            out inner.figure
+        }
+        problem = "{name}: this — не число"
+        out error.TypeError
+    }
+
+    skill figure_called(room, name, receiver, args, constructing, shape) {
+        @given = kinds.argument_at(args, 0)
+        (((name == "Number") ○ (group.count(args) == 0)) == yes) {
+            given = kinds.figure_of(js.small(0))
+        }
+        ((name == "Number") == no) {
+            this_figure(room, name, receiver) rescue |err| {
+                out err
+            }
+        }
+        (given.kind == datum.Kind.OBJECT) {
+            frames = group.add(frames, FigureFrame {
+                name = name,
+                receiver = kinds.copied(receiver),
+                constructing = constructing
+            })
+            value_out = kinds.copied(given)
+            out error.NeedsCall
+        }
+        out figure_run(room, name, receiver, given, constructing, shape)
+    }
+
+    skill figure_resumed(room, got, shape) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        @name = frame.name
+        @receiver = kinds.copied(frame.receiver)
+        @constructing = frame.constructing
+        frame_dropped()
+        out figure_run(room, name, receiver, got, constructing, shape)
+    }
+
+    skill frame_dropped() {
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        out none
+    }
+
+    skill figure_run(room, name, receiver, given, constructing, shape) {
+        @n = kinds.as_number(given)
+        (name == "Number") {
+            (constructing == yes) {
+                out kinds.handle_of(figure_wrapped(room, kinds.figure_of(n), shape))
+            }
+            out kinds.figure_of(n)
+        }
+        @x = this_figure(room, name, receiver) rescue |err| {
+            out err
+        }
+        (name == "Number.prototype.valueOf") {
+            out kinds.figure_of(x)
+        }
+        @empty = (given.kind == datum.Kind.UNDEFINED)
+        @count = js.integral(n)
+        @finite = (js.is_nan(js.subtracted(x, x)) == no)
+        @text = ""
+        pick {
+            (name == "Number.prototype.toLocaleString") {
+                text = js.spelled(x)
+            }
+            (name == "Number.prototype.toString") {
+                @radix = 10
+                (empty == no) {
+                    radix = count
+                }
+                (((radix < 2) ○○ (radix > 36)) == yes) {
+                    problem = "toString: основание вне 2–36"
+                    out error.RangeError
+                }
+                text = texts.radix_text(x, radix)
+            }
+            (name == "Number.prototype.toFixed") {
+                (((count < 0) ○○ (count > 20)) == yes) {
+                    problem = "toFixed: цифр вне 0–20"
+                    out error.RangeError
+                }
+                text = texts.fixed_text(x, count)
+            }
+            (finite == no) {
+                text = js.spelled(x)
+            }
+            (name == "Number.prototype.toExponential") {
+                (((count < 0) ○○ (count > 20)) == yes) {
+                    problem = "toExponential: цифр вне 0–20"
+                    out error.RangeError
+                }
+                text = texts.exponential_text(x, count, (empty == no))
+            }
+            (name == "Number.prototype.toPrecision") {
+                (empty == yes) {
+                    text = js.spelled(x)
+                }
+                (((empty == no) ○ ((count < 1) ○○ (count > 21))) == yes) {
+                    problem = "toPrecision: цифр вне 1–21"
+                    out error.RangeError
+                }
+                (empty == no) {
+                    text = texts.precision_text(x, count)
+                }
+            }
+            {
+                problem = "нет родной функции {name}"
+                out error.Unsupported
+            }
+        }
+        out kinds.words_of(weaving.woven(text))
+    }
+}

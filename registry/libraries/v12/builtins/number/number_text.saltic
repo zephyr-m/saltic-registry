@@ -1,0 +1,325 @@
+-- number_text — запись числа для Number.prototype V12 (ES5.1 §15.7.4): toString
+-- с основанием 2–36 (дробные — как V8 DoubleToRadixCString: цифры дроби, пока
+-- она не меньше половины зазора до соседнего числа, с округлением к чётному;
+-- всё — точными действиями float64 из numeric), toFixed, toExponential,
+-- toPrecision — точно: число float64 — двоичная дробь significand · 2^exponent,
+-- округление x · 10^k к ближайшему целому (при равенстве — большее) на цифрах
+-- bignum, как в спецификации.
+--
+-- NumberTexts { js, formats, tens, math, numbers, power } — numeric.Numbers,
+--     ieee754, decimal (кратчайшие цифры, 10^k), magnitude, bignum; power —
+--     порядок последнего significant
+--     radix_text(x, radix) -> запись x по основанию radix (10 — обычная)
+--     fixed_text(x, count) -> toFixed (0 ≤ count ≤ 20; ≥ 1e21 — как ToString)
+--     exponential_text(x, count, given) -> toExponential (given = no —
+--         кратчайшие цифры)
+--     precision_text(x, count) -> toPrecision (1 ≤ count ≤ 21)
+-- Внутри: fraction_of(f, k) -> [верх, низ] — |x| · 10^k дробью;
+--     scaled_rounded(f, k) -> цифры округлённого |x| · 10^k; written(n) ->
+--     десятичная запись цифр n; significant(f, count) -> count значащих цифр,
+--     порядок — в power; signed_power(e) -> «e+5», «e-7»; fraction_digits(value,
+--     start, radix) -> «.цифры» или «+» (перенос в целое) / whole_digits(integer,
+--     radix) — дробь и целая часть по основанию
+-- RADIX — цифры оснований до 36; LIMIT — предел шагов записи (дробь по
+--     основанию 2 у 5e-324 — 1074 цифры)
+
+use core.str
+use core.group
+use matter.numeric
+use tarantul.ieee754.float
+use tarantul.ieee754.ieee754
+use tarantul.ieee754.decimal
+use tarantul.bignum.magnitude
+use tarantul.bignum.bignum
+
+RADIX = "0123456789abcdefghijklmnopqrstuvwxyz"
+LIMIT = 1100
+
+NumberTexts = Box {
+    js = numeric.Numbers {},
+    formats = Ieee754 {},
+    tens = Decimal {},
+    math = Magnitude {},
+    numbers = bignum.Big {},
+    power = 0
+
+    skill fraction_of(f, k) {
+        @top = f.significand
+        @bottom = math.of(1)
+        (f.exponent >= 0) {
+            top = math.shifted_bits(top, f.exponent)
+        }
+        (f.exponent < 0) {
+            bottom = math.two_to(0 - f.exponent)
+        }
+        (k >= 0) {
+            top = math.product(top, tens.ten_power(k))
+        }
+        (k < 0) {
+            bottom = math.product(bottom, tens.ten_power(0 - k))
+        }
+        out [top, bottom]
+    }
+
+    skill scaled_rounded(f, k) {
+        @pair = fraction_of(f, k)
+        @bottom = group.get(pair, 1)
+        @top = math.sum(math.scaled(group.get(pair, 0), 2), bottom)
+        @parts = math.split(top, math.scaled(bottom, 2))
+        out group.get(parts, 0)
+    }
+
+    skill written(n) {
+        @big = numbers.made(n, no)
+        out big.decimal()
+    }
+
+    skill significant(f, count) {
+        @guess = tens.shortest_digits(f)
+        @e = guess.point - 1
+        @low = fraction_of(f, 0 - e)
+        (math.order(group.get(low, 0), group.get(low, 1)) < 0) {
+            e = e - 1
+        }
+        @high = fraction_of(f, 0 - e - 1)
+        (math.order(group.get(high, 0), group.get(high, 1)) >= 0) {
+            e = e + 1
+        }
+        @n = scaled_rounded(f, count - 1 - e)
+        (math.order(n, tens.ten_power(count)) >= 0) {
+            e = e + 1
+            n = group.get(math.split_small(n, 10), 0)
+        }
+        power = e
+        out written(n)
+    }
+
+    skill signed_power(e) {
+        (e < 0) {
+            @back = 0 - e
+            out "e-{back}"
+        }
+        out "e+{e}"
+    }
+
+    skill radix_text(x, radix) {
+        (((radix == 10) ○○ (js.is_nan(x) == yes)) == yes) {
+            out js.spelled(x)
+        }
+        @f = js.wide_of(x)
+        (f.kind == float.Kind.ZERO) {
+            out "0"
+        }
+        @sign = ""
+        @value = x
+        (f.negative == yes) {
+            sign = "-"
+            value = js.opposite(x)
+        }
+        (f.kind == float.Kind.INFINITE) {
+            out "{sign}Infinity"
+        }
+        @integer = value
+        @fraction = js.small(0)
+        (js.lesser(value, js.small(numeric.SAFE)) == yes) {
+            integer = js.small(js.integral(value))
+            fraction = js.subtracted(value, integer)
+        }
+        @tail = fraction_digits(value, fraction, radix)
+        (str.starts_with(tail, "+") == yes) {
+            integer = js.summed(integer, js.small(1))
+            tail = ""
+        }
+        @head = whole_digits(integer, radix)
+        out "{sign}{head}{tail}"
+    }
+
+    skill fraction_digits(value, start, radix) {
+        @g = js.wide_of(value)
+        @gap = g.exponent + math.bits(g.significand) - 54
+        (gap < -1074) {
+            gap = -1074
+        }
+        @delta = js.floating(Float {
+            layout = formats.double(),
+            kind = float.Kind.FINITE,
+            significand = math.of(1),
+            exponent = gap
+        })
+        @fraction = start
+        @half = js.divided(js.small(1), js.small(2))
+        @base = js.small(radix)
+        @digits = []
+        (js.lesser(fraction, delta) == yes) {
+            out ""
+        }
+        drum (LIMIT) {
+            fraction = js.multiplied(fraction, base)
+            delta = js.multiplied(delta, base)
+            @digit = js.integral(fraction)
+            digits = group.add(digits, digit)
+            fraction = js.subtracted(fraction, js.small(digit))
+            @tie = ((js.same_value(fraction, half) == yes) ○ (digit % 2 == 1))
+            @up = ((js.lesser(half, fraction) == yes) ○○ (tie == yes))
+            ((up == yes) ○ (js.lesser(js.small(1), js.summed(fraction, delta)) == yes)) {
+                @carried = yes
+                @count = group.count(digits)
+                drum (count) {
+                    @at = count - 1 - beat
+                    @d = group.get(digits, at) + 1
+                    (d < radix) {
+                        digits = group.add(group.slice(digits, 0, at), d)
+                        carried = no
+                        leave
+                    }
+                }
+                (carried == yes) {
+                    out "+"
+                }
+                leave
+            }
+            (js.lesser(fraction, delta) == yes) {
+                leave
+            }
+        }
+        @made = "."
+        drum (digits) {
+            made = str.concat(made, str.get(RADIX, group.get(digits, beat)))
+        }
+        out made
+    }
+
+    skill whole_digits(integer, radix) {
+        @base = js.small(radix)
+        @rest = integer
+        @zeros = ""
+        drum (LIMIT) {
+            @part = js.divided(rest, base)
+            (js.lesser(part, js.small(numeric.SAFE)) == yes) {
+                leave
+            }
+            rest = part
+            zeros = str.concat(zeros, "0")
+        }
+        @made = ""
+        drum (LIMIT) {
+            @left = js.remaindered(rest, base)
+            made = str.concat(str.get(RADIX, js.integral(left)), made)
+            rest = js.divided(js.subtracted(rest, left), base)
+            (js.lesser(js.small(0), rest) == no) {
+                leave
+            }
+        }
+        out "{made}{zeros}"
+    }
+
+    skill fixed_text(x, count) {
+        (js.is_nan(x) == yes) {
+            out "NaN"
+        }
+        @f = js.wide_of(x)
+        @sign = ""
+        @size_of = x
+        (((f.negative == yes) ○ ((f.kind == float.Kind.ZERO) == no)) == yes) {
+            sign = "-"
+            size_of = js.opposite(x)
+        }
+        (js.lesser(size_of, js.decimal_value("1e21")) == no) {
+            out js.spelled(x)
+        }
+        @m = written(scaled_rounded(f, count))
+        (count == 0) {
+            out "{sign}{m}"
+        }
+        drum (count + 1) {
+            (str.bytes(m) > count) {
+                leave
+            }
+            m = "0{m}"
+        }
+        @size = str.bytes(m)
+        @a = str.slice(m, 0, size - count)
+        @b = str.slice(m, size - count, size)
+        out "{sign}{a}.{b}"
+    }
+
+    skill exponential_text(x, count, given) {
+        @f = js.wide_of(x)
+        ((f.kind == float.Kind.FINITE) == no) {
+            (((f.kind == float.Kind.ZERO) ○ (given == no)) == yes) {
+                out "0e+0"
+            }
+            (f.kind == float.Kind.ZERO) {
+                @zeros = str.slice(decimal.ZEROS, 0, count)
+                (count == 0) {
+                    out "0e+0"
+                }
+                out "0.{zeros}e+0"
+            }
+            out js.spelled(x)
+        }
+        @sign = ""
+        (f.negative == yes) {
+            sign = "-"
+        }
+        @m = ""
+        @e = 0
+        pick {
+            (given == yes) {
+                m = significant(f, count + 1)
+                e = power
+            }
+            {
+                @found = tens.shortest_digits(f)
+                m = found.digits
+                e = found.point - 1
+            }
+        }
+        @shown = signed_power(e)
+        (str.bytes(m) == 1) {
+            out "{sign}{m}{shown}"
+        }
+        @a = str.slice(m, 0, 1)
+        @b = str.slice(m, 1, str.bytes(m))
+        out "{sign}{a}.{b}{shown}"
+    }
+
+    skill precision_text(x, count) {
+        @f = js.wide_of(x)
+        ((f.kind == float.Kind.FINITE) == no) {
+            (((f.kind == float.Kind.ZERO) ○ (count > 1)) == yes) {
+                @zeros = str.slice(decimal.ZEROS, 0, count - 1)
+                out "0.{zeros}"
+            }
+            (f.kind == float.Kind.ZERO) {
+                out "0"
+            }
+            out js.spelled(x)
+        }
+        @sign = ""
+        (f.negative == yes) {
+            sign = "-"
+        }
+        @m = significant(f, count)
+        @e = power
+        (((e < -6) ○○ (e >= count)) == yes) {
+            @shown = signed_power(e)
+            (count == 1) {
+                out "{sign}{m}{shown}"
+            }
+            @a = str.slice(m, 0, 1)
+            @b = str.slice(m, 1, count)
+            out "{sign}{a}.{b}{shown}"
+        }
+        (e == count - 1) {
+            out "{sign}{m}"
+        }
+        (e >= 0) {
+            @a = str.slice(m, 0, e + 1)
+            @b = str.slice(m, e + 1, count)
+            out "{sign}{a}.{b}"
+        }
+        @lead = str.slice(decimal.ZEROS, 0, 0 - e - 1)
+        out "{sign}0.{lead}{m}"
+    }
+}

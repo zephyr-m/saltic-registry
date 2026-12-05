@@ -3,8 +3,8 @@
 -- callable = -2 и именем в Room.builtin; это имя ведёт к модулю: object —
 -- Object и Object.prototype, errors — ошибки как объекты JS, function —
 -- Function.prototype, array (+ arraylike, array_walks, array_sort) — Array и
--- все методы ES5, string (+ string_methods) — String; дальше —
--- number, math, json, date, globals. Глобальный eval
+-- все методы ES5, string (+ string_methods) — String, number (+ boolean,
+-- number_text) — Number и Boolean; дальше — math, json, date, globals. Глобальный eval
 -- — родной, исполняет машина (runner.eval_run).
 --
 -- Builtins { kinds, weaving, js, problem, shape, objects, failures } —
@@ -15,7 +15,8 @@
 --     native_called(room, name, receiver, args) -> datum.Value; TypeError,
 --         незнакомое имя — Unsupported
 --     error_made(room, err, reason) -> объект ошибки; uncaught_text(room, v);
---     object_boxed(room, v) -> обёртка простого (ToObject; число и булево — 10г);
+--     object_boxed(room, v) -> обёртка простого (ToObject: строка, число, булево);
+--     string_shape, number_shape, boolean_shape — прототипы простых (для scoping);
 --     function_text(args) -> исходник для Function(…); протокол «позови и
 --     верни»: NeedsCall — позвать asked_callee, ответ — resumed(room, got)
 --     (стек waiting), итог — native_answer(); native_depth(), unwound_to(level);
@@ -35,6 +36,8 @@ use builtins.array
 use builtins.array.array_walks
 use builtins.array.array_sort
 use builtins.string
+use builtins.number
+use builtins.number.boolean
 
 Builtins = Box {
     kinds = datum.Values {},
@@ -49,6 +52,10 @@ Builtins = Box {
     walks = array_walks.Walks {},
     sorts = array_sort.Sorts {},
     strings = string.Strings {},
+    figures = number.Figures {},
+    truths = boolean.Truths {},
+    number_shape = -1,
+    boolean_shape = -1,
     string_shape = -1,
     function_shape = -1,
     array_shape = -1,
@@ -117,6 +124,26 @@ Builtins = Box {
             @method = group.get(string_names, beat)
             planted(room, string_shape, method, "String.prototype.{method}")
         }
+        number_shape = room.created(shape)
+        room.class_set(number_shape, "Number")
+        room.slots_put(number_shape, [kinds.figure_of(js.small(0))])
+        @maker_number = planted(room, global, "Number", "Number")
+        room.put_hidden(maker_number, weaving.woven("prototype"), kinds.handle_of(number_shape))
+        room.put_hidden(number_shape, weaving.woven("constructor"), kinds.handle_of(maker_number))
+        figures.figure_constants(room, maker_number)
+        @number_names = ["toString", "toLocaleString", "valueOf", "toFixed", "toExponential", "toPrecision"]
+        drum (number_names) {
+            @method = group.get(number_names, beat)
+            planted(room, number_shape, method, "Number.prototype.{method}")
+        }
+        boolean_shape = room.created(shape)
+        room.class_set(boolean_shape, "Boolean")
+        room.slots_put(boolean_shape, [kinds.truth_of(no)])
+        @maker_boolean = planted(room, global, "Boolean", "Boolean")
+        room.put_hidden(maker_boolean, weaving.woven("prototype"), kinds.handle_of(boolean_shape))
+        room.put_hidden(boolean_shape, weaving.woven("constructor"), kinds.handle_of(maker_boolean))
+        planted(room, boolean_shape, "toString", "Boolean.prototype.toString")
+        planted(room, boolean_shape, "valueOf", "Boolean.prototype.valueOf")
         planted(room, global, "eval", "eval")
         @maker_function = planted(room, global, "Function", "Function")
         room.put_hidden(maker_function, weaving.woven("prototype"), kinds.handle_of(function_shape))
@@ -163,9 +190,29 @@ Builtins = Box {
             }
             out made
         }
+        (str.starts_with(name, "Number") == yes) {
+            @made = figures.figure_called(room, name, receiver, args, constructing, number_shape) rescue |err| {
+                (err == error.NeedsCall) {
+                    request_taken(figures.kind_out, receiver, receiver, [], figures.value_out)
+                    waiting = group.add(waiting, "number")
+                    out error.NeedsCall
+                }
+                problem = figures.problem
+                out err
+            }
+            out made
+        }
+        (str.starts_with(name, "Boolean") == yes) {
+            @made = truths.truth_called(room, name, receiver, args, constructing, boolean_shape) rescue |err| {
+                problem = truths.problem
+                out err
+            }
+            out made
+        }
         @first = kinds.argument_at(args, 0)
-        (((name == "Object") ○ (first.kind == datum.Kind.STRING)) == yes) {
-            out kinds.handle_of(strings.string_wrapped(room, first, string_shape))
+        @simple = (((first.kind == datum.Kind.STRING) ○○ (first.kind == datum.Kind.NUMBER)) ○○ (first.kind == datum.Kind.BOOLEAN))
+        (((name == "Object") ○ (simple == yes)) == yes) {
+            out object_boxed(room, first)
         }
         (str.starts_with(name, "Function") == yes) {
             @made = functions.function_called(room, name, callee, receiver, args, function_shape) rescue |err| {
@@ -274,6 +321,15 @@ Builtins = Box {
             answer = made
             out none
         }
+        (kind == "number") {
+            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+            @made = figures.figure_resumed(room, got, number_shape) rescue |err| {
+                problem = figures.problem
+                out err
+            }
+            answer = made
+            out none
+        }
         (kind == "walk") {
             @made = walks.walk_resumed(room, got) rescue |err| {
                 (err == error.NeedsCall) {
@@ -340,6 +396,9 @@ Builtins = Box {
             (kind == "string") {
                 strings.frame_dropped()
             }
+            (kind == "number") {
+                figures.frame_dropped()
+            }
             waiting = group.slice(waiting, 0, group.count(waiting) - 1)
         }
         out none
@@ -350,6 +409,12 @@ Builtins = Box {
     skill object_boxed(room, v) {
         (v.kind == datum.Kind.STRING) {
             out kinds.handle_of(strings.string_wrapped(room, v, string_shape))
+        }
+        (v.kind == datum.Kind.NUMBER) {
+            out kinds.handle_of(figures.figure_wrapped(room, v, number_shape))
+        }
+        (v.kind == datum.Kind.BOOLEAN) {
+            out kinds.handle_of(truths.truth_wrapped(room, v, boolean_shape))
         }
         out kinds.copied(v)
     }
