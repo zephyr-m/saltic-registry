@@ -9,9 +9,10 @@
 --
 -- Runner { room, regs, kinds, ops, weaving, js, global, result, problem,
 --     calls, names, natives_ops, object_shape, last_thrown, direct_eval,
---     evals } — комната, регистры, значения, команды, строки, числа,
+--     evals, quiet } — комната, регистры, значения, команды, строки, числа,
 --     глобальное окружение, итог, что не так, вызовы, имена, родные функции,
---     Object.prototype, брошенное, «CALL — прямой eval», компиляция eval
+--     Object.prototype, брошенное, «CALL — прямой eval», компиляция eval,
+--     тихие команды (stepping)
 --     executed(code) -> datum.Value — исполнить программу
 -- Внутри: key_of(v) -> ключ (ToString); named_value / property /
 --     property_set / name_set — над scoping (отказ → fault с причиной);
@@ -38,6 +39,7 @@ use machine.scoping
 use builtins.builtins
 use compiling.evaluating
 use machine.registers
+use machine.stepping
 
 Runner = Box {
     room = heap.Heap {},
@@ -55,7 +57,8 @@ Runner = Box {
     object_shape = -1,
     last_thrown = datum.Value {},
     direct_eval = no,
-    evals = evaluating.Evaluating {}
+    evals = evaluating.Evaluating {},
+    quiet = Stepping {}
 
     skill fault(kind, reason) {
         problem = reason
@@ -275,36 +278,20 @@ Runner = Box {
     }
 
     skill advanced(code_now, step) {
+        @shapes = [object_shape, natives_ops.function_shape, natives_ops.array_shape]
+        (quiet.carried(regs, room, names, calls, code_now, step, shapes) == yes) {
+            out yes
+        }
         @op = step.op
         pick {
             (op == opcode.Op.HALT) {
                 out no
-            }
-            (op == opcode.Op.CONSTANT) {
-                regs.stacked(code_now.constant_at(step.a))
-            }
-            (((op == opcode.Op.UNDEFINED) ○○ (op == opcode.Op.NULL)) ○○ ((op == opcode.Op.TRUE) ○○ (op == opcode.Op.FALSE))) {
-                regs.stacked(ops.literal_of(op))
-            }
-            (op == opcode.Op.POP) {
-                regs.unstacked()
-            }
-            (op == opcode.Op.DUPLICATE) {
-                regs.stacked(regs.peeked(0))
-            }
-            (op == opcode.Op.DUPLICATE_PAIR) {
-                regs.stacked(regs.peeked(1))
-                regs.stacked(regs.peeked(1))
             }
             (op == opcode.Op.LOAD) {
                 regs.stacked(named_value(code_now.name_at(step.a)))
             }
             (op == opcode.Op.STORE) {
                 name_set(code_now.name_at(step.a), regs.peeked(0), code_now.strict)
-            }
-            (op == opcode.Op.DECLARE) {
-                @name = code_now.name_at(step.a)
-                names.name_declared(room, regs.scope, name)
             }
             (op == opcode.Op.TYPEOF_NAME) {
                 @name = code_now.name_at(step.a)
@@ -349,9 +336,6 @@ Runner = Box {
                 }
                 regs.stacked(gone)
             }
-            (op == opcode.Op.KEYS) {
-                regs.stacked(names.listed(room, regs.unstacked(), natives_ops.array_shape))
-            }
             (op == opcode.Op.IN) {
                 @o = regs.unstacked()
                 @k = regs.unstacked()
@@ -373,20 +357,6 @@ Runner = Box {
                 @pair = names.updated(kinds.as_number(primitive(property(o, key), "number")), step.b)
                 property_set(o, key, group.get(pair, 1), code_now.strict)
                 regs.stacked(group.get(pair, 0))
-            }
-            (op == opcode.Op.JUMP) {
-                regs.pc = step.a
-            }
-            ((op == opcode.Op.JUMP_FALSE) ○○ (op == opcode.Op.JUMP_TRUE)) {
-                (kinds.truthy(regs.unstacked()) == (op == opcode.Op.JUMP_TRUE)) {
-                    regs.pc = step.a
-                }
-            }
-            (op == opcode.Op.CLOSURE) {
-                regs.stacked(calls.closure_made(room, regs.plan, step.a, regs.scope, object_shape, natives_ops.function_shape))
-            }
-            (op == opcode.Op.THIS) {
-                regs.stacked(regs.this_now)
             }
             (op == opcode.Op.EVAL_MARK) {
                 direct_eval = yes
@@ -431,32 +401,14 @@ Runner = Box {
             (op == opcode.Op.THROW) {
                 thrown(kinds.copied(regs.unstacked()))
             }
-            (op == opcode.Op.TRY_ENTER) {
-                regs.trap_set(step.a)
-            }
-            (op == opcode.Op.TRY_EXIT) {
-                regs.trap_dropped()
-            }
-            (op == opcode.Op.CATCH_ENTER) {
-                regs.scope = names.caught_scope(room, regs.scope, code_now.name_at(step.a), regs.unstacked())
-            }
             (op == opcode.Op.WITH_ENTER) {
                 @inner = names.with_scope(room, regs.scope, regs.unstacked()) rescue |err| {
                     out fault(err, names.problem)
                 }
                 regs.scope = inner
             }
-            (op == opcode.Op.THIS_OF_NAME) {
-                regs.stacked(names.implicit_this(room, regs.scope, code_now.name_at(step.a)))
-            }
-            (op == opcode.Op.CATCH_EXIT) {
-                regs.scope = room.prototype_of(regs.scope)
-            }
             (op == opcode.Op.RESULT) {
                 result = kinds.copied(regs.unstacked())
-            }
-            (op == opcode.Op.TYPEOF) {
-                regs.stacked(kinds.words_of(weaving.woven(calls.kind_name(room, regs.unstacked()))))
             }
             ((((op == opcode.Op.NEGATE) ○○ (op == opcode.Op.POSITIVE)) ○○ (op == opcode.Op.NOT)) ○○ (op == opcode.Op.INVERT)) {
                 @operand = kinds.copied(regs.unstacked())

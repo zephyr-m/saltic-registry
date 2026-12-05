@@ -1,0 +1,87 @@
+-- stepping — тихие команды машины V12 (ребёнок runner, разгрузка 05.12.2026):
+-- те, что не зовут JS и не падают — стек, переходы, замыкание, this, ловушки
+-- try, окружения catch и with-имени, ключи for-in, typeof значения. Машину не
+-- держит: регистры, комнату и соседей получает параметрами; команды, которые
+-- зовут JS (get / set, ToPrimitive, вызовы) или падают, — у runner.
+--
+-- Stepping { kinds, ops, weaving } — datum.Values, operating.Operating,
+--     strand.Strands
+--     carried(regs, room, names, calls, code_now, step, shapes) -> yes, если
+--         команда тихая и сделана, no — делает runner; shapes —
+--         [Object.prototype, Function.prototype, Array.prototype]
+
+use core.group
+use compiling.opcode
+use matter.datum
+use matter.strand
+use machine.operating
+
+Stepping = Box {
+    kinds = datum.Values {},
+    ops = operating.Operating {},
+    weaving = strand.Strands {}
+
+    skill carried(regs, room, names, calls, code_now, step, shapes) {
+        @op = step.op
+        pick {
+            (op == opcode.Op.CONSTANT) {
+                regs.stacked(code_now.constant_at(step.a))
+            }
+            (((op == opcode.Op.UNDEFINED) ○○ (op == opcode.Op.NULL)) ○○ ((op == opcode.Op.TRUE) ○○ (op == opcode.Op.FALSE))) {
+                regs.stacked(ops.literal_of(op))
+            }
+            (op == opcode.Op.POP) {
+                regs.unstacked()
+            }
+            (op == opcode.Op.DUPLICATE) {
+                regs.stacked(regs.peeked(0))
+            }
+            (op == opcode.Op.DUPLICATE_PAIR) {
+                regs.stacked(regs.peeked(1))
+                regs.stacked(regs.peeked(1))
+            }
+            (op == opcode.Op.DECLARE) {
+                names.name_declared(room, regs.scope, code_now.name_at(step.a))
+            }
+            (op == opcode.Op.KEYS) {
+                regs.stacked(names.listed(room, regs.unstacked(), group.get(shapes, 2)))
+            }
+            (op == opcode.Op.JUMP) {
+                regs.pc = step.a
+            }
+            ((op == opcode.Op.JUMP_FALSE) ○○ (op == opcode.Op.JUMP_TRUE)) {
+                (kinds.truthy(regs.unstacked()) == (op == opcode.Op.JUMP_TRUE)) {
+                    regs.pc = step.a
+                }
+            }
+            (op == opcode.Op.CLOSURE) {
+                regs.stacked(calls.closure_made(room, regs.plan, step.a, regs.scope, group.get(shapes, 0), group.get(shapes, 1)))
+            }
+            (op == opcode.Op.THIS) {
+                regs.stacked(regs.this_now)
+            }
+            (op == opcode.Op.TRY_ENTER) {
+                regs.trap_set(step.a)
+            }
+            (op == opcode.Op.TRY_EXIT) {
+                regs.trap_dropped()
+            }
+            (op == opcode.Op.CATCH_ENTER) {
+                regs.scope = names.caught_scope(room, regs.scope, code_now.name_at(step.a), regs.unstacked())
+            }
+            (op == opcode.Op.CATCH_EXIT) {
+                regs.scope = room.prototype_of(regs.scope)
+            }
+            (op == opcode.Op.THIS_OF_NAME) {
+                regs.stacked(names.implicit_this(room, regs.scope, code_now.name_at(step.a)))
+            }
+            (op == opcode.Op.TYPEOF) {
+                regs.stacked(kinds.words_of(weaving.woven(calls.kind_name(room, regs.unstacked()))))
+            }
+            {
+                out no
+            }
+        }
+        out yes
+    }
+}
