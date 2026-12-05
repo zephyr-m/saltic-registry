@@ -1,0 +1,229 @@
+-- nearest — поиск по смыслу векторами (06.12.2026, вынесен из индексатора софта):
+-- дробные числа эмбеддера → целые миллионные доли; вектор нормируется, умножается
+-- на scale и сжимается в целые −127…127 (int8, байт на число); близость — целое
+-- скалярное произведение; лучшие limit строк — самые близкие первыми. Всё в целых:
+-- ни дробей, ни чужих библиотек. Вторая половина гибридного поиска рядом с bm25.
+--
+-- Near { row, score } — строка векторов и её близость к вопросу
+-- Nearest
+--     millionths(text) -> число JSON («-0.0123», «1.5e-05», «2») в миллионных долях
+--     squeezed(numbers, scale) -> вектор: нормирован, ×scale, срез до ±127
+--     vector_text(vector) -> строка «a,b,c»; vector_of(text) -> вектор из такой строки
+--     stored_row(buffer, row, vector) — строка row в байтах buffer (по байту на число)
+--     dot_row(buffer, row, query) -> скалярное произведение строки row с query
+--     closest(buffer, rows, query, limit) -> группа Near, лучшие первыми
+-- Внутри: nearer(nears, near, limit) -> группа с near на своём месте
+-- MILLION; EDGE — граница int8; FLOOR — счёт ниже любого настоящего
+
+use core.str
+use core.group
+use core.bytes
+use core.num
+
+MILLION = 1000000
+EDGE = 127
+FLOOR = -1000000000
+
+Near = Box {
+    row = 0,
+    score = 0
+}
+
+Nearest = Box {
+    skill millionths(text) {
+        @sign = 1
+        @at = 0
+        @size = str.bytes(text)
+        (str.starts_with(text, "-") == yes) {
+            sign = -1
+            at = 1
+        }
+        @whole = 0
+        @fraction = 0
+        @places = 0
+        @power = 0
+        @part = 0
+        drum (size - at) {
+            @code = str.byte(text, at + beat)
+            pick {
+                (code == 46) {
+                    part = 1
+                }
+                (((code == 101) ○○ (code == 69)) == yes) {
+                    @rest = str.slice(text, at + beat + 1, size)
+                    @minus = str.starts_with(rest, "-")
+                    @digits = rest
+                    (((minus == yes) ○○ (str.starts_with(rest, "+") == yes)) == yes) {
+                        digits = str.slice(rest, 1, str.bytes(rest))
+                    }
+                    drum (str.bytes(digits)) {
+                        power = power * 10 + str.byte(digits, beat) - 48
+                    }
+                    (minus == yes) {
+                        power = 0 - power
+                    }
+                    leave
+                }
+                (part == 0) {
+                    whole = whole * 10 + code - 48
+                }
+                (places < 12) {
+                    fraction = fraction * 10 + code - 48
+                    places = places + 1
+                }
+            }
+        }
+        @amount = whole * MILLION
+        @scaled = fraction
+        @shift = places - 6 - power
+        (shift > 0) {
+            drum (shift) {
+                scaled = scaled / 10
+            }
+        }
+        (shift < 0) {
+            drum (0 - shift) {
+                scaled = scaled * 10
+            }
+        }
+        ((power == 0) == no) {
+            @lift = whole * MILLION
+            (power > 0) {
+                drum (power) {
+                    lift = lift * 10
+                }
+            }
+            (power < 0) {
+                drum (0 - power) {
+                    lift = lift / 10
+                }
+            }
+            amount = lift
+        }
+        out sign * (amount + scaled)
+    }
+
+    skill squeezed(numbers, scale) {
+        @squares = 0
+        drum (numbers) {
+            @v = group.get(numbers, beat)
+            squares = squares + v * v
+        }
+        @norm = num.root(squares)
+        (norm == 0) {
+            norm = 1
+        }
+        @made = []
+        drum (numbers) {
+            @v = group.get(numbers, beat)
+            @q = (v * scale * 2 + norm) / (norm * 2)
+            (v < 0) {
+                q = 0 - ((0 - v) * scale * 2 + norm) / (norm * 2)
+            }
+            (q > EDGE) {
+                q = EDGE
+            }
+            (q < 0 - EDGE) {
+                q = 0 - EDGE
+            }
+            made = group.add(made, q)
+        }
+        out made
+    }
+
+    skill vector_text(vector) {
+        @parts = []
+        drum (vector) {
+            @one = group.get(vector, beat)
+            parts = group.add(parts, "{one}")
+        }
+        out str.join(parts, ",")
+    }
+
+    skill vector_of(text) {
+        @made = []
+        @value = 0
+        @sign = 1
+        @size = str.bytes(text)
+        (size == 0) {
+            out made
+        }
+        drum (size + 1) {
+            @code = 44
+            (beat < size) {
+                code = str.byte(text, beat)
+            }
+            pick {
+                (code == 44) {
+                    made = group.add(made, sign * value)
+                    value = 0
+                    sign = 1
+                }
+                (code == 45) {
+                    sign = -1
+                }
+                {
+                    value = value * 10 + code - 48
+                }
+            }
+        }
+        out made
+    }
+
+    skill stored_row(buffer, row, vector) {
+        @at = row * group.count(vector)
+        drum (vector) {
+            bytes.set(buffer, at + beat, (group.get(vector, beat) + 256) % 256)
+        }
+        out none
+    }
+
+    skill dot_row(buffer, row, query) {
+        @dim = group.count(query)
+        @at = row * dim
+        @score = 0
+        drum (dim) {
+            @value = bytes.get(buffer, at + beat)
+            (value > EDGE) {
+                value = value - 256
+            }
+            score = score + value * group.get(query, beat)
+        }
+        out score
+    }
+
+    skill closest(buffer, rows, query, limit) {
+        @nears = []
+        @floor = FLOOR
+        drum (rows) {
+            @score = dot_row(buffer, beat, query)
+            (((score > floor) ○○ (group.count(nears) < limit)) == yes) {
+                nears = nearer(nears, Near {
+                    row = beat,
+                    score = score
+                }, limit)
+                (group.count(nears) == limit) {
+                    @last = group.get(nears, limit - 1)
+                    floor = last.score
+                }
+            }
+        }
+        out nears
+    }
+
+    skill nearer(nears, near, limit) {
+        @at = group.count(nears)
+        drum (nears) {
+            @other = group.get(nears, beat)
+            (near.score > other.score) {
+                at = beat
+                leave
+            }
+        }
+        @made = group.concat(group.add(group.slice(nears, 0, at), near), group.slice(nears, at, group.count(nears)))
+        (group.count(made) > limit) {
+            made = group.slice(made, 0, limit)
+        }
+        out made
+    }
+}
