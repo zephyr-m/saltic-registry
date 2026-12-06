@@ -3,31 +3,32 @@
 -- наборы TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 (с tls13 12) и
 -- TLS_CHACHA20_POLY1305_SHA256 (с tls13 14); группы X25519, secp256r1 (с tls13
 -- 11) и secp384r1 (с 16): на HelloRetryRequest — второй ClientHello с группой и
--- cookie (с 18 — и без key_share, только cookie), message_hash; KeyUpdate сервера
--- (§4.6.3); ALPN (RFC 7301, с 14); чтение с пределом patience (с 14). С tls13 15 —
--- и TLS 1.2 (legacy): ответ без supported_versions ведёт туда. Расписание —
+-- cookie (с 18 — и без key_share, только cookie), message_hash; KeyUpdate (§4.6.3)
+-- обеих сторон; ALPN (RFC 7301, с 14); чтение с пределом patience (с 14). С tls13
+-- 15 — и TLS 1.2 (legacy): ответ без supported_versions ведёт туда. Расписание —
 -- schedule, записи — record, приветствия — hello, чтение записей и сообщений —
--- exchange/transport, доли ключей — exchange/sharing (с 19); Finished сервера
--- проверяется. Сервер удостоверяет trust: подпись, цепочка до корня системы (ROOTS)
--- или своего (guard.anchored), имя, сроки.
+-- exchange/transport, доли ключей — exchange/sharing (с 19), ключи данных и
+-- KeyUpdate — exchange/rekeying (с 20); Finished сервера проверяется. Сервер
+-- удостоверяет trust: подпись, цепочка до корня ROOTS или своего (guard.anchored).
 --
--- Tls13 { channel, shares, transcript, sending, upstream, downstream, sent,
---     certificates, guard, protocols, protocol, patience, version, old } —
---     Transport (TCP, чтение, ключи приёма), Sharing, переписка, ключи и секреты
---     потоков, номер записи отправки, цепочка, Trust; protocols — что предложить
---     в ALPN (PROTOCOLS; [] — без ALPN), protocol — что выбрал сервер («»);
---     patience — мс ожидания чтения (PATIENCE; 0 — без предела), тишина дольше —
---     Timeout; version — «1.3» или «1.2» (с 15); old — legacy.Legacy (TLS 1.2)
+-- Tls13 { channel, shares, renewal, transcript, certificates, guard, protocols,
+--     protocol, patience, version, old } — Transport (TCP, чтение, ключи приёма),
+--     Sharing, Rekeying (секреты потоков, ключи и номер записи отправки),
+--     переписка, цепочка, Trust; protocols — что предложить в ALPN (PROTOCOLS;
+--     [] — без ALPN), protocol — что выбрал сервер («»); patience — мс ожидания
+--     чтения (PATIENCE; 0 — без предела), тишина дольше — Timeout; version —
+--     «1.3» или «1.2» (с 15); old — legacy.Legacy (TLS 1.2)
 --     connect(host, port) — открыть и пожать руки; ошибки dns, tcp_linux, hello,
 --         legacy, ecdsa, trust, schedule, NoCertificate, BadFinished, Alert,
 --         UnexpectedRecord, Retry, Timeout, UnsupportedGroup, UnsupportedSuite
 --     send(data); incoming() -> следующий кусок данных приложения (Timeout); сервер
---         закрыл — Closed; KeyUpdate не 0/1 — BadKeyUpdate; close()
+--         закрыл — Closed; KeyUpdate сервера — rekeying.posted; close()
+--     rekey(asked) — свой KeyUpdate (asked — просить ответный); на 1.2 — NoKeyUpdate
 --     waiting(ms) -> yes, если incoming есть с чего начать (transport.waiting)
 -- Внутри: heard(); chain(message); handshake(host); bargained(host, random, ours,
---     theirs) — рукопожатие TLS 1.2; posted(); rekeyed(wanted) — KeyUpdate (wanted — request_update)
+--     theirs) — рукопожатие TLS 1.2
 -- CHUNK, PIECE — байт чтения и записи; HANDSHAKE, CHANGE, ALERT, APPLICATION;
---     FINISHED, CERTIFICATE, VERIFY, KEY_UPDATE, ENCRYPTED — типы сообщений; ROOTS
+--     FINISHED, CERTIFICATE, VERIFY, ENCRYPTED — типы сообщений; ROOTS
 
 use core.bytes
 use core.group
@@ -36,6 +37,7 @@ use hello
 use record
 use exchange.transport
 use exchange.sharing
+use exchange.rekeying
 use tarantul.dns.dns
 use tarantul.trust.trust
 use tarantul.wire.wire
@@ -50,7 +52,6 @@ APPLICATION = 23
 FINISHED = 20
 CERTIFICATE = 11
 VERIFY = 15
-KEY_UPDATE = 24
 ENCRYPTED = 8
 PROTOCOLS = ["http/1.1"]
 PATIENCE = 30000
@@ -59,11 +60,8 @@ ROOTS = "/etc/ssl/certs/ca-certificates.crt"
 Tls13 = Box {
     channel = Transport {},
     shares = Sharing {},
+    renewal = Rekeying {},
     transcript = [],
-    sending = [],
-    upstream = bytes.new(0),
-    downstream = bytes.new(0),
-    sent = 0,
     certificates = [],
     plan = Schedule {},
     greet = Hello {},
@@ -144,6 +142,7 @@ Tls13 = Box {
         plan.suited(group.get(answer, 2))
         layer.suited(group.get(answer, 2))
         channel.suited(group.get(answer, 2))
+        renewal.suited(group.get(answer, 2))
         @early = plan.handshake(shares.agreed(chosen, secret, group.get(answer, 1)))
         @first = heard()
         @client_side = plan.traffic(early, "c hs traffic", first)
@@ -183,12 +182,7 @@ Tls13 = Box {
         @proof = plan.finished(client_side, second)
         @closing = bytes.joined([bytes.from_group([FINISHED, 0, 0, bytes.count(proof)]), proof])
         line.send(bytes.joined([layer.plain(CHANGE, bytes.from_group([1])), layer.sealed(plan.keys(client_side), 0, HANDSHAKE, closing)]))
-        upstream = plan.traffic(top, "c ap traffic", second)
-        downstream = plan.traffic(top, "s ap traffic", second)
-        sending = plan.keys(upstream)
-        channel.receiving = plan.keys(downstream)
-        sent = 0
-        channel.got = 0
+        renewal.armed(plan.traffic(top, "c ap traffic", second), plan.traffic(top, "s ap traffic", second), channel)
     }
 
     skill bargained(host, random, ours, theirs) {
@@ -232,45 +226,16 @@ Tls13 = Box {
         }
     }
 
-    skill rekeyed(wanted) {
-        (wanted > 1) {
-            out error.BadKeyUpdate
+    skill rekey(asked) {
+        (version == "1.2") {
+            out error.NoKeyUpdate
         }
-        downstream = plan.renewed(downstream)
-        channel.receiving = plan.keys(downstream)
-        channel.got = 0
-        (wanted == 1) {
-            @line = channel.link
-            line.send(layer.sealed(sending, sent, HANDSHAKE, bytes.from_group([KEY_UPDATE, 0, 0, 1, 0])))
-            upstream = plan.renewed(upstream)
-            sending = plan.keys(upstream)
-            sent = 0
+        @wanted = 0
+        (asked) {
+            wanted = 1
         }
-    }
-
-    skill posted() {
-        drum (bytes.count(channel.inbox)) {
-            @queue = channel.inbox
-            (bytes.count(queue) < 4) {
-                leave
-            }
-            @size = 4 + net.triple(queue, 1)
-            (bytes.count(queue) < size) {
-                leave
-            }
-            @kind = bytes.get(queue, 0)
-            @body = bytes.slice(queue, 4, size)
-            channel.inbox = bytes.slice(queue, size, bytes.count(queue))
-            (kind == KEY_UPDATE) {
-                ((bytes.count(body) == 1) == no) {
-                    out error.BadKeyUpdate
-                }
-                ((bytes.count(channel.inbox) == 0) == no) {
-                    out error.UnexpectedRecord
-                }
-                rekeyed(bytes.get(body, 0))
-            }
-        }
+        @line = channel.link
+        line.send(renewal.announced(wanted))
     }
 
     skill connect(host, port) {
@@ -309,8 +274,7 @@ Tls13 = Box {
                 line.send(old.framed(APPLICATION, part))
             }
             (version == "1.3") {
-                line.send(layer.sealed(sending, sent, APPLICATION, part))
-                sent = sent + 1
+                line.send(renewal.framed(APPLICATION, part))
             }
         }
     }
@@ -343,7 +307,11 @@ Tls13 = Box {
             }
             ((kind == HANDSHAKE) ○ (version == "1.3")) {
                 channel.inbox = bytes.joined([channel.inbox, group.get(inner, 1)])
-                posted()
+                @reply = renewal.posted(channel)
+                (bytes.count(reply) > 0) {
+                    @line = channel.link
+                    line.send(reply)
+                }
             }
         }
         out error.UnexpectedRecord
@@ -360,7 +328,7 @@ Tls13 = Box {
             line.send(old.framed(ALERT, farewell)) rescue |err| { none }
         }
         (version == "1.3") {
-            line.send(layer.sealed(sending, sent, ALERT, farewell)) rescue |err| { none }
+            line.send(renewal.framed(ALERT, farewell)) rescue |err| { none }
         }
         line.close()
     }

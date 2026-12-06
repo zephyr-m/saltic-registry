@@ -27,6 +27,11 @@
 #   [«rfc8448», секрет P-256 клиента, ключ сервера, CH1, HRR, CH2, SH2, общий
 #    секрет, хеш переписки, c hs traffic, s hs traffic] — всё hex
 #   [«nonce», hex iv, номер записи, hex nonce]
+#   [«update», набор, секрет отправки, секрет приёма, hex сообщений после
+#    Finished, ошибка или «», номер записи приёма после, секрет приёма после, его
+#    ключ и iv, секрет отправки после, его ключ, hex ответного KeyUpdate или «»]
+#   [«rekey», набор, секрет отправки, request_update, следующий секрет, его ключ
+#    и iv, hex своего KeyUpdate] — с tls13 20, exchange/rekeying
 #   python3 -I workbench/references/tls13.py
 import hashlib, hmac, os, random, struct
 
@@ -273,8 +278,46 @@ rows.append(["client", r.hex(), s.hex(), "29", p.hex(), "example.com", cookie.he
 r, s = noise(32), noise(32)
 p = noise(97)
 rows.append(["client", r.hex(), s.hex(), "24", p.hex(), "example.com", cookie.hex(), ",".join(HTTP), client(r, s, 0x0018, p, "example.com", cookie).hex()])
+# с tls13 20: KeyUpdate (§4.6.3) целиком — exchange/rekeying. Сообщение
+# KeyUpdate = 24, длина 1, request_update. Приём: ключи приёма N+1 и номер 0
+# (до — 5), на 1 — свой KeyUpdate(0) прежним ключом отправки (номер 1) и ключи
+# отправки N+1; 2 и 255 — BadKeyUpdate (illegal_parameter), тело 2 байта —
+# BadKeyUpdate (decode_error), KeyUpdate не последним — UnexpectedRecord,
+# недочитанный — ничего не меняет; NewSessionTicket перед KeyUpdate пропускается.
+# Свой KeyUpdate по вызову — запись прежним ключом, потом ключи отправки N+1.
+def key_update(wanted):
+    return bytes([24, 0, 0, 1, wanted])
 
-lines = ["-- cases — эталоны для tls13 (делает workbench/references/tls13.py, руками не править).", "", "CASES = ["]
+def update(suite, inbox, error=""):
+    algo, width, size = SUITES[suite]
+    up, down = noise(width), noise(width)
+    received = renew(down, suite) if error == "" and inbox[-5:-1] == bytes([24, 0, 0, 1]) else [down, label(down, "key", b"", size, suite), label(down, "iv", b"", 12, suite)]
+    got = "0" if received[0] != down else "5"
+    asked = error == "" and inbox[-5:] == key_update(1)
+    sending = renew(up, suite) if asked else [up, label(up, "key", b"", size, suite), label(up, "iv", b"", 12, suite)]
+    reply = key_update(0).hex() if asked else ""
+    rows.append(["update", str(suite), up.hex(), down.hex(), inbox.hex(), error, got] + [v.hex() for v in received] + [v.hex() for v in sending[:2]] + [reply])
+
+def rekey(suite, wanted):
+    algo, width, size = SUITES[suite]
+    up = noise(width)
+    rows.append(["rekey", str(suite), up.hex(), str(wanted)] + [v.hex() for v in renew(up, suite)] + [key_update(wanted).hex()])
+
+update(0x1301, key_update(0))
+update(0x1301, key_update(1))
+update(0x1302, key_update(1))
+update(0x1303, key_update(0))
+update(0x1301, bytes([4, 0, 0, 8]) + noise(8) + key_update(1))
+update(0x1301, key_update(2), "BadKeyUpdate")
+update(0x1302, key_update(255), "BadKeyUpdate")
+update(0x1301, bytes([24, 0, 0, 2, 1, 0]), "BadKeyUpdate")
+update(0x1301, key_update(0) + bytes([4, 0, 0, 5]), "UnexpectedRecord")
+update(0x1301, key_update(1)[:4])
+rekey(0x1301, 1)
+rekey(0x1302, 0)
+rekey(0x1303, 1)
+
+lines =["-- cases — эталоны для tls13 (делает workbench/references/tls13.py, руками не править).", "", "CASES = ["]
 for i, row in enumerate(rows):
     tail = "," if i < len(rows) - 1 else ""
     lines.append("    [" + ", ".join('"' + v + '"' for v in row) + "]" + tail)

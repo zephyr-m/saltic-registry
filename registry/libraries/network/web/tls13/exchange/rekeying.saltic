@@ -1,0 +1,125 @@
+-- exchange/rekeying — ключи данных приложения и их смена KeyUpdate (RFC 8446
+-- §4.6.3, §7.2), ребёнок tls13 (с tls13 20 — вынесено из Tls13): секреты потоков
+-- application traffic обеих сторон, ключ и номер записи отправки. KeyUpdate
+-- сервера — секрет приёма N+1 (Expand-Label «traffic upd»), номер записи приёма 0;
+-- на update_requested — свой KeyUpdate (update_not_requested); свой KeyUpdate —
+-- и по вызову; после отправки KeyUpdate — секрет отправки N+1, номер записи 0.
+--
+-- Rekeying { upstream, downstream, sending, sent, plan, layer } — секреты потоков
+--     клиента и сервера, [ключ, вектор] и номер следующей записи отправки;
+--     plan — Schedule, layer — Record (шифр набора)
+--     suited(suite) — расписание и шифр набора suite
+--     armed(up, down, channel) — секреты после Finished: ключи отправки, номер 0;
+--         ключи приёма — в channel (Transport: receiving, got = 0)
+--     framed(kind, payload) -> запись kind ключами отправки; sent + 1
+--     announced(wanted) -> запись KeyUpdate (request_update = wanted, 0 или 1) на
+--         прежних ключах; ключи отправки после неё — N+1, номер 0
+--     rekeyed(wanted, channel) -> что отправить серверу (пусто или свой KeyUpdate):
+--         ключи приёма N+1; wanted не 0/1 — alert illegal_parameter, BadKeyUpdate
+--     posted(channel) -> что отправить серверу: сообщения рукопожатия после
+--         Finished из channel.inbox (NewSessionTicket пропускается, KeyUpdate —
+--         rekeyed); тело не 1 байт — decode_error и BadKeyUpdate; KeyUpdate не
+--         последним в записи — unexpected_message и UnexpectedRecord
+--     alarmed(code, channel) — фатальный alert code ключами отправки; сбой его
+--         отправки не заслоняет причину — зовущий отдаёт ошибку значением
+-- KEY_UPDATE — тип сообщения; HANDSHAKE, ALERT — типы записей; FATAL — уровень
+--     alert; ILLEGAL, DECODE, UNEXPECTED — коды alert (RFC 8446 §6)
+
+use core.bytes
+use schedule
+use record
+use tarantul.wire.wire
+
+KEY_UPDATE = 24
+HANDSHAKE = 22
+ALERT = 21
+FATAL = 2
+ILLEGAL = 47
+DECODE = 50
+UNEXPECTED = 10
+
+Rekeying = Box {
+    upstream = bytes.new(0),
+    downstream = bytes.new(0),
+    sending = [],
+    sent = 0,
+    plan = Schedule {},
+    layer = Record {},
+    net = Wire {}
+
+    skill suited(suite) {
+        plan.suited(suite)
+        layer.suited(suite)
+    }
+
+    skill armed(up, down, channel) {
+        upstream = up
+        downstream = down
+        sending = plan.keys(upstream)
+        sent = 0
+        channel.receiving = plan.keys(downstream)
+        channel.got = 0
+    }
+
+    skill framed(kind, payload) {
+        @made = layer.sealed(sending, sent, kind, payload)
+        sent = sent + 1
+        out made
+    }
+
+    skill announced(wanted) {
+        @made = framed(HANDSHAKE, bytes.from_group([KEY_UPDATE, 0, 0, 1, wanted]))
+        upstream = plan.renewed(upstream)
+        sending = plan.keys(upstream)
+        sent = 0
+        out made
+    }
+
+    skill alarmed(code, channel) {
+        @line = channel.link
+        line.send(framed(ALERT, bytes.from_group([FATAL, code]))) rescue |err| { none }
+    }
+
+    skill rekeyed(wanted, channel) {
+        (wanted > 1) {
+            alarmed(ILLEGAL, channel)
+            out error.BadKeyUpdate
+        }
+        downstream = plan.renewed(downstream)
+        channel.receiving = plan.keys(downstream)
+        channel.got = 0
+        (wanted == 1) {
+            out announced(0)
+        }
+        out bytes.new(0)
+    }
+
+    skill posted(channel) {
+        @reply = bytes.new(0)
+        drum (bytes.count(channel.inbox)) {
+            @queue = channel.inbox
+            (bytes.count(queue) < 4) {
+                leave
+            }
+            @size = 4 + net.triple(queue, 1)
+            (bytes.count(queue) < size) {
+                leave
+            }
+            @kind = bytes.get(queue, 0)
+            @body = bytes.slice(queue, 4, size)
+            channel.inbox = bytes.slice(queue, size, bytes.count(queue))
+            (kind == KEY_UPDATE) {
+                ((bytes.count(body) == 1) == no) {
+                    alarmed(DECODE, channel)
+                    out error.BadKeyUpdate
+                }
+                ((bytes.count(channel.inbox) == 0) == no) {
+                    alarmed(UNEXPECTED, channel)
+                    out error.UnexpectedRecord
+                }
+                reply = bytes.joined([reply, rekeyed(bytes.get(body, 0), channel)])
+            }
+        }
+        out reply
+    }
+}

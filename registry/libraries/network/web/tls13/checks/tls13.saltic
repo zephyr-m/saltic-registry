@@ -17,10 +17,14 @@
 -- с openssl s_server (паспорт). С tls13 15 greet — older = no: ClientHello эталона
 -- только TLS 1.3 (с TLS 1.2 — checks/tls12.saltic). С tls13 18 — HelloRetryRequest
 -- без key_share (только cookie, 0x1301 и 0x1302 — группа 0), пустой — BadHello;
--- второй ClientHello с cookie для X25519 и secp384r1.
+-- второй ClientHello с cookie для X25519 и secp384r1. С tls13 20 — KeyUpdate
+-- целиком навыками exchange/rekeying (13 случаев: приём 0/1 на трёх наборах,
+-- ответ, отказы, свой KeyUpdate — запись снимается прежним ключом).
 --
 -- Checks { plan, greet, wire, code, numbers, prime } — check(row) -> «» или что
---     не сошлось; planned(row) — расписание; renewed_of(row) — KeyUpdate;
+--     не сошлось; planned(row) — расписание; renewed_of(row) — секрет N+1;
+--     updated_of(row), rekeyed_of(row) — KeyUpdate сервера и свой; echoed(layer,
+--     keys, piece, expected, sent) — ответная запись и номер отправки;
 --     greeted(row) — ServerHello и HelloRetryRequest; replayed(row) — RFC 8448 §5;
 --     listed(text) -> протоколы из «a,b»; chose(row) — ALPN; suited(suite) — шифр записи
 -- program() -> none; TestsFailed; Внутри: trip(keys) -> «» или что не сошлось
@@ -33,6 +37,8 @@ use craft.text.parse
 use schedule
 use hello
 use record
+use exchange.transport
+use exchange.rekeying
 use checks.cases
 use tarantul.hex.hex
 use tarantul.ecdsa.ecdsa
@@ -81,6 +87,75 @@ Checks = Box {
             ((code.encode(group.get(made, beat)) == group.get(row, 3 + beat)) == no) {
                 out "KeyUpdate, поле {beat}"
             }
+        }
+        out ""
+    }
+
+    skill updated_of(row) {
+        @suite = numbers.parse_number(group.get(row, 1))
+        @keeper = Rekeying {}
+        @channel = Transport {}
+        @layer = Record {}
+        keeper.suited(suite)
+        channel.suited(suite)
+        layer.suited(suite)
+        keeper.armed(code.decode(group.get(row, 2)), code.decode(group.get(row, 3)), channel)
+        channel.got = 5
+        @before = keeper.sending
+        keeper.framed(23, bytes.new(3))
+        channel.inbox = code.decode(group.get(row, 4))
+        @answer = ""
+        @reply = keeper.posted(channel) rescue |err| {
+            answer = "{err}"
+            bytes.new(0)
+        }
+        ((answer == group.get(row, 5)) == no) {
+            out "KeyUpdate: «{answer}»"
+        }
+        @got = channel.got
+        @made = ["{got}", code.encode(keeper.downstream), code.encode(group.get(channel.receiving, 0)), code.encode(group.get(channel.receiving, 1)), code.encode(keeper.upstream), code.encode(group.get(keeper.sending, 0))]
+        drum (made) {
+            ((group.get(made, beat) == group.get(row, 6 + beat)) == no) {
+                out "KeyUpdate, поле {beat}"
+            }
+        }
+        (answer == "") {
+            out echoed(layer, before, reply, group.get(row, 12), keeper.sent)
+        }
+        out ""
+    }
+
+    skill rekeyed_of(row) {
+        @suite = numbers.parse_number(group.get(row, 1))
+        @keeper = Rekeying {}
+        @layer = Record {}
+        keeper.suited(suite)
+        layer.suited(suite)
+        @secret = code.decode(group.get(row, 2))
+        @channel = Transport {}
+        keeper.armed(secret, secret, channel)
+        @before = keeper.sending
+        keeper.framed(23, bytes.new(3))
+        @piece = keeper.announced(numbers.parse_number(group.get(row, 3)))
+        @made = [code.encode(keeper.upstream), code.encode(group.get(keeper.sending, 0)), code.encode(group.get(keeper.sending, 1))]
+        drum (made) {
+            ((group.get(made, beat) == group.get(row, 4 + beat)) == no) {
+                out "свой KeyUpdate, поле {beat}"
+            }
+        }
+        out echoed(layer, before, piece, group.get(row, 7), keeper.sent)
+    }
+
+    skill echoed(layer, keys, piece, expected, sent) {
+        (expected == "") {
+            (((bytes.count(piece) == 0) ○ (sent == 1)) == no) {
+                out "лишний ответ или номер записи {sent}"
+            }
+            out ""
+        }
+        @inner = layer.unsealed(keys, 1, bytes.slice(piece, 0, 5), bytes.slice(piece, 5, bytes.count(piece)))
+        (((group.get(inner, 0) == 22) ○ (code.encode(group.get(inner, 1)) == expected) ○ (sent == 0)) == no) {
+            out "KeyUpdate в ответ — не тот или номер записи {sent}"
         }
         out ""
     }
@@ -145,6 +220,12 @@ Checks = Box {
             }
             (kind == "renew") {
                 out renewed_of(row)
+            }
+            (kind == "update") {
+                out updated_of(row)
+            }
+            (kind == "rekey") {
+                out rekeyed_of(row)
             }
             (kind == "client") {
                 @made = greet.client(code.decode(group.get(row, 1)), code.decode(group.get(row, 2)), numbers.parse_number(group.get(row, 3)), code.decode(group.get(row, 4)), group.get(row, 5), code.decode(group.get(row, 6)), listed(group.get(row, 7)))
