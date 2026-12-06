@@ -11,7 +11,8 @@
 # (секрет и открытый ключ клиента, общий секрет), хеш переписки с
 # message_hash (§4.4.1) и секреты c/s hs traffic. С tls13 14: набор 0x1303
 # (ChaCha20-Poly1305, SHA-256, ключ 32) в ClientHello и расписании, ALPN (RFC
-# 7301, расширение 16) в ClientHello и EncryptedExtensions. Пишет cases.saltic — группу CASES:
+# 7301, расширение 16) в ClientHello и EncryptedExtensions. С tls13 18: HelloRetryRequest
+# без key_share (только cookie; группа «0») и пустой — BadHello. Пишет cases.saltic — группу CASES:
 #   [«schedule», набор, hex общего секрета, hex H(CH..SH), hex H(CH..sFin),
 #    c hs, s hs, c ap, s ap, ключ и iv клиента hs, ключ и iv сервера hs,
 #    ключ и iv клиента ap, ключ и iv сервера ap, finished клиента от H(CH..sFin)]
@@ -120,7 +121,9 @@ def server(rand, session, suite, version, group, public):
     return hello(rand, session, suite, ext(43, struct.pack(">H", version)) + ext(51, struct.pack(">HH", group, len(public)) + public))
 
 def hrr(suite, version, group, cookie):
-    exts = ext(43, struct.pack(">H", version)) + ext(51, struct.pack(">H", group))
+    exts = ext(43, struct.pack(">H", version))
+    if group:
+        exts += ext(51, struct.pack(">H", group))
     if cookie:
         exts += ext(44, cookie)
     return hello(RETRY, noise(32), suite, exts)
@@ -258,6 +261,18 @@ rows.append(["alpn", encrypted(alpn(["h2"])).hex(), "", "", "UnofferedProtocol"]
 rows.append(["alpn", encrypted(alpn(["h2", "http/1.1"])).hex(), "h2,http/1.1", "", "BadHello"])
 rows.append(["alpn", encrypted(ext(16, struct.pack(">H", 0))).hex(), "h2", "", "BadHello"])
 rows.append(["alpn", encrypted(alpn(["h2"]))[:-2].hex(), "h2", "", "BadHello"])
+# с tls13 18: HelloRetryRequest без key_share (§4.1.4) — только cookie: группа
+# прежняя (0 — «не просил»), второй ClientHello — та же доля X25519 и cookie;
+# ни группы, ни cookie — HelloRetryRequest ничего не меняет — BadHello
+cookie = noise(48)
+rows.append(["retry", hrr(0x1301, 0x0304, None, cookie).hex(), "0", cookie.hex(), "4865", ""])
+rows.append(["retry", hrr(0x1302, 0x0304, None, cookie).hex(), "0", cookie.hex(), "4866", ""])
+rows.append(["retry", hrr(0x1301, 0x0304, None, b"").hex(), "", "", "", "BadHello"])
+r, s, p = noise(32), noise(32), noise(32)
+rows.append(["client", r.hex(), s.hex(), "29", p.hex(), "example.com", cookie.hex(), ",".join(HTTP), client(r, s, 0x001d, p, "example.com", cookie).hex()])
+r, s = noise(32), noise(32)
+p = noise(97)
+rows.append(["client", r.hex(), s.hex(), "24", p.hex(), "example.com", cookie.hex(), ",".join(HTTP), client(r, s, 0x0018, p, "example.com", cookie).hex()])
 
 lines = ["-- cases — эталоны для tls13 (делает workbench/references/tls13.py, руками не править).", "", "CASES = ["]
 for i, row in enumerate(rows):
