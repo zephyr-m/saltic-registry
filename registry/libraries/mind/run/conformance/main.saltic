@@ -1,0 +1,169 @@
+-- conformance — прогон test262 на V12 (решение автора 05.12.2026: мерило
+-- движка). Не проверка реестра: нужен скачанный test262 (git clone
+-- --depth 1 tc39/test262). Обходит папку тестов, каждый *.js (кроме
+-- *_FIXTURE.js) гоняет отдельным процессом single (timeout LIMIT секунд) и
+-- считает по группам — две первые папки под test/ (built-ins/Array,
+-- language/expressions): PASS, FAIL, SKIP (не ES5), TIMEOUT. Ход — строкой
+-- каждые STEP тестов; провалы — в файл FAILED (путь и причина), итог — на экран.
+--
+-- program(root, folder, single) — root — папка test262, folder — что гонять
+--     (test, test/built-ins/Array…), single — собранный conformance/single
+-- Tally — хозяин: walked(folder) -> файлы тестов; group_of(path) -> группа;
+--     counted(group, kind) — плюс один; shown() — таблица групп
+-- LIMIT — секунд на тест; STEP — как часто печатать ход; FAILED — список провалов
+
+use io
+use io.file
+use core.str
+use core.group
+use core.process
+
+LIMIT = "10"
+STEP = 250
+FAILED = ".cache/test262-failed.txt"
+
+Tally = Box {
+    groups = [],
+    rows = []
+
+    skill walked(folder) {
+        @found = []
+        @waiting = [folder]
+        drum (200000) {
+            (group.count(waiting) == 0) {
+                leave
+            }
+            @now = group.get(waiting, 0)
+            waiting = group.slice(waiting, 1, group.count(waiting))
+            @names = file.list(now) rescue |err| {
+                []
+            }
+            drum (names) {
+                @name = group.get(names, beat)
+                @path = "{now}/{name}"
+                @fixture = str.ends_with(name, "_FIXTURE.js")
+                (((str.ends_with(name, ".js") == yes) ○ (fixture == no)) == yes) {
+                    found = group.add(found, path)
+                }
+                (str.contains(name, ".") == no) {
+                    waiting = group.add(waiting, path)
+                }
+            }
+        }
+        out found
+    }
+
+    skill group_of(path) {
+        @parts = str.split(path, "/test/")
+        @tail = group.get(parts, group.count(parts) - 1)
+        @steps = str.split(tail, "/")
+        (group.count(steps) < 3) {
+            out group.get(steps, 0)
+        }
+        @first = group.get(steps, 0)
+        @second = group.get(steps, 1)
+        out "{first}/{second}"
+    }
+
+    skill counted(name, kind) {
+        @at = -1
+        drum (groups) {
+            (group.get(groups, beat) == name) {
+                at = beat
+            }
+        }
+        (at < 0) {
+            groups = group.add(groups, name)
+            rows = group.add(rows, [0, 0, 0, 0])
+            at = group.count(groups) - 1
+        }
+        @row = group.get(rows, at)
+        @slot = 0
+        (kind == "FAIL") {
+            slot = 1
+        }
+        (kind == "SKIP") {
+            slot = 2
+        }
+        (kind == "TIMEOUT") {
+            slot = 3
+        }
+        row = group.replaced(row, slot, group.get(row, slot) + 1)
+        rows = group.replaced(rows, at, row)
+        out none
+    }
+
+    skill shown() {
+        @totals = [0, 0, 0, 0]
+        io.show("группа · прошло · упало · не ES5 · завис · % из ES5")
+        drum (groups) {
+            @row = group.get(rows, beat)
+            @name = group.get(groups, beat)
+            @passed = group.get(row, 0)
+            @failed = group.get(row, 1)
+            @skipped = group.get(row, 2)
+            @hung = group.get(row, 3)
+            @tried = passed + failed + hung
+            @share = 0
+            (tried > 0) {
+                share = passed * 100 / tried
+            }
+            io.show("{name} · {passed} · {failed} · {skipped} · {hung} · {share}%")
+            drum (4) {
+                totals = group.replaced(totals, beat, group.get(totals, beat) + group.get(row, beat))
+            }
+        }
+        @all_passed = group.get(totals, 0)
+        @all_tried = group.get(totals, 0) + group.get(totals, 1) + group.get(totals, 3)
+        @all_skipped = group.get(totals, 2)
+        @all_share = 0
+        (all_tried > 0) {
+            all_share = all_passed * 100 / all_tried
+        }
+        io.show("ИТОГО: прошло {all_passed} из {all_tried} тестов ES5 ({all_share}%), не ES5 — {all_skipped}")
+        out none
+    }
+}
+
+program(root, folder, single) {
+    @tally = Tally {}
+    @tests = tally.walked("{root}/{folder}")
+    @total = group.count(tests)
+    io.show("test262: тестов {total} в {folder}")
+    @failures = []
+    drum (tests) {
+        @path = group.get(tests, beat)
+        @done = process.capture(["timeout", LIMIT, single, root, path], "", [])
+        @first = group.get(group.without(str.lines(done.output), ""), 0) rescue |err| {
+            ""
+        }
+        @kind = "FAIL"
+        pick {
+            (str.starts_with(first, "PASS") == yes) {
+                kind = "PASS"
+            }
+            (str.starts_with(first, "SKIP") == yes) {
+                kind = "SKIP"
+            }
+            (done.code == 124) {
+                kind = "TIMEOUT"
+            }
+        }
+        (((kind == "FAIL") ○○ (kind == "TIMEOUT")) == yes) {
+            @why = first
+            (str.bytes(why) == 0) {
+                why = "упал без вывода, код {done.code}"
+            }
+            failures = group.add(failures, "{path} — {why}")
+        }
+        tally.counted(tally.group_of(path), kind)
+        @number = beat + 1
+        ((number % STEP) == 0) {
+            io.show("test262: {number} из {total}")
+        }
+    }
+    file.write(FAILED, str.join(failures, "\n"))
+    tally.shown()
+    io.show("провалы — {FAILED}")
+    out none
+}

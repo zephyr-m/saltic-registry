@@ -1,0 +1,102 @@
+-- single — один тест test262 на V12 (запускает conformance отдельным процессом,
+-- чтобы зависший или упавший тест не ронял прогон). Склеивает обвязку
+-- harness/assert.js, sta.js и includes с тестом («use strict» — у onlyStrict;
+-- raw — тест как есть), исполняет и печатает одну строку:
+--   PASS · FAIL <причина> · SKIP <почему> (module, async, features после ES5,
+--   нет файла обвязки).
+-- negative: parse / early — ждём SyntaxError разбора; runtime — брошенную
+-- ошибку с этим именем (name объекта или ошибка движка).
+--
+-- program(root, path) — root — папка test262, path — файл теста
+-- Conformer — хозяин: verdict(js, err, card) -> строка итога;
+--     thrown_text(js, key) -> поле брошенного объекта текстом или «»
+
+use io
+use io.file
+use core.str
+use core.group
+use conformance.meta
+use v12
+
+Conformer = Box {
+    skill thrown_text(js, key) {
+        @engine = js.machine
+        @value = engine.last_thrown
+        @words = engine.weaving
+        @found = engine.property(value, words.woven(key)) rescue |err| {
+            out ""
+        }
+        @kinds = engine.kinds
+        @plain = kinds.as_words(found) rescue |err| {
+            out ""
+        }
+        out words.unwoven(plain)
+    }
+
+    skill verdict(js, err, card) {
+        @name = "{err}"
+        @said = js.problem
+        (err == error.Thrown) {
+            name = thrown_text(js, "name")
+            said = thrown_text(js, "message")
+        }
+        @early = ((card.phase == "parse") ○○ (card.phase == "early"))
+        (early == yes) {
+            (((name == "BadSyntax") ○○ (name == "SyntaxError")) == yes) {
+                out "PASS"
+            }
+            out "FAIL ждали SyntaxError разбора, а {name}: {said}"
+        }
+        (card.phase == "runtime") {
+            (name == card.kind) {
+                out "PASS"
+            }
+        }
+        out "FAIL {name}: {said}"
+    }
+}
+
+program(root, path) {
+    @text = file.read(path)
+    @card = Meta {}
+    card.meta_read(text)
+    ((group.contains(card.flags, "module") ○○ group.contains(card.flags, "async")) == yes) {
+        io.show("SKIP module/async")
+        out none
+    }
+    (group.count(card.features) > 0) {
+        @named = str.join(card.features, ",")
+        io.show("SKIP features {named}")
+        out none
+    }
+    @source = text
+    (group.contains(card.flags, "raw") == no) {
+        @parts = []
+        @needed = group.concat(["assert.js", "sta.js"], card.includes)
+        drum (needed) {
+            @one = group.get(needed, beat)
+            @body = file.read("{root}/harness/{one}") rescue |err| {
+                io.show("SKIP нет обвязки {one}")
+                out none
+            }
+            parts = group.add(parts, body)
+        }
+        parts = group.add(parts, text)
+        source = str.join(parts, "\n")
+        (group.contains(card.flags, "onlyStrict") == yes) {
+            source = "\"use strict\";\n{source}"
+        }
+    }
+    @js = V12 {}
+    @judge = Conformer {}
+    js.evaluated(source) rescue |err| {
+        io.show(judge.verdict(js, err, card))
+        out none
+    }
+    (str.bytes(card.phase) > 0) {
+        io.show("FAIL ждали {card.kind}, а прошло")
+        out none
+    }
+    io.show("PASS")
+    out none
+}
