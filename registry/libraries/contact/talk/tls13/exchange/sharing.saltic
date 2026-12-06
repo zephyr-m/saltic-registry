@@ -1,20 +1,28 @@
 -- exchange/sharing — доли ключей и общий секрет по группе (RFC 8446 §4.2.8, §7.4),
 -- ребёнок tls13 (с tls13 19 — вынесено из Tls13): случайные байты для random,
 -- session и секрета; открытая доля key_share и общий секрет X25519 (x25519),
--- secp256r1 и secp384r1 (ecdsa). Общий и для TLS 1.2 (legacy): ECDHE там же.
+-- secp256r1 и secp384r1 (ecdsa), с tls13 24 — гибрид X25519MLKEM768
+-- (draft-ietf-tls-ecdhe-mlkem, mlkem): секрет — d ‖ z ‖ секрет X25519 (96 байт),
+-- доля — ek ML-KEM-768 (1184) ‖ X25519 (32), ответ сервера — шифротекст (1088)
+-- ‖ X25519 (32), общий секрет — K ML-KEM (32) ‖ X25519 (32). Общий и для TLS 1.2.
 --
--- Sharing { curve, prime, wide } — X25519, Ecdsa на P-256 и на P-384
+-- Sharing { curve, prime, wide, kem, seed, keys } — X25519, Ecdsa на P-256 и на
+--     P-384, MlKem 768; seed и keys — последняя пара ML-KEM ([ek, dk]) и её d ‖ z
 --     fresh(count) -> count случайных байт (process.random)
---     offered(kind, secret) -> открытая доля группы kind (hello.X25519,
---         hello.SECP384R1, иначе — secp256r1)
---     agreed(kind, secret, key) -> общий секрет с долей сервера key
+--     offered(kind, secret) -> открытая доля группы kind (hello.HYBRID, hello.X25519,
+--         hello.SECP384R1, иначе — secp256r1); X25519 — из последних 32 байт секрета
+--     agreed(kind, secret, key) -> общий секрет с долей сервера key (у X25519 —
+--         последние 32 байта секрета: сервер выбрал x25519 при гибридном секрете)
+--     paired(secret) -> [ek, dk] ML-KEM из d ‖ z секрета (повтор — из keys)
 
 use core.bytes
+use core.group
 use core.process
 use hello
 use tarantul.x25519.x25519
 use tarantul.ecdsa.ecdsa
 use tarantul.ecdsa.curve
+use tarantul.mlkem.mlkem
 
 Sharing = Box {
     curve = X25519 {},
@@ -23,7 +31,10 @@ Sharing = Box {
         points = Curve {
             size = 48
         }
-    }
+    },
+    kem = MlKem {},
+    seed = bytes.new(0),
+    keys = []
 
     skill fresh(count) {
         @made = bytes.new(count)
@@ -31,9 +42,24 @@ Sharing = Box {
         out made
     }
 
+    skill paired(secret) {
+        @both = bytes.slice(secret, 0, 64)
+        (bytes.same(both, seed) == no) {
+            keys = kem.key_pair(bytes.slice(secret, 0, 32), bytes.slice(secret, 32, 64))
+            seed = both
+        }
+        out keys
+    }
+
     skill offered(kind, secret) {
+        @size = bytes.count(secret)
+        @tail = bytes.slice(secret, size - 32, size)
+        (kind == hello.HYBRID) {
+            @pair = paired(secret)
+            out bytes.joined([group.get(pair, 0), curve.public_of(tail)])
+        }
         (kind == hello.X25519) {
-            out curve.public_of(secret)
+            out curve.public_of(tail)
         }
         (kind == hello.SECP384R1) {
             out wide.public_of(secret)
@@ -42,8 +68,16 @@ Sharing = Box {
     }
 
     skill agreed(kind, secret, key) {
+        @size = bytes.count(secret)
+        @tail = bytes.slice(secret, size - 32, size)
+        (kind == hello.HYBRID) {
+            @pair = paired(secret)
+            @sealed = bytes.slice(key, 0, 1088)
+            @theirs = bytes.slice(key, 1088, bytes.count(key))
+            out bytes.joined([kem.decapsulate(group.get(pair, 1), sealed), curve.shared(tail, theirs)])
+        }
         (kind == hello.X25519) {
-            out curve.shared(secret, key)
+            out curve.shared(tail, key)
         }
         (kind == hello.SECP384R1) {
             out wide.shared(secret, key)

@@ -2,8 +2,8 @@
 -- пакета `saltic probe.saltic <бинарник>`, потом `<бинарник> <хост> <порт> <путь>` —
 -- рукопожатие (ALPN — с tls13 14, версия TLS — с tls13 15), GET <путь> с Host и
 -- ответ целиком. `<бинарник> sites 443 /` — обход всех сайтов из SITES (строка
--- на сайт: версия, время рукопожатия, статус OCSP (с tls13 23), строка статуса; в
--- конце — сколько из скольких открылось, сколько приложили OCSP и сколько good).
+-- на сайт: версия, группа соединения (с 24), время рукопожатия, статус OCSP, строка
+-- статуса; в конце — сколько открылось, приложили OCSP, good, выбрали гибрид и x25519).
 -- Локально: openssl s_server -accept 127.0.0.1:<порт> -cert … -key … -tls1_3 -www, путь /.
 -- Путь «ocsp» или «ocsp=<корень.pem>» (с tls13 23) — для эталона trust: hex ответа
 -- OCSP, листа и издателя (строки «stapled», «leaf», «issuer»), «сейчас» и статус.
@@ -16,7 +16,9 @@
 -- Путь «early» или «early=<корень.pem>» (с tls13 22) — то же, но второе соединение
 -- шлёт GET ранними данными 0-RTT, если билет позволяет (max_early_data_size > 0);
 -- не приняты — тот же GET обычным send; в конце — сколько позволили и приняли.
--- SITES — список сайтов пробника, по имени на строку
+-- Путь «measure» или «measure=<корень.pem>» (с 24) — ROUNDS раз по паре рукопожатий:
+-- offer гибрид и offer x25519; строка — что выбрал сервер, мс; в конце — среднее.
+-- SITES — список сайтов пробника, по имени на строку; ROUNDS — пар в «measure»
 
 use io
 use io.file
@@ -26,10 +28,12 @@ use core.time
 use core.group
 use craft.text.parse
 use tls13
+use hello
 use exchange.resumption
 use tarantul.hex.hex
 
 SITES = "sites.txt"
+ROUNDS = 10
 
 program(host, port, path) {
     @digits = Parse {}
@@ -141,6 +145,8 @@ program(host, port, path) {
         @opened = 0
         @stapled = 0
         @good = 0
+        @hybrid = 0
+        @classic = 0
         drum (names) {
             @site = group.get(names, beat)
             @started = time.now()
@@ -163,13 +169,51 @@ program(host, port, path) {
                 (revocation == "good") {
                     good = good + 1
                 }
-                io.show("{site}: TLS {version}, {shaken} мс, OCSP {revocation} — {status}")
+                @keying = tls.keying
+                (keying == hello.HYBRID) {
+                    hybrid = hybrid + 1
+                }
+                (keying == hello.X25519) {
+                    classic = classic + 1
+                }
+                io.show("{site}: TLS {version}, группа {keying}, {shaken} мс, OCSP {revocation} — {status}")
                 tls.close()
                 opened = opened + 1
             }
         }
         @total = group.count(names)
         io.show("открылось {opened} из {total}; OCSP приложили {stapled}, good {good}")
+        io.show("X25519MLKEM768 (4588) выбрали {hybrid}, x25519 (29) — {classic}")
+        out none
+    }
+    (group.get(parts, 0) == "measure") {
+        @offers = [hello.HYBRID, hello.X25519]
+        @hybrid = 0
+        @classic = 0
+        drum (ROUNDS * 2) {
+            @tls = Tls13 {}
+            tls.offer = group.get(offers, beat % 2)
+            (group.count(parts) > 1) {
+                @anchors = tls.guard
+                anchors.load(group.get(parts, 1))
+            }
+            @started = time.now()
+            tls.connect(host, number)
+            @shaken = time.now() - started
+            @keying = tls.keying
+            tls.close()
+            @offered = tls.offer
+            io.show("предложено {offered}, выбрано {keying}, {shaken} мс")
+            (beat % 2 == 0) {
+                hybrid = hybrid + shaken
+            }
+            (beat % 2 == 1) {
+                classic = classic + shaken
+            }
+        }
+        @slow = hybrid / ROUNDS
+        @fast = classic / ROUNDS
+        io.show("среднее за {ROUNDS}: offer гибрид {slow} мс, offer x25519 {fast} мс")
         out none
     }
     (group.get(parts, 0) == "ocsp") {

@@ -1,25 +1,25 @@
 -- tls13 — клиент TLS 1.3 (RFC 8446) на своих кирпичах (решение автора 04.12.2026:
 -- «Saltic всё сам», путь к бирже): имя → адрес (dns), TCP (tcp_linux), 1-RTT, SNI;
 -- наборы 0x1301, 0x1302 (с 12), 0x1303 (с 14); группы X25519, secp256r1 (с 11),
--- secp384r1 (с 16); HelloRetryRequest; KeyUpdate (§4.6.3); ALPN (с 14); предел
--- чтения patience (с 14); TLS 1.2 — legacy (с 15); PSK (§4.2.11, с 21); 0-RTT (§4.2.10,
--- с 22); OCSP stapling (RFC 6066 §8, §4.4.2.1, с 23 — просит status_request, ответ
--- проверяет trust.standing). Дети: schedule, record, hello, exchange/transport,
--- sharing, rekeying, resumption, early. Finished сервера проверяется; сервер
--- удостоверяет trust (не при возобновлении): подпись, цепочка, отзыв по OCSP.
+-- secp384r1 (с 16), X25519MLKEM768 (с 24 — гибрид, предлагается первым вместе с
+-- долей X25519); HelloRetryRequest; KeyUpdate; ALPN (с 14); patience (с 14); TLS 1.2
+-- — legacy (с 15); PSK (с 21); 0-RTT (с 22); OCSP stapling (с 23, trust.standing).
+-- Дети: schedule, record, hello, exchange/transport, sharing, rekeying, resumption,
+-- early. Finished сервера проверяется; сервер удостоверяет trust (не при PSK).
 --
 -- Tls13 { channel, shares, renewal, recall, ahead, ticket, resumed, advance, landed,
 --     transcript, certificates, stapled, revocation, guard, protocols, protocol,
---     patience, version, old } — дети; ticket — билет (до connect — что предложить,
---     после — последний от сервера); resumed — принят ли PSK; advance — ранние
---     данные 0-RTT (пусто — без), landed — приняты; stapled — OCSPResponse сервера
---     (пусто — не прислан); revocation — trust.standing: «absent» (нет ответа —
---     соединение идёт), «good», «unknown», «refused»; protocols — ALPN, protocol —
---     выбор сервера; patience — мс ожидания (0 — без предела); version — «1.3» / «1.2»
+--     patience, version, offer, keying, old } — дети; ticket — билет (до connect —
+--     что предложить, после — последний от сервера); resumed — принят ли PSK;
+--     advance — данные 0-RTT (пусто — без), landed — приняты; stapled — OCSPResponse
+--     (пусто — нет); revocation — «absent», «good», «unknown», «refused»; protocols —
+--     ALPN, protocol — выбор сервера; patience — мс ожидания (0 — без предела);
+--     version — «1.3» / «1.2»; offer — группа первой доли (hello.HYBRID; hello.X25519
+--     — без гибрида в key_share); keying — группа соединения, выбор сервера (0 — нет)
 --     connect(host, port) — открыть и пожать руки; ошибки dns, tcp_linux, hello,
---         legacy, ecdsa, trust (и CertificateRevoked, BadOcsp, ForeignOcsp,
---         BadOcspSignature, StaleOcsp), schedule, resumption, early, NoCertificate,
---         Alert, BadFinished, UnexpectedRecord, Retry, Timeout, UnsupportedGroup, UnsupportedSuite
+--         legacy, ecdsa, mlkem, trust, schedule, resumption, early, NoCertificate,
+--         Alert, BadFinished, UnexpectedRecord, Retry, Timeout, UnsupportedGroup,
+--         UnsupportedSuite, IllegalParameter
 --     send(data); incoming() -> следующий кусок данных приложения (Timeout); сервер
 --         закрыл — Closed; KeyUpdate — rekeying.posted; NewSessionTicket — в ticket
 --     rekey(asked) — свой KeyUpdate; на 1.2 — NoKeyUpdate; waiting(ms) -> yes, если
@@ -82,6 +82,8 @@ Tls13 = Box {
     protocol = "",
     patience = PATIENCE,
     version = "1.3",
+    offer = hello.HYBRID,
+    keying = 0,
     old = Legacy {}
 
     skill heard() {
@@ -126,13 +128,16 @@ Tls13 = Box {
         revocation = "absent"
         resumed = no
         landed = no
-        greet = Hello {}
+        greet = Hello {
+            supported = hello.GROUPS
+        }
+        keying = 0
         plan.psk = bytes.new(0)
         @line = channel.link
         @random = shares.fresh(32)
         @session = shares.fresh(32)
-        @chosen = hello.X25519
-        @secret = shares.fresh(32)
+        @chosen = offer
+        @secret = shares.fresh(greet.secret_width(chosen))
         recall.offers(ticket, host, recall.clock())
         ahead.allowed(ticket, recall.offered, bytes.count(advance))
         @ours = recall.attached(ahead.flagged(greet.client(random, session, chosen, shares.offered(chosen, secret), host, bytes.new(0), protocols)), [])
@@ -151,7 +156,7 @@ Tls13 = Box {
         (greet.retried(theirs)) {
             @asked = greet.retry(theirs)
             @kind = group.get(asked, 0)
-            (kind == chosen) {
+            (group.contains(greet.sent, kind)) {
                 out error.UnsupportedGroup
             }
             (kind > 0) {
@@ -173,7 +178,8 @@ Tls13 = Box {
         }
         transcript = group.add(transcript, theirs)
         @answer = greet.server(theirs)
-        ((group.get(answer, 0) == chosen) == no) {
+        keying = group.get(answer, 0)
+        (group.contains(greet.sent, keying) == no) {
             out error.UnsupportedGroup
         }
         (((suite == 0) ○○ (suite == group.get(answer, 2))) == no) {
@@ -185,7 +191,7 @@ Tls13 = Box {
         renewal.suited(group.get(answer, 2))
         plan.psk = recall.granted(group.get(answer, 3), group.get(answer, 2))
         resumed = group.get(answer, 3)
-        @stage = plan.handshake(shares.agreed(chosen, secret, group.get(answer, 1)))
+        @stage = plan.handshake(shares.agreed(keying, secret, group.get(answer, 1)))
         @first = heard()
         @client_side = plan.traffic(stage, "c hs traffic", first)
         @server_side = plan.traffic(stage, "s hs traffic", first)
@@ -268,6 +274,7 @@ Tls13 = Box {
         guard.vouched(certificates, host, now)
         revocation = guard.standing(certificates, stapled, now)
         @kind = old.chosen
+        keying = kind
         @secret = shares.fresh(greet.secret_width(kind))
         line.send(old.answered(shares.offered(kind, secret), shares.agreed(kind, secret, old.point)))
         @changed = no

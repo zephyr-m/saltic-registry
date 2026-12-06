@@ -17,12 +17,12 @@
 -- с openssl s_server (паспорт). С tls13 15 greet — older = no: ClientHello эталона
 -- только TLS 1.3 (с TLS 1.2 — checks/tls12.saltic). С tls13 18 — HelloRetryRequest
 -- без key_share (только cookie, 0x1301 и 0x1302 — группа 0), пустой — BadHello;
--- второй ClientHello с cookie для X25519 и secp384r1. С tls13 20 — KeyUpdate
--- целиком навыками exchange/rekeying (13 случаев: приём 0/1 на трёх наборах,
--- ответ, отказы, свой KeyUpdate — запись снимается прежним ключом). С 21 greeted
--- — свежий Hello, echo — из самого сообщения (сверка echo — checks/resumption).
---
--- Checks { plan, greet, wire, code, numbers, prime } — check(row) -> «» или что
+-- второй ClientHello с cookie для X25519 и secp384r1. С 20 — KeyUpdate навыками
+-- exchange/rekeying (13 случаев). С 21 greeted — свежий Hello, echo — из сообщения.
+-- С 24 — X25519MLKEM768: 2 ClientHello с двумя долями, доля и общий секрет гибрида
+-- (exchange/sharing, и испорченный шифротекст), x25519 из гибридного секрета,
+-- ServerHello 0x11EC (и короткая доля — BadHello), HelloRetryRequest с 0x11EC.
+-- Checks { plan, greet, wire, code, numbers, prime, shares } — check(row) -> «» или что
 --     не сошлось; planned(row) — расписание; renewed_of(row) — секрет N+1;
 --     updated_of(row), rekeyed_of(row) — KeyUpdate сервера и свой; echoed(layer,
 --     keys, piece, expected, sent) — ответная запись и номер отправки;
@@ -40,6 +40,7 @@ use hello
 use record
 use exchange.transport
 use exchange.rekeying
+use exchange.sharing
 use checks.cases
 use tarantul.hex.hex
 use tarantul.ecdsa.ecdsa
@@ -52,7 +53,8 @@ Checks = Box {
     wire = Record {},
     code = Hex {},
     numbers = Parse {},
-    prime = Ecdsa {}
+    prime = Ecdsa {},
+    shares = Sharing {}
 
     skill planned(row) {
         plan.suited(numbers.parse_number(group.get(row, 1)))
@@ -232,7 +234,25 @@ Checks = Box {
             (kind == "rekey") {
                 out rekeyed_of(row)
             }
+            (kind == "offered") {
+                (code.encode(shares.offered(numbers.parse_number(group.get(row, 1)), code.decode(group.get(row, 2)))) == group.get(row, 3)) {
+                    out ""
+                }
+                out "доля группы"
+            }
+            (kind == "agreed") {
+                (code.encode(shares.agreed(numbers.parse_number(group.get(row, 1)), code.decode(group.get(row, 2)), code.decode(group.get(row, 3)))) == group.get(row, 4)) {
+                    out ""
+                }
+                out "общий секрет группы"
+            }
             (kind == "client") {
+                greet = Hello {
+                    older = no
+                }
+                (group.get(row, 3) == "4588") {
+                    greet.supported = hello.GROUPS
+                }
                 @made = greet.client(code.decode(group.get(row, 1)), code.decode(group.get(row, 2)), numbers.parse_number(group.get(row, 3)), code.decode(group.get(row, 4)), group.get(row, 5), code.decode(group.get(row, 6)), listed(group.get(row, 7)))
                 (code.encode(made) == group.get(row, 8)) {
                     out ""

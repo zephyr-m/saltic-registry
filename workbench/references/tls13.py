@@ -35,7 +35,7 @@
 #    и iv, hex своего KeyUpdate] — с tls13 20, exchange/rekeying
 #   (с tls13 21 — группа RESUMED, с 22 — EARLY: 0-RTT; описаны ниже)
 #   python3 -I workbench/references/tls13.py
-import hashlib, hmac, os, random, struct
+import hashlib, hmac, os, random, struct, subprocess, tempfile
 
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "contact", "talk", "tls13", "checks")
 rng = random.Random(2026_12_04)
@@ -45,6 +45,7 @@ RETRY = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c
 # набор → [хеш, байт хеша, байт ключа записи]
 SUITES = {0x1301: [hashlib.sha256, 32, 16], 0x1302: [hashlib.sha384, 48, 32], 0x1303: [hashlib.sha256, 32, 32]}
 HTTP = ["http/1.1"]
+HYBRID = 0x11EC
 
 def extract(salt, ikm, suite=0x1301):
     algo, width, _ = SUITES[suite]
@@ -102,11 +103,17 @@ def names(protocols):
 def client(rand, session, group, public, host, cookie, protocols=HTTP):
     name = host.encode()
     exts = ext(0, struct.pack(">HBH", len(name) + 3, 0, len(name)) + name)
-    exts += ext(10, struct.pack(">HHHH", 6, 0x001d, 0x0017, 0x0018))
+    if group == HYBRID:
+        exts += ext(10, struct.pack(">HHHHH", 8, HYBRID, 0x001d, 0x0017, 0x0018))
+    else:
+        exts += ext(10, struct.pack(">HHHH", 6, 0x001d, 0x0017, 0x0018))
     exts += ext(13, struct.pack(">9H", 16, 0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601))
     exts += ext(5, bytes([1, 0, 0, 0, 0]))
     exts += ext(43, bytes([2]) + struct.pack(">H", 0x0304))
-    exts += ext(51, struct.pack(">HHH", len(public) + 4, group, len(public)) + public)
+    entries = struct.pack(">HH", group, len(public)) + public
+    if group == HYBRID:
+        entries += struct.pack(">HH", 0x001d, 32) + public[-32:]
+    exts += ext(51, struct.pack(">H", len(entries)) + entries)
     if cookie:
         exts += ext(44, cookie)
     if protocols:
@@ -516,6 +523,69 @@ for suite in [0x1302, 0x1303]:
 for message, eager, answer, error in [(E_EE, "yes", "yes", ""), (encrypted(alpn(HTTP)), "yes", "no", ""), (encrypted(alpn(HTTP) + ext(42, b"")), "yes", "yes", ""), (E_EE, "no", "", "UnsupportedExtension"), (encrypted(b""), "no", "no", ""), (encrypted(ext(42, b"\x00")), "yes", "", "BadHello"), (encrypted(ext(42, b""))[:-1], "yes", "", "BadHello")]:
     early_rows.append(["welcomed", message.hex(), eager, answer, error])
 early_rows.append(["finished", upto.hex(), E_EOED.hex(), RES_HS.hex(), RES_C_HS.hex(), E_C_AP.hex(), E_FINISHED.hex()])
+
+# с tls13 24: гибрид X25519MLKEM768 (кодовая точка 0x11EC, draft-ietf-tls-ecdhe-mlkem).
+# Своего ML-KEM здесь нет — эталон собран из проверенных частей:
+#   ML-KEM-768: d, z, ek — первый вектор 768 KEYGEN из mlkem/checks/cases.saltic
+#   (NIST ACVP); ek ещё раз сверяется с openssl 3.6 (genpkey ML-KEM-768 -pkeyopt
+#   hexseed:d‖z). Шифротекст C_MLKEM — однажды выдан openssl pkeyutl -encap к этому
+#   ключу (06.12.2026) и записан сюда; K — openssl pkeyutl -decap при каждом прогоне
+#   (так же — испорченный шифротекст: неявный отказ K = J(z ‖ c)).
+#   X25519: Алиса и Боб из RFC 7748 §6.1 (секреты, открытые ключи, общий секрет).
+#   Порядок по черновику: доля клиента ek ‖ X25519, ответ сервера c ‖ X25519, общий
+#   секрет K ‖ X25519 — сверен вживую с openssl s_server -groups X25519MLKEM768.
+# Строки CASES (новые, в конце):
+#   [«client», …, «4588», hex ek ‖ X25519 Алисы, …] — ClientHello с supported_groups
+#     0x11EC, x25519, secp256r1, secp384r1 и двумя долями: гибрид и x25519 (как у Chrome)
+#   [«offered», группа, hex секрета (d ‖ z ‖ x — 96 байт), hex доли]
+#   [«agreed», группа, hex секрета, hex доли сервера, hex общего секрета]
+#   [«server» / «retry», …] — ServerHello с долей 0x11EC (1120 байт; 1088 — BadHello),
+#     HelloRetryRequest с просьбой 0x11EC
+ALICE = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+ALICE_PUBLIC = bytes.fromhex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+BOB_PUBLIC = bytes.fromhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+SHARED_25519 = bytes.fromhex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+C_MLKEM = bytes.fromhex("8217440a3bd048e63469e4dd8684efbeb4e051ff97b4394e9ff8876c857d62ca3a82f57c8069dcc437d8f4c5e2e6d62b81f289a81750c936bd459eafb63c33eec23b40ca2274a32d300a74e230754fc9701a76326e28b74ca22e2a37e2de808695b226def44a0fbdd4ab72c85331e3dcadaef589586ecbf2cfd48e60b03544de120612858c373cd2fc2acadae2f6b30194659df92bee0131168dac544eba9bb5570d6bc38e4e82799207d8bbf52b22bb0304c02c21d4c51a9e5e02d486a0e50ecd677d3274133082fb49fe908575c9371bb8a49b80143101973b95e9443ea45a60b808adb1a44cc8d7143233b38806f6cea35a7277b0f67cf67953aeb7ebdac988fd9a7bce0127ac95aaf1fe7fbf7e614977d50bdb314f6c22ce3f94ee9c66a9cde0bef6704239f6b38c3d58c4b9e40116c256120acc93f3f7440997e9c9d8ba2b0a764d5fad3eb4103df54a74de8e2a050d567830a4bd40dd4909133fc3bb08ce62a419317d8c3ba08b245592d65fb6960cd78037c2958ce100694bc9dc5d94c87d241d574a0100d34433d7cd0bd568f1c0bde8c9dc9018e89aaaaf5fba5c9fecaec5fdd534e2048063d13ea4beef2c0b67945f3c5da429643ed19d19d99ced2e1048798fb24fd0946867abb2188bda2745e90a7017c615717e5a4fef0225e89abd5dc5bf2af02dddc9821f5e86a3fda750258ab612da4345e7dcbcba94933260d5c7f37e63c2a24ff4f9f870919ad87bd6a248763b5002dff854ae937ddc25bcc72061cca9afd666173af0220a45784d346f8cfe8f2b40705a66ff5387b948fb268703004764204269ba29be12f44d75a88fb9ae3503b21282a45c60f2843e2dec6edac9ffb65fe2ba90e5fa18e15a98f9cd511fc442eb9cb2fa1e66c5e1007f9d05ec26b9cf06ab964ef99d11de718d1dac232aa293cec197d6433febf58428d0ba4e76f30bb76fa6787ccf8d856c147b89e132576a1f3ea884e3b0231c06d2c65fccc4e2210ba4cb6ad23872536c109f2888b50c2cdfc0145c22a7f2c1d37b876c5fe32f6051cb379444149613b689adfb261b0411081613f9897dcce740e7bec6a2eef048cd90c561a31d3c6199eb8088e0724ea83a86f86340fba2297fdec7570ebdafde7f1af1f0a5e23a90c0378679751386356b39344c7c94a74b620aecd17150d570da831bd3527b05130d6496096ed45f3a40111eaaf35506b3a8edf59b37e8b75eb84b3c2f50f9d0e878ef996c8e0f29f7d86cf987b18df34fb9311c8195b0fed2b61ba69be3fedcc3a478759986f82fca815640b71a8675a55949e3ba6c3df5ab83fcf306c014f2d4573436e857a722425f2e2f20faafc5ac5d10cf71e43909c15b31e98013e87397825e2a07969298f73521da67b9b8a126a2bb54f4ab2fe0d6f9b320a92a9a73fe5f234d1cb0288b5f25e4234826850f54c00e2716d20865daf05b20da437b2838f40f7af90913af2ce82af608566734f05bbbb8a4c18ce6ca919d0b091bf1adde1b9e0436343c1bc3e85cabf1620996b590")
+KEM_CASES = os.path.join(HERE, "..", "..", "..", "..", "security", "agree", "mlkem", "checks", "cases.saltic")
+with open(KEM_CASES) as source:
+    vector = next(line for line in source if line.startswith("    [768,"))
+_, D, Z, EK = [part.strip().strip('"') for part in vector.strip().strip("[],").split(",")][:4]
+D, Z, EK = bytes.fromhex(D), bytes.fromhex(Z), bytes.fromhex(EK)
+assert [len(D), len(Z), len(EK), len(C_MLKEM)] == [32, 32, 1184, 1088]
+
+def openssl(args):
+    return subprocess.run(["openssl"] + args, capture_output=True, check=True).stdout
+
+with tempfile.TemporaryDirectory() as folder:
+    key = os.path.join(folder, "kem.pem")
+    openssl(["genpkey", "-algorithm", "ML-KEM-768", "-pkeyopt", "hexseed:" + (D + Z).hex(), "-out", key])
+    assert openssl(["pkey", "-in", key, "-pubout", "-outform", "DER"])[-1184:] == EK
+    def decapsulated(sealed):
+        given, secret = os.path.join(folder, "c.bin"), os.path.join(folder, "k.bin")
+        open(given, "wb").write(sealed)
+        openssl(["pkeyutl", "-decap", "-inkey", key, "-in", given, "-secret", secret])
+        return open(secret, "rb").read()
+    K = decapsulated(C_MLKEM)
+    spoiled = bytes([C_MLKEM[0] ^ 1]) + C_MLKEM[1:]
+    K_SPOILED = decapsulated(spoiled)
+assert len(K) == 32 and K != K_SPOILED
+
+secret = D + Z + ALICE
+public = EK + ALICE_PUBLIC
+r, s = noise(32), noise(32)
+rows.append(["client", r.hex(), s.hex(), str(HYBRID), public.hex(), "example.com", "", ",".join(HTTP), client(r, s, HYBRID, public, "example.com", b"").hex()])
+rows.append(["client", r.hex(), s.hex(), str(HYBRID), public.hex(), "api.binance.com", "", "", client(r, s, HYBRID, public, "api.binance.com", b"", []).hex()])
+rows.append(["offered", str(HYBRID), secret.hex(), public.hex()])
+rows.append(["offered", "29", secret.hex(), ALICE_PUBLIC.hex()])
+rows.append(["agreed", str(HYBRID), secret.hex(), (C_MLKEM + BOB_PUBLIC).hex(), (K + SHARED_25519).hex()])
+rows.append(["agreed", str(HYBRID), secret.hex(), (spoiled + BOB_PUBLIC).hex(), (K_SPOILED + SHARED_25519).hex()])
+rows.append(["agreed", "29", secret.hex(), BOB_PUBLIC.hex(), SHARED_25519.hex()])
+rows.append(["agreed", "29", ALICE.hex(), BOB_PUBLIC.hex(), SHARED_25519.hex()])
+answer = C_MLKEM + BOB_PUBLIC
+rows.append(["server", server(noise(32), noise(32), 0x1301, 0x0304, HYBRID, answer).hex(), str(HYBRID), answer.hex(), "4865", ""])
+rows.append(["server", server(noise(32), noise(32), 0x1302, 0x0304, HYBRID, C_MLKEM).hex(), "", "", "", "BadHello"])
+cookie = noise(32)
+rows.append(["retry", hrr(0x1301, 0x0304, HYBRID, cookie).hex(), str(HYBRID), cookie.hex(), "4865", ""])
 
 def listed(name, items):
     made = [name + " = ["]
