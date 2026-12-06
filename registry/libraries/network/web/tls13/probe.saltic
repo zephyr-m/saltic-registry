@@ -11,6 +11,9 @@
 -- Путь «resume» или «resume=<корень.pem>» (с tls13 21) — возобновление: на хост
 -- (sites — все из SITES) два соединения, второе с билетом первого; строка —
 -- принят PSK или полное рукопожатие; в конце — сколько дали билет, приняли, откатились.
+-- Путь «early» или «early=<корень.pem>» (с tls13 22) — то же, но второе соединение
+-- шлёт GET ранними данными 0-RTT, если билет позволяет (max_early_data_size > 0);
+-- не приняты — тот же GET обычным send; в конце — сколько позволили и приняли.
 -- SITES — список сайтов пробника, по имени на строку
 
 use io
@@ -29,7 +32,8 @@ program(host, port, path) {
     @digits = Parse {}
     @number = digits.parse_number(port)
     @parts = str.split(path, "=")
-    (group.get(parts, 0) == "resume") {
+    @hurry = (group.get(parts, 0) == "early")
+    ((group.get(parts, 0) == "resume") ○○ hurry) {
         @names = [host]
         (host == "sites") {
             names = group.without(str.lines(file.read(SITES)), "")
@@ -41,6 +45,8 @@ program(host, port, path) {
         @given = 0
         @accepted = 0
         @fallen = 0
+        @allowed = 0
+        @landed = 0
         drum (names) {
             @site = group.get(names, beat)
             @first = Tls13 {}
@@ -81,6 +87,12 @@ program(host, port, path) {
                         @anchors = second.guard
                         anchors.load(root)
                     }
+                    @allowance = held.allowance
+                    @rushed = (hurry ○ (allowance > 0))
+                    (rushed) {
+                        allowed = allowed + 1
+                        second.advance = str.to_bytes("GET / HTTP/1.1\r\nHost: {site}\r\nConnection: close\r\n\r\n")
+                    }
                     second.ticket = held
                     @started = time.now()
                     @back = yes
@@ -91,8 +103,17 @@ program(host, port, path) {
                     @shaken = time.now() - started
                     (back) {
                         @won = second.resumed
-                        second.send(str.to_bytes("GET / HTTP/1.1\r\nHost: {site}\r\nConnection: close\r\n\r\n"))
+                        @early = second.landed
+                        (early == no) {
+                            second.send(str.to_bytes("GET / HTTP/1.1\r\nHost: {site}\r\nConnection: close\r\n\r\n"))
+                        }
                         @status = group.get(str.lines(str.from_bytes(second.incoming())), 0)
+                        (hurry) {
+                            (early) {
+                                landed = landed + 1
+                            }
+                            io.show("{site}: max_early_data_size {allowance}, 0-RTT предложен {rushed}, ранние данные приняты {early}")
+                        }
                         (won) {
                             accepted = accepted + 1
                             io.show("{site}: PSK принят, {shaken} мс — {status}")
@@ -107,6 +128,9 @@ program(host, port, path) {
             }
         }
         io.show("билет дали {given}, PSK приняли {accepted}, откатились на полное {fallen}")
+        (hurry) {
+            io.show("0-RTT позволили {allowed}, ранние данные приняли {landed}")
+        }
         out none
     }
     (host == "sites") {

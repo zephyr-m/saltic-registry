@@ -1,0 +1,216 @@
+-- early — проверка ранних данных 0-RTT без сети (с tls13 22): навыки детей напрямую —
+-- exchange/early (Early), exchange/resumption (max_early_data_size из билета,
+-- ClientHello с PSK), schedule (c ap traffic, Finished клиента). Эталоны — группа
+-- EARLY в cases.saltic (делает workbench/references/tls13.py; RFC 8448 §4 «Resumed
+-- 0-RTT Handshake»): allowance из NewSessionTicket (RFC, свои расширения, без
+-- early_data, обрывки — BadTicket); решение о 0-RTT (PSK, allowance, объём);
+-- ClientHello с early_data перед pre_shared_key байт в байт (и без — не eager);
+-- c e traffic, ключ, iv, запись «ABCDEF» и EndOfEarlyData байтами из RFC, на
+-- SHA-384 и ChaCha — туда и обратно; EncryptedExtensions — принял, нет,
+-- не предлагали (UnsupportedExtension), битое (BadHello); c ap traffic по
+-- переписке до Finished сервера и Finished клиента — с EndOfEarlyData.
+--
+-- Checks { code, numbers } — check(row) -> «» или что не сошлось; rationed(row) —
+--     allowance билета; decided(row) — allowed; marking(row) — ClientHello;
+--     sealing(row) — записи ранних данных; greeting(row) — EncryptedExtensions;
+--     finishing(row) — переписка с EndOfEarlyData; stub(suite, secret, allowance)
+--     -> Ticket для example.com (identity 01, lifetime неделя, выдан в 1000 мс)
+-- program() -> none; TestsFailed
+
+use io
+use core.bytes
+use core.group
+use craft.text.parse
+use schedule
+use record
+use exchange.resumption
+use exchange.early
+use checks.cases
+use tarantul.hex.hex
+
+Checks = Box {
+    code = Hex {},
+    numbers = Parse {}
+
+    skill stub(suite, secret, allowance) {
+        @named = bytes.from_group([1])
+        out resumption.Ticket {
+            identity = named,
+            secret = secret,
+            suite = suite,
+            lifetime = 604800,
+            added = 0,
+            issued = 1000,
+            host = "example.com",
+            allowance = allowance
+        }
+    }
+
+    skill rationed(row) {
+        @recall = Resumption {}
+        recall.founded(code.decode(group.get(row, 2)), numbers.parse_number(group.get(row, 3)), "server")
+        @answer = ""
+        @found = recall.ticketed(code.decode(group.get(row, 1))) rescue |err| {
+            answer = "{err}"
+            resumption.Ticket {}
+        }
+        ((answer == group.get(row, 5)) == no) {
+            out "allowance: «{answer}»"
+        }
+        @allowance = found.allowance
+        (((answer == "") == no) ○○ ("{allowance}" == group.get(row, 4))) {
+            out ""
+        }
+        out "allowance {allowance}"
+    }
+
+    skill decided(row) {
+        @ahead = Early {}
+        @held = stub(4865, bytes.new(32), numbers.parse_number(group.get(row, 2)))
+        @answer = ahead.allowed(held, group.get(row, 1) == "yes", numbers.parse_number(group.get(row, 3)))
+        @eager = ahead.eager
+        (("{answer}" == group.get(row, 4)) ○ ("{eager}" == group.get(row, 4))) {
+            out ""
+        }
+        out "allowed: {answer}"
+    }
+
+    skill marking(row) {
+        @suite = numbers.parse_number(group.get(row, 1))
+        @age = numbers.parse_number(group.get(row, 6))
+        @given = stub(suite, code.decode(group.get(row, 3)), 16384)
+        given.identity = code.decode(group.get(row, 4))
+        given.added = numbers.parse_number(group.get(row, 5))
+        @recall = Resumption {}
+        (recall.offers(given, "example.com", 1000 + age) == no) {
+            out "ClientHello: билет не предложен"
+        }
+        @size = 0
+        (group.get(row, 2) == "yes") {
+            size = 1
+        }
+        @ahead = Early {}
+        ahead.allowed(given, recall.offered, size)
+        (code.encode(recall.attached(ahead.flagged(code.decode(group.get(row, 7))), [])) == group.get(row, 8)) {
+            out ""
+        }
+        out "ClientHello с early_data"
+    }
+
+    skill sealing(row) {
+        @suite = numbers.parse_number(group.get(row, 1))
+        @secret = code.decode(group.get(row, 2))
+        @opening = code.decode(group.get(row, 3))
+        @data = code.decode(group.get(row, 4))
+        @ahead = Early {}
+        (ahead.allowed(stub(suite, secret, bytes.count(data)), yes, bytes.count(data)) == no) {
+            out "0-RTT не позволен"
+        }
+        @records = ahead.dispatched(data, opening)
+        @ending = ahead.ended()
+        @keys = ahead.sending
+        @plan = Schedule {}
+        plan.suited(suite)
+        plan.psk = secret
+        @traffic = plan.traffic(plan.early(), "c e traffic", plan.hashed(opening))
+        @made = [code.encode(traffic), code.encode(group.get(keys, 0)), code.encode(group.get(keys, 1))]
+        drum (made) {
+            ((group.get(made, beat) == group.get(row, 5 + beat)) == no) {
+                out "ранние данные, поле {beat}"
+            }
+        }
+        ((group.get(row, 8) == "") == no) {
+            (((code.encode(records) == group.get(row, 8)) ○ (code.encode(ending) == group.get(row, 9))) == no) {
+                out "записи ранних данных байтами"
+            }
+            out ""
+        }
+        @layer = Record {}
+        layer.suited(suite)
+        @inner = layer.unsealed(keys, 0, bytes.slice(records, 0, 5), bytes.slice(records, 5, bytes.count(records)))
+        @closed = layer.unsealed(keys, 1, bytes.slice(ending, 0, 5), bytes.slice(ending, 5, bytes.count(ending)))
+        (((group.get(inner, 0) == 23) ○ bytes.same(group.get(inner, 1), data) ○ (group.get(closed, 0) == 22) ○ bytes.same(group.get(closed, 1), bytes.from_group(early.END))) == no) {
+            out "ранние данные туда и обратно"
+        }
+        out ""
+    }
+
+    skill greeting(row) {
+        @ahead = Early {}
+        ahead.eager = (group.get(row, 2) == "yes")
+        @answer = ""
+        @made = ahead.welcomed(code.decode(group.get(row, 1))) rescue |err| {
+            answer = "{err}"
+            no
+        }
+        ((answer == group.get(row, 4)) == no) {
+            out "EncryptedExtensions: «{answer}»"
+        }
+        (((answer == "") == no) ○○ ("{made}" == group.get(row, 3))) {
+            out ""
+        }
+        out "EncryptedExtensions: {made}"
+    }
+
+    skill finishing(row) {
+        @plan = Schedule {}
+        plan.suited(4865)
+        @upto = code.decode(group.get(row, 1))
+        @closing = bytes.from_group(early.END)
+        @top = plan.master(code.decode(group.get(row, 3)))
+        @traffic = plan.traffic(top, "c ap traffic", plan.hashed(upto))
+        @proof = plan.finished(code.decode(group.get(row, 4)), plan.hashed(bytes.joined([upto, closing])))
+        @made = [code.encode(closing), code.encode(traffic), code.encode(proof)]
+        @wanted = [group.get(row, 2), group.get(row, 5), group.get(row, 6)]
+        drum (made) {
+            ((group.get(made, beat) == group.get(wanted, beat)) == no) {
+                out "переписка с EndOfEarlyData, поле {beat}"
+            }
+        }
+        out ""
+    }
+
+    skill check(row) {
+        @kind = group.get(row, 0)
+        pick {
+            (kind == "allowance") {
+                out rationed(row)
+            }
+            (kind == "allowed") {
+                out decided(row)
+            }
+            (kind == "flagged") {
+                out marking(row)
+            }
+            (kind == "early") {
+                out sealing(row)
+            }
+            (kind == "welcomed") {
+                out greeting(row)
+            }
+            (kind == "finished") {
+                out finishing(row)
+            }
+        }
+        out "неизвестный случай {kind}"
+    }
+}
+
+program() {
+    @probe = Checks {}
+    @wrong = 0
+    drum (cases.EARLY) {
+        @missed = probe.check(group.get(cases.EARLY, beat))
+        ((missed == "") == no) {
+            wrong = wrong + 1
+            io.show("early: случай {beat} — не сошлось: {missed}")
+        }
+    }
+    (wrong > 0) {
+        io.show("early: не сошлось {wrong}")
+        out error.TestsFailed
+    }
+    @total = group.count(cases.EARLY)
+    io.show("early: {total} случаев сошлись")
+    out none
+}

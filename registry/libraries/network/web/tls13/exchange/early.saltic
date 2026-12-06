@@ -1,0 +1,122 @@
+-- exchange/early — ранние данные 0-RTT при возобновлении (RFC 8446 §2.3, §4.2.10,
+-- §4.5, §7.1), ребёнок tls13 (с 22): имя — термин RFC (early_data, EndOfEarlyData,
+-- client_early_traffic_secret). Предлагать — только если PSK предложен, данные есть
+-- и влезают в max_early_data_size билета; ClientHello — с расширением early_data;
+-- данные — записями на ключе «c e traffic» по хешу ClientHello; сервер принял
+-- (early_data в EncryptedExtensions) — EndOfEarlyData на том же ключе.
+--
+-- Early { plan, layer, eager, sending, sent } — plan — Schedule билета (psk — копия
+--     secret), layer — Record набора; eager — yes: 0-RTT предлагается (после
+--     HelloRetryRequest Tls13 ставит no); sending — [ключ, вектор] ранних данных,
+--     sent — номер следующей записи на нём
+--     allowed(held, offered, size) -> yes и eager, если offered (PSK предложен) и
+--         0 < size <= held.allowance; иначе no
+--     flagged(message) -> ClientHello с пустым early_data, если eager (длины
+--         пересчитывает resumption.attached — PSK после него, последним)
+--     dispatched(data, greeting) -> записи data (куски по PIECE) ключом от
+--         Derive-Secret(early из PSK, «c e traffic», хеш ClientHello greeting)
+--     welcomed(message) -> yes, если в EncryptedExtensions есть early_data;
+--         не предлагали — UnsupportedExtension; не пустое — BadHello
+--     ended() -> запись EndOfEarlyData (END) на ключе ранних данных
+-- END — EndOfEarlyData байтами; PIECE — байт данных в записи; HANDSHAKE,
+--     APPLICATION — типы записей
+
+use core.bytes
+use core.group
+use schedule
+use record
+use hello
+use tarantul.wire.wire
+
+END = [5, 0, 0, 0]
+PIECE = 16384
+HANDSHAKE = 22
+APPLICATION = 23
+
+Early = Box {
+    plan = Schedule {},
+    layer = Record {},
+    greet = Hello {},
+    net = Wire {},
+    eager = no,
+    sending = [],
+    sent = 0
+
+    skill allowed(held, offered, size) {
+        eager = no
+        sending = []
+        sent = 0
+        ((offered ○ (size > 0) ○ (size <= held.allowance)) == no) {
+            out no
+        }
+        plan.suited(held.suite)
+        layer.suited(held.suite)
+        @secret = held.secret
+        plan.psk = bytes.slice(secret, 0, bytes.count(secret))
+        eager = yes
+        out yes
+    }
+
+    skill flagged(message) {
+        (eager == no) {
+            out message
+        }
+        out bytes.joined([message, greet.extension(hello.EARLY, bytes.new(0))])
+    }
+
+    skill dispatched(data, greeting) {
+        sending = plan.keys(plan.traffic(plan.early(), "c e traffic", plan.hashed(greeting)))
+        sent = 0
+        @made = []
+        @total = bytes.count(data)
+        drum ((total + PIECE - 1) / PIECE) {
+            @from = beat * PIECE
+            @to = from + PIECE
+            (to > total) {
+                to = total
+            }
+            made = group.add(made, layer.sealed(sending, sent, APPLICATION, bytes.slice(data, from, to)))
+            sent = sent + 1
+        }
+        out bytes.joined(made)
+    }
+
+    skill welcomed(message) {
+        @total = bytes.count(message)
+        (total < 6) {
+            out error.BadHello
+        }
+        @end = 6 + net.word(message, 4)
+        (end > total) {
+            out error.BadHello
+        }
+        @at = 6
+        drum (total) {
+            (at + 4 > end) {
+                leave
+            }
+            @code = net.word(message, at)
+            @size = net.word(message, at + 2)
+            (at + 4 + size > end) {
+                out error.BadHello
+            }
+            (code == hello.EARLY) {
+                (eager == no) {
+                    out error.UnsupportedExtension
+                }
+                (size > 0) {
+                    out error.BadHello
+                }
+                out yes
+            }
+            at = at + 4 + size
+        }
+        out no
+    }
+
+    skill ended() {
+        @made = layer.sealed(sending, sent, HANDSHAKE, bytes.from_group(END))
+        sent = sent + 1
+        out made
+    }
+}

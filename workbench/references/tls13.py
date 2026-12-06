@@ -32,6 +32,7 @@
 #    ключ и iv, секрет отправки после, его ключ, hex ответного KeyUpdate или «»]
 #   [«rekey», набор, секрет отправки, request_update, следующий секрет, его ключ
 #    и iv, hex своего KeyUpdate] — с tls13 20, exchange/rekeying
+#   (с tls13 21 — группа RESUMED, с 22 — EARLY: 0-RTT; описаны ниже)
 #   python3 -I workbench/references/tls13.py
 import hashlib, hmac, os, random, struct
 
@@ -445,6 +446,75 @@ resumed.append(["hello", mine.hex(), asked(mine, 0x1301, V13 + ext(51, struct.pa
 resumed.append(["hello", mine.hex(), asked(mine, 0x1301, V13 + ext(44, cookie)).hex(), answered(mine, 0x1301, V12 + share(0x001d, noise(32))).hex(), "IllegalParameter", ""])
 resumed.append(["hello", mine.hex(), asked(mine, 0x1301, V13 + ext(44, cookie)).hex(), answered(mine, 0x1301, share(0x001d, noise(32))).hex(), "IllegalParameter", ""])
 
+# с tls13 22: ранние данные 0-RTT (RFC 8446 §4.2.10, §7.1) — exchange/early. RFC 8448
+# §4 «Resumed 0-RTT Handshake»: ClientHello целиком (с binder), client_early_traffic_secret
+# («c e traffic» от early из PSK по хешу ClientHello), ключ и iv ранних данных, запись
+# «ABCDEF» (номер 0) и EndOfEarlyData (номер 1), EncryptedExtensions с early_data,
+# c ap traffic по хешу до Finished сервера и Finished клиента — по хешу с
+# EndOfEarlyData. Байты — из текста RFC. Пишет третью группу EARLY:
+#   [«allowance», hex NewSessionTicket, hex res master, набор, max_early_data_size
+#    или «», ошибка или «»]
+#   [«allowed», PSK предложен yes/no, allowance, байт данных, yes/no]
+#   [«flagged», набор, eager yes/no, hex PSK, hex identity, age_add, возраст мс,
+#    hex ClientHello, hex ClientHello с early_data (если eager) и PSK]
+#   [«early», набор, hex PSK, hex ClientHello, hex данных, hex c e traffic, hex
+#    ключа, hex iv, hex записей данных или «», hex записи EndOfEarlyData или «»]
+#   [«welcomed», hex EncryptedExtensions, eager yes/no, yes/no или «», ошибка или «»]
+#   [«finished», hex переписки до Finished сервера, hex EndOfEarlyData, hex секрета
+#    рукопожатия, hex c hs traffic, hex c ap traffic, hex Finished клиента]
+E_HELLO = RES_PREFIX + bytes.fromhex("002120") + RES_BINDER
+E_HELLO_HASH = bytes.fromhex("08ad0fa05d7c7233b1775ba2ff9f4c5b8b59276b7f227f13a976245f5d960913")
+E_TRAFFIC = bytes.fromhex("3fbbe6a60deb66c30a32795aba0eff7eaa10105586e7be5c09678d63b6caab62")
+E_KEY = bytes.fromhex("920205a5b7bf2115e6fc5c2942834f54")
+E_IV = bytes.fromhex("6d475f0993c8e564610db2b9")
+E_RECORD = bytes.fromhex("1703030017ab1df420e75c457a7cc5d2844f76d5aee4b4edbf049be0")
+E_END = bytes.fromhex("1703030015aca6fc944841298df99593725f9bf9754429b12f09")
+E_EE = bytes.fromhex("080000280026000a00140012001d00170018001901000101010201030104001c0002400100000000002a0000")
+E_SFIN = bytes.fromhex("1400002048d3e0e1b3d907c6acff145e16090388c77b05c050b634ab1a88bbd0dd1a34b2")
+E_AP_HASH = bytes.fromhex("b0aeffc46a2cfe33114e6fd7d51f9f04b1ca3c497dab08934a774a9d9ad7dbf3")
+E_C_AP = bytes.fromhex("2abbf2b8e381d23dbebe1dd2a7d16a8bf484cb4950d23fb7fb7fa8547062d9a1")
+E_FINISHED = bytes.fromhex("7230a9c952c25cd6138fc5e6628308c41c5335dd81b9f96bcea50fd32bda416d")
+E_EOED = bytes([5, 0, 0, 0])
+
+def early_keys(psk, message, suite):
+    width, size = SUITES[suite][1], SUITES[suite][2]
+    secret = label(extract(b"", psk, suite), "c e traffic", SUITES[suite][0](message).digest(), width, suite)
+    return secret, label(secret, "key", b"", size, suite), label(secret, "iv", b"", 12, suite)
+
+def master_of(handshake, suite=0x1301):
+    algo, width, _ = SUITES[suite]
+    return extract(label(handshake, "derived", algo(b"").digest(), width, suite), bytes(width), suite)
+
+assert [len(E_HELLO), len(E_EE), len(E_RECORD), len(E_END)] == [512, 44, 28, 26]
+assert hashlib.sha256(E_HELLO).digest() == E_HELLO_HASH and early_keys(RES_PSK, E_HELLO, 0x1301) == (E_TRAFFIC, E_KEY, E_IV)
+upto = E_HELLO + RES_SH + E_EE + E_SFIN
+assert hashlib.sha256(upto).digest() == E_AP_HASH and label(master_of(RES_HS), "c ap traffic", E_AP_HASH, 32) == E_C_AP
+assert hmac.new(label(RES_C_HS, "finished", b"", 32), hashlib.sha256(upto + E_EOED).digest(), hashlib.sha256).digest() == E_FINISHED
+assert ticket_of(RES_NST, RES_MASTER, 0x1301)[0] == RES_IDENTITY and RES_NST[-8:] == bytes.fromhex("002a000400000400")
+
+early_rows = []
+early_rows.append(["allowance", RES_NST.hex(), RES_MASTER.hex(), "4865", "1024", ""])
+def minted(extensions):
+    body = struct.pack(">II", 7200, 5) + bytes([2]) + noise(2) + struct.pack(">H", 16) + noise(16) + struct.pack(">H", len(extensions)) + extensions
+    return bytes([4]) + len(body).to_bytes(3, "big") + body
+for extensions, allowance, error in [(ext(0xfafa, noise(3)) + ext(42, struct.pack(">I", 16384)), "16384", ""), (b"", "0", ""), (ext(0xfafa, b""), "0", ""), (ext(42, struct.pack(">H", 1024)), "", "BadTicket"), (ext(42, struct.pack(">I", 1024))[:-1], "", "BadTicket"), (ext(42, struct.pack(">I", 1024)) + bytes(3), "", "BadTicket")]:
+    early_rows.append(["allowance", minted(extensions).hex(), noise(48).hex(), "4866", allowance, error])
+for offered, allowance, size, answer in [("yes", 1024, 6, "yes"), ("yes", 1024, 1024, "yes"), ("yes", 1024, 1025, "no"), ("yes", 0, 6, "no"), ("no", 1024, 6, "no"), ("yes", 1024, 0, "no")]:
+    early_rows.append(["allowed", offered, str(allowance), str(size), answer])
+for suite, eager in [(0x1301, "yes"), (0x1302, "yes"), (0x1303, "no")]:
+    width = SUITES[suite][1]
+    psk, identity, added, age = noise(width), noise(rng.randrange(1, 200)), rng.randrange(2 ** 32), rng.randrange(604800000)
+    hello_message = client(noise(32), noise(32), 0x001d, noise(32), "example.com", b"")
+    flagged = hello_message + ext(42, b"") if eager == "yes" else hello_message
+    early_rows.append(["flagged", str(suite), eager, psk.hex(), identity.hex(), str(added), str(age), hello_message.hex(), attach(flagged, b"", psk, identity, added, age, suite).hex()])
+early_rows.append(["early", "4865", RES_PSK.hex(), E_HELLO.hex(), b"ABCDEF".hex(), E_TRAFFIC.hex(), E_KEY.hex(), E_IV.hex(), E_RECORD.hex(), E_END.hex()])
+for suite in [0x1302, 0x1303]:
+    psk, message, data = noise(SUITES[suite][1]), noise(300), noise(40)
+    early_rows.append(["early", str(suite), psk.hex(), message.hex(), data.hex()] + [v.hex() for v in early_keys(psk, message, suite)] + ["", ""])
+for message, eager, answer, error in [(E_EE, "yes", "yes", ""), (encrypted(alpn(HTTP)), "yes", "no", ""), (encrypted(alpn(HTTP) + ext(42, b"")), "yes", "yes", ""), (E_EE, "no", "", "UnsupportedExtension"), (encrypted(b""), "no", "no", ""), (encrypted(ext(42, b"\x00")), "yes", "", "BadHello"), (encrypted(ext(42, b""))[:-1], "yes", "", "BadHello")]:
+    early_rows.append(["welcomed", message.hex(), eager, answer, error])
+early_rows.append(["finished", upto.hex(), E_EOED.hex(), RES_HS.hex(), RES_C_HS.hex(), E_C_AP.hex(), E_FINISHED.hex()])
+
 def listed(name, items):
     made = [name + " = ["]
     for i, row in enumerate(items):
@@ -452,8 +522,8 @@ def listed(name, items):
         made.append("    [" + ", ".join('"' + v + '"' for v in row) + "]" + tail)
     return made + ["]", ""]
 
-lines = ["-- cases — эталоны для tls13 (делает workbench/references/tls13.py, руками не править).", ""] + listed("CASES", rows) + listed("RESUMED", resumed)
+lines = ["-- cases — эталоны для tls13 (делает workbench/references/tls13.py, руками не править).", ""] + listed("CASES", rows) + listed("RESUMED", resumed) + listed("EARLY", early_rows)
 os.makedirs(HERE, exist_ok=True)
 with open(os.path.join(HERE, "cases.saltic"), "w") as out:
     out.write("\n".join(lines))
-print("tls13: случаев", len(rows), "и возобновления", len(resumed), "→", os.path.join(HERE, "cases.saltic"))
+print("tls13: случаев", len(rows), "возобновления", len(resumed), "и 0-RTT", len(early_rows), "→", os.path.join(HERE, "cases.saltic"))

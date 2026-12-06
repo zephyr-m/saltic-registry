@@ -2,13 +2,14 @@
 -- §7.1), ребёнок tls13 (с 21): NewSessionTicket → Ticket; в ClientHello —
 -- psk_key_exchange_modes (psk_dhe_ke) и pre_shared_key последним (одна identity,
 -- obfuscated_ticket_age, binder); ответ сервера — PSK для расписания или пусто
--- (не выбрал — честное полное рукопожатие). Без 0-RTT (early_data).
+-- (не выбрал — честное полное рукопожатие). Ранние данные 0-RTT — exchange/early (с 22).
 --
--- Ticket { identity, secret, suite, lifetime, added, issued, host } — билет-значение:
+-- Ticket { identity, secret, suite, lifetime, added, issued, host, allowance } — билет:
 --     вызывающий забирает его из Tls13.ticket (хозяин один: старому — пустой
 --     Ticket) и кладёт в новый Tls13 до connect; identity — ticket; secret — PSK;
 --     suite — где выдан; lifetime — с (не больше WEEK); added — ticket_age_add;
---     issued — мс от 1970; host — сервер (SNI). Пустой identity — не предлагается
+--     issued — мс от 1970; host — сервер (SNI); allowance — max_early_data_size (0 —
+--     без 0-RTT, с 22). Пустой identity — не предлагается
 -- Resumption { plan, identity, obscured, offered, master, suite, host, greet, net } —
 --     plan — Schedule билета (psk — копия secret), потом соединения; identity и
 --     obscured (obfuscated_ticket_age) — что предложить; master, suite, host —
@@ -24,10 +25,9 @@
 --     narrowed(chosen) — набор HelloRetryRequest с чужим хешем — не предлагать
 --     granted(resumed, chosen) -> PSK или пусто (не выбрал); выбрал непредложенное
 --         или с чужим хешем — IllegalParameter (§4.2.11)
---     founded(secret, chosen, name) — resumption_master_secret, набор и хост после
---         Finished клиента
+--     founded(secret, chosen, name) — res master, набор и хост после Finished клиента
 --     ticketed(message) -> Ticket из NewSessionTicket (PSK = Expand-Label(master,
---         «resumption», ticket_nonce)); BadTicket
+--         «resumption», ticket_nonce), early_data — allowance); BadTicket
 -- MODES — psk_key_exchange_modes; DHE — psk_dhe_ke; WEEK — 604800 с; AGE — 2^32
 
 use core.bytes
@@ -50,7 +50,8 @@ Ticket = Box {
     lifetime = 0,
     added = 0,
     issued = 0,
-    host = ""
+    host = "",
+    allowance = 0
 }
 
 Resumption = Box {
@@ -176,6 +177,28 @@ Resumption = Box {
         ((at + 2 + net.word(message, at) == total) == no) {
             out error.BadTicket
         }
+        at = at + 2
+        @allowance = 0
+        drum (total) {
+            (at == total) {
+                leave
+            }
+            (at + 4 > total) {
+                out error.BadTicket
+            }
+            @code = net.word(message, at)
+            @length = net.word(message, at + 2)
+            (at + 4 + length > total) {
+                out error.BadTicket
+            }
+            (code == hello.EARLY) {
+                ((length == 4) == no) {
+                    out error.BadTicket
+                }
+                allowance = net.long(message, at + 4)
+            }
+            at = at + 4 + length
+        }
         (lifetime > WEEK) {
             lifetime = WEEK
         }
@@ -188,7 +211,8 @@ Resumption = Box {
             lifetime = lifetime,
             added = added,
             issued = issued,
-            host = host
+            host = host,
+            allowance = allowance
         }
     }
 }
