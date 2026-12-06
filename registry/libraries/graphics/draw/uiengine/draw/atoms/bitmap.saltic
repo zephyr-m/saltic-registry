@@ -1,0 +1,103 @@
+-- bitmap — мерка текста атомов растровым шрифтом Spleen (lettering) — ребёнок atoms
+-- (07.12.2026: Box Fit перерос 12 навыков; шрифт без TTF меряет только atoms).
+-- Текст: size normal — 8×16, big — 12×24, huge — 16×32, «# » — заголовок;
+-- weight bold — +1 к ширине (второй проход со сдвигом на точку); cut — по буквам с «...».
+--
+-- Bitmap — хозяин, без полей:
+-- face_of(text) / face_for(node) -> шрифт lettering: по «# » / по size
+-- text_width(node) -> ширина с жирностью; letters(text) -> символов UTF-8
+-- ui_trimmed(line, face, width) -> строка, не шире width, с «...»
+-- measured(node, in_row) -> копия дерева, у TEXT — свои ширина (в ряду) и высота
+--     по шрифту Acer: общая раскладка берёт их вместо шрифта qemu
+
+use core.str
+use core.group
+use registry.libraries.graphics.write.lettering.lettering
+use registry.libraries.graphics.draw.uiengine.jtml.atom
+use registry.libraries.graphics.draw.uiengine.draw.fit
+
+Bitmap = Box {
+    fit_ops = Fit {},
+    atom_ops = Atom {}
+
+    skill face_of(text) {
+        (fit_ops.ui_heading(text) == yes) {
+            out lettering.FACE_TEXT
+        }
+        out lettering.FACE_SMALL
+    }
+
+    skill face_for(node) {
+        pick {
+            (node.size == "big") {
+                out lettering.FACE_TEXT
+            }
+            (node.size == "huge") {
+                out lettering.FACE_TITLE
+            }
+        }
+        out face_of(node.value)
+    }
+
+    skill text_width(node) {
+        @face = face_for(node)
+        @wide = letters(fit_ops.ui_shown(node.value)) * face.width
+        (node.weight == "bold") {
+            wide = wide + 1
+        }
+        out wide
+    }
+
+    skill ui_trimmed(line, face, width) {
+        (letters(line) * face.width <= width) {
+            out line
+        }
+        @keep = width / face.width - 3
+        (keep < 0) {
+            keep = 0
+        }
+        out str.concat(str.join(group.slice(str.letters(line), 0, keep), ""), "...")
+    }
+
+    skill letters(text) {
+        @count = 0
+        drum (str.bytes(text)) {
+            @byte = str.byte(text, beat)
+            (byte < 128) {
+                count = count + 1
+            }
+            (byte >= 192) {
+                count = count + 1
+            }
+        }
+        out count
+    }
+
+    skill measured(node, in_row) {
+        (node.kind == atom.Kind.TEXT) {
+            @face = face_for(node)
+            @width = node.width
+            ((width == 0) ○ (in_row == yes)) {
+                width = text_width(node)
+            }
+            @copy = fit_ops.copy_node(node, width, face.height, [])
+            copy.natural = text_width(node)
+            out copy
+        }
+        (atom_ops.atom_holds(node) == yes) {
+            @children = []
+            drum (node.children) {
+                children = group.add(children, measured(group.get(node.children, beat), (node.flow == atom.Flow.ROW)))
+            }
+            @copy = fit_ops.copy_node(node, node.width, node.height, children)
+            @layers = []
+            drum (node.layers) {
+                @layer = group.get(node.layers, beat)
+                layers = group.add(layers, measured(layer, no))
+            }
+            copy.layers = layers
+            out copy
+        }
+        out node
+    }
+}

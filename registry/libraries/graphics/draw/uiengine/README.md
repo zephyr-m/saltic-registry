@@ -1,7 +1,7 @@
-# JTML — пять атомов
+# JTML — шесть атомов
 
-**Решение автора, 08.11.2026** (пятый атом `circle` — 18.11.2026). Интерфейс
-Saltic строится по атомарному дизайну: в JTML ровно пять фундаментальных
+**Решение автора, 08.11.2026** (пятый атом `circle` — 18.11.2026, шестой `line` — 07.12.2026). Интерфейс
+Saltic строится по атомарному дизайну: в JTML ровно шесть фундаментальных
 примитивов, всё остальное — их сборки. Дизайн-система вырастает из JTML, а не наоборот.
 
 | атом | что это |
@@ -11,6 +11,7 @@ Saltic строится по атомарному дизайну: в JTML ров
 | `field` | поле для текста |
 | `slider` | ползунок: `value`, `min`, `max` |
 | `circle` | круг, кольцо или дуга: `size` (поперечник), `border` (толщина кольца), `sweep` (градусы дуги, 0…360, по умолчанию 360) и `start` (откуда, −90 — 12 часов), `fill`, `edge`; дети — в центре круга; `sweep` вне 0…360 — `BadSweep` |
+| `line` | линия с наконечником, всегда свободная: `at` — начало, `to` — конец (оба `[x, y]` от угла внутренности родителя), `border` — толщина (1), `tone` — цвет (без него — `line`), `head` — `none` / `end` / `both`; детей нет; края сглажены, обрезка по краю экрана; ошибки — `BadAt`, `BadTo`, `BadBorder`, `UnknownHead` |
 
 Кнопка — это `box` с рамкой и `text` внутри, флажок — `box` в `box`, вкладки —
 ряд `box` с текстом. У компонентов нет своего рисующего кода. Чужой тег при
@@ -78,13 +79,124 @@ UIEngine — библиотека реестра (`git@github.com:zephyr-m/salti
 - `registry/libraries/graphics/draw/uiengine/jtml/atom.saltic` — атомы: виды узлов, Node, конструкторы.
 - `registry/libraries/graphics/draw/uiengine/jtml/slider.saltic` — ползунок без дерева: пределы, шаг, щелчок,
   рисунок.
-- `registry/libraries/graphics/draw/uiengine/jtml/read.saltic` — текст JTML → дерево атомов.
+- `registry/libraries/graphics/draw/uiengine/jtml/read/` — текст JTML → дерево атомов (main; дети properties, residents, charts).
 - `registry/libraries/graphics/draw/uiengine/jtml/reader.saltic` — разбор JSON-подмножества (переехал из
   uiengine).
-- Проверка — `tests/jtml.saltic`.
+- Проверка — `uiengine/checks/jtml.saltic` (разбор, жители) и `uiengine/checks/line.saltic` (атом LINE).
 
 - `registry/libraries/graphics/draw/uiengine/jtml/calls.saltic` — вызов жителя из программы
   (`calls.call(имя, свойства)`), `jtml/measure.saltic` — размеры.
+
+## Разбор (jtml/read)
+
+Свойства каждого тега (ошибки и API — шапка `jtml/read/main.saltic`):
+
+```text
+  {"box": {"id" (цель касания по всей площади), "flow": "row" | "column", "width", "height", "grow", "padding"
+           (число или [верх, право, низ, лево]), "gap", "border", "tone",
+           "fill", "edge", "radius", "shadow" (размытие), "inset" (внутренняя тень),
+           "icon" (значок Lucide по имени), "ink" (его цвет),
+           "corners": "all" | "top" | "bottom" | "left" | "right" (углы radius),
+           "at": [x, y] (свободное место от угла внутренности родителя, вне раскладки),
+           "scroll": "x" | "y" | "xy" (окно прокрутки), "offset_x", "offset_y" (сдвиг детей),
+           "share", "whole", "chart" (полоска-доля: длину считает атлас — jtml/read/charts),
+           "justify": "start" | "center" |
+           "end" | "between", "align": "start" | "center" | "end" | "stretch",
+           "children": [узлы]
+           или "layers": [{"layer": {"name", "flow", "padding", "gap",
+                                     "justify", "align", "tone", "fill",
+                                     "children": [узлы]}}]}}
+  {"text": {"value", "id", "align": "start" | "center" | "end", "grow", "tone",
+            "size": "normal" | "big" | "huge" или число пикселей, "leading",
+            "fade" (второй цвет переливания), "weight": "regular" | "bold",
+            "cut", "caps", "mono": "yes" | "no"}}
+  {"field": {"id", "value", "grow"}}
+  {"slider": {"id", "value", "min", "max"}}
+  {"circle": {"id", "size" (поперечник), "fill", "edge", "border", "sweep"
+             (градусы дуги, 0…360), "start" (откуда, −90 — 12 часов), "at",
+             "children": [узлы — в центре круга]}}; sweep вне 0…360 — BadSweep
+  {"line": {"at": [x, y] (начало), "to": [x, y] (конец) — от угла внутренности
+           родителя, "border" (толщина, 1), "tone", "head": "none" | "end" | "both"}};
+```
+
+## Узел (jtml/atom)
+
+Что значат поля `atom.Node` (их список и конструкторы — шапка `jtml/atom.saltic`):
+
+```text
+value — текст TEXT и FIELD; size (normal, big, huge), weight (regular,
+bold), cut (обрезать с «...», если не влезает), caps (прописные мелким
+кеглем с разрядкой — подписи) и mono (моноширинный шрифт — цифры), pixels —
+кегль числом (0 — по size), leading — высота строки (0 — по шрифту), fade —
+второй цвет: буквы переливаются от tone к fade слева направо — у TEXT; у BOX: sides —
+padding по сторонам [верх, право, низ, лево] (пусто — padding со всех),
+fill / edge — имена цветов фона и рамки, radius; shadow — мягкая тень
+(размытие в пикселях, сдвиг вниз — треть), inset — внутренняя тень сверху
+(глубина в пикселях), icon — значок Lucide по имени (os/icons) посреди
+box, кегль — меньшая сторона внутри padding, ink — его цвет (имя тона);
+corners — какие углы скругляет radius у fill: all, top, bottom, left, right;
+at — [x, y]: свободное место box от угла внутренности родителя (решение
+автора 17.11.2026, холст Нодуса); такой box вне раскладки родителя —
+соседей не сдвигает, его размер не меняет; [] — в раскладке;
+justify (start, center, end, between) — вдоль flow, cross (start, center,
+end, stretch) — поперёк; natural — ширина текста по шрифту экрана
+(ставит рисовальщик, не JTML);
+level, least, most — положение и пределы SLIDER; tone — имя цвета из
+палитры экрана (у TEXT — буквы, у BOX — рамка или заливка), "" — свой;
+layers — слои BOX (решение автора 16.11.2026): каждый — BOX с именем в id,
+на всю внутреннюю площадь, рисуются по порядку (первый — внизу); у BOX
+либо дети (рядом), либо слои (друг на друге), не вместе; sweep, start —
+дуга CIRCLE в градусах; scroll — у BOX (решение автора 03.12.2026): «x»,
+«y» или «xy» — коробка-окно прокрутки: по этим осям её свой размер не
+растёт от детей (его дают родитель, grow, width/height), дети раскладываются
+во всю свою ширину/высоту, сдвинуты на offset_x / offset_y точек (их держит
+программа — jtml/scrolls; лишнее движок срезает до края) и рисуются только
+внутри коробки; цели детей за её краями не ловятся; share, whole, chart —
+полоска-доля у BOX (решение автора 04.12.2026: пиксели считает атлас, а не
+программа): в ряду ширина = свободное место × share / whole; whole 0 —
+наибольшая share среди узлов страницы с тем же chart (jtml/read/charts); to, head —
+конец и наконечник LINE (место узла в раскладке — его начало, размер 0 × 0)
+```
+
+## Рисовальщик (draw/atoms)
+
+Как атомы ложатся на экран (Palette и API — шапка `draw/atoms/main.saltic`):
+
+```text
+Раскладка общая (jtml.children_layout, jtml.mount), atoms — мерка текста шрифтами
+lettering и рисунок. Цвет атома — имя tone из палитры экрана (up, down,
+accent, quiet, info, ink, line, ground, panel, select, keyword, string,
+number, comment, name, use, value, gutter, raise, up_soft, down_soft — фон
+полосок глубины под цифрами, well — колодец внутри панели; mustard,
+watermelon и их *_edge — кнопки окна «свернуть» и «закрыть», во всех темах одни); тёмная палитра —
+«три ступени тьмы» пульта (docs/site/private/CONSOLE-LOOK.html): ground, panel,
+well; без tone рамка толщиной 1 — линия, толще — заливка
+цветом ink, у box без рамки с tone — фон; текст с «# » — заголовок.
+Текст: size normal — 8×16, big — 12×24, huge — 16×32; weight bold — второй
+проход со сдвигом на точку (+1 к ширине); cut — не влезает в ширину —
+обрезается по буквам и кончается «...». Ширина TEXT, заданная в узле, — его.
+Шрифты TTF (with_fonts): палитра держит Inter и Inter Bold с диска Acer
+(screen/typeface); fitted мерит текст ими, draw рисует гладкими буквами —
+normal 15, big и «# » 22, huge 34 пикселя, bold — свой файл; caps — 12 px
+прописными с разрядкой CAPS_SPACING, mono — JetBrains Mono (ровные столбцы цифр); поле — скруглённая
+рамка и текст Inter, ручка ползунка — круг. Без шрифтов — Spleen.
+Вид box (рисует screen/shapes): shadow — мягкая тень цветом palette.shadow,
+inset — внутренняя тень сверху; fill —
+фон, edge — рамка толщиной border (не меньше 1), radius — скругление всего
+этого; без fill и edge — прежний tone.
+Окно прокрутки (box со scroll, jtml/atom): дети рисуются на холсте-окне — куске
+того же буфера размером с коробку (как draw/regions), примитивы сами не
+рисуют за его краями (windowed); сетка точек — в координатах экрана (shift).
+Язык вида (docs/standards/biome/0018-design.md, решение автора 17.11.2026) — у палитры с
+lit: панель (box с fill panel и скруглением; плоские полосы — нет) рисуется с рамкой rim — на ступень светлее
+line, вместо edge line или без edge — и светом сверху (shapes.sheen); под
+всем draw кладёт сетку точек цветом rim, затухающую к краям (shapes.dots),
+и box с fill ground кладёт её же на свою площадь — фон остаётся фоном.
+lit — у тёмной палитры; светлая, сайт, алхимия и «Броня» — без него.
+LINE (draw/lines): тело — четырёхугольник толщиной border, наконечник — треугольник,
+края сглажены точной площадью растра (fonts/raster); до растра отрезок обрезается
+по краю экрана с запасом; без tone — цвет line.
+```
 
 ## Жители
 

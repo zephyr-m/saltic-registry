@@ -1,0 +1,207 @@
+-- read — текст JTML в дерево атомов (jtml/atom). Узел — объект с одним ключом-тегом:
+-- атом (box, text, field, slider, circle, line) или житель закрытой библиотеки
+-- (registry/libraries/graphics/draw/uiengine/library, решение автора 16.11.2026) — он
+-- разворачивается в своё тело (read/residents). Любой узел — "style": имя из словаря
+-- "styles" корня: свойства стиля ложатся под свойства узла (свои важнее), наследования
+-- нет. Пропущенное свойство — умолчание атома. Свойства каждого тега — README пакета,
+-- раздел «Разбор».
+-- Ошибки: чужой тег — UnknownComponent (нет в библиотеке), чужой параметр жителя —
+-- UnknownParam; box с children и layers сразу — ChildrenAndLayers, слой без имени —
+-- NamelessLayer, в "layers" не слой — NotLayer; чужое size — UnknownSize, weight —
+-- UnknownWeight, justify — UnknownJustify, align у box — UnknownAlign, corners —
+-- UnknownCorners, scroll — UnknownScroll; padding массивом не из четырёх чисел —
+-- BadPadding; at не из двух чисел — BadAt; стиля нет — UnknownStyle; у circle sweep
+-- вне 0…360 — BadSweep; у line нет at / to или не два числа — BadAt / BadTo, border < 1
+-- — BadBorder, чужой head — UnknownHead.
+--
+-- sheet_page(source) -> atom.Node корня; InvalidJtml (reader), UnknownAtom, NotAtom
+-- node(value, styles) -> atom.Node из прочитанного reader.Value; styles — словарь
+--     стилей корня (styles_of)
+-- Внутри: children_of, layers_of, layer — дети и слои box; дети: properties — свойства
+--     объекта и вид box (shaped), residents — житель в тело, charts — целое долей
+
+use core.str
+use core.group
+use registry.libraries.graphics.draw.uiengine.jtml.atom
+use registry.libraries.graphics.draw.uiengine.jtml.reader
+use registry.libraries.graphics.draw.uiengine.jtml.read.charts
+use registry.libraries.graphics.draw.uiengine.jtml.read.properties
+use registry.libraries.graphics.draw.uiengine.jtml.read.residents
+
+Read = Box {
+    reader_ops = Reader {},
+    atom_ops = Atom {},
+    charts_ops = Charts {},
+    properties_ops = Properties {},
+    residents_ops = Residents {}
+
+
+    skill sheet_page(source) {
+        @root = reader_ops.read_jtml(source)
+        out charts_ops.charted(node(root, styles_of(root)))
+    }
+
+    skill styles_of(root) {
+        ((root.kind == reader.Kind.JTML_OBJECT) == no) {
+            out reader.Value {}
+        }
+        out properties_ops.prop(group.get(root.items, 0), "styles")
+    }
+
+    skill children_of(props, styles) {
+        @found = properties_ops.prop(props, "children")
+        @nodes = []
+        (found.kind == reader.Kind.JTML_ARRAY) {
+            drum (found.items) {
+                nodes = group.add(nodes, node(group.get(found.items, beat), styles))
+            }
+        }
+        out nodes
+    }
+
+    skill layer(value, styles) {
+        ((value.kind == reader.Kind.JTML_OBJECT) == no) {
+            out error.NotLayer
+        }
+        ((group.get(value.keys, 0) == "layer") == no) {
+            out error.NotLayer
+        }
+        @props = properties_ops.styled(group.get(value.items, 0), styles)
+        @name = properties_ops.sheet_words(props, "name", "")
+        (name == "") {
+            out error.NamelessLayer
+        }
+        @flow = atom.Flow.COLUMN
+        (properties_ops.sheet_words(props, "flow", "column") == "row") {
+            flow = atom.Flow.ROW
+        }
+        @made = atom_ops.atom_frame(flow, 0, 0, 0, properties_ops.amount(props, "padding", 0), properties_ops.amount(props, "gap", atom.DEFAULT_GAP), 0, children_of(props, styles))
+        made.id = name
+        out properties_ops.shaped(made, props)
+    }
+
+    skill layers_of(props, styles) {
+        @found = properties_ops.prop(props, "layers")
+        @made = []
+        (found.kind == reader.Kind.JTML_ARRAY) {
+            drum (found.items) {
+                @item = group.get(found.items, beat)
+                made = group.add(made, layer(item, styles))
+            }
+        }
+        out made
+    }
+
+    skill node(value, styles) {
+        ((value.kind == reader.Kind.JTML_OBJECT) == no) {
+            out error.NotAtom
+        }
+        @tag = group.get(value.keys, 0)
+        @props = properties_ops.styled(group.get(value.items, 0), styles)
+        pick {
+            (tag == "box") {
+                @flow = atom.Flow.COLUMN
+                (properties_ops.sheet_words(props, "flow", "column") == "row") {
+                    flow = atom.Flow.ROW
+                }
+                @made = properties_ops.shaped(atom_ops.atom_frame(flow, properties_ops.amount(props, "width", 0), properties_ops.amount(props, "height", 0), properties_ops.amount(props, "grow", 0), properties_ops.amount(props, "padding", 0), properties_ops.amount(props, "gap", atom.DEFAULT_GAP), properties_ops.amount(props, "border", 0), children_of(props, styles)), props)
+                made.id = properties_ops.sheet_words(props, "id", "")
+                made.layers = layers_of(props, styles)
+                ((group.count(made.layers) > 0) ○ (group.count(made.children) > 0)) {
+                    out error.ChildrenAndLayers
+                }
+                out made
+            }
+            (tag == "text") {
+                @align = atom.Align.START
+                (properties_ops.sheet_words(props, "align", "") == "center") {
+                    align = atom.Align.CENTER
+                }
+                (properties_ops.sheet_words(props, "align", "") == "end") {
+                    align = atom.Align.END
+                }
+                @size = properties_ops.sheet_words(props, "size", "normal")
+                @pixels = properties_ops.amount(props, "size", 0)
+                (pixels > 0) {
+                    size = "normal"
+                }
+                (group.contains(["normal", "big", "huge"], size) == no) {
+                    out error.UnknownSize
+                }
+                @weight = properties_ops.sheet_words(props, "weight", "regular")
+                (group.contains(["regular", "bold"], weight) == no) {
+                    out error.UnknownWeight
+                }
+                out atom.Node {
+                    kind = atom.Kind.TEXT,
+                    id = properties_ops.sheet_words(props, "id", ""),
+                    value = properties_ops.sheet_words(props, "value", ""),
+                    align = align,
+                    grow = properties_ops.amount(props, "grow", 0),
+                    tone = properties_ops.sheet_words(props, "tone", ""),
+                    width = properties_ops.amount(props, "width", 0),
+                    size = size,
+                    weight = weight,
+                    cut = properties_ops.flag(props, "cut"),
+                    caps = properties_ops.flag(props, "caps"),
+                    mono = properties_ops.flag(props, "mono"),
+                    pixels = pixels,
+                    leading = properties_ops.amount(props, "leading", 0),
+                    fade = properties_ops.sheet_words(props, "fade", "")
+                }
+            }
+            (tag == "field") {
+                out atom.Node {
+                    kind = atom.Kind.FIELD,
+                    id = properties_ops.sheet_words(props, "id", ""),
+                    value = properties_ops.sheet_words(props, "value", ""),
+                    grow = properties_ops.amount(props, "grow", 0)
+                }
+            }
+            (tag == "circle") {
+                @size = properties_ops.amount(props, "size", 0)
+                @made = properties_ops.shaped(atom_ops.atom_frame(atom.Flow.COLUMN, size, size, properties_ops.amount(props, "grow", 0), properties_ops.amount(props, "padding", 0), properties_ops.amount(props, "gap", 0), properties_ops.amount(props, "border", 0), children_of(props, styles)), props)
+                made.kind = atom.Kind.CIRCLE
+                made.id = properties_ops.sheet_words(props, "id", "")
+                made.justify = "center"
+                made.cross = "center"
+                made.sweep = properties_ops.amount(props, "sweep", 360)
+                made.start = properties_ops.amount(props, "start", -90)
+                (made.sweep < 0) {
+                    out error.BadSweep
+                }
+                (made.sweep > 360) {
+                    out error.BadSweep
+                }
+                out made
+            }
+            (tag == "line") {
+                @made_line = atom.Node {
+                    kind = atom.Kind.LINE,
+                    at = properties_ops.pair(properties_ops.prop(props, "at")),
+                    to = properties_ops.pair(properties_ops.prop(props, "to")),
+                    border = properties_ops.amount(props, "border", 1),
+                    tone = properties_ops.sheet_words(props, "tone", ""),
+                    head = properties_ops.sheet_words(props, "head", "none")
+                }
+                (group.count(made_line.at) == 0) {
+                    out error.BadAt
+                }
+                (group.count(made_line.to) == 0) {
+                    out error.BadTo
+                }
+                (made_line.border < 1) {
+                    out error.BadBorder
+                }
+                (group.contains(["none", "end", "both"], made_line.head) == no) {
+                    out error.UnknownHead
+                }
+                out made_line
+            }
+            (tag == "slider") {
+                out atom_ops.slider(properties_ops.sheet_words(props, "id", ""), properties_ops.amount(props, "value", 0), properties_ops.amount(props, "min", 0), properties_ops.amount(props, "max", 100))
+            }
+        }
+        out node(residents_ops.unfolded(tag, props), styles)
+    }
+}

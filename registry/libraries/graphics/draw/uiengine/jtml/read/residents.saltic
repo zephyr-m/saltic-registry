@@ -1,0 +1,117 @@
+-- residents — житель закрытой библиотеки в тело для read (ребёнок read, 07.12.2026:
+-- Box Read перерос 12 навыков). {"имя": {"параметр": значение}} → тело жителя,
+-- "{параметр}" в теле — значение: целиком строка "{p}" — само значение (число,
+-- дерево, список; список посреди массива вклеивается — слот), внутри строки —
+-- текстом; непереданный параметр в списке детей — пусто, а не узел.
+--
+-- Residents — хозяин, без полей:
+-- unfolded(tag, props) -> reader.Value тела жителя с подставленными параметрами;
+--     UnknownComponent (нет в библиотеке), UnknownParam (чужой параметр)
+-- Внутри: sheet_filled(value, names, args) — подстановка; sheet_spoken(value) — текстом
+
+use core.group
+use registry.libraries.graphics.draw.uiengine.jtml.reader
+use registry.libraries.graphics.draw.uiengine.jtml.read.properties
+use registry.libraries.graphics.draw.uiengine.library
+
+Residents = Box {
+    reader_ops = Reader {},
+    library_ops = Library {},
+    properties_ops = Properties {}
+
+    skill sheet_spoken(value) {
+        pick {
+            (value.kind == reader.Kind.AMOUNT) {
+                out "{value.amount}"
+            }
+            (value.kind == reader.Kind.TRUTH) {
+                (value.truth == yes) {
+                    out "yes"
+                }
+                out "no"
+            }
+        }
+        out value.words
+    }
+
+    skill sheet_filled(value, names, args) {
+        pick {
+            (value.kind == reader.Kind.WORDS) {
+                @text = value.words
+                drum (names) {
+                    @name = group.get(names, beat)
+                    @arg = group.get(args, beat)
+                    (text == "\{{name}\}") {
+                        out arg
+                    }
+                    text = reader_ops.replaced(text, "\{{name}\}", sheet_spoken(arg))
+                }
+                out reader.Value {
+                    kind = reader.Kind.WORDS,
+                    words = text
+                }
+            }
+            (value.kind == reader.Kind.JTML_ARRAY) {
+                @items = []
+                drum (value.items) {
+                    @item = group.get(value.items, beat)
+                    @made = sheet_filled(item, names, args)
+                    @spliced = no
+                    ((item.kind == reader.Kind.WORDS) ○ (made.kind == reader.Kind.JTML_ARRAY)) {
+                        items = group.concat(items, made.items)
+                        spliced = yes
+                    }
+                    (made.kind == reader.Kind.NOTHING) {
+                        spliced = yes
+                    }
+                    (spliced == no) {
+                        items = group.add(items, made)
+                    }
+                }
+                out reader.Value {
+                    kind = reader.Kind.JTML_ARRAY,
+                    items = items
+                }
+            }
+            (value.kind == reader.Kind.JTML_OBJECT) {
+                @items = []
+                drum (value.items) {
+                    @item_2 = group.get(value.items, beat)
+                    items = group.add(items, sheet_filled(item_2, names, args))
+                }
+                out reader.Value {
+                    kind = reader.Kind.JTML_OBJECT,
+                    keys = value.keys,
+                    items = items
+                }
+            }
+        }
+        out value
+    }
+
+    skill unfolded(tag, props) {
+        @source = library_ops.library_find(tag) rescue |err| {
+            out error.UnknownComponent
+        }
+        @declared = reader_ops.read_jtml(source)
+        @about = group.get(declared.items, 0)
+        @listed = properties_ops.prop(about, "params")
+        @names = []
+        drum (listed.items) {
+            @item = group.get(listed.items, beat)
+            names = group.add(names, item.words)
+        }
+        drum (props.keys) {
+            @key = group.get(props.keys, beat)
+            (group.contains(names, key) == no) {
+                out error.UnknownParam
+            }
+        }
+        @args = []
+        drum (names) {
+            @name = group.get(names, beat)
+            args = group.add(args, properties_ops.prop(props, name))
+        }
+        out sheet_filled(properties_ops.prop(about, "body"), names, args)
+    }
+}

@@ -1,0 +1,189 @@
+-- lines — рисунок атома LINE (общий для atoms и regions, решение автора 07.12.2026: линия с
+-- наконечником — стрелки Infinity Mind, Нодус, графики, схемы). Тело —
+-- четырёхугольник толщиной border вдоль отрезка, наконечник — треугольник; края
+-- сглажены точной площадью растра букв (fonts/raster, как углы shapes.arc_corner):
+-- тело и наконечники — одна маска, обход у всех в одну сторону. Ось линии — через
+-- центры точек концов. До растра отрезок обрезается по краю экрана с запасом
+-- reach (по сторонам по очереди): маска не больше экрана, видимая часть — вся;
+-- наконечник рисуется только у конца, который остался внутри запаса.
+-- Наконечник: длина HEAD_LONG толщин, полуширина HEAD_WIDE толщин, не меньше
+-- HEAD_LEAST и HEAD_LEAST / 2; на линии короче — не длиннее её (у двух — половины);
+-- тело — от основания до основания; конец без наконечника — квадратный: тело
+-- выходит за него на полтолщины (как у отрезка Брезенхема, обе крайние точки
+-- закрашены). Концы совпали — ничего.
+--
+-- Lines — хозяин, без полей:
+-- ends(node, place) -> [x0, y0, x1, y1] на экране: начало — место узла (at),
+--     конец — со сдвигом to − at
+-- line(screen, ends, border, head, color) — линия; head "none" | "end" | "both"
+-- reach(border, head) -> на сколько точек фигура выходит за рамку концов
+-- Внутри: barb(border) -> [длина, полуширина] наконечника; side(cut, axis, limit,
+--     sign) -> отрезок [x0, y0, x1, y1, цел0, цел1] по одну сторону прямой (цел —
+--     1, если конец не срезан; [] — весь за ней); edges(points, found) — края
+--     многоугольника для растра (y вверх, без горизонтальных); painted(screen,
+--     made, color) — маска на экран
+
+use core.group
+use core.bytes
+use core.num
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.write.fonts.raster
+use registry.libraries.graphics.draw.uiengine.jtml.atom
+
+HEAD_LONG = 4
+HEAD_WIDE = 2
+HEAD_LEAST = 8
+
+Lines = Box {
+    graphics_ops = Graphics {},
+    raster_ops = Raster {}
+
+    skill ends(node, place) {
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        out [x, y, x + group.get(node.to, 0) - group.get(node.at, 0), y + group.get(node.to, 1) - group.get(node.at, 1)]
+    }
+
+    skill barb(border) {
+        @long = border * HEAD_LONG
+        (long < HEAD_LEAST) {
+            long = HEAD_LEAST
+        }
+        @half = border * HEAD_WIDE
+        (half < HEAD_LEAST / 2) {
+            half = HEAD_LEAST / 2
+        }
+        out [long, half]
+    }
+
+    skill reach(border, head) {
+        @far = border / 2 + 1
+        (head == "none") {
+            out far
+        }
+        @tip = barb(border)
+        (group.get(tip, 0) + 1 > far) {
+            far = group.get(tip, 0) + 1
+        }
+        out far
+    }
+
+    skill side(cut, axis, limit, sign) {
+        (group.count(cut) == 0) {
+            out []
+        }
+        @a = sign * (group.get(cut, axis) - limit)
+        @b = sign * (group.get(cut, 2 + axis) - limit)
+        ((a < 0) ○ (b < 0)) {
+            out []
+        }
+        ((a >= 0) ○ (b >= 0)) {
+            out cut
+        }
+        @other = 1 - axis
+        @from_main = group.get(cut, axis)
+        @from_other = group.get(cut, other)
+        @to_main = group.get(cut, 2 + axis)
+        @to_other = group.get(cut, 2 + other)
+        @cross = from_other + (to_other - from_other) * (limit - from_main) / (to_main - from_main)
+        @end = 0
+        (b < 0) {
+            end = 2
+        }
+        @made = group.replaced(cut, end + axis, limit)
+        made = group.replaced(made, end + other, cross)
+        out group.replaced(made, 4 + end / 2, 0)
+    }
+
+    skill edges(points, found) {
+        @made = found
+        @count = group.count(points)
+        drum (count) {
+            @from = group.get(points, beat)
+            @to = group.get(points, (beat + 1) % count)
+            ((group.get(from, 1) == group.get(to, 1)) == no) {
+                made = group.add(made, [group.get(from, 0), 0 - group.get(from, 1), group.get(to, 0), 0 - group.get(to, 1)])
+            }
+        }
+        out made
+    }
+
+    skill painted(screen, made, color) {
+        drum (made.height) {
+            @row = 0 - made.top + beat
+            @line = beat * made.width
+            drum (made.width) {
+                @alpha = bytes.get(made.mask, line + beat)
+                (alpha > 0) {
+                    graphics_ops.gfx_blend(screen, made.left + beat, row, 1, 1, color, alpha)
+                }
+            }
+        }
+        out none
+    }
+
+    skill line(screen, ends, border, head, color) {
+        @fine = raster.FINE
+        @dx = (group.get(ends, 2) - group.get(ends, 0)) * fine
+        @dy = (group.get(ends, 3) - group.get(ends, 1)) * fine
+        @length = num.root(dx * dx + dy * dy)
+        ((length == 0) ○○ (border <= 0)) {
+            out none
+        }
+        @margin = reach(border, head) * fine
+        @cut = [group.get(ends, 0) * fine + fine / 2, group.get(ends, 1) * fine + fine / 2, group.get(ends, 2) * fine + fine / 2, group.get(ends, 3) * fine + fine / 2, 1, 1]
+        cut = side(cut, 0, 0 - margin, 1)
+        cut = side(cut, 0, screen.width * fine + margin, -1)
+        cut = side(cut, 1, 0 - margin, 1)
+        cut = side(cut, 1, screen.height * fine + margin, -1)
+        (group.count(cut) == 0) {
+            out none
+        }
+        @x0 = group.get(cut, 0)
+        @y0 = group.get(cut, 1)
+        @x1 = group.get(cut, 2)
+        @y1 = group.get(cut, 3)
+        @tip = barb(border)
+        @long = group.get(tip, 0) * fine
+        @wide = group.get(tip, 1) * fine
+        @first = ((head == "both") ○ (group.get(cut, 4) == 1))
+        @last = (((head == "none") == no) ○ (group.get(cut, 5) == 1))
+        @most = length
+        (head == "both") {
+            most = length / 2
+        }
+        (long > most) {
+            long = most
+        }
+        @found = []
+        @shaft = ((x1 - x0) * dx + (y1 - y0) * dy) / length
+        @half = border * fine / 2
+        @back0 = 0 - half
+        @back1 = 0 - half
+        (first == yes) {
+            back0 = long
+            @base_x = x0 + dx * long / length
+            @base_y = y0 + dy * long / length
+            found = edges([[base_x + dy * wide / length, base_y - dx * wide / length], [x0, y0], [base_x - dy * wide / length, base_y + dx * wide / length]], found)
+        }
+        (last == yes) {
+            back1 = long
+            @base_x = x1 - dx * long / length
+            @base_y = y1 - dy * long / length
+            found = edges([[base_x - dy * wide / length, base_y + dx * wide / length], [x1, y1], [base_x + dy * wide / length, base_y - dx * wide / length]], found)
+        }
+        (shaft - back0 - back1 > 0) {
+            @off_x = 0 - dy * half / length
+            @off_y = dx * half / length
+            @from_x = x0 + dx * back0 / length
+            @from_y = y0 + dy * back0 / length
+            @to_x = x1 - dx * back1 / length
+            @to_y = y1 - dy * back1 / length
+            found = edges([[from_x + off_x, from_y + off_y], [to_x + off_x, to_y + off_y], [to_x - off_x, to_y - off_y], [from_x - off_x, from_y - off_y]], found)
+        }
+        (group.count(found) == 0) {
+            out none
+        }
+        out painted(screen, raster_ops.raster_filled(found), color)
+    }
+}
