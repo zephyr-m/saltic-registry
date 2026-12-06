@@ -1,0 +1,121 @@
+-- sha3 — проверка SHA3-256, SHA3-512, SHAKE128, SHAKE256 против Python hashlib
+-- (cases.saltic, делает workbench/references/sha3.py): пустое, «abc», 200 байт
+-- 0xA3, длины вокруг rate, случайные, 3000 байт; SHAKE — вывод 0, 1, 32, 168,
+-- 500 байт; выжимание кусками = выжиманию целиком; миллион «a» — с замером.
+--
+-- Checks { text } — text — hex.Hex
+--     wrong(hash, rows) -> сколько хешей [сообщение, ответ] разошлись
+--     shaken(xof, rows) -> сколько выводов [сообщение, длина, ответ] разошлись
+--     pieces(xof, rows, sizes) -> сколько выводов 500 байт, выжатых кусками
+--         sizes, разошлись с ответом
+-- program() -> none; TestsFailed
+
+use io
+use core.str
+use core.time
+use core.bytes
+use core.group
+use craft.mantis
+use registry.libraries.security.seal.sha3.sha3
+use registry.libraries.security.seal.sha3.shake
+use registry.libraries.data.encode.hex.hex
+use registry.libraries.security.seal.sha3.checks.cases
+
+Checks = Box {
+    text = Hex {}
+
+    skill wrong(hash, rows) {
+        @missed = 0
+        drum (rows) {
+            @case = group.get(rows, beat)
+            @got = text.encode(hash.digest(text.decode(group.get(case, 0))))
+            ((got == group.get(case, 1)) == no) {
+                missed = missed + 1
+                @size = str.bytes(group.get(case, 0)) / 2
+                io.show("  расхождение на сообщении {size} байт")
+            }
+        }
+        out missed
+    }
+
+    skill shaken(xof, rows) {
+        @missed = 0
+        drum (rows) {
+            @case = group.get(rows, beat)
+            @length = group.get(case, 1)
+            @got = text.encode(xof.hash(text.decode(group.get(case, 0)), length))
+            ((got == group.get(case, 2)) == no) {
+                missed = missed + 1
+                @size = str.bytes(group.get(case, 0)) / 2
+                io.show("  расхождение: сообщение {size} байт, вывод {length}")
+            }
+        }
+        out missed
+    }
+
+    skill pieces(xof, rows, sizes) {
+        @missed = 0
+        drum (rows) {
+            @case = group.get(rows, beat)
+            (group.get(case, 1) == 500) {
+                @soaked = xof.absorb(text.decode(group.get(case, 0)))
+                @parts = []
+                drum (sizes) {
+                    parts = group.add(parts, soaked.squeeze(group.get(sizes, beat)))
+                }
+                @got = text.encode(bytes.joined(parts))
+                ((got == group.get(case, 2)) == no) {
+                    missed = missed + 1
+                    io.show("  кусками разошлось: случай {beat}")
+                }
+            }
+        }
+        out missed
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @probe = Checks {}
+    @code = Hex {}
+    @short = Sha3 {}
+    @long = Sha3 {
+        size = 64
+    }
+    @weak = Shake {}
+    @strong = Shake {
+        strength = 256
+    }
+    @wrong = probe.wrong(short, cases.SHA256)
+    @count = group.count(cases.SHA256)
+    io.show("sha3-256: сообщений {count}, расхождений {wrong}")
+    exam.equal("SHA3-256 как у Python hashlib", wrong, 0)
+    wrong = probe.wrong(long, cases.SHA512)
+    count = group.count(cases.SHA512)
+    io.show("sha3-512: сообщений {count}, расхождений {wrong}")
+    exam.equal("SHA3-512 как у Python hashlib", wrong, 0)
+    wrong = probe.shaken(weak, cases.SHAKE128)
+    count = group.count(cases.SHAKE128)
+    io.show("shake128: выводов {count}, расхождений {wrong}")
+    exam.equal("SHAKE128 как у Python hashlib", wrong, 0)
+    wrong = probe.shaken(strong, cases.SHAKE256)
+    count = group.count(cases.SHAKE256)
+    io.show("shake256: выводов {count}, расхождений {wrong}")
+    exam.equal("SHAKE256 как у Python hashlib", wrong, 0)
+    @blocks = probe.pieces(weak, cases.SHAKE128, [168, 168, 164])
+    exam.equal("SHAKE128 блоками по 168 = целиком", blocks, 0)
+    @odd = probe.pieces(weak, cases.SHAKE128, [0, 1, 7, 160, 3, 329])
+    exam.equal("SHAKE128 неровными кусками = целиком", odd, 0)
+    @deep = probe.pieces(strong, cases.SHAKE256, [136, 1, 135, 228])
+    exam.equal("SHAKE256 кусками = целиком", deep, 0)
+    @million = bytes.new(1000000)
+    drum (1000000) {
+        bytes.set(million, beat, 97)
+    }
+    @start = time.now()
+    @sum = short.digest(million)
+    @spent = time.now() - start
+    io.show("sha3-256 от миллиона «a»: {spent} мс")
+    exam.equal("SHA3-256 миллиона «a» (FIPS 202)", code.encode(sum), cases.MILLION)
+    out exam.done()
+}

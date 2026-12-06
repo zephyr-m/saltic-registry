@@ -1,0 +1,47 @@
+-- sponge — губка после впитывания: выжимает байты кусками любой длины, сама
+-- переставляет состояние, когда блок (rate байт) кончился. Своё состояние у
+-- каждой губки, общего нет: ML-KEM читает SHAKE128 блоками по 168 байт —
+-- squeeze(168) раз за разом. Выжать кусками = выжать целиком.
+--
+-- Sponge { press, lanes, used } — press — keccak.Keccak (rate губки); lanes —
+--     25 дорожек [hi, lo] после впитывания; used — сколько байт текущего блока
+--     уже отдано. Сама не собирается: её дают Shake.absorb и Sha3.digest
+--     squeeze(length) -> следующие length байт; BadLength — length меньше нуля
+--     octet(at) — внутри: байт at текущего блока
+
+use core.num
+use core.bytes
+use core.group
+use registry.libraries.security.seal.sha3.keccak
+
+Sponge = Box {
+    press = Keccak {},
+    lanes = [],
+    used = 0
+
+    skill octet(at) {
+        @word = group.get(lanes, at / 8)
+        @place = at % 8
+        @half = group.get(word, 1)
+        (place >= 4) {
+            half = group.get(word, 0)
+        }
+        out num.and(num.shift_right(half, (place % 4) * 8), 255)
+    }
+
+    skill squeeze(length) {
+        (length < 0) {
+            out error.BadLength
+        }
+        @made = bytes.new(length)
+        drum (length) {
+            (used == press.rate) {
+                lanes = press.permute(lanes)
+                used = 0
+            }
+            bytes.set(made, beat, octet(used))
+            used = used + 1
+        }
+        out made
+    }
+}
