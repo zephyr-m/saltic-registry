@@ -15,6 +15,7 @@
 #   [«bad», hex] — не сертификат: разбор должен дать ошибку
 #   python3 -I workbench/references/x509.py
 import os, ssl, subprocess, tempfile, time
+import ipaddress
 
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "security", "vouch", "x509", "checks")
 BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
@@ -179,6 +180,53 @@ hosts = [
 ]
 for names, host in hosts:
     rows.append(["host", names, host, "yes" if matches([n for n in names.split(",") if n], host) else "no"])
+
+# с x509 6 — адреса IP в subjectAltName (RFC 5280 §4.2.1.6: GeneralName [7], 4 байта IPv4,
+# 16 — IPv6; RFC 6125: хост-адрес сверяется байтами, имена DNS и «*» к нему не идут):
+#   [«addresses», hex DER, hex адресов через «,», имена DNS через «,»] — разбор; адреса
+#    сверены с ssl (subjectAltName «IP Address» → ipaddress.packed)
+#   [«sited», имена через «,», hex адресов через «,», хост, yes/no] — хост-адрес IPv4 или
+#    IPv6 в любой записи («::», регистр, хвост IPv4, «[…]») — ipaddress, иначе имя — matches
+def sited(names, addresses, host):
+    plain = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        wanted = ipaddress.ip_address(plain).packed
+    except ValueError:
+        return matches(names, host)
+    return wanted in addresses
+
+with tempfile.TemporaryDirectory() as work:
+    for name, san in [("v4", "IP:127.0.0.1,IP:10.0.0.2"), ("v6", "IP:2001:db8::1,IP:::1,IP:::ffff:127.0.0.1"),
+                      ("mixed", "DNS:mixed.test,IP:192.168.1.10,DNS:*.mixed.test,IP:fe80::abcd")]:
+        pem = made(work, name, ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"], "/CN=" + name + ".test", 30, ["subjectAltName=" + san])
+        der = ssl.PEM_cert_to_DER_cert(pem)
+        row = fields(der)
+        cross(pem, row, work)
+        path = os.path.join(work, "one.pem")
+        told = ssl._ssl._test_decode_cert(path)
+        packed = [ipaddress.ip_address(v.strip()).packed for k, v in told.get("subjectAltName", ()) if k == "IP Address"]
+        assert [ipaddress.ip_address(v[3:]).packed for v in san.split(",") if v.startswith("IP:")] == packed, (name, packed)
+        rows.append(["addresses", der.hex(), ",".join(p.hex() for p in packed), row[10]])
+
+four = [ipaddress.ip_address(a).packed for a in ["127.0.0.1", "10.0.0.2"]]
+six = [ipaddress.ip_address(a).packed for a in ["2001:db8::1", "::1", "::ffff:127.0.0.1"]]
+both = [ipaddress.ip_address(a).packed for a in ["192.168.1.10", "fe80::abcd"]]
+places = [
+    ("", four, "127.0.0.1"), ("", four, "10.0.0.2"), ("", four, "10.0.0.3"), ("", four, "127.0.0.1."),
+    ("", four, "localhost"), ("", four, "::ffff:127.0.0.1"), ("", four, "0127.0.0.1"),
+    ("", six, "::1"), ("", six, "0:0:0:0:0:0:0:1"), ("", six, "[::1]"), ("", six, "2001:DB8::1"),
+    ("", six, "2001:db8:0:0:0:0:0:1"), ("", six, "2001:0db8:0000::0001"), ("", six, "2001:db8::2"), ("", six, "::"),
+    ("", six, "::ffff:127.0.0.1"), ("", six, "::FFFF:7f00:1"), ("", six, "127.0.0.1"), ("", six, "1::2::3"),
+    ("", six, "12345::1"), ("", six, "1:2:3:4:5:6:7:8:9"), ("", six, "[::1"),
+    ("mixed.test,*.mixed.test", both, "192.168.1.10"), ("mixed.test,*.mixed.test", both, "192.168.1.11"),
+    ("mixed.test,*.mixed.test", both, "fe80::abcd"), ("mixed.test,*.mixed.test", both, "[FE80:0:0:0:0:0:0:ABCD]"),
+    ("mixed.test,*.mixed.test", both, "mixed.test"), ("mixed.test,*.mixed.test", both, "a.mixed.test"),
+    ("mixed.test,*.mixed.test", both, "::ffff:192.168.1.10"),
+    ("127.0.0.1,*.0.0.1", [], "127.0.0.1"), ("127.0.0.1,*.0.0.1", [], "1.0.0.1"),
+]
+for names, addresses, host in places:
+    rows.append(["sited", names, ",".join(a.hex() for a in addresses), host,
+                 "yes" if sited([n for n in names.split(",") if n], addresses, host) else "no"])
 
 rows.append(["bad", last[:40].hex()])
 rows.append(["bad", "020101"])

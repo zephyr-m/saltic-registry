@@ -1,27 +1,27 @@
 -- x509 — разбор сертификата X.509 (RFC 5280) из DER поверх asn1: кому выдан и
 -- кем (CN и сырые имена — для цепочки), сроки, ключ (алгоритм, кривая, байты),
--- имена DNS (subjectAltName), CA ли (basicConstraints), keyUsage, extendedKeyUsage,
--- какие расширения критические (с x509 4), подпись и подписанная часть TBS — для
--- проверки подписи и правил цепочки (решает trust, x509 — только факты).
--- Совпадение имени хоста по RFC 6125: только subjectAltName (CN не смотрим),
--- звёздочка — одна левая метка. Кирпич TLS 1.3 (решение автора 04.12.2026).
--- Подпись НЕ проверяет.
+-- имена DNS и адреса IP (subjectAltName; IP — с x509 6), CA ли (basicConstraints),
+-- keyUsage, extendedKeyUsage, какие расширения критические (с x509 4), подпись и
+-- подписанная часть TBS — для подписи и правил цепочки (решает trust, x509 — факты).
+-- Совпадение хоста по RFC 6125: только subjectAltName (CN не смотрим), звёздочка —
+-- одна левая метка; хост-адрес IP — байтами с iPAddress (ребёнок literal).
+-- Кирпич TLS 1.3 (решение автора 04.12.2026). Подпись НЕ проверяет.
 --
 -- Certificate { version, serial, signed_with, issuer, subject, issuer_name,
---     subject_name, since, until, key_kind, key_curve, key, names, authority,
---     path_most, usage, purposes, critical, tbs, tbs_start, signature } — версия
---     (1…3), серийный номер (байты как есть), OID подписи, выдавший и владелец
+--     subject_name, since, until, key_kind, key_curve, key, names, addresses,
+--     authority, path_most, usage, purposes, critical, tbs, tbs_start, signature }
+--     — версия (1…3), серийный (байты как есть), OID подписи, выдавший и владелец
 --     (сырой DER Name), их CN, сроки «ГГГГММДДЧЧММССZ», OID ключа и кривой («» у
---     RSA), байты ключа, имена DNS, CA ли, pathlen (−1 — нет), keyUsage — первый
---     байт битов (128 — digitalSignature, 4 — keyCertSign; −1 — нет расширения),
---     OID extendedKeyUsage, OID критических расширений, байты TBS и где они
---     начинаются, байты подписи
--- X509 { reader, digits } — reader — asn1.Asn1, digits — craft.text.parse
+--     RSA), байты ключа, имена DNS, адреса IP (байты, 4 или 16), CA ли, pathlen
+--     (−1 — нет), keyUsage — первый байт битов (128 — digitalSignature, 4 —
+--     keyCertSign; −1 — нет), OID EKU, OID критических, байты TBS и начало, подпись
+-- X509 { reader, digits, place } — asn1.Asn1, craft.text.parse, literal.Literal
 --     certificate(data) -> Certificate; BadCertificate, BadDer (asn1)
---     matches(certificate, host) -> yes, если хост подходит под имена DNS
+--     matches(certificate, host) -> yes, если хост подходит: адрес IP — под
+--         адреса байтами, имя — под имена DNS (к адресу имена и «*» не идут)
 -- Внутри: part(items, index) -> элемент или BadCertificate; moment(data, node)
 --     -> срок; common(data, name) -> CN или «»; extended(data, holder, made) —
---     имена, CA, keyUsage, EKU и критические из расширений; fits(name, host) ->
+--     имена, адреса, CA, keyUsage, EKU, критические из расширений; fits(name, host) ->
 --     yes, если одно имя подходит;
 --     OID_* — расширения и CN; SEQUENCE, OID, BOOLEAN, INTEGER — теги
 
@@ -30,6 +30,7 @@ use core.bytes
 use core.group
 use craft.text.parse
 use tarantul.asn1.asn1
+use literal
 
 SEQUENCE = 16
 OID = 6
@@ -56,6 +57,7 @@ Certificate = Box {
     key_curve = "",
     key = bytes.new(0),
     names = [],
+    addresses = [],
     authority = no,
     path_most = -1,
     usage = -1,
@@ -68,7 +70,8 @@ Certificate = Box {
 
 X509 = Box {
     reader = Asn1 {},
-    digits = Parse {}
+    digits = Parse {},
+    place = Literal {}
 
     skill part(items, index) {
         (index >= group.count(items)) {
@@ -137,6 +140,9 @@ X509 = Box {
                     @one = group.get(general, beat)
                     ((one.kind == 2) ○ (one.tag == 2)) {
                         made.names = group.add(made.names, str.from_bytes(reader.octets(data, one)))
+                    }
+                    ((one.kind == 2) ○ (one.tag == 7)) {
+                        made.addresses = group.add(made.addresses, reader.octets(data, one))
                     }
                 }
             }
@@ -232,6 +238,15 @@ X509 = Box {
     }
 
     skill matches(certificate, host) {
+        @numeric = place.pinpointed(host)
+        (bytes.count(numeric) > 0) {
+            drum (certificate.addresses) {
+                (bytes.same(group.get(certificate.addresses, beat), numeric) == yes) {
+                    out yes
+                }
+            }
+            out no
+        }
         @plain = str.lower(host)
         (str.ends_with(plain, ".") == yes) {
             plain = str.slice(plain, 0, str.bytes(plain) - 1)

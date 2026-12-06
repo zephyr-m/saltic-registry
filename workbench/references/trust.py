@@ -318,6 +318,44 @@ with tempfile.TemporaryDirectory() as work:
     assert verified and status == "good"
     rows.append(["ocsp", NOW, der(held[1]).hex() + "," + der(big[1]).hex(), response.hex(), "good"])
 
+    # с trust 13 — хост-адрес IP (RFC 5280 §4.2.1.6, RFC 6125 §6.2.1; x509 6): сверка байтами
+    # с iPAddress subjectAltName, промах — WrongHost; openssl verify -verify_ip / -verify_hostname
+    # подтверждает. И недоверие к центрам на ECDSA P-256 с 15.03.2027 (решение Chrome):
+    # промежуточный или корень на P-256 — DistrustedCaKey с этой даты, до неё — yes; лист на
+    # P-256 и центры на P-384 / RSA — yes; openssl verify -attime подтверждает, что цепочки
+    # иначе верны (недоверия к P-256 в openssl нет).
+    def checked(top, links, leaf, host, at):
+        command = ["openssl", "verify", "-purpose", "sslserver", "-CAfile", top[1], "-attime", str(calendar.timegm(time.strptime(at, "%Y%m%d%H%M%SZ")))]
+        for link in links:
+            command += ["-untrusted", link[1]]
+        if host[0].isdigit() or ":" in host:
+            command += ["-verify_ip", host.strip("[]")]
+        else:
+            command += ["-verify_hostname", host]
+        return subprocess.run(command + [leaf[1]], capture_output=True).returncode == 0
+    top = root(work, "root-ip", "prime256v1")
+    middle = issued(work, "middle-ip", "prime256v1", top, CA)
+    leaf = issued(work, "leaf-ip", "prime256v1", middle, "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:shop.test,IP:127.0.0.1,IP:2001:db8::1\n")
+    only = issued(work, "leaf-ip4", "prime256v1", middle, "basicConstraints=critical,CA:FALSE\nsubjectAltName=IP:10.1.2.3\n")
+    for holder, host, wanted in [(leaf, "127.0.0.1", "yes"), (leaf, "2001:db8::1", "yes"), (leaf, "[2001:DB8:0:0:0:0:0:1]", "yes"),
+                                 (leaf, "shop.test", "yes"), (leaf, "127.0.0.2", "WrongHost"), (leaf, "2001:db8::2", "WrongHost"),
+                                 (only, "10.1.2.3", "yes"), (only, "::ffff:10.1.2.3", "WrongHost"), (only, "shop.test", "WrongHost")]:
+        assert checked(top, [middle], holder, host, NOW) == (wanted == "yes"), (host, wanted)
+        rows.append(["chain", host, NOW, der(top[1]).hex(), ",".join([der(holder[1]).hex(), der(middle[1]).hex()]), wanted])
+    BEFORE, SINCE, AFTER = "20270314235959Z", "20270315000000Z", "20270401000000Z"
+    for name, kinds, digests, wanted in [("all256", ["prime256v1", "prime256v1", "prime256v1"], ["sha256", "sha256", "sha256"], "DistrustedCaKey"),
+                                         ("middle256", ["secp384r1", "prime256v1", "prime256v1"], ["sha384", "sha384", "sha256"], "DistrustedCaKey"),
+                                         ("root256", ["prime256v1", "secp384r1", "prime256v1"], ["sha256", "sha256", "sha384"], "DistrustedCaKey"),
+                                         ("all384", ["secp384r1", "secp384r1", "prime256v1"], ["sha384", "sha384", "sha384"], "yes"),
+                                         ("rsa", ["rsa", "rsa", "prime256v1"], ["sha256", "sha256", "sha256"], "yes")]:
+        top = root(work, "root-" + name, kinds[0], digests[0])
+        middle = issued(work, "middle-" + name, kinds[1], top, CA, digest=digests[1])
+        leaf = issued(work, "leaf-" + name, kinds[2], middle, LEAF, digest=digests[2])
+        chain = ",".join([der(leaf[1]).hex(), der(middle[1]).hex()])
+        for at, told_wanted in [(BEFORE, "yes"), (SINCE, wanted), (AFTER, wanted)]:
+            assert checked(top, [middle], leaf, "shop.test", at), (name, at)
+            rows.append(["chain", "shop.test", at, der(top[1]).hex(), chain, told_wanted])
+
 lines = ["-- cases — эталоны для trust (делает workbench/references/trust.py, руками не править).", "", "CASES = ["]
 for i, row in enumerate(rows):
     tail = "," if i < len(rows) - 1 else ""

@@ -1,0 +1,138 @@
+-- literal — адрес IP вместо имени хоста (IP-literal, RFC 3986 §3.2.2) → байты,
+-- как в iPAddress subjectAltName (RFC 5280 §4.2.1.6: 4 байта IPv4, 16 — IPv6);
+-- сверка с сертификатом — байтами, не текстом (RFC 6125 §6.2.1). С x509 6.
+-- IPv4 — только «a.b.c.d» десятичными без ведущих нулей (как ipaddress Python;
+-- «010.0.0.1» — имя, не адрес); IPv6 — любая запись RFC 4291 §2.2: регистр,
+-- «::» (одно на адрес, ноль и больше групп нулей), хвост IPv4, «[…]» вокруг.
+--
+-- Literal { digits } — digits — craft.text.parse
+--     pinpointed(host) -> 4 байта (IPv4), 16 байт (IPv6) или пусто — не адрес
+-- Внутри: fourfold(text) -> 4 байта или пусто; sixteenfold(text) -> 16 байт или
+--     пусто; hextets(piece) -> группа чисел 0…65535 части между «::» (хвост
+--     IPv4 — два числа); NotAddress
+-- GROUPS — групп в IPv6; OCTET_MOST — наибольший байт; HEXTET_DIGITS — цифр в группе
+
+use core.str
+use core.bytes
+use core.group
+use craft.text.parse
+
+GROUPS = 8
+OCTET_MOST = 255
+HEXTET_DIGITS = 4
+
+Literal = Box {
+    digits = Parse {}
+
+    skill fourfold(text) {
+        @parts = str.split(text, ".")
+        ((group.count(parts) == 4) == no) {
+            out bytes.new(0)
+        }
+        @made = bytes.new(4)
+        drum (parts) {
+            @part = group.get(parts, beat)
+            @size = str.bytes(part)
+            ((size == 0) ○○ (size > 3)) {
+                out bytes.new(0)
+            }
+            ((size > 1) ○ (str.get(part, 0) == "0")) {
+                out bytes.new(0)
+            }
+            @value = digits.parse_number(part) rescue |err| {
+                out bytes.new(0)
+            }
+            (value > OCTET_MOST) {
+                out bytes.new(0)
+            }
+            bytes.set(made, beat, value)
+        }
+        out made
+    }
+
+    skill hextets(piece) {
+        @found = []
+        (str.bytes(piece) == 0) {
+            out found
+        }
+        @parts = str.split(piece, ":")
+        drum (parts) {
+            @part = group.get(parts, beat)
+            @dotted = ((beat == group.count(parts) - 1) ○ (str.contains(part, ".") == yes))
+            (dotted == yes) {
+                @four = fourfold(part)
+                (bytes.count(four) == 0) {
+                    out error.NotAddress
+                }
+                found = group.add(found, bytes.get(four, 0) * 256 + bytes.get(four, 1))
+                found = group.add(found, bytes.get(four, 2) * 256 + bytes.get(four, 3))
+            }
+            (dotted == no) {
+                @size = str.bytes(part)
+                ((size == 0) ○○ (size > HEXTET_DIGITS)) {
+                    out error.NotAddress
+                }
+                @value = digits.parse_hex(part) rescue |err| {
+                    out error.NotAddress
+                }
+                found = group.add(found, value)
+            }
+        }
+        out found
+    }
+
+    skill sixteenfold(text) {
+        @plain = text
+        ((str.starts_with(plain, "[") == yes) ○ (str.ends_with(plain, "]") == yes)) {
+            plain = str.slice(plain, 1, str.bytes(plain) - 1)
+        }
+        (str.contains(plain, ":") == no) {
+            out bytes.new(0)
+        }
+        @halves = str.split(plain, "::")
+        @joined = group.count(halves)
+        (joined > 2) {
+            out bytes.new(0)
+        }
+        ((joined == 2) ○ (str.contains(group.get(halves, 0), ".") == yes)) {
+            out bytes.new(0)
+        }
+        @head = hextets(group.get(halves, 0)) rescue |err| {
+            out bytes.new(0)
+        }
+        @tail = []
+        (joined == 2) {
+            tail = hextets(group.get(halves, 1)) rescue |err| {
+                out bytes.new(0)
+            }
+        }
+        @gap = GROUPS - group.count(head) - group.count(tail)
+        ((joined == 1) ○ ((gap == 0) == no)) {
+            out bytes.new(0)
+        }
+        ((joined == 2) ○ (gap < 1)) {
+            out bytes.new(0)
+        }
+        @made = bytes.new(GROUPS * 2)
+        drum (head) {
+            @value = group.get(head, beat)
+            bytes.set(made, beat * 2, value / 256)
+            bytes.set(made, beat * 2 + 1, value % 256)
+        }
+        @from = GROUPS - group.count(tail)
+        drum (tail) {
+            @value = group.get(tail, beat)
+            bytes.set(made, (from + beat) * 2, value / 256)
+            bytes.set(made, (from + beat) * 2 + 1, value % 256)
+        }
+        out made
+    }
+
+    skill pinpointed(host) {
+        @four = fourfold(host)
+        (bytes.count(four) == 4) {
+            out four
+        }
+        out sixteenfold(host)
+    }
+}

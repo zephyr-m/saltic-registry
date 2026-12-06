@@ -13,17 +13,20 @@
 --     attested(der, scheme, signature, data), spoken(der, scheme, signature,
 --         hashed) — подписи (attestation.attested / spoken)
 --     vouched(chain, host, now) -> yes — цепочка DER (первым — сервер) ведёт к
---         корню (now — «ГГГГММДДЧЧММССZ»); WrongHost, Expired, BadUsage (лист),
---         BadChain (подпись, не CA, keyUsage, pathlen), UntrustedRoot, Unsupported
+--         корню (now — «ГГГГММДДЧЧММССZ»); хост-адрес IP — по адресам (x509 6);
+--         WrongHost, Expired, BadUsage (лист), BadChain (подпись, не CA, keyUsage,
+--         pathlen), UntrustedRoot, Unsupported, DistrustedCaKey (центр на P-256)
 --     standing(chain, response, now) -> статус отзыва листа по OCSPResponse из
 --         рукопожатия (издатель — из цепочки или корней): «absent», «refused»,
 --         «good», «unknown»; ошибки ocsp.judged (CertificateRevoked и др.)
 --     instant() -> «сейчас» UTC «ГГГГММДДЧЧММССZ» (core.time: today, now, civil)
 -- Внутри: later(a, b) — срок a позже b; strange(one) -> OID критического
 --     непонятого или «»; served(leaf) — правила листа; entitled(one, below) ->
---     yes, если CA вправе подписывать (keyCertSign, pathlen ≥ below)
+--     yes, если CA вправе подписывать (keyCertSign, pathlen ≥ below);
+--     distrusted(one, now) -> yes, если ключ центра P-256 и now ≥ DISTRUST_P256
 -- OID_SERVER, OID_ANY — EKU; UNDERSTOOD — понятые расширения; USAGE_* — биты
---     keyUsage; DEPTH — длина цепочки
+--     keyUsage; DEPTH — длина цепочки; DISTRUST_P256 — причина: Chrome с 15.03.2027
+--     не доверяет центрам (промежуточным, корням) на ECDSA P-256; лист на P-256 — можно
 
 use core.str
 use core.time
@@ -42,6 +45,7 @@ UNDERSTOOD = ["2.5.29.15", "2.5.29.17", "2.5.29.19", "2.5.29.37"]
 USAGE_SIGN = 128
 USAGE_CA = 4
 DEPTH = 8
+DISTRUST_P256 = "20270315000000Z"
 
 Trust = Box {
     roots = [],
@@ -141,6 +145,13 @@ Trust = Box {
         out yes
     }
 
+    skill distrusted(one, now) {
+        (((one.key_kind == attestation.OID_EC) ○ (one.key_curve == attestation.OID_P256)) == no) {
+            out no
+        }
+        out (later(DISTRUST_P256, now) == no)
+    }
+
     skill vouched(chain, host, now) {
         @parsed = []
         drum (chain) {
@@ -166,6 +177,9 @@ Trust = Box {
                     (voice.signs(anchor, current) == yes) {
                         (entitled(anchor, below) == no) {
                             out error.BadChain
+                        }
+                        (distrusted(anchor, now) == yes) {
+                            out error.DistrustedCaKey
                         }
                         out yes
                     }
@@ -196,6 +210,9 @@ Trust = Box {
             }
             (entitled(next, below) == no) {
                 out error.BadChain
+            }
+            (distrusted(next, now) == yes) {
+                out error.DistrustedCaKey
             }
             @odd = strange(next)
             ((odd == "") == no) {
