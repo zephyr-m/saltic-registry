@@ -1,0 +1,117 @@
+-- exchange/transport — чтение записей и сообщений TLS (RFC 8446 §5, §4), ребёнок tls13
+-- (с tls13 19 — вынесено из Tls13): TCP-канал, непрочитанные байты, записи
+-- [тип, заголовок, тело], сообщения рукопожатия из открытых и защищённых записей
+-- (ключи потока сервера и номер записи — здесь же), ожидание с пределом patience.
+--
+-- Transport { link, pending, inbox, patience, receiving, got, layer } — link —
+--     tcp_linux.Link (единственный хозяин канала; Tls13 пишет через руку
+--     channel.link), pending — непрочитанные байты, inbox — недочитанные
+--     сообщения рукопожатия; patience — мс ожидания чтения (0 — без предела),
+--     тишина дольше — Timeout; receiving — [ключ, вектор] потока сервера ([] —
+--     записи открытые), got — номер следующей записи; layer — Record (шифр набора)
+--     suited(suite) — шифр записей набора suite (record.suited)
+--     pull(count) — дочитать, пока в pending не будет count байт; Timeout
+--     take(count) -> первые count байт pending
+--     next_record() -> [тип, заголовок, тело]
+--     decrypted(head, body) -> [тип, данные] — снять защиту ключами receiving,
+--         got + 1; Forged, BadRecord (record.unsealed)
+--     message() -> следующее сообщение рукопожатия целиком; Alert,
+--         UnexpectedRecord
+--     waiting(ms) -> yes, если есть с чего начать чтение (tcp_linux.waiting)
+-- CHUNK — байт чтения; HANDSHAKE, ALERT, APPLICATION — типы записей
+
+use core.bytes
+use core.group
+use record
+use tarantul.tcp_linux.tcp_linux
+use tarantul.wire.wire
+
+CHUNK = 16384
+HANDSHAKE = 22
+ALERT = 21
+APPLICATION = 23
+
+Transport = Box {
+    link = tcp_linux.Link {},
+    pending = bytes.new(0),
+    inbox = bytes.new(0),
+    patience = 0,
+    receiving = [],
+    got = 0,
+    layer = Record {},
+    net = Wire {}
+
+    skill suited(suite) {
+        layer.suited(suite)
+    }
+
+    skill pull(count) {
+        drum (count + 1) {
+            (bytes.count(pending) >= count) {
+                leave
+            }
+            ((patience > 0) ○ (link.waiting(patience) == no)) {
+                out error.Timeout
+            }
+            pending = bytes.joined([pending, link.receive(CHUNK)])
+        }
+    }
+
+    skill take(count) {
+        pull(count)
+        @head = bytes.slice(pending, 0, count)
+        pending = bytes.slice(pending, count, bytes.count(pending))
+        out head
+    }
+
+    skill next_record() {
+        @head = take(5)
+        @size = net.word(head, 3)
+        out [bytes.get(head, 0), head, take(size)]
+    }
+
+    skill decrypted(head, body) {
+        @inner = layer.unsealed(receiving, got, head, body)
+        got = got + 1
+        out inner
+    }
+
+    skill message() {
+        drum (CHUNK) {
+            (bytes.count(inbox) >= 4) {
+                @size = 4 + net.triple(inbox, 1)
+                (bytes.count(inbox) >= size) {
+                    @made = bytes.slice(inbox, 0, size)
+                    inbox = bytes.slice(inbox, size, bytes.count(inbox))
+                    out made
+                }
+            }
+            @piece = next_record()
+            @kind = group.get(piece, 0)
+            (kind == ALERT) {
+                out error.Alert
+            }
+            ((kind == HANDSHAKE) ○ (group.count(receiving) == 0)) {
+                inbox = bytes.joined([inbox, group.get(piece, 2)])
+            }
+            ((kind == APPLICATION) ○ (group.count(receiving) == 2)) {
+                @inner = decrypted(group.get(piece, 1), group.get(piece, 2))
+                (group.get(inner, 0) == ALERT) {
+                    out error.Alert
+                }
+                ((group.get(inner, 0) == HANDSHAKE) == no) {
+                    out error.UnexpectedRecord
+                }
+                inbox = bytes.joined([inbox, group.get(inner, 1)])
+            }
+        }
+        out error.UnexpectedRecord
+    }
+
+    skill waiting(ms) {
+        (bytes.count(pending) > 0) {
+            out yes
+        }
+        out link.waiting(ms)
+    }
+}
