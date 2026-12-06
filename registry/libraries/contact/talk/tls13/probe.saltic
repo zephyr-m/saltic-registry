@@ -2,9 +2,11 @@
 -- пакета `saltic probe.saltic <бинарник>`, потом `<бинарник> <хост> <порт> <путь>` —
 -- рукопожатие (ALPN — с tls13 14, версия TLS — с tls13 15), GET <путь> с Host и
 -- ответ целиком. `<бинарник> sites 443 /` — обход всех сайтов из SITES (строка
--- на сайт: версия, время рукопожатия, строка статуса; в конце — сколько из
--- скольких; 05.12.2026: 22 из 22, mail.ru — TLS 1.2). Локально: openssl s_server
--- -accept 127.0.0.1:<порт> -cert … -key … -tls1_3 -www, путь /.
+-- на сайт: версия, время рукопожатия, статус OCSP (с tls13 23), строка статуса; в
+-- конце — сколько из скольких открылось, сколько приложили OCSP и сколько good).
+-- Локально: openssl s_server -accept 127.0.0.1:<порт> -cert … -key … -tls1_3 -www, путь /.
+-- Путь «ocsp» или «ocsp=<корень.pem>» (с tls13 23) — для эталона trust: hex ответа
+-- OCSP, листа и издателя (строки «stapled», «leaf», «issuer»), «сейчас» и статус.
 -- Путь «keyupdate=<корень.pem>» (с tls13 20) — KeyUpdate вживую с s_server без
 -- -www: свой корень, свой KeyUpdate с просьбой ответа, «ping», потом трижды —
 -- принять строку сервера (его k / K — KeyUpdate) и ответить «pong N».
@@ -25,6 +27,7 @@ use core.group
 use craft.text.parse
 use tls13
 use exchange.resumption
+use tarantul.hex.hex
 
 SITES = "sites.txt"
 
@@ -136,6 +139,8 @@ program(host, port, path) {
     (host == "sites") {
         @names = group.without(str.lines(file.read(SITES)), "")
         @opened = 0
+        @stapled = 0
+        @good = 0
         drum (names) {
             @site = group.get(names, beat)
             @started = time.now()
@@ -151,13 +156,50 @@ program(host, port, path) {
                 tls.send(str.to_bytes("GET {path} HTTP/1.1\r\nHost: {site}\r\nConnection: close\r\n\r\n"))
                 @answer = str.from_bytes(tls.incoming())
                 @status = group.get(str.lines(answer), 0)
-                io.show("{site}: TLS {version}, {shaken} мс — {status}")
+                @revocation = tls.revocation
+                ((revocation == "absent") == no) {
+                    stapled = stapled + 1
+                }
+                (revocation == "good") {
+                    good = good + 1
+                }
+                io.show("{site}: TLS {version}, {shaken} мс, OCSP {revocation} — {status}")
                 tls.close()
                 opened = opened + 1
             }
         }
         @total = group.count(names)
-        io.show("открылось {opened} из {total}")
+        io.show("открылось {opened} из {total}; OCSP приложили {stapled}, good {good}")
+        out none
+    }
+    (group.get(parts, 0) == "ocsp") {
+        @code = Hex {}
+        @told = Tls13 {}
+        @guard = told.guard
+        (group.count(parts) > 1) {
+            guard.load(group.get(parts, 1))
+        }
+        told.connect(host, number) rescue |err| {
+            io.show("отказ: {err}")
+            out none
+        }
+        @version = told.version
+        io.show("TLS {version}")
+        @chain = told.certificates
+        @leaf = group.get(chain, 0)
+        @now = guard.instant()
+        @revocation = told.revocation
+        io.show("revocation {revocation}")
+        io.show("now {now}")
+        @response = code.encode(told.stapled)
+        @own = code.encode(leaf)
+        io.show("stapled {response}")
+        io.show("leaf {own}")
+        (group.count(chain) > 1) {
+            @above = code.encode(group.get(chain, 1))
+            io.show("issuer {above}")
+        }
+        told.close()
         out none
     }
     (group.get(parts, 0) == "keyupdate") {

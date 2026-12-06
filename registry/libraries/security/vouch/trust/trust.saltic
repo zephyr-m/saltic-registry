@@ -1,35 +1,29 @@
--- trust — удостоверение сервера TLS (решение автора 04.12.2026): подпись
--- CertificateVerify TLS 1.3 (RFC 8446 §4.4.3) ключом сертификата сервера и
--- цепочка до корня системы (RFC 5280): имя хоста, сроки у всех, каждый подписан
--- следующим, последний — корнем. Подписи: ECDSA P-256 / P-384 (кривая — из ключа)
--- и RSA PKCS1 v1.5 с SHA-256 / 384 / 512 (хеш — из OID, ширина — digest);
--- CertificateVerify — ECDSA и RSA-PSS (соль — длина хеша). С trust 9 — строгая
--- цепочка: схема сверяется с ключом (§4.2.3: 0403 — P-256, 0503 — P-384, 080x —
--- rsaEncryption), выше листа — только CA (basicConstraints) с keyCertSign и
--- pathlen, лист — digitalSignature и serverAuth (или anyExtendedKeyUsage), если
--- keyUsage / EKU есть; критическое непонятое (RFC 5280 §4.2) — Unsupported; у
--- корня — keyUsage и pathlen. DER — x509, PEM — base64, «сейчас» — core.time.
+-- trust — удостоверение сервера TLS (решение автора 04.12.2026): цепочка до корня
+-- системы (RFC 5280) — имя хоста, сроки у всех, каждый подписан следующим CA,
+-- последний — корнем; строгая (с trust 9): выше листа — только CA с keyCertSign и
+-- pathlen, лист — digitalSignature и serverAuth, если keyUsage / EKU есть;
+-- критическое непонятое — Unsupported. Дети (с trust 12): attestation — подписи
+-- (сертификаты, CertificateVerify, TLS 1.2), ocsp — приложенный ответ OCSP.
+-- DER — x509, PEM — base64, «сейчас» — core.time.
 --
--- Trust { roots, missing } — разобранные корни, OID или схема, которые не поддержаны
+-- Trust { roots, missing, voice } — разобранные корни; критическое, которого не
+--     понимаем; voice — attestation.Attestation (voice.missing — OID, кривая, схема)
 --     load(path) -> сколько корней прочитано из PEM (ca-certificates.crt)
 --     anchored(der) — добавить свой корень (проверки, локальный сервер)
---     attested(der, scheme, signature, data) -> yes — data подписаны ключом der по
---         схеме (ECDSA, RSA PKCS1, RSA-PSS; ключ той же семьи; TLS 1.2); spoken(der,
---         scheme, signature, hashed) -> yes — CertificateVerify 1.3: 1027 / 1283, 2052–2054,
---         кривая по схеме, PKCS1 — Unsupported; BadServerSignature, Unsupported
+--     attested(der, scheme, signature, data), spoken(der, scheme, signature,
+--         hashed) — подписи (attestation.attested / spoken)
 --     vouched(chain, host, now) -> yes — цепочка DER (первым — сервер) ведёт к
 --         корню (now — «ГГГГММДДЧЧММССZ»); WrongHost, Expired, BadUsage (лист),
 --         BadChain (подпись, не CA, keyUsage, pathlen), UntrustedRoot, Unsupported
+--     standing(chain, response, now) -> статус отзыва листа по OCSPResponse из
+--         рукопожатия (издатель — из цепочки или корней): «absent», «refused»,
+--         «good», «unknown»; ошибки ocsp.judged (CertificateRevoked и др.)
 --     instant() -> «сейчас» UTC «ГГГГММДДЧЧММССZ» (core.time: today, now, civil)
--- Внутри: signs(issuer, cert), checked(holder, kind, hashed, signature) -> yes / no
---     по виду подписи («ecdsa», «rsa», «pss»); method_of(table, wanted) -> строка
---     SIGNATURES или SCHEMES без первого; later(a, b) — срок a позже b;
---     spoken_text(hashed) — что подписано; strange(one) -> OID критического
---     непонятого или «»; served(leaf) — правила листа; entitled(one, below) -> yes,
---     если CA вправе подписывать (keyCertSign, pathlen ≥ below — промежуточных ниже)
--- OID_*, UNDERSTOOD (понятые расширения), USAGE_* (биты keyUsage); SIGNATURES —
---     [OID, вид, байт хеша]; SCHEMES — [схема, вид, байт хеша, ключ или кривая]; PAD,
---     LABEL — пролог CertificateVerify; DEPTH — длина цепочки
+-- Внутри: later(a, b) — срок a позже b; strange(one) -> OID критического
+--     непонятого или «»; served(leaf) — правила листа; entitled(one, below) ->
+--     yes, если CA вправе подписывать (keyCertSign, pathlen ≥ below)
+-- OID_SERVER, OID_ANY — EKU; UNDERSTOOD — понятые расширения; USAGE_* — биты
+--     keyUsage; DEPTH — длина цепочки
 
 use core.str
 use core.time
@@ -37,42 +31,16 @@ use core.bytes
 use core.group
 use core.num
 use io.file
+use attestation
+use ocsp
 use tarantul.x509.x509
 use tarantul.base64.base64
-use tarantul.ecdsa.ecdsa
-use tarantul.ecdsa.curve
-use tarantul.rsa.rsa
-use tarantul.digest.digest
 
-OID_RSA = "1.2.840.113549.1.1.1"
-OID_EC = "1.2.840.10045.2.1"
-OID_P256 = "1.2.840.10045.3.1.7"
-OID_P384 = "1.3.132.0.34"
 OID_SERVER = "1.3.6.1.5.5.7.3.1"
 OID_ANY = "2.5.29.37.0"
 UNDERSTOOD = ["2.5.29.15", "2.5.29.17", "2.5.29.19", "2.5.29.37"]
 USAGE_SIGN = 128
 USAGE_CA = 4
-SIGNATURES = [
-    ["1.2.840.113549.1.1.11", "rsa", 32],
-    ["1.2.840.113549.1.1.12", "rsa", 48],
-    ["1.2.840.113549.1.1.13", "rsa", 64],
-    ["1.2.840.10045.4.3.2", "ecdsa", 32],
-    ["1.2.840.10045.4.3.3", "ecdsa", 48],
-    ["1.2.840.10045.4.3.4", "ecdsa", 64]
-]
-SCHEMES = [
-    [1027, "ecdsa", 32, OID_P256],
-    [1283, "ecdsa", 48, OID_P384],
-    [1025, "rsa", 32, OID_RSA],
-    [1281, "rsa", 48, OID_RSA],
-    [1537, "rsa", 64, OID_RSA],
-    [2052, "pss", 32, OID_RSA],
-    [2053, "pss", 48, OID_RSA],
-    [2054, "pss", 64, OID_RSA]
-]
-PAD = 64
-LABEL = "TLS 1.3, server CertificateVerify"
 DEPTH = 8
 
 Trust = Box {
@@ -80,14 +48,8 @@ Trust = Box {
     missing = "",
     parser = X509 {},
     text = Base64 {},
-    narrow = Ecdsa {},
-    wide = Ecdsa {
-        points = Curve {
-            size = 48
-        }
-    },
-    hash = digest.Hasher {},
-    keys = Rsa {}
+    voice = Attestation {},
+    stapling = Ocsp {}
 
     skill load(path) {
         @blocks = text.pem_blocks(file.read(path), "CERTIFICATE")
@@ -110,116 +72,12 @@ Trust = Box {
         roots = group.add(roots, parser.certificate(der))
     }
 
-    skill checked(holder, kind, hashed, signature) {
-        (kind == "ecdsa") {
-            ((holder.key_kind == OID_EC) == no) {
-                missing = holder.key_kind
-                out error.Unsupported
-            }
-            pick {
-                (holder.key_curve == OID_P256) {
-                    @raw = narrow.signature_from_der(signature) rescue |err| {
-                        out no
-                    }
-                    out narrow.verify_digest(holder.key, hashed, raw)
-                }
-                (holder.key_curve == OID_P384) {
-                    @raw = wide.signature_from_der(signature) rescue |err| {
-                        out no
-                    }
-                    out wide.verify_digest(holder.key, hashed, raw)
-                }
-            }
-            missing = holder.key_curve
-            out error.Unsupported
-        }
-        ((holder.key_kind == OID_RSA) == no) {
-            missing = holder.key_kind
-            out error.Unsupported
-        }
-        @key = keys.public_from_der(holder.key)
-        (kind == "rsa") {
-            key.verified_digest(hashed, signature) rescue |err| {
-                out no
-            }
-            out yes
-        }
-        key.verified_pss_digest(hashed, signature, bytes.count(hashed)) rescue |err| {
-            out no
-        }
-        out yes
-    }
-
-    skill method_of(table, wanted) {
-        drum (table) {
-            @row = group.get(table, beat)
-            (group.get(row, 0) == wanted) {
-                out group.slice(row, 1, group.count(row))
-            }
-        }
-        out []
-    }
-
-    skill signs(issuer, cert) {
-        @method = method_of(SIGNATURES, cert.signed_with)
-        (group.count(method) == 0) {
-            missing = cert.signed_with
-            out error.Unsupported
-        }
-        hash = digest.Hasher {
-            width = group.get(method, 1)
-        }
-        out checked(issuer, group.get(method, 0), hash.digest(cert.tbs), cert.signature)
-    }
-
-    skill spoken_text(hashed) {
-        @spaces = bytes.new(PAD)
-        drum (PAD) {
-            bytes.set(spaces, beat, 32)
-        }
-        out bytes.joined([spaces, str.to_bytes(LABEL), bytes.new(1), hashed])
-    }
-
     skill attested(der, scheme, signature, data) {
-        @holder = parser.certificate(der)
-        @method = method_of(SCHEMES, scheme)
-        (group.count(method) == 0) {
-            missing = "схема {scheme}"
-            out error.Unsupported
-        }
-        @kind = group.get(method, 0)
-        @family = OID_RSA
-        (kind == "ecdsa") {
-            family = OID_EC
-        }
-        ((holder.key_kind == family) == no) {
-            out error.BadServerSignature
-        }
-        hash = digest.Hasher {
-            width = group.get(method, 1)
-        }
-        (checked(holder, kind, hash.digest(data), signature) == no) {
-            out error.BadServerSignature
-        }
-        out yes
+        out voice.attested(der, scheme, signature, data)
     }
 
     skill spoken(der, scheme, signature, hashed) {
-        @method = method_of(SCHEMES, scheme)
-        (group.count(method) == 0) {
-            missing = "схема {scheme}"
-            out error.Unsupported
-        }
-        (group.get(method, 0) == "rsa") {
-            missing = "схема {scheme} (PKCS1 в CertificateVerify запрещена)"
-            out error.Unsupported
-        }
-        @holder = parser.certificate(der)
-        @owner = group.get(method, 2)
-        (((holder.key_kind == owner) ○○ ((holder.key_kind == OID_EC) ○ (holder.key_curve == owner))) == no) {
-            out error.BadServerSignature
-        }
-        out attested(der, scheme, signature, spoken_text(hashed))
+        out voice.spoken(der, scheme, signature, hashed)
     }
 
     skill instant() {
@@ -305,7 +163,7 @@ Trust = Box {
             drum (roots) {
                 @anchor = group.get(roots, beat)
                 (bytes.same(anchor.subject, current.issuer) == yes) {
-                    (signs(anchor, current) == yes) {
+                    (voice.signs(anchor, current) == yes) {
                         (entitled(anchor, below) == no) {
                             out error.BadChain
                         }
@@ -333,7 +191,7 @@ Trust = Box {
                 out error.UntrustedRoot
             }
             @next = group.get(parsed, at)
-            (signs(next, current) == no) {
+            (voice.signs(next, current) == no) {
                 out error.BadChain
             }
             (entitled(next, below) == no) {
@@ -349,5 +207,32 @@ Trust = Box {
             below = below + 1
         }
         out error.UntrustedRoot
+    }
+
+    skill standing(chain, response, now) {
+        (bytes.count(response) == 0) {
+            out "absent"
+        }
+        @leaf = parser.certificate(group.get(chain, 0))
+        @issuer = x509.Certificate {}
+        @found = no
+        drum (group.count(chain) - 1) {
+            @one = parser.certificate(group.get(chain, beat + 1))
+            ((found == no) ○ (bytes.same(one.subject, leaf.issuer) == yes)) {
+                issuer = one
+                found = yes
+            }
+        }
+        drum (roots) {
+            @anchor = group.get(roots, beat)
+            ((found == no) ○ (bytes.same(anchor.subject, leaf.issuer) == yes)) {
+                issuer = anchor
+                found = yes
+            }
+        }
+        (found == no) {
+            out error.ForeignOcsp
+        }
+        out stapling.judged(leaf, issuer, response, now)
     }
 }

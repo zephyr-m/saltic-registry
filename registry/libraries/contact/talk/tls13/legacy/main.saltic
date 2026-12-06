@@ -6,28 +6,28 @@
 -- переговоров, сжатия, сессий и тикетов, сертификата клиента. Ввод-вывод, ECDH и
 -- цепочку (trust.vouched) делает tls13; здесь — состояние рукопожатия и записей.
 --
--- Legacy { suite, row, mine, theirs, transcript, certificates, chosen, point, master,
---     sending, receiving, sent, got, protocol, step } — набор и его строка
---     greeting.SUITES, client_random и server_random, переписка, цепочка DER,
---     группа и точка сервера, главный секрет, [ключ, вектор] записей, номера
---     записей, ALPN сервера («» — нет), шаг (0 — ждём Certificate, 1 —
---     ServerKeyExchange, 2 — ServerHelloDone, 3 — готово)
+-- Legacy { suite, row, mine, theirs, transcript, certificates, stapled, chosen, point,
+--     master, sending, receiving, sent, got, protocol, step } — набор и его строка
+--     greeting.SUITES, client_random и server_random, переписка, цепочка DER, ответ
+--     OCSP из CertificateStatus (с tls13 23; пусто — не прислан), группа и точка
+--     сервера, главный секрет, [ключ, вектор] записей, номера записей, ALPN сервера
+--     («» — нет), шаг (0 — ждём Certificate, 1 — ServerKeyExchange, 2 — ServerHelloDone)
 --     dated(message) -> yes, если ServerHello — TLS 1.2 (greeting.dated)
 --     begun(random, ours, answer, offered) — ServerHello: набор, random, ALPN;
 --         ошибки greeting.accepted
---     noted(message) -> yes на ServerHelloDone; Certificate, ServerKeyExchange
---         (подпись параметров — spoke); NoCertificate, UnexpectedMessage
+--     noted(message) -> yes на ServerHelloDone; Certificate, CertificateStatus
+--         (hello.stapled), ServerKeyExchange (подпись — spoke); NoCertificate,
+--         UnexpectedMessage
 --     answered(public, shared) -> ClientKeyExchange, ChangeCipherSpec и Finished
 --         записями (public — своя доля, shared — общий секрет ECDH)
 --     concluded(head, body) — Finished сервера; BadFinished, Forged
 --     framed(kind, payload) -> защищённая запись; unframed(head, body) -> [тип, данные]
 -- Внутри: spoke(scheme, signature, params) — подпись ServerKeyExchange ключом листа
 --     (trust.attested; ECDSA — схема xx03, должна совпасть с набором);
---     BadServerSignature; heard() -> хеш переписки; primed(secret)
---     — главный секрет и ключи записей
--- HANDSHAKE,
---     CHANGE — типы записей; CERTIFICATE, EXCHANGE, DONE — типы сообщений; VERIFY —
---     байт verify_data
+--     BadServerSignature; heard() -> хеш переписки; primed(secret) — главный секрет
+--     и ключи записей
+-- HANDSHAKE, CHANGE — типы записей; CERTIFICATE, STATUS, EXCHANGE, DONE — типы
+--     сообщений; VERIFY — байт verify_data
 
 use core.bytes
 use core.group
@@ -40,6 +40,7 @@ use tarantul.trust.trust
 HANDSHAKE = 22
 CHANGE = 20
 CERTIFICATE = 11
+STATUS = 22
 EXCHANGE = 12
 DONE = 14
 VERIFY = 12
@@ -56,6 +57,7 @@ Legacy = Box {
     theirs = bytes.new(0),
     transcript = [],
     certificates = [],
+    stapled = bytes.new(0),
     chosen = 0,
     point = bytes.new(0),
     master = bytes.new(0),
@@ -81,6 +83,7 @@ Legacy = Box {
         mine = random
         transcript = [ours, answer]
         certificates = []
+        stapled = bytes.new(0)
         step = 0
     }
 
@@ -104,6 +107,11 @@ Legacy = Box {
                 out error.NoCertificate
             }
             step = 1
+            out no
+        }
+        (((step == 1) ○ (type == STATUS)) ○ (bytes.count(stapled) == 0)) {
+            @greet = words.greet
+            stapled = greet.stapled(bytes.slice(message, 4, bytes.count(message)))
             out no
         }
         ((step == 1) ○ (type == EXCHANGE)) {

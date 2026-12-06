@@ -1,0 +1,285 @@
+-- ocsp — ответ OCSP (RFC 6960), который сервер прикладывает к рукопожатию (OCSP
+-- stapling: RFC 6066 §8, RFC 8446 §4.4.2.1), ребёнок trust (с trust 12): разбор
+-- OCSPResponse → BasicOCSPResponse и проверка для листа и его издателя. Сам к
+-- ответчику по http не ходит. Здесь, а не в x509: ответ — не сертификат, а
+-- проверять его надо подписью (attestation) и издателем из цепочки (trust).
+-- Проверка: CertID — наш (хеши имени и ключа издателя, серийный номер листа);
+-- подпись — ключом издателя или делегированного ответчика (выдан издателем, EKU
+-- id-kp-OCSPSigning, в сроке); thisUpdate ≤ сейчас ≤ nextUpdate с допуском SKEW
+-- (nextUpdate нет — thisUpdate + сутки). Политика — как у браузеров: revoked —
+-- CertificateRevoked, испорченный или чужой — ошибка, ответа нет — «absent».
+--
+-- Statement { outcome, responder_name, responder_key, produced, entries,
+--     signed_with, tbs, signature, certificates } — responseStatus (0 — успех),
+--     ResponderID (byName — DER имени, byKey — SHA-1 ключа), producedAt, Entry
+--     ответов, OID и байты подписи, подписанная часть, сертификаты ответчика (DER)
+-- Entry { hash_kind, name_hash, key_hash, serial, status, since, until, revoked_at }
+--     — CertID (OID хеша, хеши, серийный — байты INTEGER как есть), «good» /
+--     «revoked» / «unknown», thisUpdate, nextUpdate («» — нет), revocationTime
+-- Ocsp { voice } — attestation.Attestation (её missing — что не поддержано)
+--     judged(leaf, issuer, data, now) -> «absent» (data пусты), «refused»
+--         (responseStatus не 0), «good», «unknown»; CertificateRevoked, BadOcsp,
+--         ForeignOcsp, BadOcspSignature, StaleOcsp, Unsupported (хеш, подпись)
+--     statement(data) -> Statement; BadOcsp (и BadDer, BadCertificate разбора)
+-- Внутри: basic(data, made) — BasicOCSPResponse в made; entry(data, node) ->
+--     Entry; fingerprint(kind, data) — хеш CertID по OID; minutes(stamp) — минуты
+--     от 1970; matched(made, leaf, issuer) -> Entry листа; responder(made, issuer,
+--     now) -> сертификат подписавшего (x509.Certificate)
+-- OID_* — basic, хеши, OCSPSigning; SKEW — допуск минут; DAY — минут в сутках;
+--     SEQUENCE, ENUMERATED, OCTETS — теги
+
+use core.str
+use core.bytes
+use core.group
+use core.time
+use craft.text.parse
+use attestation
+use tarantul.asn1.asn1
+use tarantul.x509.x509
+use tarantul.sha1.sha1
+use tarantul.digest.digest
+
+OID_BASIC = "1.3.6.1.5.5.7.48.1.1"
+OID_SHA1 = "1.3.14.3.2.26"
+OID_SIGNING = "1.3.6.1.5.5.7.3.9"
+WIDTHS = [["2.16.840.1.101.3.4.2.1", 32], ["2.16.840.1.101.3.4.2.2", 48], ["2.16.840.1.101.3.4.2.3", 64]]
+SKEW = 10
+DAY = 1440
+SEQUENCE = 16
+ENUMERATED = 10
+OCTETS = 4
+
+Statement = Box {
+    outcome = 0,
+    responder_name = bytes.new(0),
+    responder_key = bytes.new(0),
+    produced = "",
+    entries = [],
+    signed_with = "",
+    tbs = bytes.new(0),
+    signature = bytes.new(0),
+    certificates = []
+}
+
+Entry = Box {
+    hash_kind = "",
+    name_hash = bytes.new(0),
+    key_hash = bytes.new(0),
+    serial = bytes.new(0),
+    status = "",
+    since = "",
+    until = "",
+    revoked_at = ""
+}
+
+Ocsp = Box {
+    reader = Asn1 {},
+    parser = X509 {},
+    digits = Parse {},
+    short = Sha1 {},
+    hash = digest.Hasher {},
+    voice = Attestation {}
+
+    skill statement(data) {
+        @top = reader.element(data, 0)
+        ((((top.kind == 0) ○ (top.tag == SEQUENCE)) ○ (top.end == bytes.count(data))) == no) {
+            out error.BadOcsp
+        }
+        @parts = reader.children(data, top)
+        @first = parser.part(parts, 0)
+        ((((first.kind == 0) ○ (first.tag == ENUMERATED)) ○ (first.length == 1)) == no) {
+            out error.BadOcsp
+        }
+        @made = Statement {}
+        made.outcome = bytes.get(data, first.start)
+        (made.outcome > 0) {
+            out made
+        }
+        @wrapped = parser.part(parts, 1)
+        (((wrapped.kind == 2) ○ (wrapped.tag == 0)) == no) {
+            out error.BadOcsp
+        }
+        @pair = reader.children(data, parser.part(reader.children(data, wrapped), 0))
+        ((reader.oid(data, parser.part(pair, 0)) == OID_BASIC) == no) {
+            out error.BadOcsp
+        }
+        @inner = parser.part(pair, 1)
+        (((inner.kind == 0) ○ (inner.tag == OCTETS)) == no) {
+            out error.BadOcsp
+        }
+        out basic(reader.octets(data, inner), made)
+    }
+
+    skill basic(data, made) {
+        @top = reader.element(data, 0)
+        (((top.tag == SEQUENCE) ○ (top.end == bytes.count(data))) == no) {
+            out error.BadOcsp
+        }
+        @parts = reader.children(data, top)
+        @signed = parser.part(parts, 0)
+        made.tbs = bytes.slice(data, signed.head, signed.end)
+        made.signed_with = reader.oid(data, parser.part(reader.children(data, parser.part(parts, 1)), 0))
+        made.signature = reader.bitstring(data, parser.part(parts, 2))
+        (group.count(parts) > 3) {
+            @listed = reader.children(data, parser.part(reader.children(data, parser.part(parts, 3)), 0))
+            drum (listed) {
+                @one = group.get(listed, beat)
+                made.certificates = group.add(made.certificates, bytes.slice(data, one.head, one.end))
+            }
+        }
+        @fields = reader.children(data, signed)
+        @at = 0
+        @first = parser.part(fields, 0)
+        ((first.kind == 2) ○ (first.tag == 0)) {
+            at = 1
+        }
+        @named = parser.part(fields, at)
+        @inside = parser.part(reader.children(data, named), 0)
+        pick {
+            ((named.kind == 2) ○ (named.tag == 1)) {
+                made.responder_name = bytes.slice(data, inside.head, inside.end)
+            }
+            ((named.kind == 2) ○ (named.tag == 2)) {
+                made.responder_key = reader.octets(data, inside)
+            }
+        }
+        (((bytes.count(made.responder_name) == 0) ○ (bytes.count(made.responder_key) == 0)) == yes) {
+            out error.BadOcsp
+        }
+        made.produced = str.from_bytes(reader.words(data, parser.part(fields, at + 1)))
+        @answers = reader.children(data, parser.part(fields, at + 2))
+        drum (answers) {
+            made.entries = group.add(made.entries, entry(data, group.get(answers, beat)))
+        }
+        out made
+    }
+
+    skill entry(data, node) {
+        @items = reader.children(data, node)
+        @ident = reader.children(data, parser.part(items, 0))
+        @made = Entry {}
+        made.hash_kind = reader.oid(data, parser.part(reader.children(data, parser.part(ident, 0)), 0))
+        made.name_hash = reader.octets(data, parser.part(ident, 1))
+        made.key_hash = reader.octets(data, parser.part(ident, 2))
+        made.serial = reader.octets(data, parser.part(ident, 3))
+        @state = parser.part(items, 1)
+        ((state.kind == 2) == no) {
+            out error.BadOcsp
+        }
+        pick {
+            (state.tag == 0) {
+                made.status = "good"
+            }
+            (state.tag == 1) {
+                made.status = "revoked"
+                made.revoked_at = str.from_bytes(reader.words(data, parser.part(reader.children(data, state), 0)))
+            }
+            (state.tag == 2) {
+                made.status = "unknown"
+            }
+        }
+        (made.status == "") {
+            out error.BadOcsp
+        }
+        made.since = str.from_bytes(reader.words(data, parser.part(items, 2)))
+        drum (group.count(items) - 3) {
+            @extra = group.get(items, 3 + beat)
+            ((extra.kind == 2) ○ (extra.tag == 0)) {
+                made.until = str.from_bytes(reader.words(data, parser.part(reader.children(data, extra), 0)))
+            }
+        }
+        out made
+    }
+
+    skill fingerprint(kind, data) {
+        (kind == OID_SHA1) {
+            out short.digest(data)
+        }
+        drum (WIDTHS) {
+            @row = group.get(WIDTHS, beat)
+            (group.get(row, 0) == kind) {
+                hash = digest.Hasher {
+                    width = group.get(row, 1)
+                }
+                out hash.digest(data)
+            }
+        }
+        voice.missing = "хеш CertID {kind}"
+        out error.Unsupported
+    }
+
+    skill minutes(stamp) {
+        (str.bytes(stamp) < 12) {
+            out error.BadOcsp
+        }
+        @day = time.numbered(digits.parse_number(str.slice(stamp, 0, 4)), digits.parse_number(str.slice(stamp, 4, 6)), digits.parse_number(str.slice(stamp, 6, 8)))
+        out day * DAY + digits.parse_number(str.slice(stamp, 8, 10)) * 60 + digits.parse_number(str.slice(stamp, 10, 12))
+    }
+
+    skill matched(made, leaf, issuer) {
+        drum (made.entries) {
+            @one = group.get(made.entries, beat)
+            (bytes.same(one.serial, leaf.serial) == yes) {
+                @names = fingerprint(one.hash_kind, leaf.issuer)
+                @keys = fingerprint(one.hash_kind, issuer.key)
+                ((bytes.same(one.name_hash, names) == yes) ○ (bytes.same(one.key_hash, keys) == yes)) {
+                    out one
+                }
+            }
+        }
+        out error.ForeignOcsp
+    }
+
+    skill responder(made, issuer, now) {
+        ((bytes.same(made.responder_name, issuer.subject) == yes) ○○ (bytes.same(made.responder_key, short.digest(issuer.key)) == yes)) {
+            out issuer
+        }
+        @moment = minutes(now)
+        drum (made.certificates) {
+            @one = parser.certificate(group.get(made.certificates, beat))
+            ((bytes.same(made.responder_name, one.subject) == yes) ○○ (bytes.same(made.responder_key, short.digest(one.key)) == yes)) {
+                ((bytes.same(one.issuer, issuer.subject) == no) ○○ (group.contains(one.purposes, OID_SIGNING) == no)) {
+                    out error.BadOcspSignature
+                }
+                ((minutes(one.since) > moment + SKEW) ○○ (minutes(one.until) + SKEW < moment)) {
+                    out error.BadOcspSignature
+                }
+                (voice.signs(issuer, one) == no) {
+                    out error.BadOcspSignature
+                }
+                out one
+            }
+        }
+        out error.BadOcspSignature
+    }
+
+    skill judged(leaf, issuer, data, now) {
+        (bytes.count(data) == 0) {
+            out "absent"
+        }
+        @made = statement(data) rescue |err| {
+            out error.BadOcsp
+        }
+        (made.outcome > 0) {
+            out "refused"
+        }
+        @mine = matched(made, leaf, issuer)
+        @signer = responder(made, issuer, now)
+        (voice.signs(signer, made) == no) {
+            out error.BadOcspSignature
+        }
+        @moment = minutes(now)
+        @since = minutes(mine.since)
+        @until = since + DAY
+        ((mine.until == "") == no) {
+            until = minutes(mine.until)
+        }
+        ((since > moment + SKEW) ○○ (until + SKEW < moment)) {
+            out error.StaleOcsp
+        }
+        (mine.status == "revoked") {
+            out error.CertificateRevoked
+        }
+        out mine.status
+    }
+}

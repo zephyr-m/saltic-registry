@@ -1,35 +1,34 @@
 -- hello — приветствия TLS 1.3 (RFC 8446 §4.1), ребёнок tls13: ClientHello с наборами
 -- AES_128_GCM, AES_256_GCM (с 12), CHACHA20_POLY1305 (с 14), группами X25519, secp256r1
--- и secp384r1 (с 16), подписями trust (SIGNATURES), версией 1.3, SNI и ALPN (с 14);
--- разбор ServerHello и HelloRetryRequest; EncryptedExtensions — ALPN. С tls13 15
--- предлагает и TLS 1.2 (older): 0x0303, TWELVE, ec_point_formats, EMS, пустой
--- renegotiation_info. С 21 — сверка legacy_session_id_echo и supported_versions.
+-- и secp384r1 (с 16), подписями trust (SIGNATURES), версией 1.3, SNI, ALPN (с 14) и
+-- status_request (OCSP, RFC 6066 §8, с 23); ServerHello, HelloRetryRequest,
+-- EncryptedExtensions — ALPN. С 15 предлагает и TLS 1.2 (older): 0x0303, TWELVE,
+-- ec_point_formats, EMS, пустой renegotiation_info. С 21 — сверка echo и версии.
 --
 -- Hello { net, older, echo, retained } — net — Wire; older — yes: предлагать и
---     TLS 1.2 (no — только 1.3); echo — свой session id (client); retained —
---     версия из HelloRetryRequest (0 — его не было)
+--     TLS 1.2; echo — свой session id; retained — версия из HelloRetryRequest (0 — нет)
 --     client(random, session, kind, public, host, cookie, protocols) ->
 --         ClientHello: key_share — доля группы kind; cookie — из HelloRetryRequest
 --         (пусто — без); protocols — имена ALPN (пусто — без); echo = session
---     picked(data, offered) -> протокол из данных ALPN сервера (общее с ServerHello
---         TLS 1.2, с tls13 15); UnofferedProtocol, BadHello
+--     picked(data, offered) -> протокол из данных ALPN сервера (и ServerHello
+--         TLS 1.2); UnofferedProtocol, BadHello
 --     server(message) -> [группа, ключ сервера, набор, resumed — выбран ли PSK];
 --         Retry, NotTls13, UnsupportedSuite, UnsupportedGroup (и группа 0),
---         MissingExtension (нет key_share), IllegalParameter (echo не свой,
---         версия не как в HelloRetryRequest, selected_identity не 0), BadHello
+--         MissingExtension (нет key_share), IllegalParameter (echo, версия,
+--         selected_identity не 0), BadHello
 --     retried(message) -> yes, если это HelloRetryRequest (random — RETRY)
---     retry(message) -> [группа или 0 (key_share нет), cookie или пусто, набор];
---         BadHello (ни key_share, ни cookie — §4.1.4), NotTls13, UnsupportedSuite,
---         UnsupportedGroup (и группа 0), IllegalParameter (echo не свой)
---     selected(message, offered) -> ALPN из EncryptedExtensions или «»;
---         UnofferedProtocol; BadHello
+--     retry(message) -> [группа или 0, cookie или пусто, набор]; BadHello (ни
+--         key_share, ни cookie), NotTls13, UnsupportedSuite, UnsupportedGroup,
+--         IllegalParameter; selected(message, offered) -> ALPN EncryptedExtensions или «»
+--     stapled(status) -> OCSPResponse из CertificateStatus (status_type ocsp, длина
+--         3 байта; расширение листа 1.3 и сообщение 1.2); BadHello
 --     width(kind) -> байт доли группы (32, 65, 97); UnsupportedGroup;
 --         secret_width(kind) -> байт секрета (48 у secp384r1, иначе 32)
 -- Внутри: short(n) -> 2 байта; extension(kind, data) -> расширение; fields(message)
 --     -> [версия, группа, доля, cookie, набор, есть ли key_share, resumed]; RETRY;
 --     SUITE, SUITE384, CHACHA — 0x1301…0x1303; VERSION; X25519, SECP256R1, SECP384R1;
---     KEY_SHARE, VERSIONS, COOKIE, ALPN, PRESHARED, EARLY (с 22) — номера расширений;
---     SIGNATURES; TWELVE — наборы TLS 1.2; TWELVE_EXTENSIONS — расширения TLS 1.2 байтами
+--     KEY_SHARE, VERSIONS, COOKIE, ALPN, PRESHARED, EARLY, STATUS — номера расширений;
+--     OCSP — status_type; SIGNATURES; TWELVE, TWELVE_EXTENSIONS — наборы и расширения 1.2
 
 use core.str
 use core.bytes
@@ -50,6 +49,8 @@ COOKIE = 44
 ALPN = 16
 PRESHARED = 41
 EARLY = 42
+STATUS = 5
+OCSP = 1
 TWELVE = [192, 43, 192, 47, 192, 44, 192, 48, 204, 169, 204, 168]
 TWELVE_EXTENSIONS = [0, 11, 0, 2, 1, 0, 0, 23, 0, 0, 255, 1, 0, 1, 0]
 RETRY = [207, 33, 173, 116, 229, 154, 97, 17, 190, 29, 140, 2, 30, 101, 184, 145, 194, 162, 17, 22, 122, 187, 140, 94, 7, 158, 9, 226, 200, 168, 51, 156]
@@ -103,7 +104,8 @@ Hello = Box {
         }
         @wide = bytes.count(public)
         @shares = extension(KEY_SHARE, bytes.joined([short(wide + 4), short(kind), short(wide), public]))
-        @extensions = bytes.joined([named, groups, signatures, versions, shares])
+        @status = extension(STATUS, bytes.from_group([OCSP, 0, 0, 0, 0]))
+        @extensions = bytes.joined([named, groups, signatures, status, versions, shares])
         (bytes.count(cookie) > 0) {
             extensions = bytes.joined([extensions, extension(COOKIE, cookie)])
         }
@@ -288,5 +290,13 @@ Hello = Box {
             out error.UnofferedProtocol
         }
         out name
+    }
+
+    skill stapled(status) {
+        @size = bytes.count(status)
+        ((size < 4) ○○ ((bytes.get(status, 0) == OCSP) == no) ○○ ((net.triple(status, 1) == size - 4) == no)) {
+            out error.BadHello
+        }
+        out bytes.slice(status, 4, size)
     }
 }

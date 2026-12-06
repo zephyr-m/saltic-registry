@@ -1,34 +1,33 @@
 -- tls13 — клиент TLS 1.3 (RFC 8446) на своих кирпичах (решение автора 04.12.2026:
 -- «Saltic всё сам», путь к бирже): имя → адрес (dns), TCP (tcp_linux), 1-RTT, SNI;
 -- наборы 0x1301, 0x1302 (с 12), 0x1303 (с 14); группы X25519, secp256r1 (с 11),
--- secp384r1 (с 16); HelloRetryRequest — второй ClientHello (группа, cookie,
--- message_hash); KeyUpdate (§4.6.3); ALPN (RFC 7301, с 14); предел чтения patience
--- (с 14); TLS 1.2 — legacy (с 15); возобновление по билету PSK (§4.2.11, с 21);
--- 0-RTT (§4.2.10, с 22). Дети: schedule, record, hello, exchange/transport (записи и
--- сообщения), exchange/sharing (доли), exchange/rekeying (ключи данных, KeyUpdate),
--- exchange/resumption (PSK, Ticket), exchange/early (0-RTT). Finished сервера
--- проверяется; сервер удостоверяет trust (не при возобновлении): подпись, цепочка.
+-- secp384r1 (с 16); HelloRetryRequest; KeyUpdate (§4.6.3); ALPN (с 14); предел
+-- чтения patience (с 14); TLS 1.2 — legacy (с 15); PSK (§4.2.11, с 21); 0-RTT (§4.2.10,
+-- с 22); OCSP stapling (RFC 6066 §8, §4.4.2.1, с 23 — просит status_request, ответ
+-- проверяет trust.standing). Дети: schedule, record, hello, exchange/transport,
+-- sharing, rekeying, resumption, early. Finished сервера проверяется; сервер
+-- удостоверяет trust (не при возобновлении): подпись, цепочка, отзыв по OCSP.
 --
 -- Tls13 { channel, shares, renewal, recall, ahead, ticket, resumed, advance, landed,
---     transcript, certificates, guard, protocols, protocol, patience, version, old }
---     — Transport, Sharing, Rekeying, Resumption, Early; ticket — Ticket: до connect
---     — что предложить (пустой — ничего), после — последний билет сервера; resumed
---     — yes, если сервер принял PSK; advance — до connect: ранние данные 0-RTT
---     (пусто — без); landed — yes: сервер их принял, иначе не дошли — слать send;
---     protocols — ALPN (PROTOCOLS, [] — без), protocol — выбор сервера («»);
---     patience — мс ожидания (PATIENCE; 0 — без предела); version — «1.3» или «1.2»
+--     transcript, certificates, stapled, revocation, guard, protocols, protocol,
+--     patience, version, old } — дети; ticket — билет (до connect — что предложить,
+--     после — последний от сервера); resumed — принят ли PSK; advance — ранние
+--     данные 0-RTT (пусто — без), landed — приняты; stapled — OCSPResponse сервера
+--     (пусто — не прислан); revocation — trust.standing: «absent» (нет ответа —
+--     соединение идёт), «good», «unknown», «refused»; protocols — ALPN, protocol —
+--     выбор сервера; patience — мс ожидания (0 — без предела); version — «1.3» / «1.2»
 --     connect(host, port) — открыть и пожать руки; ошибки dns, tcp_linux, hello,
---         legacy, ecdsa, trust, schedule, resumption, early, NoCertificate, Alert,
---         BadFinished, UnexpectedRecord, Retry, Timeout, UnsupportedGroup, UnsupportedSuite
+--         legacy, ecdsa, trust (и CertificateRevoked, BadOcsp, ForeignOcsp,
+--         BadOcspSignature, StaleOcsp), schedule, resumption, early, NoCertificate,
+--         Alert, BadFinished, UnexpectedRecord, Retry, Timeout, UnsupportedGroup, UnsupportedSuite
 --     send(data); incoming() -> следующий кусок данных приложения (Timeout); сервер
 --         закрыл — Closed; KeyUpdate — rekeying.posted; NewSessionTicket — в ticket
---     rekey(asked) — свой KeyUpdate (asked — просить ответный); на 1.2 — NoKeyUpdate
---     waiting(ms) -> yes, если incoming есть с чего начать (transport.waiting)
---     close()
--- Внутри: heard(); chain(message); handshake(host); bargained(host, random, ours,
---     theirs) — TLS 1.2 (old — legacy.Legacy); ROOTS — корни; CHUNK, PIECE — байт
---     чтения и записи; HANDSHAKE, CHANGE, ALERT, APPLICATION; FINISHED, CERTIFICATE,
---     VERIFY, ENCRYPTED — типы сообщений
+--     rekey(asked) — свой KeyUpdate; на 1.2 — NoKeyUpdate; waiting(ms) -> yes, если
+--         incoming есть с чего начать (transport.waiting); close()
+-- Внутри: heard(); chain(message) — цепочка DER и stapled листа; handshake(host);
+--     bargained(host, random, ours, theirs) — TLS 1.2 (old — legacy.Legacy); ROOTS —
+--     корни; CHUNK, PIECE — байт чтения и записи; HANDSHAKE, CHANGE, ALERT,
+--     APPLICATION; FINISHED, CERTIFICATE, VERIFY, ENCRYPTED — типы сообщений
 
 use core.bytes
 use core.group
@@ -71,6 +70,8 @@ Tls13 = Box {
     landed = no,
     transcript = [],
     certificates = [],
+    stapled = bytes.new(0),
+    revocation = "absent",
     plan = Schedule {},
     greet = Hello {},
     layer = Record {},
@@ -99,13 +100,30 @@ Tls13 = Box {
             @size = net.triple(message, at)
             found = group.add(found, bytes.slice(message, at + 3, at + 3 + size))
             at = at + 3 + size
-            at = at + 2 + net.word(message, at)
+            @close = at + 2 + net.word(message, at)
+            @inner = at + 2
+            drum (close - inner) {
+                ((inner + 4 > close) ○○ (group.count(found) > 1)) {
+                    leave
+                }
+                @length = net.word(message, inner + 2)
+                (inner + 4 + length > close) {
+                    out error.BadHello
+                }
+                (net.word(message, inner) == hello.STATUS) {
+                    stapled = greet.stapled(bytes.slice(message, inner + 4, inner + 4 + length))
+                }
+                inner = inner + 4 + length
+            }
+            at = close
         }
         out found
     }
 
     skill handshake(host) {
         version = "1.3"
+        stapled = bytes.new(0)
+        revocation = "absent"
         resumed = no
         landed = no
         greet = Hello {}
@@ -208,7 +226,9 @@ Tls13 = Box {
             transcript = group.add(transcript, next)
         }
         (resumed == no) {
-            guard.vouched(certificates, host, guard.instant())
+            @now = guard.instant()
+            guard.vouched(certificates, host, now)
+            revocation = guard.standing(certificates, stapled, now)
         }
         @second = heard()
         @top = plan.master(stage)
@@ -243,7 +263,10 @@ Tls13 = Box {
             out error.UnexpectedRecord
         }
         certificates = old.certificates
-        guard.vouched(certificates, host, guard.instant())
+        stapled = old.stapled
+        @now = guard.instant()
+        guard.vouched(certificates, host, now)
+        revocation = guard.standing(certificates, stapled, now)
         @kind = old.chosen
         @secret = shares.fresh(greet.secret_width(kind))
         line.send(old.answered(shares.offered(kind, secret), shares.agreed(kind, secret, old.point)))

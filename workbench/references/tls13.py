@@ -4,7 +4,8 @@
 # derived), SHA-384 — с openssl kdf 3.6 (early secret, derived, «traffic upd»,
 # «key»). KeyUpdate (§7.2) — секрет N+1 = Expand-Label(N, «traffic upd», «», Hash.length).
 # ClientHello собран по RFC 8446 §4.1.2 на struct (наборы 0x1301 и 0x1302,
-# группы X25519, secp256r1 и secp384r1 (с tls13 16), доля одной группы, cookie, подписи 8 схем), ServerHello и
+# группы X25519, secp256r1 и secp384r1 (с tls13 16), доля одной группы, cookie, подписи 8 схем,
+# status_request — OCSP stapling, RFC 6066 §8, с tls13 23), ServerHello и
 # HelloRetryRequest — разобранные эталонные ответы (обычные, не 1.3, чужой шифр
 # и группа); пример RFC 8448 §5 «HelloRetryRequest» (X25519 → P-256 с cookie)
 # — байты из RFC, сверены здесь: длины, ECDH P-256 на целых Python по SEC 1
@@ -103,6 +104,7 @@ def client(rand, session, group, public, host, cookie, protocols=HTTP):
     exts = ext(0, struct.pack(">HBH", len(name) + 3, 0, len(name)) + name)
     exts += ext(10, struct.pack(">HHHH", 6, 0x001d, 0x0017, 0x0018))
     exts += ext(13, struct.pack(">9H", 16, 0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601))
+    exts += ext(5, bytes([1, 0, 0, 0, 0]))
     exts += ext(43, bytes([2]) + struct.pack(">H", 0x0304))
     exts += ext(51, struct.pack(">HHH", len(public) + 4, group, len(public)) + public)
     if cookie:
