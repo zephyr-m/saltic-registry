@@ -1,0 +1,128 @@
+-- events — тест ядра событий input.events: изменение и номер, то же значение
+-- не повторяется, счётчик нажатий, пара указателя одним номером, такт,
+-- очередь по порядку и пустая очередь; ядро жестов input.gestures: клик на
+-- месте указателя, двойной — рядом и вскоре, далеко или поздно — нет, колесо
+-- шагами, набор текста, нажатие клавиши без знака, Ctrl: знак с ним — нажатие,
+-- клик с ним — с пометкой.
+-- Запуск: tests/run.sh (events); эталона нет — только проверки.
+--
+-- program() -> none; TestsFailed
+
+use core.group
+use craft.mantis
+use registry.libraries.interface.listen.input.events
+use registry.libraries.interface.listen.input.gestures
+
+program() {
+    @events_ops = Events {}
+    @exam = Mantis {}
+    @kernel = events.Core {}
+
+    kernel = events_ops.change(kernel, "name", 0, "Зефир", 10)
+    kernel = events_ops.change(kernel, "volume", 40, "", 11)
+    kernel = events_ops.change(kernel, "volume", 40, "", 12)
+    exam.equal("events: то же значение — не изменение", group.count(kernel.queue), 2)
+    exam.equal("events: два номера выдано", kernel.next, 2)
+    @name = events_ops.current(kernel, "name")
+    exam.confirms("events: имя помнится", name.found)
+    exam.equal("events: текст поля", name.change.text, "Зефир")
+    exam.equal("events: время изменения", name.change.time, 10)
+
+    kernel = events_ops.change(kernel, "volume", 57, "", 13)
+    @volume = events_ops.current(kernel, "volume")
+    exam.equal("events: последнее значение", volume.change.number, 57)
+    exam.equal("events: номер последнего", volume.change.order, 2)
+    exam.equal("events: имён два", group.count(kernel.values), 2)
+
+    kernel = events_ops.bump(kernel, "run", 14)
+    kernel = events_ops.bump(kernel, "run", 15)
+    @run = events_ops.current(kernel, "run")
+    exam.equal("events: два нажатия — счётчик 2", run.change.number, 2)
+
+    kernel = events_ops.pair(kernel, "pointer.x", 100, "pointer.y", 200, 16)
+    kernel = events_ops.pair(kernel, "pointer.x", 100, "pointer.y", 210, 17)
+    kernel = events_ops.pair(kernel, "pointer.x", 100, "pointer.y", 210, 18)
+    @x = events_ops.current(kernel, "pointer.x")
+    @y = events_ops.current(kernel, "pointer.y")
+    exam.equal("events: пара одним номером", x.change.order, 5)
+    exam.equal("events: сдвиг по y — новый номер", y.change.order, 6)
+    exam.equal("events: стоящий указатель — без номера", kernel.next, 7)
+
+    kernel = events_ops.tick(kernel, 19)
+    @tick = events_ops.current(kernel, events.TICK)
+    exam.equal("events: такт", tick.change.number, 19)
+    exam.equal("events: в очереди всё по порядку", group.count(kernel.queue), 9)
+
+    @orders = []
+    @ids = []
+    drum (kernel.queue) {
+        @taken = events_ops.events_take(kernel)
+        orders = group.add(orders, taken.change.order)
+        ids = group.add(ids, taken.change.id)
+        kernel = taken.core
+    }
+    exam.equal("events: первое из очереди", group.get(ids, 0), "name")
+    exam.equal("events: номера по возрастанию", group.get(orders, 8), 7)
+    exam.equal("events: пара подряд", group.get(ids, 5), "pointer.x")
+    @empty = events_ops.events_take(kernel)
+    exam.denies("events: пустая очередь", empty.found)
+    exam.equal("events: значения остаются", group.count(empty.core.values), 6)
+
+    @input = events.Core {}
+    input = events_ops.pair(input, gestures.POINTER_X, 40, gestures.POINTER_Y, 60, 100)
+    input = events_ops.bump(input, gestures.POINTER_LEFT, 100)
+    input = events_ops.bump(input, gestures.POINTER_LEFT, 300)
+    input = events_ops.bump(input, gestures.POINTER_LEFT, 1000)
+    input = events_ops.pair(input, gestures.POINTER_X, 90, gestures.POINTER_Y, 60, 1100)
+    input = events_ops.bump(input, gestures.POINTER_LEFT, 1200)
+    input = events_ops.change(input, gestures.POINTER_WHEEL, 2, "", 1300)
+    input = events_ops.change(input, gestures.POINTER_WHEEL, 1, "", 1400)
+    input = events_ops.change(input, gestures.TYPED, 1, "ж", 1500)
+    input = events_ops.change(input, gestures.TYPED, 2, "ж", 1600)
+    @reader = gestures.Reader {}
+    @drained = reader.drain(input)
+    @made = drained.gestures
+    @kinds = []
+    drum (made) {
+        @entry = group.get(made, beat)
+        kinds = group.add(kinds, entry.kind)
+    }
+    exam.equal("gestures: жестов девять", group.count(made), 9)
+    @first = group.get(made, 0)
+    exam.confirms("gestures: клик", (first.kind == gestures.Kind.CLICK))
+    exam.equal("gestures: клик на месте указателя", first.x, 40)
+    exam.confirms("gestures: второй вскоре — двойной", (group.get(kinds, 2) == gestures.Kind.DOUBLE))
+    exam.confirms("gestures: поздний — просто клик", (group.get(kinds, 3) == gestures.Kind.CLICK))
+    exam.confirms("gestures: далёкий — просто клик", (group.get(kinds, 4) == gestures.Kind.CLICK))
+    @down = group.get(made, 5)
+    @up = group.get(made, 6)
+    exam.equal("gestures: колесо вниз на 2", down.amount, 2)
+    exam.equal("gestures: колесо вверх на 1", up.amount, -1)
+    @again = group.get(made, 8)
+    exam.equal("gestures: тот же знак ещё раз — набран", again.text, "ж")
+    exam.equal("gestures: очередь прочитана", group.count(drained.core.queue), 0)
+
+    @keys = events.Core {}
+    keys = events_ops.bump(keys, "{gestures.KEY}left", 100)
+    keys = events_ops.change(keys, gestures.CTRL, 1, "", 200)
+    keys = events_ops.change(keys, gestures.TYPED, 1, "s", 300)
+    keys = events_ops.bump(keys, gestures.POINTER_LEFT, 400)
+    keys = events_ops.change(keys, gestures.CTRL, 0, "", 500)
+    keys = events_ops.change(keys, gestures.TYPED, 2, "s", 600)
+    @pressing = gestures.Reader {}
+    @read = pressing.drain(keys)
+    @pressed = read.gestures
+    exam.equal("gestures: Ctrl сам жестом не стал", group.count(pressed), 4)
+    @arrow = group.get(pressed, 0)
+    exam.confirms("gestures: стрелка — нажатие", (arrow.kind == gestures.Kind.PRESS))
+    exam.equal("gestures: имя клавиши без key.", arrow.text, "left")
+    @saving = group.get(pressed, 1)
+    exam.confirms("gestures: знак с Ctrl — нажатие", (saving.kind == gestures.Kind.PRESS))
+    exam.confirms("gestures: у нажатия Ctrl", saving.ctrl)
+    @aiming = group.get(pressed, 2)
+    exam.confirms("gestures: клик с Ctrl", aiming.ctrl)
+    @plain = group.get(pressed, 3)
+    exam.confirms("gestures: Ctrl отпущен — снова набор", (plain.kind == gestures.Kind.TYPE))
+
+    out exam.done()
+}
