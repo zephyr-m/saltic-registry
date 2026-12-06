@@ -1,0 +1,208 @@
+-- mlkem — проверка ML-KEM по официальным векторам NIST ACVP (cases.saltic,
+-- делает workbench/references/mlkem.py): KeyGen (d, z → ek, dk), Encaps
+-- (ek, m → c, K), Decaps (dk, c → K; испорченный c — неявный отказ K = J(z ‖ c)),
+-- проверки ek (модуль) и dk (хеш); таблица ζ пересчитана из ζ = 17;
+-- туда-обратно KeyGen → Encaps → Decaps; ошибки KeyModulus, KeyLength,
+-- CiphertextLength, UnknownSize; замер мс на KeyGen, Encaps, Decaps.
+--
+-- Checks { text } — text — hex.Hex
+--     generated(rows) / encapsulated(rows) / decapsulated(rows) -> сколько
+--         векторов разошлись; checked(rows, private) -> сколько ответов проверки
+--         ключа разошлись (private = yes — dk, no — ek)
+--     zetas_wrong() -> сколько чисел ZETAS не равны 17^BitRev7(i) mod q
+--     failure(kem, ek) -> имя ошибки encapsulate или «нет»
+-- program() -> none; TestsFailed
+
+use io
+use core.num
+use core.time
+use core.bytes
+use core.group
+use craft.mantis
+use registry.libraries.security.agree.mlkem.mlkem
+use registry.libraries.security.agree.mlkem.ring
+use registry.libraries.data.encode.hex.hex
+use registry.libraries.security.agree.mlkem.checks.cases
+
+Checks = Box {
+    text = Hex {}
+
+    skill generated(rows) {
+        @missed = 0
+        drum (rows) {
+            @case = group.get(rows, beat)
+            @kem = MlKem {
+                size = group.get(case, 0)
+            }
+            @keys = kem.key_pair(text.decode(group.get(case, 1)), text.decode(group.get(case, 2)))
+            @ek = text.encode(group.get(keys, 0))
+            @dk = text.encode(group.get(keys, 1))
+            (((ek == group.get(case, 3)) ○ (dk == group.get(case, 4))) == no) {
+                missed = missed + 1
+                io.show("  KeyGen разошёлся: случай {beat}")
+            }
+        }
+        out missed
+    }
+
+    skill encapsulated(rows) {
+        @missed = 0
+        drum (rows) {
+            @case = group.get(rows, beat)
+            @kem = MlKem {
+                size = group.get(case, 0)
+            }
+            @sent = kem.encapsulate(text.decode(group.get(case, 1)), text.decode(group.get(case, 2)))
+            @key = text.encode(group.get(sent, 0))
+            @c = text.encode(group.get(sent, 1))
+            (((c == group.get(case, 3)) ○ (key == group.get(case, 4))) == no) {
+                missed = missed + 1
+                io.show("  Encaps разошёлся: случай {beat}")
+            }
+        }
+        out missed
+    }
+
+    skill decapsulated(rows) {
+        @missed = 0
+        drum (rows) {
+            @case = group.get(rows, beat)
+            @kem = MlKem {
+                size = group.get(case, 0)
+            }
+            @key = text.encode(kem.decapsulate(text.decode(group.get(case, 1)), text.decode(group.get(case, 2))))
+            ((key == group.get(case, 3)) == no) {
+                missed = missed + 1
+                @kind = group.get(case, 4)
+                io.show("  Decaps разошёлся: случай {beat} ({kind})")
+            }
+        }
+        out missed
+    }
+
+    skill checked(rows, private) {
+        @missed = 0
+        drum (rows) {
+            @case = group.get(rows, beat)
+            @kem = MlKem {
+                size = group.get(case, 0)
+            }
+            @key = text.decode(group.get(case, 1))
+            @said = "yes"
+            (private == yes) {
+                kem.check_private(key) rescue |err| {
+                    said = "{err}"
+                }
+            }
+            (private == no) {
+                kem.check_public(key) rescue |err| {
+                    said = "{err}"
+                }
+            }
+            ((said == group.get(case, 2)) == no) {
+                missed = missed + 1
+                io.show("  проверка ключа разошлась: случай {beat}, ответ {said}")
+            }
+        }
+        out missed
+    }
+
+    skill zetas_wrong() {
+        @missed = 0
+        drum (128) {
+            @turned = 0
+            @rest = beat
+            drum (7) {
+                turned = turned * 2 + rest % 2
+                rest = rest / 2
+            }
+            @power = 1
+            drum (turned) {
+                power = power * 17 % ring.Q
+            }
+            ((power == group.get(ring.ZETAS, beat)) == no) {
+                missed = missed + 1
+            }
+        }
+        out missed
+    }
+
+    skill failure(kem, ek) {
+        @said = "нет"
+        kem.encapsulate(ek, bytes.new(32)) rescue |err| {
+            said = "{err}"
+        }
+        out said
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @probe = Checks {}
+    @code = Hex {}
+    @kem = MlKem {}
+    exam.equal("ζ^BitRev7(i) из ζ = 17 = таблица ZETAS", probe.zetas_wrong(), 0)
+    @wrong = probe.generated(cases.KEYGEN)
+    @count = group.count(cases.KEYGEN)
+    io.show("KeyGen: векторов {count}, расхождений {wrong}")
+    exam.equal("KeyGen как у NIST ACVP", wrong, 0)
+    wrong = probe.encapsulated(cases.ENCAPS)
+    count = group.count(cases.ENCAPS)
+    io.show("Encaps: векторов {count}, расхождений {wrong}")
+    exam.equal("Encaps как у NIST ACVP", wrong, 0)
+    wrong = probe.decapsulated(cases.DECAPS)
+    count = group.count(cases.DECAPS)
+    io.show("Decaps: векторов {count} (половина — испорченный c), расхождений {wrong}")
+    exam.equal("Decaps и неявный отказ как у NIST ACVP", wrong, 0)
+    wrong = probe.checked(cases.PUBLIC, no)
+    exam.equal("проверка ek (модуль) как у NIST ACVP", wrong, 0)
+    wrong = probe.checked(cases.PRIVATE, yes)
+    exam.equal("проверка dk (хеш) как у NIST ACVP", wrong, 0)
+    @d = bytes.new(32)
+    @z = bytes.new(32)
+    @m = bytes.new(32)
+    drum (32) {
+        bytes.set(d, beat, beat)
+        bytes.set(z, beat, 255 - beat)
+        bytes.set(m, beat, beat * 7 % 256)
+    }
+    @start = time.now()
+    @keys = kem.key_pair(d, z)
+    @spent = time.now() - start
+    io.show("KeyGen ML-KEM-768: {spent} мс")
+    @ek = group.get(keys, 0)
+    @dk = group.get(keys, 1)
+    exam.equal("ek 1184 байт", bytes.count(ek), 1184)
+    exam.equal("dk 2400 байт", bytes.count(dk), 2400)
+    start = time.now()
+    @sent = kem.encapsulate(ek, m)
+    spent = time.now() - start
+    io.show("Encaps ML-KEM-768: {spent} мс")
+    @c = group.get(sent, 1)
+    exam.equal("шифротекст 1088 байт", bytes.count(c), 1088)
+    exam.equal("общий секрет 32 байта", bytes.count(group.get(sent, 0)), 32)
+    start = time.now()
+    @key = kem.decapsulate(dk, c)
+    spent = time.now() - start
+    io.show("Decaps ML-KEM-768: {spent} мс")
+    exam.equal("туда-обратно: Decaps дал тот же K", code.encode(key), code.encode(group.get(sent, 0)))
+    @spoiled = bytes.slice(c, 0, 1088)
+    bytes.set(spoiled, 5, num.xor(bytes.get(spoiled, 5), 1))
+    @refused = kem.decapsulate(dk, spoiled)
+    exam.equal("испорченный c — другой K", bytes.same(refused, key), no)
+    @bad = bytes.slice(ek, 0, 1184)
+    bytes.set(bad, 0, 255)
+    bytes.set(bad, 1, num.or(bytes.get(bad, 1), 15))
+    exam.equal("ek с коэффициентом 4095 — KeyModulus", probe.failure(kem, bad), "KeyModulus")
+    exam.equal("короткий ek — KeyLength", probe.failure(kem, bytes.slice(ek, 0, 1183)), "KeyLength")
+    @short = "нет"
+    kem.decapsulate(dk, bytes.slice(c, 0, 1087)) rescue |err| {
+        short = "{err}"
+    }
+    exam.equal("короткий c — CiphertextLength", short, "CiphertextLength")
+    @odd = MlKem {
+        size = 640
+    }
+    exam.equal("набор 640 — UnknownSize", probe.failure(odd, ek), "UnknownSize")
+    out exam.done()
+}

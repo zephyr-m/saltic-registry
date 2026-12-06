@@ -1,0 +1,135 @@
+-- mlkem — механизм инкапсуляции ключа ML-KEM (FIPS 203): постквантовая
+-- договорённость об общем секрете (32 байта). Наборы ML-KEM-512, 768, 1024
+-- (FIPS 203, 8); по умолчанию 768: ek 1184 байт, dk 2400, шифротекст 1088.
+-- G = SHA3-512, H = SHA3-256, J = SHAKE256 (пакет sha3). Детерминированно:
+-- случайные d, z, m даёт вызывающий. Не за постоянное время.
+--
+-- MlKem { size } — size — 512, 768 или 1024; иначе UnknownSize
+--     key_pair(d, z) -> [ek, dk] — алгоритм 16 (KeyGen_internal); SeedLength —
+--         d или z не 32 байта
+--     encapsulate(ek, m) -> [K, c] — алгоритм 17 (Encaps_internal) после
+--         проверки ek; SeedLength — m не 32 байта
+--     decapsulate(dk, c) -> K — алгоритм 18 (Decaps_internal) после проверок
+--         dk и c; чужой c — неявный отказ: K = J(z ‖ c), без ошибки
+--     check_public(ek) -> yes — FIPS 203, 7.2: KeyLength — не 384·k + 32 байта,
+--         KeyModulus — коэффициент t̂ не меньше q (decode∘encode ≠ ek)
+--     check_private(dk) -> yes — FIPS 203, 7.3: KeyLength; KeyHash — H(ek) в dk
+--         не сходится; CiphertextLength — у decapsulate, c не той длины
+--     scheme() -> pke.Pke с параметрами набора
+--
+-- Пример: @kem = MlKem {}
+--         @keys = kem.key_pair(d, z)
+--         @sent = kem.encapsulate(group.get(keys, 0), m)
+--         @key = kem.decapsulate(group.get(keys, 1), group.get(sent, 1))
+
+use core.bytes
+use core.group
+use registry.libraries.security.seal.sha3.sha3
+use registry.libraries.security.seal.sha3.shake
+use registry.libraries.security.agree.mlkem.pke
+
+MlKem = Box {
+    size = 768
+
+    skill scheme() {
+        @k = size / 256
+        (((size == 512) ○○ (size == 768) ○○ (size == 1024)) == no) {
+            out error.UnknownSize
+        }
+        @eta = 2
+        (k == 2) {
+            eta = 3
+        }
+        @du = 10
+        @dv = 4
+        (k == 4) {
+            du = 11
+            dv = 5
+        }
+        out Pke {
+            k = k,
+            eta1 = eta,
+            du = du,
+            dv = dv
+        }
+    }
+
+    skill check_public(ek) {
+        @inner = scheme()
+        @span = 384 * inner.k
+        ((bytes.count(ek) == span + 32) == no) {
+            out error.KeyLength
+        }
+        @again = inner.vector_encode(inner.vector_decode(ek, 12), 12)
+        (bytes.same(again, bytes.slice(ek, 0, span)) == no) {
+            out error.KeyModulus
+        }
+        out yes
+    }
+
+    skill check_private(dk) {
+        @inner = scheme()
+        @span = 384 * inner.k
+        ((bytes.count(dk) == 2 * span + 96) == no) {
+            out error.KeyLength
+        }
+        @h = Sha3 {}
+        @hashed = h.digest(bytes.slice(dk, span, 2 * span + 32))
+        (bytes.same(hashed, bytes.slice(dk, 2 * span + 32, 2 * span + 64)) == no) {
+            out error.KeyHash
+        }
+        out yes
+    }
+
+    skill key_pair(d, z) {
+        (((bytes.count(d) == 32) ○ (bytes.count(z) == 32)) == no) {
+            out error.SeedLength
+        }
+        @inner = scheme()
+        @keys = inner.generate(d)
+        @ek = group.get(keys, 0)
+        @h = Sha3 {}
+        out [ek, bytes.joined([group.get(keys, 1), ek, h.digest(ek), z])]
+    }
+
+    skill encapsulate(ek, m) {
+        ((bytes.count(m) == 32) == no) {
+            out error.SeedLength
+        }
+        check_public(ek)
+        @inner = scheme()
+        @h = Sha3 {}
+        @g = Sha3 {
+            size = 64
+        }
+        @both = g.digest(bytes.joined([m, h.digest(ek)]))
+        @c = inner.encipher(ek, m, bytes.slice(both, 32, 64))
+        out [bytes.slice(both, 0, 32), c]
+    }
+
+    skill decapsulate(dk, c) {
+        check_private(dk)
+        @inner = scheme()
+        @k = inner.k
+        ((bytes.count(c) == 32 * (inner.du * k + inner.dv)) == no) {
+            out error.CiphertextLength
+        }
+        @span = 384 * k
+        @ek = bytes.slice(dk, span, 2 * span + 32)
+        @hashed = bytes.slice(dk, 2 * span + 32, 2 * span + 64)
+        @z = bytes.slice(dk, 2 * span + 64, 2 * span + 96)
+        @m = inner.decipher(bytes.slice(dk, 0, span), c)
+        @g = Sha3 {
+            size = 64
+        }
+        @both = g.digest(bytes.joined([m, hashed]))
+        @again = inner.encipher(ek, m, bytes.slice(both, 32, 64))
+        (bytes.same(again, c) == no) {
+            @j = Shake {
+                strength = 256
+            }
+            out j.hash(bytes.joined([z, c]), 32)
+        }
+        out bytes.slice(both, 0, 32)
+    }
+}

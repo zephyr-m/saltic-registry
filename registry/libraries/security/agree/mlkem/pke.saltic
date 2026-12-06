@@ -1,0 +1,152 @@
+-- pke — K-PKE (FIPS 203, 5): шифрование с открытым ключом под ML-KEM, само
+-- по себе не стойкое к выбранным шифротекстам — только внутри mlkem. Вектор —
+-- группа из k многочленов, матрица — группа k·k, элемент [a][b] на месте a·k + b.
+--
+-- Pke { k, eta1, eta2, du, dv } — параметры набора (FIPS 203, 8); их ставит MlKem
+--     generate(d) -> [ek, dk] — алгоритм 13 (KeyGen): (ρ, σ) = G(d ‖ k)
+--     encipher(ek, m, r) -> c — алгоритм 14 (Encrypt), m — 32 байта, r — 32 байта
+--     decipher(dk, c) -> m — алгоритм 15 (Decrypt)
+--     matrix_of(rho, flip) -> Â (flip = no) или Âᵀ (flip = yes) в NTT-области
+--     noise_vector(eta, seed, start) -> k многочленов CBD_η, nonce от start
+--     vector_encode(v, d) -> байты подряд; vector_decode(data, d) -> вектор
+--     multiplied(m, v) -> m ∘ v; inner_product(a, b) -> Σ a_i ∘ b_i
+--     transformed(v) -> NTT каждого многочлена
+
+use core.bytes
+use core.group
+use registry.libraries.security.seal.sha3.sha3
+use registry.libraries.security.agree.mlkem.ring
+use registry.libraries.security.agree.mlkem.coding
+use registry.libraries.security.agree.mlkem.sample
+
+Pke = Box {
+    k = 3,
+    eta1 = 2,
+    eta2 = 2,
+    du = 10,
+    dv = 4,
+    algebra = Ring {},
+    draw = Sample {},
+    codec = Coding {}
+
+    skill matrix_of(rho, flip) {
+        @made = []
+        drum (k * k) {
+            @row = beat / k
+            @column = beat % k
+            (flip == no) {
+                made = group.add(made, draw.sample_ntt(rho, column, row))
+            }
+            (flip == yes) {
+                made = group.add(made, draw.sample_ntt(rho, row, column))
+            }
+        }
+        out made
+    }
+
+    skill noise_vector(eta, seed, start) {
+        @made = []
+        drum (k) {
+            made = group.add(made, draw.sample_cbd(eta, seed, start + beat))
+        }
+        out made
+    }
+
+    skill transformed(v) {
+        @made = []
+        drum (k) {
+            made = group.add(made, algebra.ntt(group.get(v, beat)))
+        }
+        out made
+    }
+
+    skill inner_product(a, b) {
+        @made = algebra.ntt_product(group.get(a, 0), group.get(b, 0))
+        drum (k - 1) {
+            made = algebra.added(made, algebra.ntt_product(group.get(a, beat + 1), group.get(b, beat + 1)))
+        }
+        out made
+    }
+
+    skill multiplied(m, v) {
+        @made = []
+        drum (k) {
+            made = group.add(made, inner_product(group.slice(m, beat * k, beat * k + k), v))
+        }
+        out made
+    }
+
+    skill vector_encode(v, d) {
+        @parts = []
+        drum (k) {
+            parts = group.add(parts, codec.byte_encode(group.get(v, beat), d))
+        }
+        out bytes.joined(parts)
+    }
+
+    skill vector_decode(data, d) {
+        @made = []
+        drum (k) {
+            @piece = bytes.slice(data, beat * 32 * d, (beat + 1) * 32 * d)
+            made = group.add(made, codec.byte_decode(piece, d))
+        }
+        out made
+    }
+
+    skill generate(d) {
+        @tail = bytes.new(1)
+        bytes.set(tail, 0, k)
+        @g = Sha3 {
+            size = 64
+        }
+        @seeds = g.digest(bytes.joined([d, tail]))
+        @rho = bytes.slice(seeds, 0, 32)
+        @sigma = bytes.slice(seeds, 32, 64)
+        @a = matrix_of(rho, no)
+        @s = transformed(noise_vector(eta1, sigma, 0))
+        @e = transformed(noise_vector(eta1, sigma, k))
+        @t = multiplied(a, s)
+        @sums = []
+        drum (k) {
+            sums = group.add(sums, algebra.added(group.get(t, beat), group.get(e, beat)))
+        }
+        @ek = bytes.joined([vector_encode(sums, 12), rho])
+        out [ek, vector_encode(s, 12)]
+    }
+
+    skill encipher(ek, m, r) {
+        @t = vector_decode(ek, 12)
+        @rho = bytes.slice(ek, 384 * k, 384 * k + 32)
+        @a = matrix_of(rho, yes)
+        @y = transformed(noise_vector(eta1, r, 0))
+        @e1 = noise_vector(eta2, r, k)
+        @e2 = draw.sample_cbd(eta2, r, 2 * k)
+        @spread = multiplied(a, y)
+        @u = []
+        drum (k) {
+            u = group.add(u, algebra.added(algebra.intt(group.get(spread, beat)), group.get(e1, beat)))
+        }
+        @mu = codec.decompress_poly(codec.byte_decode(m, 1), 1)
+        @v = algebra.added(algebra.added(algebra.intt(inner_product(t, y)), e2), mu)
+        @squeezed = []
+        drum (k) {
+            squeezed = group.add(squeezed, codec.compress_poly(group.get(u, beat), du))
+        }
+        @c1 = vector_encode(squeezed, du)
+        @c2 = codec.byte_encode(codec.compress_poly(v, dv), dv)
+        out bytes.joined([c1, c2])
+    }
+
+    skill decipher(dk, c) {
+        @split = 32 * du * k
+        @packed = vector_decode(bytes.slice(c, 0, split), du)
+        @u = []
+        drum (k) {
+            u = group.add(u, algebra.ntt(codec.decompress_poly(group.get(packed, beat), du)))
+        }
+        @v = codec.decompress_poly(codec.byte_decode(bytes.slice(c, split, bytes.count(c)), dv), dv)
+        @s = vector_decode(dk, 12)
+        @w = algebra.subtracted(v, algebra.intt(inner_product(s, u)))
+        out codec.byte_encode(codec.compress_poly(w, 1), 1)
+    }
+}

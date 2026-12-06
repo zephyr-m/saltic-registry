@@ -1,0 +1,115 @@
+-- ring — кольцо многочленов ML-KEM (FIPS 203, 4.3): Z_q[X]/(X^256 + 1),
+-- q = 3329. Многочлен — группа из 256 чисел 0…q − 1. NTT и обратное NTT
+-- (алгоритмы 9, 10) и умножение в NTT-области попарно (алгоритмы 11, 12).
+-- Слой NTT строит новую группу: число на месте i считается сразу из пары.
+--
+-- Ring {} — ntt(f) -> f̂; intt(f̂) -> f (с множителем 128⁻¹ = 3303)
+--     ntt_product(f, g) -> f̂ ∘ ĝ — 128 произведений степени 1 по модулю
+--         X² − γ, γ = ζ^(2·BitRev7(i)+1): у пары 2m это ZETAS[64 + m], у 2m+1 — минус
+--     added(f, g) / subtracted(f, g) -> f + g / f − g по модулю q
+-- Q — модуль; INVERSE — 128⁻¹ mod q; ZETAS — ζ^BitRev7(i) mod q, ζ = 17,
+--     i = 0…127 (FIPS 203, приложение A); проверка пересчитывает таблицу
+--     из ζ = 17 (checks/mlkem.saltic)
+
+use core.group
+
+Q = 3329
+INVERSE = 3303
+ZETAS = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+    296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+    289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+    2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+    17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+    1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+    2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154
+]
+
+Ring = Box {
+    skill ntt(f) {
+        @made = f
+        @span = 128
+        drum (7) {
+            @from = made
+            @layer = []
+            @first = 128 / span
+            drum (256) {
+                @spot = beat % (2 * span)
+                @zeta = group.get(ZETAS, first + beat / (2 * span))
+                (spot < span) {
+                    @low = group.get(from, beat) + zeta * group.get(from, beat + span)
+                    layer = group.add(layer, low % Q)
+                }
+                (spot >= span) {
+                    @high = group.get(from, beat - span) + Q * Q - zeta * group.get(from, beat)
+                    layer = group.add(layer, high % Q)
+                }
+            }
+            made = layer
+            span = span / 2
+        }
+        out made
+    }
+
+    skill intt(f) {
+        @made = f
+        @span = 2
+        drum (7) {
+            @from = made
+            @layer = []
+            @last = 256 / span - 1
+            drum (256) {
+                @spot = beat % (2 * span)
+                (spot < span) {
+                    layer = group.add(layer, (group.get(from, beat) + group.get(from, beat + span)) % Q)
+                }
+                (spot >= span) {
+                    @zeta = group.get(ZETAS, last - beat / (2 * span))
+                    @gap = group.get(from, beat) + Q - group.get(from, beat - span)
+                    layer = group.add(layer, zeta * gap % Q)
+                }
+            }
+            made = layer
+            span = span * 2
+        }
+        @scaled = []
+        drum (256) {
+            scaled = group.add(scaled, group.get(made, beat) * INVERSE % Q)
+        }
+        out scaled
+    }
+
+    skill ntt_product(f, g) {
+        @made = []
+        drum (128) {
+            @gamma = group.get(ZETAS, 64 + beat / 2)
+            ((beat % 2) == 1) {
+                gamma = Q - gamma
+            }
+            @a0 = group.get(f, 2 * beat)
+            @a1 = group.get(f, 2 * beat + 1)
+            @b0 = group.get(g, 2 * beat)
+            @b1 = group.get(g, 2 * beat + 1)
+            made = group.add(made, (a0 * b0 + a1 * b1 % Q * gamma) % Q)
+            made = group.add(made, (a0 * b1 + a1 * b0) % Q)
+        }
+        out made
+    }
+
+    skill added(f, g) {
+        @made = []
+        drum (256) {
+            made = group.add(made, (group.get(f, beat) + group.get(g, beat)) % Q)
+        }
+        out made
+    }
+
+    skill subtracted(f, g) {
+        @made = []
+        drum (256) {
+            made = group.add(made, (group.get(f, beat) + Q - group.get(g, beat)) % Q)
+        }
+        out made
+    }
+}

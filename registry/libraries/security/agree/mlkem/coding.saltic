@@ -1,0 +1,83 @@
+-- coding — многочлен ↔ байты и сжатие коэффициентов ML-KEM (FIPS 203, 4.2.1):
+-- ByteEncode_d и ByteDecode_d (алгоритмы 5, 6) — d бит на коэффициент,
+-- младшими вперёд, байты — младшими битами вперёд; Compress_d и Decompress_d.
+-- Многочлен — группа из 256 чисел; d — 1, 4, 5, 10, 11 или 12.
+--
+-- Coding {} — byte_encode(f, d) -> 32·d байт
+--     byte_decode(data, d) -> группа 256 чисел; при d = 12 — по модулю q
+--         (проверка модуля ключа: decode∘encode = исходник, FIPS 203, 7.2)
+--     compress_poly(f, d) -> ⌈(2^d / q)·x⌋ mod 2^d у каждого коэффициента
+--     decompress_poly(f, d) -> ⌈(q / 2^d)·y⌋ у каждого коэффициента
+
+use core.num
+use core.bytes
+use core.group
+use registry.libraries.security.agree.mlkem.ring
+
+Coding = Box {
+    skill byte_encode(f, d) {
+        @made = bytes.new(32 * d)
+        @store = 0
+        @held = 0
+        @at = 0
+        drum (256) {
+            store = store + num.shift_left(group.get(f, beat), held)
+            held = held + d
+            always {
+                (held < 8) {
+                    leave
+                }
+                bytes.set(made, at, num.and(store, 255))
+                store = num.shift_right(store, 8)
+                held = held - 8
+                at = at + 1
+            }
+        }
+        out made
+    }
+
+    skill byte_decode(data, d) {
+        @made = []
+        @store = 0
+        @held = 0
+        @at = 0
+        @mask = num.power2(d) - 1
+        drum (256) {
+            always {
+                (held >= d) {
+                    leave
+                }
+                store = store + num.shift_left(bytes.get(data, at), held)
+                held = held + 8
+                at = at + 1
+            }
+            @value = num.and(store, mask)
+            (d == 12) {
+                value = value % ring.Q
+            }
+            made = group.add(made, value)
+            store = num.shift_right(store, d)
+            held = held - d
+        }
+        out made
+    }
+
+    skill compress_poly(f, d) {
+        @made = []
+        @top = num.power2(d)
+        drum (256) {
+            @scaled = (group.get(f, beat) * top * 2 + ring.Q) / (2 * ring.Q)
+            made = group.add(made, scaled % top)
+        }
+        out made
+    }
+
+    skill decompress_poly(f, d) {
+        @made = []
+        @half = num.power2(d - 1)
+        drum (256) {
+            made = group.add(made, num.shift_right(group.get(f, beat) * ring.Q + half, d))
+        }
+        out made
+    }
+}

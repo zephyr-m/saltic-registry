@@ -1,0 +1,82 @@
+-- sample — выборка многочленов ML-KEM (FIPS 203, 4.2.2): SampleNTT — равномерно
+-- в NTT-области из SHAKE128 (XOF, алгоритм 7: читает блоками по 168 байт,
+-- три байта — два числа по 12 бит, число от q и выше отбрасывает) и
+-- SamplePolyCBD — центрированное биномиальное из SHAKE256 (PRF, алгоритм 8).
+--
+-- Sample {} — sample_ntt(seed, i, j) -> â: SHAKE128(seed ‖ i ‖ j), seed —
+--         32 байта; элемент Â[a][b] матрицы — sample_ntt(ρ, b, a)
+--     sample_cbd(eta, seed, nonce) -> f: PRF_η(seed, nonce) = SHAKE256(seed ‖
+--         nonce, 64·η байт), f_i = (сумма η бит) − (сумма следующих η бит) mod q
+--     bit(data, at) — внутри: бит at потока, младшими вперёд
+-- BLOCKS — потолок блоков XOF на многочлен (64 · 168 байт, обычно хватает 3);
+--     не хватило — SampleExhausted (вероятность меньше 2^-1000)
+
+use core.num
+use core.bytes
+use core.group
+use registry.libraries.security.seal.sha3.shake
+use registry.libraries.security.agree.mlkem.ring
+
+BLOCKS = 64
+
+Sample = Box {
+    skill sample_ntt(seed, i, j) {
+        @tail = bytes.new(2)
+        bytes.set(tail, 0, i)
+        bytes.set(tail, 1, j)
+        @xof = Shake {}
+        @soaked = xof.absorb(bytes.joined([seed, tail]))
+        @made = []
+        @found = 0
+        drum (BLOCKS) {
+            @block = soaked.squeeze(168)
+            drum (56) {
+                @b0 = bytes.get(block, 3 * beat)
+                @b1 = bytes.get(block, 3 * beat + 1)
+                @b2 = bytes.get(block, 3 * beat + 2)
+                @first = b0 + 256 * (b1 % 16)
+                @second = b1 / 16 + 16 * b2
+                ((first < ring.Q) ○ (found < 256)) {
+                    made = group.add(made, first)
+                    found = found + 1
+                }
+                ((second < ring.Q) ○ (found < 256)) {
+                    made = group.add(made, second)
+                    found = found + 1
+                }
+            }
+            (found == 256) {
+                leave
+            }
+        }
+        (found < 256) {
+            out error.SampleExhausted
+        }
+        out made
+    }
+
+    skill bit(data, at) {
+        out num.and(num.shift_right(bytes.get(data, at / 8), at % 8), 1)
+    }
+
+    skill sample_cbd(eta, seed, nonce) {
+        @tail = bytes.new(1)
+        bytes.set(tail, 0, nonce)
+        @prf = Shake {
+            strength = 256
+        }
+        @data = prf.hash(bytes.joined([seed, tail]), 64 * eta)
+        @made = []
+        drum (256) {
+            @base = 2 * eta * beat
+            @x = 0
+            @y = 0
+            drum (eta) {
+                x = x + bit(data, base + beat)
+                y = y + bit(data, base + eta + beat)
+            }
+            made = group.add(made, (x + ring.Q - y) % ring.Q)
+        }
+        out made
+    }
+}
