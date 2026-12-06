@@ -3,7 +3,8 @@
 -- рукопожатие (ALPN — с tls13 14, версия TLS — с tls13 15), GET <путь> с Host и
 -- ответ целиком. `<бинарник> sites 443 /` — обход всех сайтов из SITES (строка
 -- на сайт: версия, группа соединения (с 24), время рукопожатия, статус OCSP, строка
--- статуса; в конце — сколько открылось, приложили OCSP, good, выбрали гибрид и x25519).
+-- статуса; в конце — сколько открылось, приложили OCSP, good, выбрали гибрид и x25519;
+-- сбой после рукопожатия — send, incoming, close — строкой сайта, обход идёт дальше).
 -- Локально: openssl s_server -accept 127.0.0.1:<порт> -cert … -key … -tls1_3 -www, путь /.
 -- Путь «ocsp» или «ocsp=<корень.pem>» (с tls13 23) — для эталона trust: hex ответа
 -- OCSP, листа и издателя (строки «stapled», «leaf», «issuer»), «сейчас» и статус.
@@ -159,9 +160,23 @@ program(host, port, path) {
             @shaken = time.now() - started
             @version = tls.version
             (reached == yes) {
-                tls.send(str.to_bytes("GET {path} HTTP/1.1\r\nHost: {site}\r\nConnection: close\r\n\r\n"))
-                @answer = str.from_bytes(tls.incoming())
-                @status = group.get(str.lines(answer), 0)
+                @status = ""
+                tls.send(str.to_bytes("GET {path} HTTP/1.1\r\nHost: {site}\r\nConnection: close\r\n\r\n")) rescue |err| {
+                    status = "после рукопожатия: send — {err}"
+                }
+                (status == "") {
+                    @answer = str.from_bytes(tls.incoming()) rescue |err| {
+                        status = "после рукопожатия: incoming — {err}"
+                        ""
+                    }
+                    @lines = str.lines(answer)
+                    (group.count(lines) > 0) {
+                        status = group.get(lines, 0)
+                    }
+                }
+                (status == "") {
+                    status = "пустой ответ"
+                }
                 @revocation = tls.revocation
                 ((revocation == "absent") == no) {
                     stapled = stapled + 1
@@ -177,7 +192,9 @@ program(host, port, path) {
                     classic = classic + 1
                 }
                 io.show("{site}: TLS {version}, группа {keying}, {shaken} мс, OCSP {revocation} — {status}")
-                tls.close()
+                tls.close() rescue |err| {
+                    io.show("{site}: close — {err}")
+                }
                 opened = opened + 1
             }
         }
