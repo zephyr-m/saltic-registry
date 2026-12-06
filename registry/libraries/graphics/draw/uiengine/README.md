@@ -94,7 +94,7 @@ UIEngine — библиотека реестра (`git@github.com:zephyr-m/salti
 2-го, 4-й — только из жителей 3-го; `box` без вида (полка) — раскладка, можно
 везде. Сборщик `library/build.saltic` пишет `library.saltic` и падает
 `LevelBroken`, если житель берёт не со своего этажа. Темы — `themes/`, выбор
-по имени (`themes.named`). Язык вида — `docs/design/LANGUAGE.md` в репозитории Saltic.
+по имени (`themes.named`). Язык вида — `docs/standards/biome/0018-design.md` в репозитории Saltic.
 
 ## Старый uiengine
 
