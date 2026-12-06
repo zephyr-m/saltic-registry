@@ -6,7 +6,7 @@ import random, os
 from fractions import Fraction
 from decimal import Decimal
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "math", "analysis", "linear", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "numbers", "study", "linear", "checks")
 rng = random.Random(2026_11_22)
 
 def lit(x):

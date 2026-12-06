@@ -15,7 +15,7 @@
 #   python3 -I workbench/references/trust.py
 import os, subprocess, tempfile, time
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "crypto", "trust", "trust", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "security", "vouch", "trust", "checks")
 NOW = time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() + 86400))
 SPOKEN = b" " * 64 + b"TLS 1.3, server CertificateVerify\x00"
 

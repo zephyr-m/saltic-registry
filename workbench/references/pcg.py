@@ -8,7 +8,7 @@
 #   python3 -I workbench/references/pcg.py
 import os
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "math", "random", "pcg", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "numbers", "roll", "pcg", "checks")
 MASK = 0xFFFFFFFF
 FULL = (1 << 64) - 1
 MULT = 6364136223846793005

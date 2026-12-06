@@ -1,0 +1,233 @@
+-- measure — мерки узлов JTML для раскладки (registry/libraries/graphics/draw/uiengine/jtml): свой размер узла по
+-- шрифту qemu (у экрана Acer — natural, его ставит screen/atoms), отступы сторон
+-- и место ребёнка поперёк flow.
+--
+-- measure_sized(node) -> текст TEXT с префиксом шрифта по size (big — «### », huge — «## »);
+--     weight и cut рисует только экран Acer (screen/atoms)
+-- measure_side(node, index) -> отступ стороны с рамкой: 0 верх, 1 право, 2 низ, 3 лево
+-- node_intrinsic_width / node_intrinsic_height / node_height(node) -> пиксели; у
+--     коробки-окна (scroll) по её оси — только отступы: окно не растёт от детей
+-- natural_width / natural_height(node) -> по детям, без width/height и окна —
+--     полный размер содержимого окна прокрутки (flow.children_layout)
+-- flowing(node) -> дети в раскладке (без at — у тех свободное место)
+-- child_main_size(child, flow) -> размер ребёнка вдоль flow
+-- cross_place(node, child, start, room) -> [начало, размер] поперёк flow: cross
+--     stretch — на всю ширину (заданный размер ребёнка — по центру), иначе
+--     свой размер у start, center или end
+
+use core.str
+use core.group
+use registry.libraries.graphics.draw.ink.font
+use registry.libraries.graphics.draw.ink.text_field
+use registry.libraries.graphics.draw.uiengine.jtml.atom
+use registry.libraries.graphics.draw.uiengine.jtml.slider
+
+Measure = Box {
+    atom_ops = Atom {},
+    font_ops = Font {}
+
+    skill measure_sized(node) {
+        pick {
+            (node.size == "big") {
+                out "### {node.value}"
+            }
+            (node.size == "huge") {
+                out "## {node.value}"
+            }
+        }
+        out node.value
+    }
+
+    skill measure_side(node, index) {
+        (group.count(node.sides) == 4) {
+            out group.get(node.sides, index) + node.border
+        }
+        out node.padding + node.border
+    }
+
+    skill flowing(node) {
+        @found = []
+        drum (node.children) {
+            @child = group.get(node.children, beat)
+            (group.count(child.at) == 0) {
+                found = group.add(found, child)
+            }
+        }
+        out found
+    }
+
+    skill node_intrinsic_width(node) {
+        (node.width > 0) {
+            out node.width
+        }
+        (str.contains(node.scroll, "x") == yes) {
+            out measure_side(node, 1) + measure_side(node, 3)
+        }
+        out natural_width(node)
+    }
+
+    skill natural_width(node) {
+        pick {
+            (node.kind == atom.Kind.TEXT) {
+                (node.natural > 0) {
+                    out node.natural
+                }
+                out font_ops.font_text_width(measure_sized(node))
+            }
+            (node.kind == atom.Kind.FIELD) {
+                out 0
+            }
+            (node.kind == atom.Kind.SLIDER) {
+                out 0
+            }
+        }
+        (atom_ops.atom_holds(node) == yes) {
+            (group.count(node.layers) > 0) {
+                @widest = 0
+                drum (node.layers) {
+                    @layer = group.get(node.layers, beat)
+                    @layer_width = node_intrinsic_width(layer)
+                    (layer_width > widest) {
+                        widest = layer_width
+                    }
+                }
+                out widest + measure_side(node, 1) + measure_side(node, 3)
+            }
+            @width = 0
+            @index = 0
+            @children = flowing(node)
+            @count = group.count(children)
+            pick {
+                (node.flow == atom.Flow.ROW) {
+                    drum (count) {
+                        width = width + node_intrinsic_width(group.get(children, index))
+                        (index + 1 < count) {
+                            width = width + node.gap
+                        }
+                        index = index + 1
+                    }
+                }
+                (node.flow == atom.Flow.COLUMN) {
+                    drum (count) {
+                        @child_width = node_intrinsic_width(group.get(children, index))
+                        (child_width > width) {
+                            width = child_width
+                        }
+                        index = index + 1
+                    }
+                }
+            }
+            out width + measure_side(node, 1) + measure_side(node, 3)
+        }
+        out 0
+    }
+
+    skill node_intrinsic_height(node) {
+        (node.height > 0) {
+            out node.height
+        }
+        (str.contains(node.scroll, "y") == yes) {
+            out measure_side(node, 0) + measure_side(node, 2)
+        }
+        out natural_height(node)
+    }
+
+    skill natural_height(node) {
+        pick {
+            (node.kind == atom.Kind.TEXT) {
+                out font_ops.font_text_height(measure_sized(node))
+            }
+            (node.kind == atom.Kind.FIELD) {
+                out text_field.TEXT_FIELD_HEIGHT
+            }
+            (node.kind == atom.Kind.SLIDER) {
+                out slider.HEIGHT
+            }
+        }
+        (atom_ops.atom_holds(node) == yes) {
+            (group.count(node.layers) > 0) {
+                @tallest = 0
+                drum (node.layers) {
+                    @layer = group.get(node.layers, beat)
+                    @layer_height = node_intrinsic_height(layer)
+                    (layer_height > tallest) {
+                        tallest = layer_height
+                    }
+                }
+                out tallest + measure_side(node, 0) + measure_side(node, 2)
+            }
+            @height = 0
+            @index = 0
+            @children = flowing(node)
+            @count = group.count(children)
+            pick {
+                (node.flow == atom.Flow.COLUMN) {
+                    drum (count) {
+                        height = height + node_intrinsic_height(group.get(children, index))
+                        (index + 1 < count) {
+                            height = height + node.gap
+                        }
+                        index = index + 1
+                    }
+                }
+                (node.flow == atom.Flow.ROW) {
+                    drum (count) {
+                        @child_height = node_intrinsic_height(group.get(children, index))
+                        (child_height > height) {
+                            height = child_height
+                        }
+                        index = index + 1
+                    }
+                }
+            }
+            out height + measure_side(node, 0) + measure_side(node, 2)
+        }
+        out 0
+    }
+
+    skill node_height(node) {
+        out node_intrinsic_height(node)
+    }
+
+    skill child_main_size(child, flow) {
+        (flow == atom.Flow.ROW) {
+            out node_intrinsic_width(child)
+        }
+        out node_intrinsic_height(child)
+    }
+
+    skill cross_place(node, child, start, room) {
+        @size = room
+        pick {
+            (node.flow == atom.Flow.ROW) {
+                (child.height > 0) {
+                    size = child.height
+                }
+                (((node.cross == "stretch") == no) ○ (child.height == 0)) {
+                    size = node_intrinsic_height(child)
+                }
+            }
+            (node.flow == atom.Flow.COLUMN) {
+                (child.width > 0) {
+                    size = child.width
+                }
+                (((node.cross == "stretch") == no) ○ (child.width == 0)) {
+                    size = node_intrinsic_width(child)
+                }
+            }
+        }
+        (size > room) {
+            size = room
+        }
+        @at = start + (room - size) / 2
+        pick {
+            (node.cross == "start") {
+                at = start
+            }
+            (node.cross == "end") {
+                at = start + room - size
+            }
+        }
+        out [at, size]
+    }
+}

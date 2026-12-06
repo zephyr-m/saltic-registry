@@ -4,7 +4,7 @@
 import math, random, os
 from decimal import Decimal
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "math", "geometry", "vector", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "numbers", "turn", "vector", "checks")
 rng = random.Random(2026_11_22)
 
 def lit(x):

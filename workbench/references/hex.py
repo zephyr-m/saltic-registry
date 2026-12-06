@@ -1,11 +1,11 @@
 # Эталоны для hex: Python bytes.hex и bytes.fromhex на случайных буферах
 # 0…64 байта (все 256 значений байта встречаются). Пишет
-# registry/libraries/data/encoding/hex/checks/cases.saltic — группу CASES: [hex строчными, hex ЗАГЛАВНЫМИ].
+# registry/libraries/data/encode/hex/checks/cases.saltic — группу CASES: [hex строчными, hex ЗАГЛАВНЫМИ].
 #   python3 -I workbench/references/hex.py
 import os
 import random
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "data", "encoding", "hex", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "data", "encode", "hex", "checks")
 rng = random.Random(2026_11_24)
 rows = [[bytes(range(256)).hex(), bytes(range(256)).hex().upper()], ["", ""]]
 for _ in range(40):

@@ -1,0 +1,347 @@
+-- elementary — элементарные функции IEEE 754, точно округлённые: счёт с
+-- запасом в фиксированной точке на цифрах bignum (fixed, series), одно
+-- округление по Зиву. Здесь — экспонента и логарифмы; дети: power (x^y),
+-- trigonometry (sin … atan2, точное сокращение аргумента), hyperbolic
+-- (sinh … atanh), roots (cbrt, hypot), fixed и series — счёт.
+-- e^x = 2^k · e^r, r = x − k · ln 2 ∈ [0, ln 2); ln x = j · ln 2 + 2 · atanh z,
+-- z = (m − 1) / (m + 1), m ∈ [√½, √2]. Точные случаи — заранее: exp(0) = 1,
+-- ln 1 = +0, log2(2^k) = k, log10(10^k) = k.
+--
+-- Elementary { math, encoder, numbers, wide, sums } — numbers —
+--         arithmetic.Arithmetic, wide — fixed.Fixed, sums — series.Series
+--     exponential(a) / exponential_minus_one(a) -> e^x / e^x − 1; −∞ → +0 / −1
+--     natural_logarithm(a) / binary_logarithm(a) / decimal_logarithm(a) ->
+--         ln / log2 / log10; ±0 → −∞, отрицательное → NaN
+--     logarithm_one_plus(a) -> ln(1 + x) (1 + x — точно); −1 → −∞, < −1 → NaN
+--     grown(t, negative, precision) -> [E, k]: e^(±t) ≈ E · 2^(k − precision)
+--     logarithm_of(significand, exponent, precision) -> [|ln|, знак] числа
+--         significand · 2^exponent > 0
+--     octave(significand) -> w: significand / 2^w ∈ [√½, √2)
+--     nearness(significand, exponent) -> сколько бит добавить у числа около 1
+--     ten_exponent(number) -> k, если number = 10^k (k ≥ 0), иначе −1
+--     logged(layout, significand, exponent, base) -> Float log по base 0
+--         (натуральный), 2 или 10 числа significand · 2^exponent > 0, ≠ 1
+-- SATURATION — |x| ≥ 2^12: e^x уже ±∞ / 0 у обоих форматов; REDUCTION_BITS —
+-- лишние биты при x − k · ln 2
+
+use core.group
+use registry.libraries.numbers.count.bignum.magnitude
+use registry.libraries.numbers.count.ieee754.float
+use registry.libraries.numbers.count.ieee754.coder
+use registry.libraries.numbers.count.ieee754.arithmetic
+use registry.libraries.numbers.count.ieee754.elementary.fixed
+use registry.libraries.numbers.count.ieee754.elementary.series
+
+SATURATION = 12
+REDUCTION_BITS = 16
+
+Elementary = Box {
+    math = Magnitude {},
+    encoder = Coder {},
+    numbers = Arithmetic {},
+    wide = Fixed {},
+    sums = Series {}
+
+    skill grown(t, negative, precision) {
+        @ln = sums.log_two(precision + REDUCTION_BITS)
+        @parts = math.split(math.shifted_bits(t, REDUCTION_BITS), ln)
+        @count = wide.small_of(group.get(parts, 0))
+        @rest = group.get(parts, 1)
+        (negative == no) {
+            @cut = math.cut_bits(rest, REDUCTION_BITS)
+            out [sums.exponential_series(group.get(cut, 0), precision), count]
+        }
+        @power = 0 - count
+        (group.count(rest) > 0) {
+            power = power - 1
+            rest = math.difference(ln, rest)
+        }
+        @cut = math.cut_bits(rest, REDUCTION_BITS)
+        out [sums.exponential_series(group.get(cut, 0), precision), power]
+    }
+
+    skill exponential(a) {
+        @layout = a.layout
+        pick {
+            (a.kind == float.Kind.NAN) {
+                out encoder.nan_of(layout)
+            }
+            (a.kind == float.Kind.ZERO) {
+                out numbers.integer(layout, 1)
+            }
+            (a.kind == float.Kind.INFINITE) {
+                (a.negative == yes) {
+                    out encoder.zero_of(layout, no)
+                }
+                out a
+            }
+        }
+        (wide.lead_of(a) >= SATURATION) {
+            (a.negative == yes) {
+                out encoder.zero_of(layout, no)
+            }
+            out encoder.endless(layout, no)
+        }
+        @precision = wide.start_bits(layout)
+        always {
+            @pair = grown(wide.fixed_of(a, precision), a.negative, precision)
+            @value = group.get(pair, 0)
+            @exponent = group.get(pair, 1) - precision
+            (wide.settled(layout, no, value, exponent) == yes) {
+                out encoder.rounded(layout, no, value, exponent)
+            }
+            precision = precision * 2
+        }
+    }
+
+    skill exponential_minus_one(a) {
+        @layout = a.layout
+        pick {
+            (a.kind == float.Kind.NAN) {
+                out encoder.nan_of(layout)
+            }
+            (a.kind == float.Kind.ZERO) {
+                out a
+            }
+            ((a.kind == float.Kind.INFINITE) ○ (a.negative == no)) {
+                out a
+            }
+        }
+        @lead = wide.lead_of(a)
+        ((a.kind == float.Kind.INFINITE) ○○ (lead >= SATURATION)) {
+            (a.negative == yes) {
+                out numbers.integer(layout, -1)
+            }
+            out encoder.endless(layout, no)
+        }
+        @precision = wide.start_bits(layout)
+        (lead < 0) {
+            precision = precision - lead
+        }
+        always {
+            @t = wide.fixed_of(a, precision)
+            @value = []
+            @exponent = 0 - precision
+            pick {
+                (lead < -1) {
+                    value = sums.factorial_series(t, t, precision, 2, 1, a.negative)
+                }
+                (a.negative == no) {
+                    @pair = grown(t, no, precision)
+                    value = math.difference(math.shifted_bits(group.get(pair, 0), group.get(pair, 1)), math.two_to(precision))
+                }
+                {
+                    @pair = grown(t, yes, precision)
+                    @power = group.get(pair, 1)
+                    value = math.difference(math.two_to(precision - power), group.get(pair, 0))
+                    exponent = power - precision
+                }
+            }
+            (wide.settled(layout, a.negative, value, exponent) == yes) {
+                out encoder.rounded(layout, a.negative, value, exponent)
+            }
+            precision = precision * 2
+        }
+    }
+
+    skill octave(significand) {
+        @width = math.bits(significand) - 1
+        @square = math.product(significand, significand)
+        (math.order(square, math.two_to(2 * width + 1)) > 0) {
+            width = width + 1
+        }
+        out width
+    }
+
+    skill nearness(significand, exponent) {
+        @width = octave(significand)
+        ((exponent + width) == 0) {
+            @unit = math.two_to(width)
+            @gap = []
+            pick {
+                (math.order(significand, unit) > 0) {
+                    gap = math.difference(significand, unit)
+                }
+                {
+                    gap = math.difference(unit, significand)
+                }
+            }
+            @extra = math.bits(math.sum(significand, unit)) - math.bits(gap)
+            (extra > 0) {
+                out extra
+            }
+        }
+        out 0
+    }
+
+    skill logarithm_of(significand, exponent, precision) {
+        @width = octave(significand)
+        @unit = math.two_to(width)
+        @power = exponent + width
+        @below = (math.order(significand, unit) < 0)
+        @gap = []
+        pick {
+            (below == yes) {
+                gap = math.difference(unit, significand)
+            }
+            {
+                gap = math.difference(significand, unit)
+            }
+        }
+        @z = wide.fixed_quotient(gap, math.sum(significand, unit), precision)
+        @part = math.shifted_bits(sums.odd_series(z, precision, no), 1)
+        (power == 0) {
+            out [part, below]
+        }
+        @size = power
+        (power < 0) {
+            size = 0 - power
+        }
+        @scaled = math.product(sums.log_two(precision + REDUCTION_BITS), math.of(size))
+        @cut = math.cut_bits(scaled, REDUCTION_BITS)
+        out wide.signed_total(group.get(cut, 0), (power < 0), part, below)
+    }
+
+    skill logged(layout, significand, exponent, base) {
+        @precision = wide.start_bits(layout) + nearness(significand, exponent)
+        always {
+            @pair = logarithm_of(significand, exponent, precision)
+            @value = group.get(pair, 0)
+            (base == 2) {
+                value = wide.fixed_quotient(value, sums.log_two(precision), precision)
+            }
+            (base == 10) {
+                @ten = logarithm_of([10], 0, precision)
+                value = wide.fixed_quotient(value, group.get(ten, 0), precision)
+            }
+            @negative = group.get(pair, 1)
+            (wide.settled(layout, negative, value, 0 - precision) == yes) {
+                out encoder.rounded(layout, negative, value, 0 - precision)
+            }
+            precision = precision * 2
+        }
+    }
+
+    skill ten_exponent(number) {
+        @zeros = wide.trailing_zeros(number.significand)
+        @power = number.exponent + zeros
+        (power < 0) {
+            out -1
+        }
+        @parts = math.cut_bits(number.significand, zeros)
+        @odd = group.get(parts, 0)
+        @five = [1]
+        drum (power) {
+            five = math.scaled(five, 5)
+            (math.bits(five) > math.bits(odd)) {
+                leave
+            }
+        }
+        (math.order(five, odd) == 0) {
+            out power
+        }
+        out -1
+    }
+
+    skill natural_logarithm(a) {
+        @layout = a.layout
+        pick {
+            (a.kind == float.Kind.NAN) {
+                out encoder.nan_of(layout)
+            }
+            (a.kind == float.Kind.ZERO) {
+                out encoder.endless(layout, yes)
+            }
+            (a.negative == yes) {
+                out encoder.nan_of(layout)
+            }
+            (a.kind == float.Kind.INFINITE) {
+                out a
+            }
+            (ten_exponent(a) == 0) {
+                out encoder.zero_of(layout, no)
+            }
+        }
+        out logged(layout, a.significand, a.exponent, 0)
+    }
+
+    skill binary_logarithm(a) {
+        @layout = a.layout
+        pick {
+            (a.kind == float.Kind.NAN) {
+                out encoder.nan_of(layout)
+            }
+            (a.kind == float.Kind.ZERO) {
+                out encoder.endless(layout, yes)
+            }
+            (a.negative == yes) {
+                out encoder.nan_of(layout)
+            }
+            (a.kind == float.Kind.INFINITE) {
+                out a
+            }
+            (wide.trailing_zeros(a.significand) == (math.bits(a.significand) - 1)) {
+                out numbers.integer(layout, wide.lead_of(a))
+            }
+        }
+        out logged(layout, a.significand, a.exponent, 2)
+    }
+
+    skill decimal_logarithm(a) {
+        @layout = a.layout
+        pick {
+            (a.kind == float.Kind.NAN) {
+                out encoder.nan_of(layout)
+            }
+            (a.kind == float.Kind.ZERO) {
+                out encoder.endless(layout, yes)
+            }
+            (a.negative == yes) {
+                out encoder.nan_of(layout)
+            }
+            (a.kind == float.Kind.INFINITE) {
+                out a
+            }
+        }
+        @power = ten_exponent(a)
+        (power >= 0) {
+            out numbers.integer(layout, power)
+        }
+        out logged(layout, a.significand, a.exponent, 10)
+    }
+
+    skill logarithm_one_plus(a) {
+        @layout = a.layout
+        pick {
+            (a.kind == float.Kind.NAN) {
+                out encoder.nan_of(layout)
+            }
+            (a.kind == float.Kind.ZERO) {
+                out a
+            }
+            (a.kind == float.Kind.INFINITE) {
+                (a.negative == yes) {
+                    out encoder.nan_of(layout)
+                }
+                out a
+            }
+        }
+        @low = a.exponent
+        (low > 0) {
+            low = 0
+        }
+        @part = math.shifted_bits(a.significand, a.exponent - low)
+        @unit = math.two_to(0 - low)
+        (a.negative == no) {
+            out logged(layout, math.sum(part, unit), low, 0)
+        }
+        @side = math.order(part, unit)
+        (side > 0) {
+            out encoder.nan_of(layout)
+        }
+        (side == 0) {
+            out encoder.endless(layout, yes)
+        }
+        out logged(layout, math.difference(unit, part), low, 0)
+    }
+}

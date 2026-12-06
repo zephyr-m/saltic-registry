@@ -20,7 +20,7 @@
 import datetime, os, re, ssl, tempfile
 from collections import namedtuple
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "data", "encoding", "asn1", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "data", "encode", "asn1", "checks")
 CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
 
 Node = namedtuple("Node", "tag kind built head start length end")

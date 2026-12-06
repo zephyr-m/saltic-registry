@@ -6,7 +6,7 @@
 #   python3 -I workbench/references/lcg.py
 import os
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "math", "random", "lcg", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "numbers", "roll", "lcg", "checks")
 MASK = 0xFFFFFFFF
 
 

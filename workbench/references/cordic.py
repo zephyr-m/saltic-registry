@@ -1,6 +1,6 @@
 # Эталоны для cordic: Python math (sin, cos, atan2, hypot) на целых с масштабом
 # ONE = 2^24 и допуски, выведенные из числа шагов, а не подобранные по прогону.
-# Пишет registry/libraries/math/numbers/cordic/checks/cases.saltic:
+# Пишет registry/libraries/numbers/count/cordic/checks/cases.saltic:
 #   TURNS = [[угол · ONE, round(cos · ONE), round(sin · ONE)], …]
 #   POINTS = [[y, x, round(atan2 · ONE), round(hypot)], …]
 #   TABLE — round(atan(2^−i) · ONE), CONSTANTS — [ONE, PI, HALF_PI, TWO_PI, GAIN]
@@ -24,7 +24,7 @@ import math
 import os
 import random
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "math", "numbers", "cordic", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "numbers", "count", "cordic", "checks")
 N = 24
 ONE = 1 << 24
 MAXIMUM = 268435455

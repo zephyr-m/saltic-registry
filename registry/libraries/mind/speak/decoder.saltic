@@ -1,0 +1,152 @@
+-- decoder — декодер Psittacus: Marian с SSRU вместо самовнимания (tiny у Firefox),
+-- выбор слова за словом (жадно, без поиска лучом). Шаг: вход — вложение прошлого
+-- слова × √256 (на первом шаге — нули) + позиция шага; в каждом из DEPTH слоёв:
+-- SSRU — f = σ(x · Wf + bf), c = f · c_прошлое + (1 − f) · (x · W), выход relu(c),
+-- остаток и normed(rnn_ffn_ln); внимание к памяти кодировщика (context: Wq, Wk, Wv,
+-- Wo со сдвигами) → остаток и normed(context_Wo_ln); полносвязный relu · W2 →
+-- остаток и normed(ffn_ffn_ln). Слова — h · Wembᵀ + decoder_ff_logit_out_b (словарь
+-- общий с входом), берётся лучшее; конец — </s> (номер 0) или LONGEST + 2 × длина входа.
+--
+-- Decoder { layers, allowed, width } — ширина вектора (даёт translate из кодировщика); кирпичи над моделью (та же модель, что у кодировщика),
+--     из каких слов выбирать (короткий список, shortlist; [] — весь словарь)
+-- decode(memory) -> [номера кусочков] без </s>
+-- Внутри: stepped(input, cells, sides, place) -> [выход, новые ячейки];
+--     words(state) -> номер лучшего слова; embedding(number) -> вложение × √256
+
+use core.group
+use core.fraction
+use registry.libraries.mind.speak.layers
+
+DEPTH = 2
+LONGEST = 5
+WIDE = 1048576
+
+Decoder = Box {
+    layers = Layers {},
+    allowed = [],
+    width = 256
+
+    skill embedding(number) {
+        @table = layers.tensor("Wemb")
+        @divisor = layers.real(table.at + group.get(table.shape, 0) * width)
+        @scale = fraction.sqrt(fraction.from(width))
+        @base = table.at + number * width
+        @made = []
+        drum (width) {
+            made = group.add(made, fraction.from(layers.small(base + beat)) / divisor * scale)
+        }
+        out made
+    }
+
+    skill words(state) {
+        @table = layers.tensor("Wemb")
+        @count = group.get(table.shape, 0)
+        @divisor = layers.real(table.at + count * width) * fraction.from(WIDE)
+        @ints = layers.integers(state)
+        @shifts = layers.vector("decoder_ff_logit_out_b")
+        @rows = allowed
+        (group.count(rows) == 0) {
+            drum (count) {
+                rows = group.add(rows, beat)
+            }
+        }
+        @best = 0
+        @top = fraction.from(-1000000)
+        drum (rows) {
+            @row = group.get(rows, beat)
+            @base = table.at + row * width
+            @sum = 0
+            drum (width) {
+                sum = sum + group.get(ints, beat) * layers.small(base + beat)
+            }
+            @score = fraction.from(sum) / divisor + group.get(shifts, row)
+            (score > top) {
+                top = score
+                best = row
+            }
+        }
+        out best
+    }
+
+    skill stepped(input, cells, sides, place) {
+        @zero = fraction.from(0)
+        @one = fraction.from(1)
+        @x = input
+        @next_cells = []
+        drum (DEPTH) {
+            @number = beat + 1
+            @name = "decoder_l{number}"
+            @forget = layers.sigmoid(layers.dense(x, "{name}_rnn_Wf", "{name}_rnn_bf"))
+            @fresh = layers.dense(x, "{name}_rnn_W", "")
+            @old = group.get(cells, beat)
+            @cell = []
+            @lifted = []
+            drum (width) {
+                @f = group.get(forget, beat) - zero
+                @value = f * group.get(old, beat) + (one - f) * group.get(fresh, beat)
+                cell = group.add(cell, value)
+                (value < zero) {
+                    value = zero
+                }
+                lifted = group.add(lifted, value)
+            }
+            next_cells = group.add(next_cells, cell)
+            @after_rnn = layers.normed(layers.summed(x, lifted), "{name}_rnn_ffn_ln_scale", "{name}_rnn_ffn_ln_bias")
+            @side = group.get(sides, beat)
+            @query = layers.dense(after_rnn, "{name}_context_Wq", "{name}_context_bq")
+            @mixed = group.get(layers.attended([query], group.get(side, 0), group.get(side, 1)), 0)
+            @out_vector = layers.dense(mixed, "{name}_context_Wo", "{name}_context_bo")
+            @after_context = layers.normed(layers.summed(after_rnn, out_vector), "{name}_context_Wo_ln_scale", "{name}_context_Wo_ln_bias")
+            @inner = layers.relu(layers.dense(after_context, "{name}_ffn_W1", "{name}_ffn_b1"))
+            @back = layers.dense(inner, "{name}_ffn_W2", "{name}_ffn_b2")
+            x = layers.normed(layers.summed(after_context, back), "{name}_ffn_ffn_ln_scale", "{name}_ffn_ffn_ln_bias")
+        }
+        out [x, next_cells]
+    }
+
+    skill decode(memory) {
+        @zero = fraction.from(0)
+        @empty = []
+        drum (width) {
+            empty = group.add(empty, zero)
+        }
+        @sides = []
+        @cells = []
+        drum (DEPTH) {
+            @number = beat + 1
+            @keys = []
+            @values = []
+            drum (memory) {
+                @state = group.get(memory, beat)
+                keys = group.add(keys, layers.dense(state, "decoder_l{number}_context_Wk", "decoder_l{number}_context_bk"))
+                values = group.add(values, layers.dense(state, "decoder_l{number}_context_Wv", "decoder_l{number}_context_bv"))
+            }
+            sides = group.add(sides, [keys, values])
+            cells = group.add(cells, empty)
+        }
+        @made = []
+        @last = -1
+        @done = no
+        drum (LONGEST + 2 * group.count(memory)) {
+            (done == no) {
+                @input = empty
+                (last >= 0) {
+                    input = embedding(last)
+                }
+                input = layers.summed(input, layers.position(beat, width))
+                @result = stepped(input, cells, sides, beat)
+                cells = group.get(result, 1)
+                last = words(group.get(result, 0))
+                pick {
+                    (last == 0) {
+                        done = yes
+                    }
+                    {
+                        made = group.add(made, last)
+                    }
+                }
+            }
+        }
+        out made
+    }
+}

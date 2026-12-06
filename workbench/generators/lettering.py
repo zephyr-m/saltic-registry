@@ -3,8 +3,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "registry/libraries/interface/letters/fonts/spleen.saltic"
-TARGET = ROOT / "registry/libraries/interface/letters/lettering/glyphs.saltic"
+SOURCE = ROOT / "registry/libraries/graphics/write/fonts/spleen.saltic"
+TARGET = ROOT / "registry/libraries/graphics/write/lettering/glyphs.saltic"
 SIZES = [("8X16", 8, 16), ("12X24", 12, 24), ("16X32", 16, 32)]
 
 text = SOURCE.read_text()
@@ -34,7 +34,7 @@ def em_dash(glyphs, width):
 
 HEADER = [
     "-- glyphs — данные: растровые шрифты Spleen 8×16, 12×24, 16×32 для lettering.",
-    "-- Сгенерировано workbench/generators/lettering.py из registry/libraries/interface/letters/fonts/spleen.saltic; руками не править.",
+    "-- Сгенерировано workbench/generators/lettering.py из registry/libraries/graphics/write/fonts/spleen.saltic; руками не править.",
     "-- Глиф — строка hex, 4 цифры на ряд: пиксели в младших битах по ширине",
     "-- глифа, левый пиксель — старший из них.",
     "-- Порядок: ASCII 32–126, затем Ё, А–я, ё, длинное тире (см. lettering.glyph_index).",

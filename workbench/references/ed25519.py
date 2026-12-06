@@ -6,7 +6,7 @@
 #   python3 workbench/references/ed25519.py
 import os, random, subprocess, tempfile
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "crypto", "keys", "ed25519", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "security", "sign", "ed25519", "checks")
 rng = random.Random(2026_11_22)
 PRIVATE = bytes.fromhex("302e020100300506032b657004220420")
 

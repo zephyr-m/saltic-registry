@@ -7,7 +7,7 @@
 #   python3 -I workbench/references/sha512.py
 import hashlib, hmac, random, os
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "crypto", "hashes", "sha512", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "security", "seal", "sha512", "checks")
 rng = random.Random(2026_11_22)
 messages = [b"", b"abc", b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"]
 for n in [111, 112, 127, 128, 129, 239, 240, 256]:

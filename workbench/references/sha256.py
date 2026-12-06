@@ -5,7 +5,7 @@
 #   python3 workbench/references/sha256.py
 import hashlib, hmac, random, os
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "crypto", "hashes", "sha256", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "security", "seal", "sha256", "checks")
 rng = random.Random(2026_11_22)
 
 rows = []

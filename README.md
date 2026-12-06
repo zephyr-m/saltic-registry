@@ -22,7 +22,7 @@
 - сверка адаптеров (паспорт против кода, индекс `registry/adapters/index.json`) —
   из Saltic: `just registry` (сверяет `../saltic-registry`);
 - жители UIEngine (этажи и `library.saltic`) — сборщик
-  `registry/libraries/interface/screen/uiengine/library/build.saltic`, собирается полкой Saltic
+  `registry/libraries/graphics/draw/uiengine/library/build.saltic`, собирается полкой Saltic
   с `SALTIC_HOME=../saltic` и запускается из корня этого репозитория;
 - лимиты канона — `workbench/check/limits-known.txt` (известные нарушения
   файлов реестра).

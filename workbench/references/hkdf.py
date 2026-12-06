@@ -10,7 +10,7 @@
 #   python3 -I workbench/references/hkdf.py
 import hashlib, hmac, random, os
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "crypto", "hashes", "hkdf", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "security", "seal", "hkdf", "checks")
 rng = random.Random(2026_12_04)
 HASHES = {32: hashlib.sha256, 48: hashlib.sha384}
 

@@ -5,7 +5,7 @@
 #   python3 -I workbench/references/sha1.py
 import hashlib, hmac, random, os
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "crypto", "hashes", "sha1", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "security", "seal", "sha1", "checks")
 rng = random.Random(2026_11_24)
 
 rows = []

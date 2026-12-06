@@ -1,0 +1,122 @@
+-- cordic — проверка против Python math (cases.saltic, делает
+-- workbench/references/cordic.py): sin/cos по всем четвертям, края 0, ±π/2,
+-- ±π, малые углы, большие с приведением до ±ANGLE_MOST; atan2 и длина на
+-- осях, в четвертях, от единиц до LIMIT. Допуски выведены из числа шагов в
+-- эталоне; показывается и наибольшее найденное отклонение. Таблица углов и
+-- константы — как у Python. Ошибки: AngleOutsideRange, ZeroVector,
+-- ValueOutsideRange.
+--
+-- Cordic { worst } — gap(a, b) -> |a − b|; note(gap) — запомнить наибольшее
+--     turns() / points() -> число расхождений
+-- program() -> none; TestsFailed
+
+use io
+use core.num
+use core.group
+use craft.mantis
+use registry.libraries.numbers.count.cordic.cordic
+use registry.libraries.numbers.count.cordic.checks.cases
+
+Checks = Box {
+    worst = 0,
+    worst_angle = 0,
+    worst_length = 0
+
+    skill gap(a, b) {
+        (a < b) {
+            out b - a
+        }
+        out a - b
+    }
+
+    skill turns() {
+        @wave = Cordic {}
+        @wrong = 0
+        drum (cases.TURNS) {
+            @turn = group.get(cases.TURNS, beat)
+            @angle = group.get(turn, 0)
+            @far = gap(wave.cos(angle), group.get(turn, 1))
+            @other = gap(wave.sin(angle), group.get(turn, 2))
+            (other > far) {
+                far = other
+            }
+            (far > worst) {
+                worst = far
+            }
+            (far > cases.SINE_TOLERANCE) {
+                wrong = wrong + 1
+                io.show("  расхождение sin/cos: угол {angle}, отклонение {far}")
+            }
+        }
+        out wrong
+    }
+
+    skill points() {
+        @wave = Cordic {}
+        @wrong = 0
+        drum (cases.POINTS) {
+            @point = group.get(cases.POINTS, beat)
+            @y = group.get(point, 0)
+            @x = group.get(point, 1)
+            @far = gap(wave.atan2(y, x), group.get(point, 2))
+            (far > worst_angle) {
+                worst_angle = far
+            }
+            (far > cases.ANGLE_TOLERANCE) {
+                wrong = wrong + 1
+                io.show("  расхождение atan2: ({x}, {y}), отклонение {far}")
+            }
+            @want = group.get(point, 3)
+            @long = gap(wave.hypot(x, y), want)
+            @share = (long - 1) * cordic.ONE / (want + 1)
+            (share > worst_length) {
+                worst_length = share
+            }
+            (share > cases.LENGTH_TOLERANCE) {
+                wrong = wrong + 1
+                io.show("  расхождение hypot: ({x}, {y}), отклонение {long}")
+            }
+        }
+        out wrong
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @probe = Checks {}
+    @wave = Cordic {}
+    @wrong = probe.turns() + probe.points()
+    @turns = group.count(cases.TURNS)
+    @points = group.count(cases.POINTS)
+    @worst = probe.worst
+    @worst_angle = probe.worst_angle
+    @worst_length = probe.worst_length
+    io.show("cordic: углов {turns}, точек {points}, расхождений {wrong}")
+    io.show("cordic: наибольшее отклонение (в 2^-24): sin/cos {worst}, atan2 {worst_angle}, длина (доля) {worst_length}")
+    exam.equal("как у Python math в выведенных допусках", wrong, 0)
+    exam.equal("константы как у Python", [cordic.ONE, cordic.PI, cordic.HALF_PI, cordic.TWO_PI, cordic.GAIN], cases.CONSTANTS)
+    exam.equal("таблица atan(2^-i) как у Python", cordic.ANGLES, cases.TABLE)
+    exam.equal("hypot(0, 0) — 0", wave.hypot(0, 0), 0)
+    exam.equal("hypot(3, 4) — 5", wave.hypot(3, 4), 5)
+    @far = wave.sin(cordic.ANGLE_MOST + 1) rescue |err| {
+        exam.confirms("угол за ANGLE_MOST — AngleOutsideRange", (err == error.AngleOutsideRange))
+        none
+    }
+    @near = wave.cos(0 - cordic.ANGLE_MOST - 1) rescue |err| {
+        exam.confirms("угол за −ANGLE_MOST — AngleOutsideRange", (err == error.AngleOutsideRange))
+        none
+    }
+    @empty = wave.atan2(0, 0) rescue |err| {
+        exam.confirms("atan2(0, 0) — ZeroVector", (err == error.ZeroVector))
+        none
+    }
+    @wide = wave.atan2(0, 0 - cordic.LIMIT - 1) rescue |err| {
+        exam.confirms("atan2 за LIMIT — ValueOutsideRange", (err == error.ValueOutsideRange))
+        none
+    }
+    @long = wave.hypot(cordic.LIMIT + 1, 0) rescue |err| {
+        exam.confirms("hypot за LIMIT — ValueOutsideRange", (err == error.ValueOutsideRange))
+        none
+    }
+    out exam.done()
+}

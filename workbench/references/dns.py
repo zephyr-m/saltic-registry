@@ -9,7 +9,7 @@
 #   python3 -I workbench/references/dns.py
 import struct, os, random
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "network", "transport", "dns", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "contact", "carry", "dns", "checks")
 rng = random.Random(2026_12_04)
 
 def name(text):

@@ -8,7 +8,7 @@
 #   python3 -I workbench/references/binary_search.py
 import bisect, os, random
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "data", "search", "binary_search", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "data", "find", "binary_search", "checks")
 rng = random.Random(2026_11_24)
 
 def lit(x):

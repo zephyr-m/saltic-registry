@@ -10,7 +10,7 @@
 #   python3 -I workbench/references/base64.py   (из корня реестра)
 import base64, binascii, os, random, re, ssl
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "data", "encoding", "base64", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "data", "encode", "base64", "checks")
 PEM_FILE = "/etc/ssl/certs/ca-certificates.crt"
 rng = random.Random(2026_12_04)
 rows = []

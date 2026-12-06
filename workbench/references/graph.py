@@ -6,7 +6,7 @@
 import random, os
 from collections import deque
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "data", "search", "graph", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "data", "find", "graph", "checks")
 rng = random.Random(2026_11_22)
 FAR = 1000000000000
 

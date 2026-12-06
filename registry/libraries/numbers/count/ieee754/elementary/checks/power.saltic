@@ -1,0 +1,215 @@
+-- power — проверки x^y (elementary.power) бит в бит. ROWS — особые случаи IEEE
+-- 754-2008 §9.2.1 (pow(NaN, ±0) = 1, pow(1, NaN) = 1, pow(−1, ±∞) = 1, ±0 и
+-- ±∞ в степени со знаком нуля при нечётном целом, отрицательное в нецелой —
+-- NaN), края 2^1023, 2^−1074, 2^−1075 (половинка — к чётному, +0) и точные
+-- 3^32, 3^34, 3^35 (одно округление точного). Тождества с уже проверенным:
+-- 10^k = разбор «1ek» (k = −40…40), x^0.5 = square_root(x), x^2 = x · x,
+-- x^−1 = 1 / x (всё точно округлено), 2^k = 2^k точно (k = −1080…1030), и
+-- сверка с эталоном oracle e^(y · ln x) на 1.3^±k × семи y — float64 и
+-- float32. Запуск — из корня реестра.
+--
+-- Sweep { tables, numbers, raise, math } — сверка
+--     expected(layout, x, y) -> hex эталона e^(y · ln x), x > 0
+--     table(exam, layout, rows, label) — строки «x y ответ»
+--     identities(exam, layout, inputs, label) — x^0.5, x^2, x^−1 на inputs
+--     tens(exam, layout, reach, label) — 10^k против разбора записи
+--     twos(exam, layout, label) — 2^k
+--     swept(exam, layout, inputs, exponents, label) — каждая пара против эталона
+-- program() -> none; TestsFailed
+-- ROWS64 / ROWS32 — таблицы; EXPONENTS — y для сверки с эталоном
+
+use core.str
+use core.group
+use craft.mantis
+use registry.libraries.numbers.count.bignum.magnitude
+use registry.libraries.numbers.count.ieee754.ieee754
+use registry.libraries.numbers.count.ieee754.coder
+use registry.libraries.numbers.count.ieee754.arithmetic
+use registry.libraries.numbers.count.ieee754.elementary.power
+use registry.libraries.numbers.count.ieee754.elementary.checks.oracle
+
+ROWS64 = [
+    "7FF8000000000000 0000000000000000 3FF0000000000000",
+    "7FF8000000000000 8000000000000000 3FF0000000000000",
+    "3FF0000000000000 7FF8000000000000 3FF0000000000000",
+    "3FF0000000000000 7FF0000000000000 3FF0000000000000",
+    "BFF0000000000000 7FF0000000000000 3FF0000000000000",
+    "BFF0000000000000 FFF0000000000000 3FF0000000000000",
+    "7FF8000000000000 3FF0000000000000 NAN",
+    "4000000000000000 7FF8000000000000 NAN",
+    "0000000000000000 BFF0000000000000 7FF0000000000000",
+    "8000000000000000 BFF0000000000000 FFF0000000000000",
+    "8000000000000000 C000000000000000 7FF0000000000000",
+    "8000000000000000 BFE0000000000000 7FF0000000000000",
+    "8000000000000000 FFF0000000000000 7FF0000000000000",
+    "8000000000000000 4008000000000000 8000000000000000",
+    "8000000000000000 4000000000000000 0000000000000000",
+    "8000000000000000 3FE0000000000000 0000000000000000",
+    "0000000000000000 7FF0000000000000 0000000000000000",
+    "3FE0000000000000 7FF0000000000000 0000000000000000",
+    "3FE0000000000000 FFF0000000000000 7FF0000000000000",
+    "4000000000000000 7FF0000000000000 7FF0000000000000",
+    "4000000000000000 FFF0000000000000 0000000000000000",
+    "BFE0000000000000 7FF0000000000000 0000000000000000",
+    "7FF0000000000000 BFF0000000000000 0000000000000000",
+    "7FF0000000000000 3FE0000000000000 7FF0000000000000",
+    "FFF0000000000000 4008000000000000 FFF0000000000000",
+    "FFF0000000000000 4000000000000000 7FF0000000000000",
+    "FFF0000000000000 BFF0000000000000 8000000000000000",
+    "FFF0000000000000 C000000000000000 0000000000000000",
+    "FFF0000000000000 3FE0000000000000 7FF0000000000000",
+    "C000000000000000 3FE0000000000000 NAN",
+    "C000000000000000 4008000000000000 C020000000000000",
+    "C000000000000000 4000000000000000 4010000000000000",
+    "C000000000000000 BFF0000000000000 BFE0000000000000",
+    "BFF0000000000000 4008000000000000 BFF0000000000000",
+    "BFF0000000000000 4000000000000000 3FF0000000000000",
+    "BFF0000000000000 3FE0000000000000 NAN",
+    "4000000000000000 3FE0000000000000 3FF6A09E667F3BCD",
+    "4010000000000000 3FE0000000000000 4000000000000000",
+    "4000000000000000 4090000000000000 7FF0000000000000",
+    "4000000000000000 408FF80000000000 7FE0000000000000",
+    "4000000000000000 C090C80000000000 0000000000000001",
+    "4000000000000000 C090CC0000000000 0000000000000000",
+    "3FE0000000000000 4090CC0000000000 0000000000000000",
+    "4024000000000000 4037000000000000 =1e23",
+    "4024000000000000 C014000000000000 =1e-5",
+    "7FEFFFFFFFFFFFFF 4000000000000000 7FF0000000000000",
+    "0000000000000001 3FE0000000000000 1E60000000000000",
+    "0000000000000001 BFF0000000000000 7FF0000000000000",
+    "4008000000000000 C000000000000000 =0.1111111111111111",
+    "4008000000000000 4040000000000000 =1853020188851841",
+    "4008000000000000 4041000000000000 =16677181699666568",
+    "4008000000000000 4041800000000000 =50031545098999704"
+]
+
+ROWS32 = [
+    "7FC00000 00000000 3F800000",
+    "3F800000 7FC00000 3F800000",
+    "BF800000 FF800000 3F800000",
+    "C0000000 40400000 C1000000",
+    "C0000000 3F000000 NAN",
+    "40000000 3F000000 3FB504F3",
+    "40000000 43000000 7F800000",
+    "40000000 C3150000 00000001",
+    "80000000 BF800000 FF800000"
+]
+
+EXPONENTS = ["=-7.5", "=-3.3", "=-0.5", "=0.25", "=1.5", "=3.7", "=11.2"]
+
+Sweep = Box {
+    tables = Oracle {},
+    numbers = Arithmetic {},
+    raise = Power {},
+    math = Magnitude {},
+    bits = Coder {}
+
+    skill expected(layout, x, y) {
+        @pair = tables.logarithm(x.significand, x.exponent)
+        @product = math.product(group.get(pair, 0), y.significand)
+        @t = product
+        pick {
+            (y.exponent >= 0) {
+                t = math.shifted_bits(product, y.exponent)
+            }
+            {
+                @cut = math.cut_bits(product, 0 - y.exponent)
+                t = group.get(cut, 0)
+            }
+        }
+        @falling = ((group.get(pair, 1) == y.negative) == no)
+        out tables.oracle_hex(layout, tables.exponent_of(t, falling), no)
+    }
+
+    skill table(exam, layout, rows, label) {
+        drum (rows) {
+            @parts = str.split(group.get(rows, beat), " ")
+            @x = group.get(parts, 0)
+            @y = group.get(parts, 1)
+            @got = tables.shown_hex(raise.powered(tables.token_number(layout, x), tables.token_number(layout, y)))
+            exam.equal("{label} pow {x} {y}", got, tables.shown_hex(tables.token_number(layout, group.get(parts, 2))))
+        }
+    }
+
+    skill identities(exam, layout, inputs, label) {
+        @half = tables.token_number(layout, "=0.5")
+        @two = numbers.integer(layout, 2)
+        @minus = numbers.integer(layout, -1)
+        @one = numbers.integer(layout, 1)
+        drum (inputs) {
+            @x = group.get(inputs, beat)
+            @shown = tables.shown_hex(x)
+            exam.equal("{label} {shown}^0.5 = √", tables.shown_hex(raise.powered(x, half)), tables.shown_hex(numbers.square_root(x)))
+            exam.equal("{label} {shown}^2 = x·x", tables.shown_hex(raise.powered(x, two)), tables.shown_hex(numbers.product(x, x)))
+            exam.equal("{label} {shown}^-1 = 1/x", tables.shown_hex(raise.powered(x, minus)), tables.shown_hex(numbers.ratio(one, x)))
+        }
+    }
+
+    skill tens(exam, layout, reach, label) {
+        @ten = numbers.integer(layout, 10)
+        drum (2 * reach + 1) {
+            @k = beat - reach
+            @got = tables.shown_hex(raise.powered(ten, numbers.integer(layout, k)))
+            exam.equal("{label} 10^{k} = 1e{k}", got, tables.shown_hex(tables.token_number(layout, "=1e{k}")))
+        }
+    }
+
+    skill twos(exam, layout, label) {
+        @two = numbers.integer(layout, 2)
+        drum (2111) {
+            @k = beat - 1080
+            @got = tables.shown_hex(raise.powered(two, numbers.integer(layout, k)))
+            exam.equal("{label} 2^{k}", got, tables.shown_hex(bits.rounded(layout, no, [1], k)))
+        }
+    }
+
+    skill swept(exam, layout, inputs, exponents, label) {
+        drum (inputs) {
+            @x = group.get(inputs, beat)
+            @shown = tables.shown_hex(x)
+            drum (exponents) {
+                @y = tables.token_number(layout, group.get(exponents, beat))
+                @y_shown = tables.shown_hex(y)
+                exam.equal("{label} pow {shown} {y_shown} ~ эталон", tables.shown_hex(raise.powered(x, y)), expected(layout, x, y))
+            }
+        }
+    }
+}
+
+program() {
+    @formats = Ieee754 {}
+    @exam = Mantis {}
+    @sweep = Sweep {}
+    @reader = Oracle {}
+    @numbers = Arithmetic {}
+    sweep.table(exam, formats.double(), ROWS64, "f64")
+    sweep.table(exam, formats.single(), ROWS32, "f32")
+    @layouts = [formats.double(), formats.single()]
+    @labels = ["f64", "f32"]
+    @reaches = [40, 20]
+    drum (2) {
+        @layout = group.get(layouts, beat)
+        @label = group.get(labels, beat)
+        @ratio = reader.token_number(layout, "=1.3")
+        @step = reader.token_number(layout, "=0.37")
+        @inputs = []
+        @up = numbers.integer(layout, 1)
+        @down = numbers.integer(layout, 1)
+        drum (20) {
+            up = numbers.product(up, ratio)
+            down = numbers.ratio(down, ratio)
+            inputs = group.add(inputs, up)
+            inputs = group.add(inputs, down)
+        }
+        @grid = []
+        drum (80) {
+            grid = group.add(grid, numbers.product(numbers.integer(layout, beat + 1), step))
+        }
+        sweep.tens(exam, layout, group.get(reaches, beat), label)
+        sweep.twos(exam, layout, label)
+        sweep.identities(exam, layout, grid, label)
+        sweep.identities(exam, layout, inputs, label)
+        sweep.swept(exam, layout, inputs, EXPONENTS, label)
+    }
+    out exam.done()
+}

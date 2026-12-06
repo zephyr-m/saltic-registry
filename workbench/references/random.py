@@ -5,7 +5,7 @@
 #   python3 workbench/references/random.py
 import os, subprocess, tempfile
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "math", "random", "random", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "numbers", "roll", "random", "checks")
 SOURCE = r"""
 #include <stdint.h>
 #include <stdio.h>

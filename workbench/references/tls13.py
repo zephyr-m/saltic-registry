@@ -36,7 +36,7 @@
 #   python3 -I workbench/references/tls13.py
 import hashlib, hmac, os, random, struct
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "network", "web", "tls13", "checks")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "contact", "talk", "tls13", "checks")
 rng = random.Random(2026_12_04)
 EMPTY = hashlib.sha256(b"").digest()
 RETRY = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")

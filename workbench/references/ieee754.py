@@ -10,7 +10,7 @@
 # build_compare, build_decimal, build_print и build_modulo).
 import math, random, struct, os
 
-HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "math", "numbers", "ieee754", "checks", "cases")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "registry", "libraries", "numbers", "count", "ieee754", "checks", "cases")
 COUNT = 1000
 
 def pick_bits(rng, width):
