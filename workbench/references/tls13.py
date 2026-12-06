@@ -317,13 +317,143 @@ rekey(0x1301, 1)
 rekey(0x1302, 0)
 rekey(0x1303, 1)
 
-lines =["-- cases — эталоны для tls13 (делает workbench/references/tls13.py, руками не править).", "", "CASES = ["]
-for i, row in enumerate(rows):
-    tail = "," if i < len(rows) - 1 else ""
-    lines.append("    [" + ", ".join('"' + v + '"' for v in row) + "]" + tail)
-lines.append("]")
-lines.append("")
+# с tls13 21: возобновление по PSK (RFC 8446 §4.2.11, §4.6.1, §7.1) —
+# exchange/resumption и exchange/ticket. RFC 8448 §3: NewSessionTicket, «res
+# master», PSK = Expand-Label(res master, «resumption», nonce); §4 «Resumed 0-RTT
+# Handshake» без 0-RTT: early secret из PSK, binder — HMAC ключом «finished» от
+# Derive-Secret(early, «res binder», «») над хешем усечённого ClientHello (до
+# списка binders), ServerHello с selected_identity 0, секрет рукопожатия и c hs
+# traffic. Байты — из текста RFC. Пишет вторую группу RESUMED:
+#   [«ticket», hex NewSessionTicket, hex res master, набор, hex identity,
+#    lifetime, age_add, hex PSK, ошибка или «»]
+#   [«binder», набор, hex PSK, hex хеша усечённого ClientHello, hex binder]
+#   [«early», набор, hex PSK, hex early, hex общего секрета, hex секрета
+#    рукопожатия, hex хеша CH..SH, hex c hs traffic]
+#   [«attach», набор, hex PSK или «» (билета нет — только psk_key_exchange_modes),
+#    hex identity, age_add, возраст мс, hex ClientHello,
+#    hex переписки до него или «», hex ClientHello с PSK]
+#   [«offers», hex identity, хост билета, lifetime, выдан мс, хост, сейчас мс, yes/no]
+#   [«granted», набор билета, предложен yes/no, resumed yes/no, набор сервера,
+#    hex PSK для расписания или «», ошибка или «»]
+#   [«hello», hex своего session, hex HelloRetryRequest или «», hex ServerHello,
+#    ошибка или «», resumed yes/no] — legacy_session_id_echo, key_share с группой 0
+#    и без key_share, supported_versions HelloRetryRequest и ServerHello
+RES_NST = bytes.fromhex("040000c90000001efad6aac502000000b22c035d829359ee5ff7af4ec900000000262a6494dc486d2c8a34cb33fa90bf1b0070ad3c498883c9367c09a2be785abc55cd226097a3a982117283f82a03a143efd3ff5dd36d64e861be7fd61d2827db279cce145077d454a3664d4e6da4d29ee03725a6a4dafcd0fc67d2aea70529513e3da2677fa5906c5b3f7d8f92f228bda40dda721470f9fbf297b5aea617646fac5c03272e970727c621a79141ef5f7de6505e5bfbc388e93343694093934ae4d3570008002a000400000400")
+RES_FINAL = bytes.fromhex("18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919")
+RES_FINAL_HASH = bytes.fromhex("209145a96ee8e2a122ff810047cc952684658d6049e86429426db87c54ad143d")
+RES_MASTER = bytes.fromhex("7df235f2031d2a051287d02b0241b0bfdaf86cc856231f2d5aba46c434ec196c")
+RES_PSK = bytes.fromhex("4ecd0eb6ec3b4d87f5d6028f922ca4c5851a277fd41311c9e62d2c9492e1c4f3")
+RES_PREFIX = bytes.fromhex("010001fc03031bc3ceb6bbe39cff938355b5a50adb6db21b7a6af649d7b4bc419d7876487d95000006130113031302010001cd0000000b0009000006736572766572ff01000100000a00140012001d00170018001901000101010201030104003300260024001d0020e4ffb68ac05f8d96c99da26698346c6be16482badddafe051a66b4f18d668f0b002a0000002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c0002400100150057" + "00" * 87 + "002900dd00b800b22c035d829359ee5ff7af4ec900000000262a6494dc486d2c8a34cb33fa90bf1b0070ad3c498883c9367c09a2be785abc55cd226097a3a982117283f82a03a143efd3ff5dd36d64e861be7fd61d2827db279cce145077d454a3664d4e6da4d29ee03725a6a4dafcd0fc67d2aea70529513e3da2677fa5906c5b3f7d8f92f228bda40dda721470f9fbf297b5aea617646fac5c03272e970727c621a79141ef5f7de6505e5bfbc388e93343694093934ae4d357fad6aacb")
+RES_PREFIX_HASH = bytes.fromhex("63224b2e4573f2d3454ca84b9d009a04f6be9e05711a8396473aefa01e924a14")
+RES_BINDER = bytes.fromhex("3add4fb2d8fdf822a0ca3cf7678ef5e88dae990141c5924d57bb6fa31b9e5f9d")
+RES_EARLY = bytes.fromhex("9b2188e9b2fc6d64d71dc329900e20bb41915000f678aa839cbb797cb7d8332c")
+RES_SH = bytes.fromhex("0200005c03033ccfd2dec890222763472ae8136777c9d7358777bb66e91ea5122495f559ea2d00130100003400290002000000330024001d0020121761ee42c333e1b9e77b60dd57c2053cd94512ab47f115e86eff50942cea31002b00020304")
+RES_IKM = bytes.fromhex("f44194756ff9ec9d25180635d66ea6824c6ab3bf179977be37f723570e7ccb2e")
+RES_HS = bytes.fromhex("005cb112fd8eb4ccc623bb88a07c64b3ede1605363fc7d0df8c7ce4ff0fb4ae6")
+RES_HELLO_HASH = bytes.fromhex("f736cb34fe25e701551bee6fd24c1cc7102a7daf9405cb15d97aafe16f757d03")
+RES_C_HS = bytes.fromhex("2faac08f851d35fea3604fcb4de82dc62c9b164a70974d0462e27f1ab278700f")
+RES_IDENTITY = RES_NST[17:17 + 178]
+
+def ticket_of(message, master, suite):
+    lifetime, added = struct.unpack(">II", message[4:12])
+    at = 13 + message[12]
+    nonce = message[13:at]
+    size = struct.unpack(">H", message[at:at + 2])[0]
+    return message[at + 2:at + 2 + size], min(lifetime, 604800), added, label(master, "resumption", nonce, SUITES[suite][1], suite)
+
+def binder(psk, summary, suite):
+    algo, width, _ = SUITES[suite]
+    key = label(extract(b"", psk, suite), "res binder", algo(b"").digest(), width, suite)
+    return hmac.new(label(key, "finished", b"", width, suite), summary, algo).digest()
+
+def attach(message, prefix, psk, identity, added, age, suite):
+    algo, width, _ = SUITES[suite]
+    entry = struct.pack(">H", len(identity)) + identity + struct.pack(">I", (age + added) % 2 ** 32)
+    grown = bytearray(message + ext(45, bytes([1, 1])) + (ext(41, struct.pack(">H", len(entry)) + entry + bytes(3 + width)) if psk else b""))
+    grown[1:4] = (len(grown) - 4).to_bytes(3, "big")
+    at = 39 + grown[38]
+    at += 2 + struct.unpack(">H", grown[at:at + 2])[0]
+    at += 1 + grown[at]
+    grown[at:at + 2] = struct.pack(">H", len(grown) - at - 2)
+    if not psk:
+        return bytes(grown)
+    truncated = bytes(grown[:len(grown) - 3 - width])
+    return truncated + struct.pack(">HB", width + 1, width) + binder(psk, algo(prefix + truncated).digest(), suite)
+
+assert [len(RES_NST), len(RES_PREFIX), len(RES_SH)] == [205, 477, 96]
+assert label(RES_FINAL, "res master", RES_FINAL_HASH, 32) == RES_MASTER
+assert ticket_of(RES_NST, RES_MASTER, 0x1301) == (RES_IDENTITY, 30, 0xfad6aac5, RES_PSK) and len(RES_IDENTITY) == 178
+assert extract(b"", RES_PSK) == RES_EARLY
+assert hashlib.sha256(RES_PREFIX).digest() == RES_PREFIX_HASH and binder(RES_PSK, RES_PREFIX_HASH, 0x1301) == RES_BINDER
+assert struct.unpack(">I", RES_PREFIX[-4:])[0] == (6 + 0xfad6aac5) % 2 ** 32
+assert extract(label(RES_EARLY, "derived", EMPTY, 32), RES_IKM) == RES_HS and label(RES_HS, "c hs traffic", RES_HELLO_HASH, 32) == RES_C_HS
+
+resumed = []
+resumed.append(["ticket", RES_NST.hex(), RES_MASTER.hex(), "4865", RES_IDENTITY.hex(), "30", str(0xfad6aac5), RES_PSK.hex(), ""])
+for suite in [0x1302, 0x1303]:
+    master, nonce, identity = noise(SUITES[suite][1]), noise(8), noise(40)
+    body = struct.pack(">II", 9000000, 77) + bytes([len(nonce)]) + nonce + struct.pack(">H", len(identity)) + identity + struct.pack(">H", 0)
+    nst = bytes([4]) + len(body).to_bytes(3, "big") + body
+    _, lifetime, added, psk = ticket_of(nst, master, suite)
+    resumed.append(["ticket", nst.hex(), master.hex(), str(suite), identity.hex(), str(lifetime), str(added), psk.hex(), ""])
+resumed.append(["ticket", RES_NST[:-1].hex(), RES_MASTER.hex(), "4865", "", "", "", "", "BadTicket"])
+resumed.append(["ticket", (bytes([4, 0, 0, 13]) + bytes(9) + bytes(2) + bytes(2)).hex(), RES_MASTER.hex(), "4865", "", "", "", "", "BadTicket"])
+resumed.append(["binder", "4865", RES_PSK.hex(), RES_PREFIX_HASH.hex(), RES_BINDER.hex()])
+psk, summary = noise(48), noise(48)
+resumed.append(["binder", "4866", psk.hex(), summary.hex(), binder(psk, summary, 0x1302).hex()])
+resumed.append(["early", "4865", RES_PSK.hex(), RES_EARLY.hex(), RES_IKM.hex(), RES_HS.hex(), RES_HELLO_HASH.hex(), RES_C_HS.hex()])
+for suite, prefix in [(0x1301, b""), (0x1303, b""), (0x1302, message_hash(CH1, 0x1302) + HRR)]:
+    width = SUITES[suite][1]
+    psk, identity, added, age = noise(width), noise(rng.randrange(1, 200)), rng.randrange(2 ** 32), rng.randrange(604800000)
+    hello_message = client(noise(32), noise(32), 0x001d, noise(32), "example.com", b"")
+    resumed.append(["attach", str(suite), psk.hex(), identity.hex(), str(added), str(age), hello_message.hex(), prefix.hex(), attach(hello_message, prefix, psk, identity, added, age, suite).hex()])
+hello_message = client(noise(32), noise(32), 0x001d, noise(32), "example.com", b"")
+resumed.append(["attach", "4865", "", "", "0", "0", hello_message.hex(), "", attach(hello_message, b"", b"", b"", 0, 0, 0x1301).hex()])
+for host, lifetime, now, there, answer in [("example.com", 7200, 5000, "example.com", "yes"), ("example.com", 7200, 7199999, "example.com", "yes"), ("example.com", 7200, 7200000, "example.com", "no"), ("example.com", 7200, 5000, "example.org", "no"), ("example.com", 0, 0, "example.com", "no"), ("example.com", 7200, -1, "example.com", "no")]:
+    resumed.append(["offers", "aa", host, str(lifetime), "1000000", there, str(1000000 + now), answer])
+resumed.append(["offers", "", "example.com", "7200", "1000000", "example.com", "1005000", "no"])
+for suite, offered, chosen, server_suite, error in [(0x1301, "yes", "yes", 0x1301, ""), (0x1301, "yes", "yes", 0x1303, ""), (0x1302, "yes", "yes", 0x1302, ""), (0x1301, "yes", "yes", 0x1302, "IllegalParameter"), (0x1301, "no", "yes", 0x1301, "IllegalParameter"), (0x1301, "yes", "no", 0x1302, ""), (0x1301, "no", "no", 0x1301, "")]:
+    psk = noise(SUITES[suite][1])
+    made = psk.hex() if chosen == "yes" and error == "" else ""
+    resumed.append(["granted", str(suite), psk.hex(), offered, chosen, str(server_suite), made, error])
+
+def answered(session, suite, exts):
+    return hello(noise(32), session, suite, exts)
+
+def asked(session, suite, exts):
+    return hello(RETRY, session, suite, exts)
+
+V13, V12 = ext(43, struct.pack(">H", 0x0304)), ext(43, struct.pack(">H", 0x0303))
+def share(group, public):
+    return ext(51, struct.pack(">HH", group, len(public)) + public)
+
+mine, other = noise(32), noise(32)
+cookie = noise(24)
+resumed.append(["hello", "", "", RES_SH.hex(), "", "yes"])
+resumed.append(["hello", mine.hex(), "", RES_SH.hex(), "IllegalParameter", ""])
+resumed.append(["hello", mine.hex(), "", answered(mine, 0x1301, V13 + share(0x001d, noise(32))).hex(), "", "no"])
+resumed.append(["hello", mine.hex(), "", answered(other, 0x1301, V13 + share(0x001d, noise(32))).hex(), "IllegalParameter", ""])
+resumed.append(["hello", mine.hex(), "", answered(mine[:31], 0x1301, V13 + share(0x001d, noise(32))).hex(), "IllegalParameter", ""])
+resumed.append(["hello", mine.hex(), "", answered(mine, 0x1301, V13 + share(0x001d, noise(32)) + ext(41, struct.pack(">H", 1))).hex(), "IllegalParameter", ""])
+resumed.append(["hello", mine.hex(), "", answered(mine, 0x1301, V13 + share(0x001d, noise(32)) + ext(41, bytes(3))).hex(), "BadHello", ""])
+resumed.append(["hello", mine.hex(), "", answered(mine, 0x1301, V13).hex(), "MissingExtension", ""])
+resumed.append(["hello", mine.hex(), "", answered(mine, 0x1301, V13 + share(0, noise(32))).hex(), "UnsupportedGroup", ""])
+resumed.append(["hello", mine.hex(), "", answered(mine, 0x1301, V12 + share(0x001d, noise(32))).hex(), "NotTls13", ""])
+resumed.append(["hello", mine.hex(), asked(mine, 0x1301, V13 + ext(51, struct.pack(">H", 0)) + ext(44, cookie)).hex(), answered(mine, 0x1301, V13 + share(0x001d, noise(32))).hex(), "UnsupportedGroup", ""])
+resumed.append(["hello", mine.hex(), asked(other, 0x1301, V13 + ext(51, struct.pack(">H", 0x0017))).hex(), answered(mine, 0x1301, V13 + share(0x0017, noise(65))).hex(), "IllegalParameter", ""])
+resumed.append(["hello", mine.hex(), asked(mine, 0x1301, V13 + ext(51, struct.pack(">H", 0x0017))).hex(), answered(mine, 0x1301, V13 + share(0x0017, noise(65))).hex(), "", "no"])
+resumed.append(["hello", mine.hex(), asked(mine, 0x1301, V13 + ext(44, cookie)).hex(), answered(mine, 0x1301, V12 + share(0x001d, noise(32))).hex(), "IllegalParameter", ""])
+resumed.append(["hello", mine.hex(), asked(mine, 0x1301, V13 + ext(44, cookie)).hex(), answered(mine, 0x1301, share(0x001d, noise(32))).hex(), "IllegalParameter", ""])
+
+def listed(name, items):
+    made = [name + " = ["]
+    for i, row in enumerate(items):
+        tail = "," if i < len(items) - 1 else ""
+        made.append("    [" + ", ".join('"' + v + '"' for v in row) + "]" + tail)
+    return made + ["]", ""]
+
+lines = ["-- cases — эталоны для tls13 (делает workbench/references/tls13.py, руками не править).", ""] + listed("CASES", rows) + listed("RESUMED", resumed)
 os.makedirs(HERE, exist_ok=True)
 with open(os.path.join(HERE, "cases.saltic"), "w") as out:
     out.write("\n".join(lines))
-print("tls13: случаев", len(rows), "→", os.path.join(HERE, "cases.saltic"))
+print("tls13: случаев", len(rows), "и возобновления", len(resumed), "→", os.path.join(HERE, "cases.saltic"))

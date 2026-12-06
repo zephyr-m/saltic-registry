@@ -1,0 +1,194 @@
+-- exchange/resumption — возобновление сессии по билету (PSK, RFC 8446 §4.2.11, §4.6.1,
+-- §7.1), ребёнок tls13 (с 21): NewSessionTicket → Ticket; в ClientHello —
+-- psk_key_exchange_modes (psk_dhe_ke) и pre_shared_key последним (одна identity,
+-- obfuscated_ticket_age, binder); ответ сервера — PSK для расписания или пусто
+-- (не выбрал — честное полное рукопожатие). Без 0-RTT (early_data).
+--
+-- Ticket { identity, secret, suite, lifetime, added, issued, host } — билет-значение:
+--     вызывающий забирает его из Tls13.ticket (хозяин один: старому — пустой
+--     Ticket) и кладёт в новый Tls13 до connect; identity — ticket; secret — PSK;
+--     suite — где выдан; lifetime — с (не больше WEEK); added — ticket_age_add;
+--     issued — мс от 1970; host — сервер (SNI). Пустой identity — не предлагается
+-- Resumption { plan, identity, obscured, offered, master, suite, host, greet, net } —
+--     plan — Schedule билета (psk — копия secret), потом соединения; identity и
+--     obscured (obfuscated_ticket_age) — что предложить; master, suite, host —
+--     соединения, для новых билетов; greet — Hello (расширения)
+--     clock() -> мс от 1970 (time.today и time.now)
+--     offers(held, name, at) -> yes и предлагать, если у held есть identity, хост
+--         name и 0 <= возраст в at < lifetime; иначе no
+--     attached(message, prefix) -> ClientHello с psk_key_exchange_modes (всегда:
+--         без него серверы не дают билетов) и PSK, если предлагается (binder над
+--         prefix — сообщениями до него — и усечённым ClientHello); длины пересчитаны
+--     binder(summary) -> HMAC ключом «finished» от Derive-Secret(early из PSK,
+--         «res binder», «») над summary — хешем переписки
+--     narrowed(chosen) — набор HelloRetryRequest с чужим хешем — не предлагать
+--     granted(resumed, chosen) -> PSK или пусто (не выбрал); выбрал непредложенное
+--         или с чужим хешем — IllegalParameter (§4.2.11)
+--     founded(secret, chosen, name) — resumption_master_secret, набор и хост после
+--         Finished клиента
+--     ticketed(message) -> Ticket из NewSessionTicket (PSK = Expand-Label(master,
+--         «resumption», ticket_nonce)); BadTicket
+-- MODES — psk_key_exchange_modes; DHE — psk_dhe_ke; WEEK — 604800 с; AGE — 2^32
+
+use core.bytes
+use core.group
+use core.time
+use schedule
+use hello
+use exchange.rekeying
+use tarantul.wire.wire
+
+MODES = 45
+DHE = 1
+WEEK = 604800
+AGE = 4294967296
+
+Ticket = Box {
+    identity = bytes.new(0),
+    secret = bytes.new(0),
+    suite = 0,
+    lifetime = 0,
+    added = 0,
+    issued = 0,
+    host = ""
+}
+
+Resumption = Box {
+    plan = Schedule {},
+    identity = bytes.new(0),
+    offered = no,
+    obscured = 0,
+    master = bytes.new(0),
+    suite = 0,
+    host = "",
+    greet = Hello {},
+    net = Wire {}
+
+    skill clock() {
+        out time.today() * time.DAY_MILLISECONDS + time.now()
+    }
+
+    skill offers(held, name, at) {
+        offered = no
+        @age = at - held.issued
+        (((bytes.count(held.identity) > 0) ○ (held.host == name) ○ (age >= 0) ○ (age < held.lifetime * 1000)) == no) {
+            out no
+        }
+        plan.suited(held.suite)
+        @secret = held.secret
+        plan.psk = bytes.slice(secret, 0, bytes.count(secret))
+        @named = held.identity
+        identity = bytes.slice(named, 0, bytes.count(named))
+        obscured = (age + held.added) % AGE
+        offered = yes
+        out yes
+    }
+
+    skill binder(summary) {
+        @early = plan.early()
+        @empty = plan.hashed(bytes.new(0))
+        out plan.finished(plan.traffic(early, "res binder", empty), summary)
+    }
+
+    skill attached(message, prefix) {
+        @parts = [message, greet.extension(MODES, bytes.from_group([1, DHE]))]
+        @width = 0
+        @binders = 0
+        (offered) {
+            @hash = plan.hash
+            width = hash.width
+            binders = 3 + width
+            @stamp = bytes.new(4)
+            net.put_long(stamp, 0, obscured)
+            @entry = bytes.joined([greet.short(bytes.count(identity)), identity, stamp])
+            @offer = bytes.joined([greet.short(bytes.count(entry)), entry, bytes.new(binders)])
+            parts = group.add(parts, greet.extension(hello.PRESHARED, offer))
+        }
+        @grown = bytes.joined(parts)
+        @total = bytes.count(grown)
+        bytes.set(grown, 1, (total - 4) / 65536)
+        net.put_word(grown, 2, (total - 4) % 65536)
+        @at = 39 + bytes.get(grown, 38)
+        at = at + 2 + net.word(grown, at)
+        at = at + 1 + bytes.get(grown, at)
+        net.put_word(grown, at, total - at - 2)
+        (offered == no) {
+            out grown
+        }
+        @truncated = bytes.slice(grown, 0, total - binders)
+        @summary = plan.hashed(bytes.joined([bytes.joined(prefix), truncated]))
+        out bytes.joined([truncated, greet.short(width + 1), bytes.from_group([width]), binder(summary)])
+    }
+
+    skill narrowed(chosen) {
+        (offered == no) {
+            out none
+        }
+        @other = Schedule {}
+        other.suited(chosen)
+        @theirs = other.hash
+        @ours = plan.hash
+        ((theirs.width == ours.width) == no) {
+            offered = no
+        }
+    }
+
+    skill granted(resumed, chosen) {
+        (resumed == no) {
+            out bytes.new(0)
+        }
+        (offered == no) {
+            out error.IllegalParameter
+        }
+        narrowed(chosen)
+        (offered == no) {
+            out error.IllegalParameter
+        }
+        @secret = plan.psk
+        out bytes.slice(secret, 0, bytes.count(secret))
+    }
+
+    skill founded(secret, chosen, name) {
+        master = secret
+        suite = chosen
+        host = name
+        plan.suited(chosen)
+    }
+
+    skill ticketed(message) {
+        @total = bytes.count(message)
+        (((total >= 17) ○ (bytes.get(message, 0) == rekeying.NEW_TICKET) ○ (net.triple(message, 1) == total - 4)) == no) {
+            out error.BadTicket
+        }
+        @lifetime = net.long(message, 4)
+        @added = net.long(message, 8)
+        @at = 13 + bytes.get(message, 12)
+        (at + 2 > total) {
+            out error.BadTicket
+        }
+        @nonce = bytes.slice(message, 13, at)
+        @size = net.word(message, at)
+        ((size == 0) ○○ (at + 4 + size > total)) {
+            out error.BadTicket
+        }
+        @named = bytes.slice(message, at + 2, at + 2 + size)
+        at = at + 2 + size
+        ((at + 2 + net.word(message, at) == total) == no) {
+            out error.BadTicket
+        }
+        (lifetime > WEEK) {
+            lifetime = WEEK
+        }
+        @psk = plan.traffic(master, "resumption", nonce)
+        @issued = clock()
+        out Ticket {
+            identity = named,
+            secret = psk,
+            suite = suite,
+            lifetime = lifetime,
+            added = added,
+            issued = issued,
+            host = host
+        }
+    }
+}

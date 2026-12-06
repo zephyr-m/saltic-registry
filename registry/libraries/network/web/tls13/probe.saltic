@@ -4,26 +4,111 @@
 -- ответ целиком. `<бинарник> sites 443 /` — обход всех сайтов из SITES (строка
 -- на сайт: версия, время рукопожатия, строка статуса; в конце — сколько из
 -- скольких; 05.12.2026: 22 из 22, mail.ru — TLS 1.2). Локально: openssl s_server
--- -accept 127.0.0.1:4433 -cert … -key … -tls1_3 -ciphersuites
--- TLS_AES_128_GCM_SHA256 -groups X25519 -www, хост 127.0.0.1 порт 4433 путь /.
+-- -accept 127.0.0.1:<порт> -cert … -key … -tls1_3 -www, путь /.
 -- Путь «keyupdate=<корень.pem>» (с tls13 20) — KeyUpdate вживую с s_server без
 -- -www: свой корень, свой KeyUpdate с просьбой ответа, «ping», потом трижды —
 -- принять строку сервера (его k / K — KeyUpdate) и ответить «pong N».
+-- Путь «resume» или «resume=<корень.pem>» (с tls13 21) — возобновление: на хост
+-- (sites — все из SITES) два соединения, второе с билетом первого; строка —
+-- принят PSK или полное рукопожатие; в конце — сколько дали билет, приняли, откатились.
 -- SITES — список сайтов пробника, по имени на строку
 
 use io
 use io.file
 use core.str
+use core.bytes
 use core.time
 use core.group
 use craft.text.parse
 use tls13
+use exchange.resumption
 
 SITES = "sites.txt"
 
 program(host, port, path) {
     @digits = Parse {}
     @number = digits.parse_number(port)
+    @parts = str.split(path, "=")
+    (group.get(parts, 0) == "resume") {
+        @names = [host]
+        (host == "sites") {
+            names = group.without(str.lines(file.read(SITES)), "")
+        }
+        @root = ""
+        (group.count(parts) > 1) {
+            root = group.get(parts, 1)
+        }
+        @given = 0
+        @accepted = 0
+        @fallen = 0
+        drum (names) {
+            @site = group.get(names, beat)
+            @first = Tls13 {}
+            ((root == "") == no) {
+                @trusted = first.guard
+                trusted.load(root)
+            }
+            @reached = yes
+            first.connect(site, number) rescue |err| {
+                io.show("{site}: первое не открылось — {err}")
+                reached = no
+            }
+            (reached) {
+                first.patience = 5000
+                first.send(str.to_bytes("GET / HTTP/1.1\r\nHost: {site}\r\nConnection: close\r\n\r\n"))
+                @open = yes
+                @ending = ""
+                drum (64) {
+                    (open == no) {
+                        leave
+                    }
+                    first.incoming() rescue |err| {
+                        open = no
+                        ending = "{err}"
+                    }
+                }
+                first.close()
+                @held = first.ticket
+                first.ticket = resumption.Ticket {}
+                @version = first.version
+                (bytes.count(held.identity) == 0) {
+                    io.show("{site}: TLS {version}, билета нет (чтение кончилось: {ending})")
+                }
+                (bytes.count(held.identity) > 0) {
+                    given = given + 1
+                    @second = Tls13 {}
+                    ((root == "") == no) {
+                        @anchors = second.guard
+                        anchors.load(root)
+                    }
+                    second.ticket = held
+                    @started = time.now()
+                    @back = yes
+                    second.connect(site, number) rescue |err| {
+                        io.show("{site}: второе не открылось — {err}")
+                        back = no
+                    }
+                    @shaken = time.now() - started
+                    (back) {
+                        @won = second.resumed
+                        second.send(str.to_bytes("GET / HTTP/1.1\r\nHost: {site}\r\nConnection: close\r\n\r\n"))
+                        @status = group.get(str.lines(str.from_bytes(second.incoming())), 0)
+                        (won) {
+                            accepted = accepted + 1
+                            io.show("{site}: PSK принят, {shaken} мс — {status}")
+                        }
+                        (won == no) {
+                            fallen = fallen + 1
+                            io.show("{site}: PSK не выбран, полное рукопожатие, {shaken} мс — {status}")
+                        }
+                        second.close()
+                    }
+                }
+            }
+        }
+        io.show("билет дали {given}, PSK приняли {accepted}, откатились на полное {fallen}")
+        out none
+    }
     (host == "sites") {
         @names = group.without(str.lines(file.read(SITES)), "")
         @opened = 0
@@ -51,7 +136,6 @@ program(host, port, path) {
         io.show("открылось {opened} из {total}")
         out none
     }
-    @parts = str.split(path, "=")
     (group.get(parts, 0) == "keyupdate") {
         @own = Tls13 {}
         @guard = own.guard

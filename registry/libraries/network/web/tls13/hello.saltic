@@ -1,35 +1,35 @@
 -- hello — приветствия TLS 1.3 (RFC 8446 §4.1), ребёнок tls13: ClientHello с наборами
 -- AES_128_GCM, AES_256_GCM (с 12), CHACHA20_POLY1305 (с 14), группами X25519, secp256r1
 -- и secp384r1 (с 16), подписями trust (SIGNATURES), версией 1.3, SNI и ALPN (с 14);
--- разбор ServerHello — группа, ключ и набор; HelloRetryRequest — группа, cookie и
--- набор; EncryptedExtensions — ALPN. С tls13 15 предлагает и TLS 1.2 (older):
--- 0x0303, наборы TWELVE, ec_point_formats, EMS, пустой renegotiation_info.
+-- разбор ServerHello и HelloRetryRequest; EncryptedExtensions — ALPN. С tls13 15
+-- предлагает и TLS 1.2 (older): 0x0303, TWELVE, ec_point_formats, EMS, пустой
+-- renegotiation_info. С 21 — сверка legacy_session_id_echo и supported_versions.
 --
--- Hello { net, older } — net — Wire (16 бит старшим вперёд); older — yes:
---     предлагать и TLS 1.2 (по умолчанию; no — только 1.3); склейка — core.bytes
+-- Hello { net, older, echo, retained } — net — Wire; older — yes: предлагать и
+--     TLS 1.2 (no — только 1.3); echo — свой session id (client); retained —
+--     версия из HelloRetryRequest (0 — его не было)
 --     client(random, session, kind, public, host, cookie, protocols) ->
---         ClientHello: key_share — одна доля группы kind; cookie — данные
---         расширения из HelloRetryRequest как есть (пусто — без расширения);
---         protocols — имена ALPN текстом (пусто — без расширения)
+--         ClientHello: key_share — доля группы kind; cookie — из HelloRetryRequest
+--         (пусто — без); protocols — имена ALPN (пусто — без); echo = session
 --     picked(data, offered) -> протокол из данных ALPN сервера (общее с ServerHello
 --         TLS 1.2, с tls13 15); UnofferedProtocol, BadHello
---     server(message) -> [группа, открытый ключ сервера, набор]; Retry
---         (HelloRetryRequest), NotTls13, UnsupportedSuite, UnsupportedGroup, BadHello
+--     server(message) -> [группа, ключ сервера, набор, resumed — выбран ли PSK];
+--         Retry, NotTls13, UnsupportedSuite, UnsupportedGroup (и группа 0),
+--         MissingExtension (нет key_share), IllegalParameter (echo не свой,
+--         версия не как в HelloRetryRequest, selected_identity не 0), BadHello
 --     retried(message) -> yes, если это HelloRetryRequest (random — RETRY)
---     retry(message) -> [выбранная группа или 0 (без key_share), cookie или пусто,
---         набор]; BadHello (не HelloRetryRequest или ни группы, ни cookie —
---         §4.1.4), NotTls13, UnsupportedSuite, UnsupportedGroup
---     selected(message, offered) -> протокол ALPN из EncryptedExtensions или
---         «» (сервер не выбрал); не из offered — UnofferedProtocol; BadHello
---     width(kind) -> байт доли группы (X25519 — 32, secp256r1 — 65, secp384r1 — 97);
---         UnsupportedGroup; secret_width(kind) -> байт секрета (48 у secp384r1, иначе 32)
--- Внутри: short(n) -> 2 байта; extension(kind, data) -> расширение;
---     fields(message) -> [версия, группа, доля, cookie, набор]; RETRY — random
---     HelloRetryRequest; SUITE, SUITE384, CHACHA — наборы 0x1301, 0x1302,
---     0x1303; VERSION — TLS 1.3; X25519, SECP256R1 — группы; KEY_SHARE,
---     VERSIONS, COOKIE, ALPN — номера расширений; SIGNATURES — 0403 0503 0804
---     0805 0806 0401 0501 0601; TWELVE — c02b c02f c02c c030 cca9 cca8;
---     TWELVE_EXTENSIONS — расширения TLS 1.2 байтами
+--     retry(message) -> [группа или 0 (key_share нет), cookie или пусто, набор];
+--         BadHello (ни key_share, ни cookie — §4.1.4), NotTls13, UnsupportedSuite,
+--         UnsupportedGroup (и группа 0), IllegalParameter (echo не свой)
+--     selected(message, offered) -> ALPN из EncryptedExtensions или «»;
+--         UnofferedProtocol; BadHello
+--     width(kind) -> байт доли группы (32, 65, 97); UnsupportedGroup;
+--         secret_width(kind) -> байт секрета (48 у secp384r1, иначе 32)
+-- Внутри: short(n) -> 2 байта; extension(kind, data) -> расширение; fields(message)
+--     -> [версия, группа, доля, cookie, набор, есть ли key_share, resumed]; RETRY;
+--     SUITE, SUITE384, CHACHA — 0x1301…0x1303; VERSION; X25519, SECP256R1, SECP384R1;
+--     KEY_SHARE, VERSIONS, COOKIE, ALPN, PRESHARED — номера расширений; SIGNATURES;
+--     TWELVE — наборы TLS 1.2; TWELVE_EXTENSIONS — расширения TLS 1.2 байтами
 
 use core.str
 use core.bytes
@@ -48,13 +48,16 @@ KEY_SHARE = 51
 VERSIONS = 43
 COOKIE = 44
 ALPN = 16
+PRESHARED = 41
 TWELVE = [192, 43, 192, 47, 192, 44, 192, 48, 204, 169, 204, 168]
 TWELVE_EXTENSIONS = [0, 11, 0, 2, 1, 0, 0, 23, 0, 0, 255, 1, 0, 1, 0]
 RETRY = [207, 33, 173, 116, 229, 154, 97, 17, 190, 29, 140, 2, 30, 101, 184, 145, 194, 162, 17, 22, 122, 187, 140, 94, 7, 158, 9, 226, 200, 168, 51, 156]
 
 Hello = Box {
     net = Wire {},
-    older = yes
+    older = yes,
+    echo = bytes.new(0),
+    retained = 0
 
     skill short(n) {
         @made = bytes.new(2)
@@ -87,6 +90,7 @@ Hello = Box {
     }
 
     skill client(random, session, kind, public, host, cookie, protocols) {
+        echo = session
         @name = str.to_bytes(host)
         @size = bytes.count(name)
         @named = extension(0, bytes.joined([short(size + 3), bytes.from_group([0]), short(size), name]))
@@ -142,6 +146,7 @@ Hello = Box {
         (at + 5 > total) {
             out error.BadHello
         }
+        @echoed = bytes.slice(message, 39, at)
         @suite = net.word(message, at)
         (((suite == SUITE) ○○ (suite == SUITE384) ○○ (suite == CHACHA)) == no) {
             out error.UnsupportedSuite
@@ -153,8 +158,10 @@ Hello = Box {
         at = at + 5
         @version = 0
         @kind = 0
+        @keyed = no
         @shared = bytes.new(0)
         @cookie = bytes.new(0)
+        @resumed = no
         drum (total) {
             (at + 4 > end) {
                 leave
@@ -168,6 +175,7 @@ Hello = Box {
                 version = net.word(message, at + 4)
             }
             (code == KEY_SHARE) {
+                keyed = yes
                 kind = net.word(message, at + 4)
                 (size >= 4) {
                     @length = net.word(message, at + 6)
@@ -180,12 +188,21 @@ Hello = Box {
             (code == COOKIE) {
                 cookie = bytes.slice(message, at + 4, at + 4 + size)
             }
+            (code == PRESHARED) {
+                ((size == 2) == no) {
+                    out error.BadHello
+                }
+                ((net.word(message, at + 4) == 0) == no) {
+                    out error.IllegalParameter
+                }
+                resumed = yes
+            }
             at = at + 4 + size
         }
-        ((version == VERSION) == no) {
-            out error.NotTls13
+        (bytes.same(echoed, echo) == no) {
+            out error.IllegalParameter
         }
-        out [version, kind, shared, cookie, suite]
+        out [version, kind, shared, cookie, suite, keyed, resumed]
     }
 
     skill server(message) {
@@ -193,12 +210,22 @@ Hello = Box {
             out error.Retry
         }
         @found = fields(message)
+        @version = group.get(found, 0)
+        (((retained == 0) ○○ (version == retained)) == no) {
+            out error.IllegalParameter
+        }
+        ((version == VERSION) == no) {
+            out error.NotTls13
+        }
+        (group.get(found, 5) == no) {
+            out error.MissingExtension
+        }
         @kind = group.get(found, 1)
         @shared = group.get(found, 2)
         ((bytes.count(shared) == width(kind)) == no) {
             out error.BadHello
         }
-        out [kind, shared, group.get(found, 4)]
+        out [kind, shared, group.get(found, 4), group.get(found, 6)]
     }
 
     skill retry(message) {
@@ -206,14 +233,20 @@ Hello = Box {
             out error.BadHello
         }
         @found = fields(message)
+        @version = group.get(found, 0)
+        ((version == VERSION) == no) {
+            out error.NotTls13
+        }
+        @keyed = group.get(found, 5)
         @kind = group.get(found, 1)
         @cookie = group.get(found, 3)
-        ((kind == 0) ○ (bytes.count(cookie) == 0)) {
+        ((keyed == no) ○ (bytes.count(cookie) == 0)) {
             out error.BadHello
         }
-        (kind > 0) {
+        (keyed) {
             width(kind)
         }
+        retained = version
         out [kind, cookie, group.get(found, 4)]
     }
 

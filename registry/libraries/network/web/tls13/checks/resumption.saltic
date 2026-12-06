@@ -1,0 +1,243 @@
+-- resumption — проверка возобновления по PSK без сети (с tls13 21): навыки детей
+-- напрямую — exchange/resumption (Resumption), schedule (early), hello (сверки
+-- ServerHello и HelloRetryRequest). Эталоны — группа RESUMED в cases.saltic
+-- (делает workbench/references/tls13.py; RFC 8448 §3 и §4 без 0-RTT): билет из
+-- NewSessionTicket и PSK (RFC и SHA-384 / ChaCha), обрывки — BadTicket; binder
+-- (RFC и SHA-384); early secret из PSK, секрет рукопожатия и c hs traffic (RFC);
+-- ClientHello с PSK байт в байт (три набора, с перепиской HelloRetryRequest; без
+-- билета — только psk_key_exchange_modes);
+-- годность билета (возраст, lifetime, хост, пустой); ответ сервера — PSK, откат
+-- или IllegalParameter; legacy_session_id_echo, key_share с группой 0 и без,
+-- supported_versions HelloRetryRequest и ServerHello, selected_identity.
+--
+-- Checks { code, numbers } — check(row) -> «» или что не сошлось; minted(row) —
+--     билет; bound(row) — binder; seeded(row) — early; attaching(row) —
+--     ClientHello; aged(row) — годность; granting(row) — ответ; greeted(row) —
+--     сверки Hello; held(row, at) -> Ticket из строки (identity, хост, lifetime,
+--     выдан — с at)
+-- program() -> none; TestsFailed
+
+use io
+use core.bytes
+use core.group
+use craft.text.parse
+use schedule
+use hello
+use exchange.resumption
+use checks.cases
+use tarantul.hex.hex
+
+Checks = Box {
+    code = Hex {},
+    numbers = Parse {}
+
+    skill minted(row) {
+        @recall = Resumption {}
+        recall.founded(code.decode(group.get(row, 2)), numbers.parse_number(group.get(row, 3)), "server")
+        @answer = ""
+        @found = recall.ticketed(code.decode(group.get(row, 1))) rescue |err| {
+            answer = "{err}"
+            resumption.Ticket {}
+        }
+        ((answer == group.get(row, 8)) == no) {
+            out "билет: «{answer}»"
+        }
+        (answer == "") {
+            @lifetime = found.lifetime
+            @added = found.added
+            @suite = found.suite
+            @host = found.host
+            @fields = [code.encode(found.identity), "{lifetime}", "{added}", code.encode(found.secret), "{suite}", host]
+            @wanted = [group.get(row, 4), group.get(row, 5), group.get(row, 6), group.get(row, 7), group.get(row, 3), "server"]
+            drum (fields) {
+                ((group.get(fields, beat) == group.get(wanted, beat)) == no) {
+                    out "билет, поле {beat}"
+                }
+            }
+        }
+        out ""
+    }
+
+    skill held(row, at) {
+        @suite = numbers.parse_number(group.get(row, at))
+        @secret = code.decode(group.get(row, at + 1))
+        @named = bytes.from_group([1])
+        out resumption.Ticket {
+            identity = named,
+            secret = secret,
+            suite = suite,
+            lifetime = 3600,
+            added = 0,
+            issued = 0,
+            host = "server"
+        }
+    }
+
+    skill bound(row) {
+        @recall = Resumption {}
+        recall.offers(held(row, 1), "server", 0)
+        (code.encode(recall.binder(code.decode(group.get(row, 3)))) == group.get(row, 4)) {
+            out ""
+        }
+        out "binder"
+    }
+
+    skill seeded(row) {
+        @plan = Schedule {}
+        plan.suited(numbers.parse_number(group.get(row, 1)))
+        plan.psk = code.decode(group.get(row, 2))
+        @early = plan.early()
+        @secret = plan.handshake(code.decode(group.get(row, 4)))
+        @client = plan.traffic(secret, "c hs traffic", code.decode(group.get(row, 6)))
+        @made = [code.encode(early), code.encode(secret), code.encode(client)]
+        @wanted = [group.get(row, 3), group.get(row, 5), group.get(row, 7)]
+        drum (made) {
+            ((group.get(made, beat) == group.get(wanted, beat)) == no) {
+                out "расписание от PSK, поле {beat}"
+            }
+        }
+        out ""
+    }
+
+    skill attaching(row) {
+        @recall = Resumption {}
+        @age = numbers.parse_number(group.get(row, 5))
+        @named = code.decode(group.get(row, 3))
+        @secret = code.decode(group.get(row, 2))
+        @suite = numbers.parse_number(group.get(row, 1))
+        @added = numbers.parse_number(group.get(row, 4))
+        @given = resumption.Ticket {
+            identity = named,
+            secret = secret,
+            suite = suite,
+            lifetime = 604800,
+            added = added,
+            issued = 1000,
+            host = "example.com"
+        }
+        (((group.get(row, 2) == "") ○○ recall.offers(given, "example.com", 1000 + age)) == no) {
+            out "ClientHello: билет не предложен"
+        }
+        @prefix = []
+        ((group.get(row, 7) == "") == no) {
+            prefix = [code.decode(group.get(row, 7))]
+        }
+        (code.encode(recall.attached(code.decode(group.get(row, 6)), prefix)) == group.get(row, 8)) {
+            out ""
+        }
+        out "ClientHello с PSK"
+    }
+
+    skill aged(row) {
+        @recall = Resumption {}
+        @named = code.decode(group.get(row, 1))
+        @lifetime = numbers.parse_number(group.get(row, 3))
+        @issued = numbers.parse_number(group.get(row, 4))
+        @owner = group.get(row, 2)
+        @given = resumption.Ticket {
+            identity = named,
+            secret = bytes.new(32),
+            suite = 4865,
+            lifetime = lifetime,
+            added = 0,
+            issued = issued,
+            host = owner
+        }
+        @answer = recall.offers(given, group.get(row, 5), numbers.parse_number(group.get(row, 6)))
+        (("{answer}" == group.get(row, 7)) == no) {
+            out "годность билета: {answer}"
+        }
+        out ""
+    }
+
+    skill granting(row) {
+        @recall = Resumption {}
+        (group.get(row, 3) == "yes") {
+            recall.offers(held(row, 1), "server", 0)
+        }
+        @answer = ""
+        @made = recall.granted(group.get(row, 4) == "yes", numbers.parse_number(group.get(row, 5))) rescue |err| {
+            answer = "{err}"
+            bytes.new(0)
+        }
+        (((code.encode(made) == group.get(row, 6)) ○ (answer == group.get(row, 7))) == no) {
+            out "ответ сервера: «{answer}»"
+        }
+        out ""
+    }
+
+    skill greeted(row) {
+        @greet = Hello {
+            older = no
+        }
+        greet.client(bytes.new(32), code.decode(group.get(row, 1)), hello.X25519, bytes.new(32), "server", bytes.new(0), [])
+        @answer = ""
+        ((group.get(row, 2) == "") == no) {
+            greet.retry(code.decode(group.get(row, 2))) rescue |err| {
+                answer = "{err}"
+            }
+        }
+        @resumed = ""
+        (answer == "") {
+            @found = greet.server(code.decode(group.get(row, 3))) rescue |err| {
+                answer = "{err}"
+                [0, bytes.new(0), 0, no]
+            }
+            (answer == "") {
+                @chosen = group.get(found, 3)
+                resumed = "{chosen}"
+            }
+        }
+        (((answer == group.get(row, 4)) ○ (resumed == group.get(row, 5))) == no) {
+            out "Hello: «{answer}», resumed «{resumed}»"
+        }
+        out ""
+    }
+
+    skill check(row) {
+        @kind = group.get(row, 0)
+        pick {
+            (kind == "ticket") {
+                out minted(row)
+            }
+            (kind == "binder") {
+                out bound(row)
+            }
+            (kind == "early") {
+                out seeded(row)
+            }
+            (kind == "attach") {
+                out attaching(row)
+            }
+            (kind == "offers") {
+                out aged(row)
+            }
+            (kind == "granted") {
+                out granting(row)
+            }
+            (kind == "hello") {
+                out greeted(row)
+            }
+        }
+        out "неизвестный случай {kind}"
+    }
+}
+
+program() {
+    @probe = Checks {}
+    @wrong = 0
+    drum (cases.RESUMED) {
+        @missed = probe.check(group.get(cases.RESUMED, beat))
+        ((missed == "") == no) {
+            wrong = wrong + 1
+            io.show("resumption: случай {beat} — не сошлось: {missed}")
+        }
+    }
+    (wrong > 0) {
+        io.show("resumption: не сошлось {wrong}")
+        out error.TestsFailed
+    }
+    @total = group.count(cases.RESUMED)
+    io.show("resumption: {total} случаев сошлись")
+    out none
+}

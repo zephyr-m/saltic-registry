@@ -5,8 +5,9 @@
 -- на update_requested — свой KeyUpdate (update_not_requested); свой KeyUpdate —
 -- и по вызову; после отправки KeyUpdate — секрет отправки N+1, номер записи 0.
 --
--- Rekeying { upstream, downstream, sending, sent, plan, layer } — секреты потоков
---     клиента и сервера, [ключ, вектор] и номер следующей записи отправки;
+-- Rekeying { upstream, downstream, sending, sent, tickets, plan, layer } — секреты
+--     потоков клиента и сервера, [ключ, вектор] и номер следующей записи
+--     отправки; tickets — принятые NewSessionTicket целиком (забирает Tls13);
 --     plan — Schedule, layer — Record (шифр набора)
 --     suited(suite) — расписание и шифр набора suite
 --     armed(up, down, channel) — секреты после Finished: ключи отправки, номер 0;
@@ -17,20 +18,22 @@
 --     rekeyed(wanted, channel) -> что отправить серверу (пусто или свой KeyUpdate):
 --         ключи приёма N+1; wanted не 0/1 — alert illegal_parameter, BadKeyUpdate
 --     posted(channel) -> что отправить серверу: сообщения рукопожатия после
---         Finished из channel.inbox (NewSessionTicket пропускается, KeyUpdate —
+--         Finished из channel.inbox (NewSessionTicket — в tickets, KeyUpdate —
 --         rekeyed); тело не 1 байт — decode_error и BadKeyUpdate; KeyUpdate не
 --         последним в записи — unexpected_message и UnexpectedRecord
 --     alarmed(code, channel) — фатальный alert code ключами отправки; сбой его
 --         отправки не заслоняет причину — зовущий отдаёт ошибку значением
--- KEY_UPDATE — тип сообщения; HANDSHAKE, ALERT — типы записей; FATAL — уровень
---     alert; ILLEGAL, DECODE, UNEXPECTED — коды alert (RFC 8446 §6)
+-- KEY_UPDATE, NEW_TICKET — типы сообщений; HANDSHAKE, ALERT — типы записей; FATAL —
+--     уровень alert; ILLEGAL, DECODE, UNEXPECTED — коды alert (RFC 8446 §6)
 
 use core.bytes
+use core.group
 use schedule
 use record
 use tarantul.wire.wire
 
 KEY_UPDATE = 24
+NEW_TICKET = 4
 HANDSHAKE = 22
 ALERT = 21
 FATAL = 2
@@ -43,6 +46,7 @@ Rekeying = Box {
     downstream = bytes.new(0),
     sending = [],
     sent = 0,
+    tickets = [],
     plan = Schedule {},
     layer = Record {},
     net = Wire {}
@@ -108,6 +112,9 @@ Rekeying = Box {
             @kind = bytes.get(queue, 0)
             @body = bytes.slice(queue, 4, size)
             channel.inbox = bytes.slice(queue, size, bytes.count(queue))
+            (kind == NEW_TICKET) {
+                tickets = group.add(tickets, bytes.slice(queue, 0, size))
+            }
             (kind == KEY_UPDATE) {
                 ((bytes.count(body) == 1) == no) {
                     alarmed(DECODE, channel)

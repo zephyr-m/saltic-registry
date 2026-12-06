@@ -5,14 +5,17 @@
 -- 05.12.2026): TLS_AES_128_GCM_SHA256 (по умолчанию), TLS_AES_256_GCM_SHA384 и
 -- TLS_CHACHA20_POLY1305_SHA256 (с tls13 14, ключ 32 байта) —
 -- хеш HKDF, HMAC и переписки — digest.Hasher по ширине, ключ записи 16 или
--- 32 байта. Ключи — буферы core.bytes.
+-- 32 байта. Ключи — буферы core.bytes. С tls13 21 — early secret из PSK
+-- (возобновление, exchange/resumption).
 --
--- Schedule { kdf, hash, cipher } — Hkdf и digest.Hasher одной ширины,
---     cipher — байт ключа записи (AES-GCM или ChaCha20-Poly1305)
+-- Schedule { kdf, hash, cipher, psk } — Hkdf и digest.Hasher одной ширины,
+--     cipher — байт ключа записи (AES-GCM или ChaCha20-Poly1305); psk — PSK
+--     возобновления (пусто — нули ширины хеша, полное рукопожатие)
 --     suited(suite) — расписание набора suite (SUITES); UnsupportedSuite
 --     hashed(message) -> хеш набора (переписка, с tls13 12)
 --     rehashed(first) -> message_hash вместо первого ClientHello после
 --         HelloRetryRequest (§4.4.1): 254, 00 00 ширина, Hash(first); с tls13 11
+--     early() -> early secret: Extract(0, psk или нули); с tls13 21
 --     handshake(shared) -> секрет рукопожатия (early → derived → Extract с shared)
 --     master(secret) -> главный секрет из секрета рукопожатия
 --     traffic(secret, label, summary) -> секрет потока: Derive-Secret
@@ -35,7 +38,8 @@ SUITES = [[4865, 32, 16], [4866, 48, 32], [4867, 32, 32]]
 Schedule = Box {
     kdf = Hkdf {},
     hash = digest.Hasher {},
-    cipher = 16
+    cipher = 16,
+    psk = bytes.new(0)
 
     skill suited(suite) {
         drum (SUITES) {
@@ -68,9 +72,15 @@ Schedule = Box {
         out bytes.joined([bytes.from_group([254, 0, 0, hash.width]), hash.digest(first)])
     }
 
+    skill early() {
+        (bytes.count(psk) == 0) {
+            out kdf.extract(bytes.new(0), bytes.new(hash.width))
+        }
+        out kdf.extract(bytes.new(0), psk)
+    }
+
     skill handshake(shared) {
-        @early = kdf.extract(bytes.new(0), bytes.new(hash.width))
-        out kdf.extract(derived(early), shared)
+        out kdf.extract(derived(early()), shared)
     }
 
     skill master(secret) {
