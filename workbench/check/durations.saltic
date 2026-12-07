@@ -1,0 +1,117 @@
+-- durations — сколько шла каждая проверка в прошлый раз (решение автора
+-- 07.12.2026: проверки разом): долгие запускаются первыми, иначе долгая,
+-- начатая последней, тянет весь прогон за собой. Память — файл STORE, строка
+-- на проверку «путь миллисекунды» (сборка и прогон вместе); новая проверка,
+-- которой там нет, идёт впереди всех, в своём порядке.
+--
+-- Durations { measured, spans } — замеры этого прогона
+--     ordered(paths) -> те же пути: сначала новые, затем по убыванию прошлого
+--         времени
+--     clocked(path, span) — запомнить время проверки в мс
+--     saved() — записать замеры в STORE (прежние замеры не задетых проверок —
+--         тоже, чтобы выборочный прогон их не терял)
+-- Внутри: known() -> [пути, мс] из STORE (нет файла — пусто)
+-- STORE — файл замеров
+
+use io.file
+use core.str
+use core.num
+use core.group
+
+STORE = ".cache/build/checks/durations"
+
+Durations = Box {
+    measured = [],
+    spans = []
+
+    skill known() {
+        @text = file.read(STORE) rescue |err| {
+            ""
+        }
+        @names = []
+        @times = []
+        @lines = group.without(str.lines(text), "")
+        drum (lines) {
+            @words = str.split(group.get(lines, beat), " ")
+            (group.count(words) == 2) {
+                @span = num.from_text(group.get(words, 1)) rescue |err| {
+                    -1
+                }
+                (span >= 0) {
+                    names = group.add(names, group.get(words, 0))
+                    times = group.add(times, span)
+                }
+            }
+        }
+        out [names, times]
+    }
+
+    skill ordered(paths) {
+        @before = known()
+        @names = group.get(before, 0)
+        @times = group.get(before, 1)
+        @fresh = []
+        @old = []
+        @weights = []
+        drum (paths) {
+            @path = group.get(paths, beat)
+            @weight = -1
+            drum (names) {
+                (group.get(names, beat) == path) {
+                    weight = group.get(times, beat)
+                }
+            }
+            pick {
+                (weight < 0) {
+                    fresh = group.add(fresh, path)
+                }
+                (weight >= 0) {
+                    old = group.add(old, path)
+                    weights = group.add(weights, weight)
+                }
+            }
+        }
+        @taken = []
+        drum (old) {
+            taken = group.add(taken, no)
+        }
+        drum (old) {
+            @best = -1
+            drum (old) {
+                (((group.get(taken, beat) == no) ○ ((best < 0) ○○ (group.get(weights, beat) > group.get(weights, best)))) == yes) {
+                    best = beat
+                }
+            }
+            fresh = group.add(fresh, group.get(old, best))
+            taken = group.replaced(taken, best, yes)
+        }
+        out fresh
+    }
+
+    skill clocked(path, span) {
+        measured = group.add(measured, path)
+        spans = group.add(spans, span)
+        out none
+    }
+
+    skill saved() {
+        @before = known()
+        @names = group.get(before, 0)
+        @times = group.get(before, 1)
+        @text = ""
+        drum (names) {
+            @name = group.get(names, beat)
+            (group.contains(measured, name) == no) {
+                @time = group.get(times, beat)
+                text = str.concat(text, "{name} {time}\n")
+            }
+        }
+        drum (measured) {
+            @path = group.get(measured, beat)
+            @span = group.get(spans, beat)
+            text = str.concat(text, "{path} {span}\n")
+        }
+        file.write(STORE, text)
+        out none
+    }
+}

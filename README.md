@@ -27,7 +27,8 @@
 - лимиты канона — `workbench/check/limits-known.txt` (известные нарушения
   файлов реестра).
 - проверки пакетов — `just checks`: собирает и гоняет каждую
-  `registry/**/checks/*.saltic` с `program()`;
+  `registry/**/checks/*.saltic` с `program()`, разом — по ядрам и памяти
+  машины (журналы — `.cache/build/checks/<имя>.log`);
 - эталоны проверок — `workbench/references/<пакет>.py`: внешний судья на Python
   считает правильные ответы и пишет их данными в `checks/` пакета. Сам
   Python в пакет не попадает и с ним не уезжает.

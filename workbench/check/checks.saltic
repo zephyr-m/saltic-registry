@@ -1,29 +1,33 @@
 -- checks — прогон проверок пакетов реестра (вместо bash в justfile, решение
 -- автора 24.11.2026): каждый registry/**/checks/*.saltic с program() собирается
--- родным x86-64 и запускается из корня реестра. Пакет-проект (свой
--- tarantul.json в папке пакета) собирается из своей папки: сначала tarantul get
--- там же — с каталогом из этого же реестра (LOCAL=корень, решение автора
--- 04.12.2026): зависимости — локальные, ещё не запушенные версии, а устаревшая
--- версия в tarantul.json — провал (VersionMismatch). Ход — на экран по проверке
--- (номер [N/всего], ⏱ время сборки и прогона каждой, в конце — общее, решение автора 05.12.2026 и 07.12.2026);
--- вывод сборки — в журнал .cache/build/checks/<имя>.log, упала сборка — хвост
--- журнала на экран; советы архитектора из журнала — на экран всегда (решение
--- автора 05.12.2026). Каждая проверка собирается заново; какие гонять — решает
--- selection (задетые пакеты и зависимые; всё — при смене компилятора, CHECKS_ALL).
--- Компилятор и tarantul —
--- из дома Saltic (SALTIC_HOME, его задаёт justfile). Перед публикацией
--- (git push) его зовёт хук .githooks/pre-push.
+-- родным x86-64 и запускается из корня реестра. Проверки идут разом (решение
+-- автора 07.12.2026): каждая — своя работа Pool (сборка, затем прогон), разом
+-- не больше, чем ядер и чем влезает в свободную память (место — SLOT байт:
+-- куча проверки HEAP); долгие в прошлый раз — первыми (durations). Пакет-проект
+-- (свой tarantul.json) получает зависимости работой tarantul get в его папке —
+-- с каталогом из этого же реестра (LOCAL=корень, решение автора 04.12.2026),
+-- по разу на пакет; его проверки ждут её (needs: одна папка tarantul/ — без
+-- гонок); устаревшая версия в tarantul.json — провал (VersionMismatch). Ход —
+-- на экран в порядке завершения: [N/всего], путь, итог, ⏱ сборки и прогона, советы архитектора из
+-- журнала (решения автора 05.12.2026 и 07.12.2026); вывод сборки и прогона —
+-- в журнал .cache/build/checks/<имя>.log; в конце — общее время, упавшие
+-- списком и журнал каждой упавшей целиком. Какие гонять — решает selection
+-- (задетые пакеты и зависимые; всё — при смене компилятора, CHECKS_ALL).
+-- Компилятор и tarantul — из дома Saltic (SALTIC_HOME, его задаёт justfile).
+-- Перед публикацией (git push) его зовёт хук .githooks/pre-push.
 --
--- program() -> none; ChecksFailed (упавшие — списком на экране), NoSalticHome
+-- program() -> none; ChecksFailed (упавшие — списком и журналами), NoSalticHome
 -- Внутри: home() -> путь дома Saltic; passports_broken() -> паспорта, которые jq
---     не читает (на экран, в упавшие; 05.12.2026); sources() -> проверки из git;
---     runnable(path) -> yes, если в файле есть program(); flat(path) -> имя для
---     .cache; package_of(path) -> папка пакета; built(command, folder, env, log)
---     -> yes, если команда прошла (вывод — в журнал); tail(log) — хвост журнала;
---     advised(log) — советы архитектора из журнала на экран;
+--     не читает (05.12.2026); sources() -> проверки из git; runnable(path) ->
+--     yes, если в файле есть program(); flat(path) -> имя для .cache;
+--     package_of(path) -> папка пакета; built(command, folder, env, log) -> yes,
+--     если команда прошла (вывод — в журнал); projects(paths) -> папки
+--     пакетов-проектов (со своим tarantul.json); shown(log) — журнал
+--     целиком на экран; advised(log) — советы архитектора из журнала на экран;
 --     seconds_of(from, to) -> «с.д» между отсчётами time.now (полночь учтена)
--- BUILD — папка собранного; HEAP — куча проверок; TAIL — строк хвоста; HOME_KEY,
---     LOCAL — переменные дома Saltic и каталога tarantul
+-- BUILD — папка собранного; HEAP — куча проверки; SLOT — память на одно место;
+--     PULSE — секунд тишины до строки «идут»; HOME_KEY, LOCAL — переменные дома
+--     Saltic и каталога tarantul
 
 use io
 use io.file
@@ -32,10 +36,13 @@ use core.group
 use core.process
 use core.time
 use workbench.check.selection
+use workbench.check.pool
+use workbench.check.durations
 
 BUILD = ".cache/build/checks"
 HEAP = "268435456"
-TAIL = 5
+SLOT = 268435456
+PULSE = 10
 HOME_KEY = "SALTIC_HOME"
 LOCAL = "TARANTUL_CATALOG"
 MANIFEST = "tarantul.json"
@@ -47,80 +54,130 @@ program() {
     @here = process.capture(["pwd"], "", [])
     @root = str.slice(here.output, 0, str.bytes(here.output) - 1)
     process.run(["mkdir", "-p", BUILD], "", [])
-    @tarantul = "{root}/{BUILD}/tarantul"
-    @tarantul_ready = no
-    @failed = []
-    @count = 0
     @began = time.now()
     @picker = Selection {}
-    failed = kit.passports_broken()
-    @paths = picker.selected(kit.sources(), saltic, compiler)
-    @total = 0
-    drum (paths) {
-        (kit.runnable(group.get(paths, beat)) == yes) {
-            total = total + 1
+    @failed = kit.passports_broken()
+    @logs = []
+    drum (failed) {
+        logs = group.add(logs, "")
+    }
+    @listed = picker.selected(kit.sources(), saltic, compiler)
+    @runnable = []
+    drum (listed) {
+        (kit.runnable(group.get(listed, beat)) == yes) {
+            runnable = group.add(runnable, group.get(listed, beat))
         }
     }
+    @clock = Durations {}
+    @paths = clock.ordered(runnable)
+    @total = group.count(paths)
+    @runner = Pool {}
+    @width = runner.sized(SLOT)
+    io.show("checks: проверок {total}, разом до {width} (ядра машины и свободная память, на место {HEAP} байт)")
+    @packages = kit.projects(paths)
+    @tarantul = "{root}/{BUILD}/tarantul"
+    (group.count(packages) > 0) {
+        @tool_log = "{root}/{BUILD}/tarantul.log"
+        file.write(tool_log, "")
+        (kit.built([compiler, "{saltic}/workbench/tarantul/main.saltic", tarantul, HEAP, "x86_64"], "", [], tool_log) == no) {
+            io.show("checks: tarantul не собрался — журнал {tool_log}:")
+            kit.shown(tool_log)
+            out error.ChecksFailed
+        }
+    }
+    drum (packages) {
+        @project = group.get(packages, beat)
+        runner.enlist(project, [[[tarantul, "get"], project, ["{LOCAL}={root}"]]], [])
+    }
+    @fetched = group.count(packages)
     drum (paths) {
         @path = group.get(paths, beat)
-        (kit.runnable(path) == yes) {
-            count = count + 1
-            @name = kit.flat(path)
-            @binary = "{root}/{BUILD}/{name}"
-            @log = "{root}/{BUILD}/{name}.log"
-            file.write(log, "")
-            io.show("== [{count}/{total}] {path}")
-            @started = time.now()
-            @package = kit.package_of(path)
-            @own = file.read("{package}/{MANIFEST}") rescue |err| {
-                ""
+        @name = kit.flat(path)
+        @binary = "{root}/{BUILD}/{name}"
+        @package = kit.package_of(path)
+        @needs = []
+        @folder = ""
+        @source = path
+        drum (packages) {
+            (group.get(packages, beat) == package) {
+                needs = [beat]
+                folder = package
+                source = str.slice(path, str.bytes(package) + 1, str.bytes(path))
             }
-            @ready = yes
-            ((own == "") == no) {
-                ((tarantul_ready == no) ○ (kit.built([compiler, "{saltic}/workbench/tarantul/main.saltic", tarantul, HEAP, "x86_64"], "", [], log) == no)) {
-                    io.show("  tarantul не собрался — журнал {log}")
-                    kit.tail(log)
-                    out error.ChecksFailed
+        }
+        runner.enlist(path, [[[compiler, source, binary, HEAP, "x86_64"], folder, []], [[binary], "", []]], needs)
+    }
+    @count = 0
+    drum (group.count(runner.jobs)) {
+        @index = runner.landed(PULSE)
+        @job = group.get(runner.jobs, index)
+        @marks = job.marks
+        @log_name = kit.flat(job.name)
+        pick {
+            (index < fetched) {
+                @fetch_log = "{root}/{BUILD}/{log_name}.tarantul.log"
+                file.write(fetch_log, job.output)
+                @fetch = kit.seconds_of(group.get(marks, 0), group.get(marks, 1))
+                @fetch_verdict = "зависимости на месте"
+                ((job.code == 0) == no) {
+                    fetch_verdict = "упал, код {job.code}"
+                    failed = group.add(failed, "tarantul get в {job.name}")
+                    logs = group.add(logs, fetch_log)
                 }
-                tarantul_ready = yes
-                @inside = str.slice(path, str.bytes(package) + 1, str.bytes(path))
-                ready = ((kit.built([tarantul, "get"], package, ["{LOCAL}={root}"], log) == yes) ○ (kit.built([compiler, inside, binary, HEAP, "x86_64"], package, [], log) == yes))
+                io.show("== tarantul get в {job.name} — {fetch_verdict} · ⏱ {fetch} с")
             }
-            (own == "") {
-                ready = kit.built([compiler, path, binary, HEAP, "x86_64"], "", [], log)
-            }
-            @built = time.now()
-            kit.advised(log)
-            pick {
-                (ready == no) {
-                    io.show("  не собралась — журнал {log}")
-                    kit.tail(log)
-                    failed = group.add(failed, path)
-                }
-                (ready == yes) {
-                    @code = process.run([binary], "", [])
-                    ((code == 0) == no) {
-                        failed = group.add(failed, path)
+            (index >= fetched) {
+                @log = "{root}/{BUILD}/{log_name}.log"
+                file.write(log, job.output)
+                count = count + 1
+                @build = kit.seconds_of(group.get(marks, 0), group.get(marks, 1))
+                pick {
+                    (job.step == 0) {
+                        io.show("== [{count}/{total}] {job.name} — не собиралась: tarantul get её пакета упал")
+                    }
+                    (job.step == 1) {
+                        io.show("== [{count}/{total}] {job.name} — не собралась · ⏱ сборка {build} с")
+                    }
+                    (job.step == 2) {
+                        @run = kit.seconds_of(group.get(marks, 1), group.get(marks, 2))
+                        @verdict = "зелёная"
+                        ((job.code == 0) == no) {
+                            verdict = "упала, код {job.code}"
+                        }
+                        io.show("== [{count}/{total}] {job.name} — {verdict} · ⏱ сборка {build} с, прогон {run} с")
                     }
                 }
+                kit.advised(log)
+                clock.clocked(job.name, (group.get(marks, group.count(marks) - 1) - group.get(marks, 0) + time.DAY_MILLISECONDS) % time.DAY_MILLISECONDS)
+                ((job.code == 0) == no) {
+                    failed = group.add(failed, job.name)
+                    logs = group.add(logs, log)
+                }
             }
         }
-    }
-    @broken = group.count(failed)
-    (broken > 0) {
-        @overall = kit.seconds_of(began, time.now())
-        io.show("checks: всего {overall} с")
-        io.show("checks: из {count} упало {broken}:")
-        drum (failed) {
-            @entry = group.get(failed, beat)
-            io.show("  {entry}")
-        }
-        out error.ChecksFailed
     }
     @overall = kit.seconds_of(began, time.now())
     io.show("checks: всего {overall} с")
+    clock.saved()
+    @fallen = group.count(failed)
+    (fallen > 0) {
+        drum (failed) {
+            @log_2 = group.get(logs, beat)
+            ((log_2 == "") == no) {
+                @entry = group.get(failed, beat)
+                io.show("== упала {entry} — журнал {log_2}:")
+                kit.shown(log_2)
+            }
+        }
+        io.show("checks: из {total} упало {fallen}:")
+        drum (failed) {
+            @entry_2 = group.get(failed, beat)
+            io.show("  {entry_2}")
+        }
+        out error.ChecksFailed
+    }
     picker.mark_saved()
-    out io.show("checks: все {count} зелёные")
+    out io.show("checks: все {total} зелёные")
 }
 
 Checks = Box {
@@ -167,7 +224,10 @@ Checks = Box {
 
     skill flat(path) {
         @joined = str.join(str.split(path, "/"), "_")
-        out str.slice(joined, 0, str.bytes(joined) - 7)
+        (str.ends_with(joined, ".saltic") == yes) {
+            out str.slice(joined, 0, str.bytes(joined) - 7)
+        }
+        out joined
     }
 
     skill package_of(path) {
@@ -183,6 +243,20 @@ Checks = Box {
         out (done.code == 0)
     }
 
+    skill projects(paths) {
+        @packages = []
+        drum (paths) {
+            @package = package_of(group.get(paths, beat))
+            @own = file.read("{package}/{MANIFEST}") rescue |err| {
+                ""
+            }
+            (((own == "") == no) ○ (group.contains(packages, package) == no)) {
+                packages = group.add(packages, package)
+            }
+        }
+        out packages
+    }
+
     skill advised(log) {
         @lines = str.lines(file.read(log))
         drum (lines) {
@@ -194,15 +268,10 @@ Checks = Box {
         out none
     }
 
-    skill tail(log) {
+    skill shown(log) {
         @lines = str.lines(file.read(log))
-        @from = group.count(lines) - TAIL
-        (from < 0) {
-            from = 0
-        }
-        @lines_2 = group.slice(lines, from, group.count(lines))
-        drum (lines_2) {
-            @line = group.get(lines_2, beat)
+        drum (lines) {
+            @line = group.get(lines, beat)
             io.show("    {line}")
         }
         out none

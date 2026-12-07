@@ -1,0 +1,232 @@
+-- pool — проверки разом (решение автора 07.12.2026): работа — цепочка шагов,
+-- шаг — отдельный процесс; следующий шаг — только если прошёл прежний; разом
+-- идёт не больше width работ. Работа может ждать других (needs): начнётся,
+-- когда все они прошли; упала хоть одна — не начнётся вовсе (кончилась без
+-- шагов). stdout шагов — в трубу, из неё — в output работы (журнал пишет
+-- хозяин); stderr ребёнка общий — core.process не умеет направить его в файл.
+-- Кто кончил первым — тот первым и отдан: трубы опрашивает core.socket.poll,
+-- тишина — пауза TICK мс; молчать дольше pulse секунд нельзя — строка
+-- «идут N: …» с именами идущих. Ширина — по ядрам (/proc/cpuinfo), но не
+-- больше, чем влезает в свободную память (MemAvailable).
+--
+-- Pool { width, jobs, running } — работы и номера идущих
+--     sized(slot) -> ширина: ядра машины, но не больше MemAvailable / slot байт
+--     enlist(name, steps, needs) -> номер работы; шаг — [command, folder, env],
+--         как у core.process.run; needs — номера работ, которых она ждёт
+--     landed(pulse) -> номер работы, которая кончилась (звать по разу на
+--         работу); все уже отданы — PoolEmpty
+-- Pool.Job { name, steps, needs, step, begun, ended, pid, pipe, code, output,
+--     marks } — работа: step — сколько шагов начато (0 — не дождалась needs),
+--     code — код последнего (0 — все прошли), marks — time.now() начала
+--     каждого шага и конца (не дождалась — два одинаковых)
+-- Внутри: admit() — занять свободные места (кончилась, не начавшись, —
+--     номер, иначе -1); waiting(index) -> yes, если кто-то из needs ещё идёт;
+--     fallen(index) -> имя упавшей из needs, "" — таких нет; spawn(index) —
+--     начать следующий шаг; pour(index) -> yes, если работа кончилась;
+--     balked(index, reason) -> index: шаг не запустился или не дождалась;
+--     memory_line(text) -> байты из строки MemAvailable
+-- TICK — пауза опроса, мс; NOT_FOUND — код «не запустилась», как у shell
+
+use io
+use io.file
+use core.str
+use core.num
+use core.time
+use core.group
+use core.socket
+use core.process
+
+TICK = 20
+NOT_FOUND = 127
+
+Pool = Box {
+    width = 1,
+    jobs = [],
+    running = []
+
+    Job = Box {
+        name = "",
+        steps = [],
+        needs = [],
+        step = 0,
+        begun = no,
+        ended = no,
+        pid = 0,
+        pipe = 0,
+        code = 0,
+        output = "",
+        marks = []
+    }
+
+    skill sized(slot) {
+        @info = file.read("/proc/cpuinfo") rescue |err| {
+            ""
+        }
+        @cores = 0
+        @lines = str.lines(info)
+        drum (lines) {
+            (str.starts_with(group.get(lines, beat), "processor") == yes) {
+                cores = cores + 1
+            }
+        }
+        width = cores
+        @meminfo = file.read("/proc/meminfo") rescue |err| {
+            ""
+        }
+        @free = memory_line(meminfo)
+        ((free > 0) ○ (free / slot < width)) {
+            width = free / slot
+        }
+        (width < 1) {
+            width = 1
+        }
+        out width
+    }
+
+    skill memory_line(text) {
+        @lines = str.lines(text)
+        drum (lines) {
+            @line = group.get(lines, beat)
+            (str.starts_with(line, "MemAvailable:") == yes) {
+                @words = group.without(str.split(line, " "), "")
+                @kibibytes = num.from_text(group.get(words, 1)) rescue |err| {
+                    out 0
+                }
+                out kibibytes * 1024
+            }
+        }
+        out 0
+    }
+
+    skill enlist(name, steps, needs) {
+        jobs = group.add(jobs, Job {
+            name = name,
+            steps = steps,
+            needs = needs
+        })
+        out group.count(jobs) - 1
+    }
+
+    skill landed(pulse) {
+        @quiet = time.now()
+        always {
+            @refused = admit()
+            (refused >= 0) {
+                out refused
+            }
+            (group.count(running) == 0) {
+                out error.PoolEmpty
+            }
+            drum (running) {
+                @index = group.get(running, beat)
+                (pour(index) == yes) {
+                    running = group.without(running, index)
+                    out index
+                }
+            }
+            ((time.now() - quiet + time.DAY_MILLISECONDS) % time.DAY_MILLISECONDS >= pulse * 1000) {
+                @names = []
+                drum (running) {
+                    @job = group.get(jobs, group.get(running, beat))
+                    names = group.add(names, job.name)
+                }
+                @count = group.count(names)
+                @listed = str.join(names, ", ")
+                io.show("  … идут {count}: {listed}")
+                quiet = time.now()
+            }
+            socket.sleep(TICK)
+        }
+    }
+
+    skill admit() {
+        drum (group.count(jobs)) {
+            @index = beat
+            @job = group.get(jobs, index)
+            (((job.begun == no) ○ (group.count(running) < width)) ○ (waiting(index) == no)) {
+                job.begun = yes
+                @blocker = fallen(index)
+                ((blocker == "") == no) {
+                    job.marks = [time.now()]
+                    out balked(index, "ждала {blocker}, а та упала")
+                }
+                (spawn(index) == no) {
+                    out index
+                }
+                running = group.add(running, index)
+            }
+        }
+        out -1
+    }
+
+    skill waiting(index) {
+        @job = group.get(jobs, index)
+        drum (job.needs) {
+            @need = group.get(jobs, group.get(job.needs, beat))
+            (need.ended == no) {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill fallen(index) {
+        @job = group.get(jobs, index)
+        drum (job.needs) {
+            @need = group.get(jobs, group.get(job.needs, beat))
+            ((need.code == 0) == no) {
+                out need.name
+            }
+        }
+        out ""
+    }
+
+    skill spawn(index) {
+        @job = group.get(jobs, index)
+        @step = group.get(job.steps, job.step)
+        @command = group.get(step, 0)
+        job.marks = group.add(job.marks, time.now())
+        job.step = job.step + 1
+        @path = process.locate(group.get(command, 0)) rescue |err| {
+            balked(index, "нет программы {command}")
+            out no
+        }
+        job.pid = process.open(path, command, group.get(step, 1), yes, process.environment_with(group.get(step, 2)), no) rescue |err| {
+            balked(index, "{command} не запустилась: {err}")
+            out no
+        }
+        job.pipe = process.pipe_end()
+        out yes
+    }
+
+    skill balked(index, reason) {
+        @job = group.get(jobs, index)
+        job.output = str.concat(job.output, "pool: {reason}\n")
+        job.code = NOT_FOUND
+        job.marks = group.add(job.marks, time.now())
+        job.ended = yes
+        out index
+    }
+
+    skill pour(index) {
+        @job = group.get(jobs, index)
+        always {
+            (socket.poll(job.pipe, 0) == no) {
+                out no
+            }
+            @chunk = process.read_output(job.pipe)
+            (str.bytes(chunk) == 0) {
+                leave
+            }
+            job.output = str.concat(job.output, chunk)
+        }
+        process.close_output(job.pipe)
+        job.code = process.wait(job.pid)
+        (((job.code == 0) ○ (job.step < group.count(job.steps))) == no) {
+            job.marks = group.add(job.marks, time.now())
+            job.ended = yes
+            out yes
+        }
+        out (spawn(index) == no)
+    }
+}
