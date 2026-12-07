@@ -209,6 +209,21 @@ LINE (draw/lines): тело — четырёхугольник толщиной 
 `LevelBroken`, если житель берёт не со своего этажа. Темы — `themes/`, выбор
 по имени (`themes.named`). Язык вида — `docs/standards/biome/0018-design.md` в репозитории Saltic.
 
+Счётчик кадров (uiengine 48, решение автора 07.12.2026: один житель вместо трёх
+самодельных — пульт, Тессеракт, Сцена) — житель `frame-counter` (3-й этаж: pane,
+readout, hint, gap, mono-cut; столбики — bar в слоте `bars`) и его хозяин
+`library/frames.saltic`: `Frames {}` копит кадры — `frame_counted([[имя, мс], …])`
+(кадр — сумма частей, к/с — за прошлую секунду, история — `SPAN` кадров по кругу) — и
+отдаёт JTML жителя `frame_jtml(x, y)` размером `frames.WIDE × frames.HIGH`:
+
+```json
+{"frame-counter": {"at": [1084, 768], "width": 300, "height": 116, "rate": 59,
+  "cost": 17, "bars": [{"bar": {"width": 2, "height": 11, "tone": "mustard", "radius": 0}}],
+  "split": "текст и разбор 6 · мерка 3 · места 2 · стрелки 0 · рисунок 6"}}
+```
+
+Проверка — `checks/frames.saltic`.
+
 ## Старый uiengine
 
 `soft/system/acer_bench/uiengine` (canvas, fonts, icons, shapes) — остаток прежнего движка с

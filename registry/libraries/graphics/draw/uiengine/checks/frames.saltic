@@ -1,0 +1,89 @@
+-- frames — проверка счётчика кадров (uiengine 48): Frames копит кадры — время кадра — сумма
+-- частей, история по кругу не длиннее SPAN, старые столбики слева, цвет по времени, строка
+-- разбивки; житель frame-counter разбирается из frame_jtml, стоит на своём месте at размером
+-- WIDE × HIGH, его содержимое влезает в HIGH, крупный текст — «N к/с»; рисуется на холсте
+-- 1400 × 900 в памяти хоста (memfd). Время разбора и рисунка жителя — в имени проверки.
+-- Собирать из корня реестра.
+--
+-- program() -> none; TestsFailed
+
+use core.time
+use core.group
+use core.socket
+use craft.mantis
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.uiengine.jtml
+use registry.libraries.graphics.draw.uiengine.jtml.read
+use registry.libraries.graphics.draw.uiengine.jtml.measure
+use registry.libraries.graphics.draw.uiengine.draw.atoms
+use registry.libraries.graphics.draw.uiengine.library.frames
+
+WIDE = 1400
+HIGH = 900
+
+program() {
+    @exam = Mantis {}
+    @read_ops = Read {}
+    @jtml_ops = Jtml {}
+    @atoms_ops = Atoms {}
+    @measure_ops = Measure {}
+    @counter = Frames {}
+    counter.frame_counted([["текст", 2], ["разбор", 28], ["рисунок", 6]])
+    exam.equal("кадр — сумма частей", counter.cost, 36)
+    exam.equal("разбивка — имя и мс через точку", counter.frame_split(), "текст 2 · разбор 28 · рисунок 6")
+    counter.frame_counted([["рисунок", 20]])
+    counter.frame_counted([["рисунок", 70]])
+    @bars = counter.frame_bars()
+    exam.equal("столбиков — по кадрам", group.count(bars), 3)
+    exam.equal("старый слева, красный за 33 мс", group.get(bars, 0), "\{\"bar\": \{\"width\": 2, \"height\": 23, \"tone\": \"down\", \"radius\": 0\}\}")
+    exam.equal("горчичный за 16 мс", group.get(bars, 1), "\{\"bar\": \{\"width\": 2, \"height\": 12, \"tone\": \"mustard\", \"radius\": 0\}\}")
+    exam.equal("медленный — красный, не выше полосы", group.get(bars, 2), "\{\"bar\": \{\"width\": 2, \"height\": 32, \"tone\": \"down\", \"radius\": 0\}\}")
+    drum (frames.SPAN + 5) {
+        counter.frame_counted([["рисунок", beat]])
+    }
+    @ring = counter.frame_bars()
+    exam.equal("история по кругу — не длиннее SPAN", group.count(ring), frames.SPAN)
+    exam.equal("после круга старый слева — кадр 5 мс — accent", group.get(ring, 0), "\{\"bar\": \{\"width\": 2, \"height\": 3, \"tone\": \"accent\", \"radius\": 0\}\}")
+    exam.confirms("к/с посчитаны за прошедшую секунду (не меньше нуля)", (counter.rate >= 0))
+
+    @fd = socket.memory("frames-check")
+    socket.resize(fd, WIDE * HIGH * graphics.PIXEL_BYTES)
+    @memory = socket.map(fd, WIDE * HIGH * graphics.PIXEL_BYTES)
+    @screen = graphics.Screen {
+        width = WIDE,
+        height = HIGH,
+        stride = WIDE,
+        format = graphics.FORMAT_BGR,
+        frame = 0,
+        memory = memory,
+        accel = [],
+        vsync = no
+    }
+    @palette = atoms.Palette {
+        accent = 255,
+        ink = 16777215
+    }
+    @began = time.now()
+    @called = counter.frame_jtml(1084, 768)
+    @page = read_ops.sheet_page("\{\"box\": \{\"gap\": 0, \"children\": [{called}]\}\}")
+    @tree = atoms_ops.fitted(page, no, palette)
+    @read_ms = time.now() - began
+    @places = jtml_ops.children_layout(tree, 0, 0, WIDE, HIGH)
+    @place = group.get(places, 0)
+    exam.equal("житель на своём месте и своего размера", "{place.x} {place.y} {place.width} {place.height}", "1084 768 {frames.WIDE} {frames.HIGH}")
+    @pane = group.get(place.node.children, 0)
+    @inside = group.get(pane.children, 0)
+    @need = measure_ops.node_intrinsic_height(inside)
+    exam.confirms("содержимое влезает в HIGH ({need} из {frames.HIGH})", (need <= frames.HIGH))
+    @head = group.get(inside.children, 0)
+    @rate = group.get(head.children, 0)
+    exam.equal("крупно — к/с", rate.value, "{counter.rate} к/с")
+    @strip = group.get(inside.children, 1)
+    exam.equal("столбиков в полосе — SPAN", group.count(strip.children), frames.SPAN)
+    @runtime = jtml_ops.mount(screen, tree)
+    @painted_at = time.now()
+    atoms_ops.ui_draw(screen, runtime, palette)
+    @paint_ms = time.now() - painted_at
+    exam.confirms("разобран за {read_ms} мс и нарисован за {paint_ms} мс", (paint_ms >= 0))
+    out exam.done()
+}

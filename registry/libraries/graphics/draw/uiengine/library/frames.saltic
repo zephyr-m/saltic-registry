@@ -1,0 +1,112 @@
+-- frames — счётчик кадров для жителя frame-counter (решение автора 07.12.2026: один житель
+-- вместо трёх самодельных — пульт, Тессеракт, Сцена): копит время последних SPAN кадров,
+-- кадры в секунду и разбивку последнего кадра по частям и отдаёт JTML жителя. Части меряет
+-- программа (имя и мс), счётчик их только складывает; кадр — их сумма. Время — core.time, мс.
+--
+-- Frames { spent, head, second, counted, rate, cost, parts } — spent — мс последних SPAN
+--     кадров по кругу, head — куда писать следующий; second — начало текущей секунды,
+--     counted — кадров в ней, rate — кадров за прошлую; cost — мс последнего кадра,
+--     parts — его разбивка [[имя, мс], …]
+--     frame_counted(measured) — записать кадр: measured — [[имя, мс], …]
+--     frame_jtml(x, y) -> текст JTML жителя frame-counter WIDE × HIGH на месте [x, y]
+--     (от угла внутренности родителя): «59 к/с», «кадр 17 мс», столбики истории (старые
+--     слева), строка разбивки «текст 2 · разбор 28 · …»
+-- Внутри: frame_bars() -> вызовы bar по истории; frame_split() -> строка разбивки
+-- WIDE, HIGH — житель; BAR — ширина столбика (с промежутком 1 SPAN столбиков — во всю
+--     ширину внутри отступов INSET); STAND — высота полосы столбиков, CEILING — мс на её
+--     верх; SMOOTH, SLOW — мс, после которых столбик горчичный и красный (60 и 30 к/с)
+
+use core.str
+use core.group
+use core.time
+use registry.libraries.graphics.draw.uiengine.jtml.calls
+
+WIDE = 300
+HIGH = 116
+INSET = 24
+BAR = 2
+SPAN = 92
+STAND = 32
+CEILING = 50
+SMOOTH = 16
+SLOW = 33
+
+Frames = Box {
+    spent = [],
+    head = 0,
+    second = 0,
+    counted = 0,
+    rate = 0,
+    cost = 0,
+    parts = [],
+    calls_ops = Calls {}
+
+    skill frame_counted(measured) {
+        @sum = 0
+        drum (measured) {
+            sum = sum + group.get(group.get(measured, beat), 1)
+        }
+        pick {
+            (group.count(spent) < SPAN) {
+                spent = group.add(spent, sum)
+            }
+            {
+                spent = group.replaced(spent, head, sum)
+            }
+        }
+        head = (head + 1) % SPAN
+        cost = sum
+        parts = measured
+        counted = counted + 1
+        @now = time.now()
+        @passed = (now - second + time.DAY_MILLISECONDS) % time.DAY_MILLISECONDS
+        (passed >= 1000) {
+            rate = counted * 1000 / passed
+            counted = 0
+            second = now
+        }
+    }
+
+    skill frame_bars() {
+        @bars = []
+        @count = group.count(spent)
+        @start = 0
+        (count == SPAN) {
+            start = head
+        }
+        drum (count) {
+            @took = group.get(spent, (start + beat) % count)
+            @high = took * STAND / CEILING
+            (high > STAND) {
+                high = STAND
+            }
+            (high < 1) {
+                high = 1
+            }
+            @tone = "accent"
+            (took > SMOOTH) {
+                tone = "mustard"
+            }
+            (took > SLOW) {
+                tone = "down"
+            }
+            bars = group.add(bars, calls_ops.jtml_call("bar", [["width", "{BAR}"], ["height", "{high}"], ["tone", calls_ops.quoted(tone)], ["radius", "0"]]))
+        }
+        out bars
+    }
+
+    skill frame_split() {
+        @words = []
+        drum (parts) {
+            @part = group.get(parts, beat)
+            @name = group.get(part, 0)
+            @ms = group.get(part, 1)
+            words = group.add(words, "{name} {ms}")
+        }
+        out str.join(words, " · ")
+    }
+
+    skill frame_jtml(x, y) {
+        out calls_ops.jtml_call("frame-counter", [["at", "[{x}, {y}]"], ["width", "{WIDE}"], ["height", "{HIGH}"], ["rate", "{rate}"], ["cost", "{cost}"], ["bars", calls_ops.listed(frame_bars())], ["split", calls_ops.quoted(frame_split())]])
+    }
+}
