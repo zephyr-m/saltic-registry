@@ -1,0 +1,96 @@
+-- hardware/render/texture — проверка железа (не страж: прогон — just hardware): Gen12
+-- читает картинку (gen12/drawing/texture, шаг 6б). Маска 16 × 16 (R8, свой узор по
+-- номеру точки) растянута на прямоугольник 32 × 32 с угла 8, 8 кадра 64 × 64; цвет
+-- точки — чернила × маска. Эталон — процессор: точка (px, py) внутри — тексель
+-- ((px − 8) / 2, (py − 8) / 2) (центр точки — четверть текселя, ровно в один тексель,
+-- nearest), канал = (чернила · маска + 127) / 255; вне — фон. Сверка — reference.tallied
+-- (±1: видеокарта умножает во float и округляет в UNORM8 сама).
+-- Нет видеокарты Intel — честный пропуск.
+--
+-- Trial — level(x, y) -> значение маски в текселе; expected(px, py) -> точка эталона
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.u8
+use core.u32
+use core.usize
+use core.address
+use core.group
+use craft.mantis
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.texture
+use registry.adapters.pci.intel_gpu.hardware.render.reference
+
+SIDE = 16
+LEFT = 8
+TOP = 8
+SPAN = 32
+INK = 3225460991
+
+Trial = Box {
+    skill level(x, y) {
+        out (x * 16 + y * 7) % 256
+    }
+
+    skill expected(px, py) {
+        ((px < LEFT) ○○ (py < TOP) ○○ (px >= LEFT + SPAN) ○○ (py >= TOP + SPAN)) {
+            out reference.BACKGROUND
+        }
+        @mask = level((px - LEFT) / 2, (py - TOP) / 2)
+        @made = 0
+        @step = 1
+        drum (4) {
+            @channel = INK / step % 256
+            made = made + (channel * mask + 127) / 255 * step
+            step = step * 256
+        }
+        out made
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = Trial {}
+    @probe = Reference {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @texture_ops = Texture {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @canvas = gpu_ops.buffer(node, reference.POINTS * 4)
+    @mirror = gpu_ops.buffer(node, reference.POINTS * 4)
+    @pattern = gpu_ops.buffer(node, SIDE * SIDE)
+    drum (SIDE * SIDE) {
+        mem.store8(address.from(pattern.view), usize.from(beat), u8.from(trial.level(beat % SIDE, beat / SIDE)))
+    }
+    drum (reference.POINTS) {
+        mem.store32(address.from(canvas.view), usize.from(beat * 4), u32.from(reference.BACKGROUND))
+        mem.store32(address.from(mirror.view), usize.from(beat * 4), u32.from(trial.expected(beat % reference.WIDE, beat / reference.WIDE)))
+    }
+    @target = intel_gpu.Surface {
+        at = canvas.at,
+        pitch = reference.WIDE * 4,
+        width = reference.WIDE,
+        height = reference.TALL
+    }
+    @mask = intel_gpu.Surface {
+        at = pattern.at,
+        pitch = SIDE,
+        width = SIDE,
+        height = SIDE
+    }
+    exam.confirms("прямоугольник с маской залит за срок (sample, кольцо RENDER)", texture_ops.masked(node, target, mask, LEFT, TOP, SPAN, SPAN, INK))
+    @result = probe.tallied(canvas.view, mirror.view)
+    @checked = group.get(result, 0)
+    @inexact = group.get(result, 3)
+    exam.equal("точек вне допуска ±1 против процессора", group.get(result, 1), 0)
+    exam.equal("сверены все точки кадра", checked, reference.POINTS)
+    exam.equal("угол 8, 8 — тексель 0, 0: маска 0, точка чёрная прозрачная", num.from(mem.load32(address.from(canvas.view), usize.from((TOP * reference.WIDE + LEFT) * 4))), 0)
+    io.show("сверено {checked}, не точно (±1) {inexact}")
+    out exam.done()
+}

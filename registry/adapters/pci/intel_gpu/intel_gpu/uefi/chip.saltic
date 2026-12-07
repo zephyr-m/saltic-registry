@@ -1,4 +1,4 @@
--- intel_gpu/uefi/chip — видеокарта Intel HD 620 (Kaby Lake, Gen9.5; 8086:5916)
+-- intel_gpu/uefi/chip — видеокарта Intel Gen9 (HD 620 у Acer — Kaby Lake, 8086:5916)
 -- без ОС, по документации Intel (PRM), i915 в Linux и igt: найти на шине PCI,
 -- разбудить (forcewake), поднять кольца, сбросить зависший рендер, читать
 -- счётчик кадров дисплея.
@@ -7,12 +7,14 @@
 -- таблицу конфигурации UEFI (GUID ниже; слово 0 — кольцо блиттера, слово 4 —
 -- рендера, слово 8 — MAGIC, иначе слово 4 — мусор), остальные берут те же.
 --
--- Gpu { base, mmio, aperture, ring, render, kept, blit_seq, render_seq } —
+-- Gpu { base, mmio, aperture, ring, render, kept, blit_seq, render_seq, device, generation } —
 --     открытая видеокарта; aperture — адрес окна BAR2 (экран GOP в нём); ring
 --     / render — физические адреса колец блиттера и рендера; kept — страница
 --     таблицы UEFI; *_seq — номер последней отметки (fence) этой копии. Копий
---     Gpu у программы несколько (у каждого буфера своя), счётчик — общий в kept
--- gpu_open(base) -> Gpu или none — нет видеокарты Intel / не проснулась
+--     Gpu у программы несколько (у каждого буфера своя), счётчик — общий в kept;
+--     device — номер карты PCI (первая Intel с классом «дисплей»), generation — по cards
+-- gpu_open(base) -> Gpu или none — нет видеокарты Intel / не проснулась; UnknownCard —
+--     номера нет в cards; Gen12WithoutKernel — Gen12: без ОС своего запуска нет (только i915)
 -- reset_render(gpu) -> yes, если сброс прошёл: зависший движок рендера —
 --     «готов к сбросу» (RESET_CONTROL), сброс домена рендера (GDRST), кольцо
 --     заново на том же месте (как i915 gen8_reset_engines)
@@ -24,9 +26,10 @@ use registry.adapters.uefi_x86_64.firmware.firmware
 use registry.adapters.uefi_x86_64.firmware.firmware.uefi
 use registry.adapters.pci.intel_gpu.intel_gpu.uefi.ggtt
 use registry.adapters.pci.intel_gpu.intel_gpu.uefi.engines
+use registry.adapters.pci.intel_gpu.intel_gpu.cards
 
 VENDOR_INTEL = 32902
-MODEL_HD620 = 22806
+DISPLAY_CLASS = 3
 WAKE_BLITTER = 41352
 ACK_BLITTER = 1245252
 WAKE_RENDER = 41592
@@ -52,13 +55,16 @@ Gpu = Box {
     render = 0,
     kept = 0,
     blit_seq = 0,
-    render_seq = 0
+    render_seq = 0,
+    device = 0,
+    generation = 0
 }
 
 Chip = Box {
     uefi_ops = Uefi {},
     firmware_ops = Firmware {},
-    engines_ops = Engines {}
+    engines_ops = Engines {},
+    cards_ops = Cards {}
 
     skill gpu_wake(mmio, base, register, ack) {
         firmware_ops.write_phys32(mmio, base, register, WAKE)
@@ -72,8 +78,13 @@ Chip = Box {
     }
 
     skill gpu_open(base) {
-        @config = firmware_ops.find_device(base, firmware_ops.ecam(base), VENDOR_INTEL, MODEL_HD620) rescue |err| {
+        @config = firmware_ops.find_class(base, firmware_ops.ecam(base), VENDOR_INTEL, DISPLAY_CLASS) rescue |err| {
             out none
+        }
+        @device = firmware_ops.read16(config, base, 2)
+        @generation = cards_ops.generation_of(device)
+        (generation == cards.GEN12) {
+            out error.Gen12WithoutKernel
         }
         @bar = firmware_ops.fw_read32(config, base, 16)
         @mmio = bar - bar % 16
@@ -87,7 +98,9 @@ Chip = Box {
         @gpu = Gpu {
             base = base,
             mmio = mmio,
-            aperture = window - window % 16
+            aperture = window - window % 16,
+            device = device,
+            generation = generation
         }
         @fence = engines.RING_PAGES * ggtt.PAGE + engines.FENCE
         @kept = uefi_ops.find_table(base, GUID)

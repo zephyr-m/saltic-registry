@@ -20,10 +20,11 @@ use core.group
 use core.num
 use core.str
 use craft.mantis
-use registry.adapters.pci.intel_gpu.intel_gpu.gen12.commands
-use registry.adapters.pci.intel_gpu.intel_gpu.gen12.state
-use registry.adapters.pci.intel_gpu.intel_gpu.gen12.pipeline
-use registry.adapters.pci.intel_gpu.intel_gpu.gen12.blend
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.commands
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.state
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.pipeline
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.blend
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.texture
 
 Trial = Box {
     skill bits_at(value, low) {
@@ -112,6 +113,7 @@ program() {
     @pipe = Pipeline {}
     @mem = State {}
     @over = Blend {}
+    @tex = Texture {}
     exam.equal("2a PIPE_CONTROL с.1120: DW0 3,3,2,0 длина 4; DW1 CS Stall 20, Instruction Cache 11, State Cache 2", trial.hex(cmd.pipe_control(no, trial.pack([[1, 20], [1, 11], [1, 2]]))), trial.hex([trial.head(3, 2, 0, 4), trial.pack([[1, 20], [1, 11], [1, 2]]), 0, 0, 0, 0]))
     exam.equal("2a PIPE_CONTROL с.1120: DW0 HDC Pipeline Flush 9; DW1 CS Stall 20, Render Target Cache 12, DC Flush 5", trial.hex(cmd.pipe_control(yes, trial.pack([[1, 20], [1, 12], [1, 5]]))), trial.hex([trial.head(3, 2, 0, 4) + trial.bits_at(1, 9), trial.pack([[1, 20], [1, 12], [1, 5]]), 0, 0, 0, 0]))
     exam.equal("2a PIPELINE_SELECT с.1131: Sub 1, Op 1, 04h; Mask 15:8 = 3, Pipeline Selection 1:0 = 2 (GPGPU)", trial.hex(cmd.pipeline_select(2)), trial.hex([trial.pack([[3, 29], [1, 27], [1, 24], [4, 16], [3, 8], [2, 0]])]))
@@ -150,5 +152,11 @@ program() {
     exam.confirms("2d RENDER_SURFACE_STATE: адрес не на 64 байта, отказ NotAligned", (shifted == error.NotAligned))
     exam.equal("2d CC_VIEWPORT с.236: DW0 Minimum Depth, DW1 Maximum Depth (IEEE float: 1.0 — порядок 127 в 30:23)", trial.hex(mem.viewport()), trial.hex([0, trial.pack([[127, 23]])]))
     exam.equal("2d BLEND_STATE с.203: DW0 Independent Alpha 30; BLEND_STATE_ENTRY с.199: Enable 31, Src 30:26 = 03h, Dst 25:21 = 13h, Func 20:18, Src Alpha 17:13 = 01h, Dst Alpha 12:8 = 13h, Alpha Func 7:5", trial.hex(over.over_state()), trial.hex([trial.pack([[1, 30]]), trial.pack([[1, 31], [3, 26], [19, 21], [0, 18], [1, 13], [19, 8], [0, 5]]), 0]))
+    @mask_paper = mem.mask_paper(4294975488, 16, 8, 16)
+    exam.equal("2d RENDER_SURFACE_STATE маски: Format 26:18 = 140h R8_UNORM (2b); DW2 Height 29:16 = 7, Width 13:0 = 15; DW3 Pitch 17:0 = 15; DW7 SCS R 27:25 = 4 (RED), G 24:22 = 0 и B 21:19 = 0 (ZERO), A 18:16 = 1 (ONE)", trial.hex(mask_paper), trial.hex([trial.pack([[1, 29], [320, 18], [1, 16], [3, 14], [0, 12]]), trial.bits_at(1, 31), trial.pack([[7, 16], [15, 0]]), trial.pack([[15, 0]]), 0, 0, 0, trial.pack([[4, 25], [0, 22], [0, 19], [1, 16]]), 8192, 1, 0, 0, 0, 0, 0, 0]))
+    exam.equal("2d SAMPLER_STATE с.850: DW0 Mip Mode 21:20 = 0 NONE, Mag 19:17 = 0 и Min 16:14 = 0 NEAREST; DW3 TCX 8:6, TCY 5:3, TCZ 2:0 = 2 CLAMP (2b Texture Coordinate Mode)", trial.hex(mem.sampler()), trial.hex([trial.pack([[0, 20], [0, 17], [0, 14]]), 0, 0, trial.pack([[2, 6], [2, 3], [2, 0]])]))
+    exam.equal("2a 3DSTATE_SAMPLER_STATE_POINTERS_PS 2Fh, длина 0", trial.hex([texture.SAMPLER_POINTERS]), trial.hex([trial.head(3, 0, 47, 0)]))
+    exam.equal("2a/2d VF текстуры: шаг 20 (x, y, z, u, v), VERTEX_ELEMENTS длина 5: заголовок, место R32G32B32_FLOAT 40h (SRC ×3, 1.0), u, v — R32G32_FLOAT 085h со смещением 12 (SRC, SRC, 0, 1.0), RECTLIST 0Fh", trial.hex(tex.uv_front(8192)), trial.hex(trial.chain([[trial.head(3, 0, 8, 3), trial.pack([[1, 14], [20, 0]]), 8192, 0, 60, trial.head(3, 0, 9, 5), trial.bits_at(1, 25), trial.pack([[2, 28], [2, 24], [2, 20], [2, 16]]), trial.pack([[1, 25], [64, 16]]), trial.pack([[1, 28], [1, 24], [1, 20], [3, 16]]), trial.pack([[1, 25], [133, 16], [12, 0]]), trial.pack([[1, 28], [1, 24], [2, 20], [3, 16]])], [trial.head(3, 0, 75, 0), 15]])))
+    exam.equal("2a/2d PS с сэмплером: DW3 Sampler Count 29:27 = 1 (1–4), Binding Table Entry Count 25:18 = 2; setup с r4; PS_EXTRA Valid 31 + Attribute 8", trial.hex(tex.sampled_pixel()), trial.hex([trial.head(3, 0, 32, 10), 0, 0, trial.pack([[1, 27], [2, 18]]), 0, 0, trial.pack([[31, 23], [1, 0]]), trial.pack([[4, 16]]), 0, 0, 0, 0, trial.head(3, 0, 79, 0), trial.pack([[1, 31], [1, 8]]), trial.head(3, 0, 77, 0), trial.bits_at(1, 30)]))
     out exam.done()
 }

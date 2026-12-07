@@ -1,0 +1,80 @@
+-- message — сообщения протокола Wayland: заголовок и запрос, строки, сравнение имени,
+-- склейка кусков потока. Числа (по 16 и 32 бита младшим вперёд) пишет и читает
+-- data.encode.wire (little, put_little): своих get/put здесь нет (08.12.2026: прежний
+-- Box Wire был двойником библиотеки wire, имя занято ею).
+--
+-- Message { numbers } — numbers — wire.Wire
+--     request(object, opcode, size) -> буфер сообщения с заголовком
+--     preamble(buffer, object, opcode, size) — заголовок: объект, опкод, размер
+--     put_text(buffer, at, text) -> место после строки (длина с нулём, до 4 байт)
+--     text_is(buffer, at, text) -> yes, если по at лежит text
+--     keep(source, used, total, hold) -> сколько байт хвоста сохранено в hold
+--     wire_join(hold, hold_count, packet, got, joined) -> байт в joined: хвост и новый пакет
+
+use core.str
+use core.bytes
+use registry.libraries.data.encode.wire.wire
+
+program() {
+    out none
+}
+
+Message = Box {
+    numbers = Wire {}
+
+    skill put_text(buffer, at, text) {
+        @len = str.bytes(text) + 1
+        numbers.put_little(buffer, at, len, 4)
+        drum (str.bytes(text)) {
+            bytes.set(buffer, at + 4 + beat, str.byte(text, beat))
+        }
+        out at + 4 + (len + 3) / 4 * 4
+    }
+
+    skill text_is(buffer, at, text) {
+        @differs = no
+        drum (str.bytes(text)) {
+            ((bytes.get(buffer, at + beat) == str.byte(text, beat)) == no) {
+                differs = yes
+            }
+        }
+        (differs == yes) {
+            out no
+        }
+        out yes
+    }
+
+    skill preamble(buffer, object, opcode, size) {
+        numbers.put_little(buffer, 0, object, 4)
+        numbers.put_little(buffer, 4, opcode, 2)
+        numbers.put_little(buffer, 6, size, 2)
+        out none
+    }
+
+    skill request(object, opcode, size) {
+        @buffer = bytes.new(size)
+        preamble(buffer, object, opcode, size)
+        out buffer
+    }
+
+    skill keep(source, used, total, hold) {
+        @left = total - used
+        (left < 1) {
+            out 0
+        }
+        drum (left) {
+            bytes.set(hold, beat, bytes.get(source, used + beat))
+        }
+        out left
+    }
+
+    skill wire_join(hold, hold_count, packet, got, joined) {
+        drum (hold_count) {
+            bytes.set(joined, beat, bytes.get(hold, beat))
+        }
+        drum (got) {
+            bytes.set(joined, hold_count + beat, bytes.get(packet, beat))
+        }
+        out hold_count + got
+    }
+}

@@ -1,5 +1,5 @@
 -- talk — разговор с сервером Wayland (ребёнок screen, 29.11.2026: screen перерос 512 строк).
--- Talk — хозяин (wire_ops — Wire): wayland_typed / wayland_named — разбор событий по
+-- Talk — хозяин (message_ops — Message, number_ops — wire.Wire): wayland_typed / wayland_named — разбор событий по
 --     номеру и имени; wayland_label(scan) -> подпись клавиши для призраков (Ctrl,
 --     Shift, Alt, Super из MODIFIERS, имя из KEYS, Tab, Enter, Space, буква заглавной); wheel_step, cap, value_of — числа событий; socket_path / unix_address —
 --     путь сокета из XDG_RUNTIME_DIR и WAYLAND_DISPLAY; send_buffer, bind, remember —
@@ -11,14 +11,16 @@ use core.bytes
 use core.group
 use core.process
 use registry.adapters.linux.wayland.wayland.screen
-use registry.adapters.linux.wayland.wayland.wire
+use registry.adapters.linux.wayland.wayland.message
+use registry.libraries.data.encode.wire.wire
 
 SIGN = 2147483648
 LETTERS = [[2, "1", "!"], [3, "2", "@"], [4, "3", "#"], [5, "4", "$"], [6, "5", "%"], [7, "6", "^"], [8, "7", "&"], [9, "8", "*"], [10, "9", "("], [11, "0", ")"], [12, "-", "_"], [13, "=", "+"], [14, "⌫", "⌫"], [15, "\t", "\t"], [16, "q", "Q"], [17, "w", "W"], [18, "e", "E"], [19, "r", "R"], [20, "t", "T"], [21, "y", "Y"], [22, "u", "U"], [23, "i", "I"], [24, "o", "O"], [25, "p", "P"], [26, "[", "\{"], [27, "]", "\}"], [28, "\n", "\n"], [30, "a", "A"], [31, "s", "S"], [32, "d", "D"], [33, "f", "F"], [34, "g", "G"], [35, "h", "H"], [36, "j", "J"], [37, "k", "K"], [38, "l", "L"], [39, ";", ":"], [40, "'", "\""], [41, "`", "~"], [43, "\\", "|"], [44, "z", "Z"], [45, "x", "X"], [46, "c", "C"], [47, "v", "V"], [48, "b", "B"], [49, "n", "N"], [50, "m", "M"], [51, ",", "<"], [52, ".", ">"], [53, "/", "?"], [57, " ", " "]]
 MODIFIERS = [[29, "Ctrl"], [97, "Ctrl"], [42, "Shift"], [54, "Shift"], [56, "Alt"], [100, "Alt"], [125, "Super"], [126, "Super"]]
 
 Talk = Box {
-    wire_ops = Wire {}
+    message_ops = Message {},
+    number_ops = Wire {}
 
     skill wayland_typed(scan, shift) {
         drum (LETTERS) {
@@ -121,36 +123,36 @@ Talk = Box {
     skill bind(fd, name, interface, version, id) {
         @len = str.bytes(interface) + 1
         @size = 24 + (len + 3) / 4 * 4
-        @buffer = wire_ops.request(screen.REGISTRY, 0, size)
-        wire_ops.put32(buffer, 8, name)
-        @at = wire_ops.put_text(buffer, 12, interface)
-        wire_ops.put32(buffer, at, version)
-        wire_ops.put32(buffer, at + 4, id)
+        @buffer = message_ops.request(screen.REGISTRY, 0, size)
+        number_ops.put_little(buffer, 8, name, 4)
+        @at = message_ops.put_text(buffer, 12, interface)
+        number_ops.put_little(buffer, at, version, 4)
+        number_ops.put_little(buffer, at + 4, id, 4)
         out send_buffer(fd, buffer)
     }
 
     skill remember(link, packet, at) {
-        @name = wire_ops.get32(packet, at + 8)
-        @len = wire_ops.get32(packet, at + 12)
+        @name = number_ops.little(packet, at + 8, 4)
+        @len = number_ops.little(packet, at + 12, 4)
         @text = at + 16
-        @version = wire_ops.get32(packet, text + (len + 3) / 4 * 4)
-        (wire_ops.text_is(packet, text, "wl_compositor") == yes) {
+        @version = number_ops.little(packet, text + (len + 3) / 4 * 4, 4)
+        (message_ops.text_is(packet, text, "wl_compositor") == yes) {
             link.way_compositor_name = name
             link.way_compositor_version = version
         }
-        (wire_ops.text_is(packet, text, "wl_shm") == yes) {
+        (message_ops.text_is(packet, text, "wl_shm") == yes) {
             link.way_shm_name = name
             link.way_shm_version = version
         }
-        (wire_ops.text_is(packet, text, "xdg_wm_base") == yes) {
+        (message_ops.text_is(packet, text, "xdg_wm_base") == yes) {
             link.way_shell_name = name
             link.way_shell_version = version
         }
-        (wire_ops.text_is(packet, text, "zwp_linux_dmabuf_v1") == yes) {
+        (message_ops.text_is(packet, text, "zwp_linux_dmabuf_v1") == yes) {
             link.way_dmabuf_name = name
             link.way_dmabuf_version = version
         }
-        (wire_ops.text_is(packet, text, "wl_seat") == yes) {
+        (message_ops.text_is(packet, text, "wl_seat") == yes) {
             link.way_seat_name = name
             link.way_seat_version = version
         }
@@ -161,8 +163,8 @@ Talk = Box {
         (link.way_pinged == no) {
             out none
         }
-        @pong = wire_ops.request(screen.SHELL, 3, 12)
-        wire_ops.put32(pong, 8, link.way_ping)
+        @pong = message_ops.request(screen.SHELL, 3, 12)
+        number_ops.put_little(pong, 8, link.way_ping, 4)
         send_buffer(link.way_fd, pong)
         link.way_pinged = no
         out none

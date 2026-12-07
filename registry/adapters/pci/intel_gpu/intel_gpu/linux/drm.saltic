@@ -8,10 +8,11 @@
 -- RENDER) со всеми буферами узла (последний — порция); конец — GEM_WAIT по
 -- порции. Аргументы ioctl — в своей странице memfd (linux/ioctl, смещения ARGS_*).
 --
--- RenderNode { fd, page, args, batch, buffers, next_at, engine } — открытый узел: page —
+-- RenderNode { fd, page, args, batch, buffers, next_at, engine, device, generation } — открытый узел: page —
 --     memfd страницы аргументов, args — её адрес; batch — GemBuffer порции;
 --     buffers — группа GemBuffer; next_at — адрес видеокарты следующего;
---     engine — кольцо порций: EXEC_BLT (3, по умолчанию) или EXEC_RENDER (1)
+--     engine — кольцо порций: EXEC_BLT (3, по умолчанию) или EXEC_RENDER (1); device —
+--     номер карты PCI, generation — cards.GEN9 / GEN12 или 0 (карта незнакома)
 -- GemBuffer { handle, at, view, bytes, shared } — объект GEM: at — адрес видеокарты,
 --     view — адрес отображения у процессора, shared — он же дескриптором dma-buf
 --     (PRIME_HANDLE_TO_FD: окно Wayland показывает его без копии, wayland/gpu_frame)
@@ -35,6 +36,7 @@ use core.group
 use core.device
 use registry.adapters.pci.intel_gpu.intel_gpu.linux.ioctl
 use registry.adapters.pci.intel_gpu.intel_gpu.linux.finder
+use registry.adapters.pci.intel_gpu.intel_gpu.cards
 
 PAGE = 4096
 WAIT_NS = 1000000000
@@ -71,7 +73,9 @@ RenderNode = Box {
     batch = none,
     buffers = [],
     next_at = 0,
-    engine = 3
+    engine = 3,
+    device = 0,
+    generation = 0
 }
 
 GemBuffer = Box {
@@ -84,7 +88,8 @@ GemBuffer = Box {
 
 Drm = Box {
     ioctl_ops = Ioctl {},
-    finder_ops = Finder {}
+    finder_ops = Finder {},
+    cards_ops = Cards {}
 
     skill gem_create(node, bytes) {
         ioctl_ops.args_clean(node.args, ARGS_CREATE, 16)
@@ -164,11 +169,15 @@ Drm = Box {
         @page = descriptor.memory("intel-gpu-args")
         descriptor.resize(page, PAGE)
         @args = descriptor.map(page, PAGE, 0)
+        @found = finder_ops.render_open(args)
+        @generation = cards_ops.generation_of(found.device) rescue |err| { 0 }
         @node = RenderNode {
-            fd = finder_ops.render_open(args),
+            fd = found.fd,
             page = page,
             args = args,
-            next_at = FIRST_AT
+            next_at = FIRST_AT,
+            device = found.device,
+            generation = generation
         }
         node.batch = gem_place(node, PAGE)
         out node
