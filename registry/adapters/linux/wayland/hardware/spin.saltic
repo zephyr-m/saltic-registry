@@ -1,0 +1,127 @@
+-- wayland/hardware/spin — проверка железа (не страж: прогон — just hardware): вращающаяся
+-- фигура в окне Wayland через вход пакета intel_gpu (Painting). mesh кладёт квадрат с
+-- цветом в каждом углу в буфер видеокарты один раз; каждый кадр блиттер
+-- (IntelGpu.gpu_fill) заливает фон, painting.spun рисует те же вершины с новой
+-- матрицей поворота (шаг 30°, два оборота — 24 кадра), окно показывает буфер без
+-- копии (gpu_frame, dma-buf). Кадр на 30° сверяется с эталоном процессора
+-- (intel_gpu/hardware/reference: Reference.mapped, допуск как у turn); байты вершин после
+-- всех кадров — те же, что до. Окно 64×64 — размер эталона.
+-- Нет видеокарты Intel или Wayland — честный пропуск.
+--
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.usize
+use core.address
+use core.bytes
+use core.group
+use core.str
+use core.time
+use core.descriptor
+use craft.mantis
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.painting
+use registry.adapters.pci.intel_gpu.hardware.reference
+use registry.adapters.linux.wayland.wayland.screen
+use registry.adapters.linux.wayland.wayland.wire
+use registry.adapters.linux.wayland.wayland.talk
+use registry.adapters.linux.wayland.wayland.gpu_frame
+
+CORNERS = [[-20, -20], [20, -20], [20, 20], [-20, -20], [20, 20], [-20, 20]]
+PIXELS = [16711680, 65280, 255, 16711680, 255, 16777215]
+COSINES = [2048, 1774, 1024, 0, -1024, -1774, -2048, -1774, -1024, 0, 1024, 1774]
+SINES = [0, 1024, 1774, 2048, 1774, 1024, 0, -1024, -1774, -2048, -1774, -1024]
+FRAMES = 24
+CHECKED_FRAME = 1
+SLACK = 8
+FRAME_MS = 40
+UNIT = 65536
+
+program() {
+    @exam = Mantis {}
+    @probe = Reference {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @draw_ops = Painting {}
+    @graphics_ops = Graphics {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @talk_ops = Talk {}
+    (str.bytes(talk_ops.socket_path()) == 0) {
+        out io.show("пропущено: нет Wayland (WAYLAND_DISPLAY не задан)")
+    }
+    @pitch = reference.WIDE * 4
+    @canvas = gpu_ops.buffer(node, reference.POINTS * 4)
+    @mirror = gpu_ops.buffer(node, reference.POINTS * 4)
+    @target = intel_gpu.Surface {
+        at = canvas.at,
+        pitch = pitch,
+        width = reference.WIDE,
+        height = reference.TALL
+    }
+    @shape = draw_ops.mesh(node, CORNERS, PIXELS)
+    @laid = bytes.new(shape.count * 28)
+    drum (bytes.count(laid)) {
+        bytes.set(laid, beat, num.from(mem.load8(address.from(shape.buffer.view), usize.from(beat))))
+    }
+    @screen_ops = Screen {}
+    @opened = screen_ops.wayland_sized("Saltic — фигура вращает видеокарта", reference.WIDE, reference.TALL)
+    exam.equal("окно Wayland открыто", group.count(opened), 2)
+    @link = group.get(opened, 1)
+    @frame = gpu_frame.GpuFrame {
+        link = link,
+        width = reference.WIDE,
+        height = reference.TALL
+    }
+    @packet = bytes.new(8192)
+    @hold = bytes.new(4096)
+    @joined = bytes.new(12288)
+    @drawn = 0
+    @began = time.now()
+    drum (FRAMES) {
+        @step = beat % group.count(COSINES)
+        @cosine = group.get(COSINES, step)
+        @sine = group.get(SINES, step)
+        @matrix = [cosine, 0 - sine, 0, 0, sine, cosine, 0, 0, 0, 0, 0, 0, 0, 0, 0, UNIT]
+        gpu_ops.gpu_fill(node, canvas.at, pitch, 0, 0, reference.WIDE, reference.TALL, reference.BACKGROUND)
+        gpu_ops.wait(node)
+        (draw_ops.spun(node, shape, target, matrix) == yes) {
+            drawn = drawn + 1
+        }
+        (beat == CHECKED_FRAME) {
+            graphics_ops.gfx_cpu_fill(probe.frame(mirror), 0, 0, reference.WIDE, reference.TALL, reference.BACKGROUND)
+            probe.scattered(probe.mapped(CORNERS, PIXELS, matrix), mirror.view, SLACK)
+            @result = probe.tallied(canvas.view, mirror.view)
+            @checked = group.get(result, 0)
+            @inexact = group.get(result, 3)
+            exam.equal("кадр 30°: точек вне допуска ±1 против эталона процессора", group.get(result, 1), 0)
+            exam.confirms("кадр 30°: сверено больше 3800 точек", (checked > 3800))
+            io.show("кадр 30°: сверено {checked}, не точно (±1) {inexact}")
+        }
+        frame.show_gpu_frame(canvas)
+        screen_ops.pump(link, packet, hold, joined)
+        time.sleep(FRAME_MS)
+    }
+    @spent = time.now() - began
+    exam.equal("все {FRAMES} кадров нарисованы за срок", drawn, FRAMES)
+    @same = 0
+    drum (bytes.count(laid)) {
+        (num.from(mem.load8(address.from(shape.buffer.view), usize.from(beat))) == bytes.get(laid, beat)) {
+            same = same + 1
+        }
+    }
+    exam.equal("вершины не перезаливались — байты те же", same, bytes.count(laid))
+    exam.denies("композитор не отказал (way_failed)", link.way_failed)
+    exam.confirms("фигура на последнем кадре есть", (reference.POINTS - probe.background(canvas.view) > 1000))
+    draw_ops.free_mesh(node, shape)
+    @again = draw_ops.free_mesh(node, shape) rescue |err| { err }
+    exam.confirms("повторное освобождение — MeshReleased", (again == error.MeshReleased))
+    io.show("{FRAMES} кадров за {spent} мс (с паузами по {FRAME_MS} мс)")
+    out exam.done()
+}

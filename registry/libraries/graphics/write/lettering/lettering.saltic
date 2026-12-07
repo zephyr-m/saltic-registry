@@ -1,22 +1,30 @@
--- lettering — растровый текст на экране UEFI своими шрифтами (glyphs).
--- Текст — UTF-8: ASCII, кириллица А–я, Ё, ё и длинное тире; прочее — глиф UNKNOWN.
--- Глиф — строки hex по 4 цифры на ряд. ink — цвет из graphics.color.
+-- lettering — АВАРИЙНЫЙ текст: растровый Spleen для случая, когда файла шрифта TTF нет
+-- (экран загрузки, падение, программа без файлов, ESP32 и маленькие экраны, платы без
+-- файлов). Основной текст Saltic — TTF (fonts.ttf, uiengine/draw/typeface); сюда — только
+-- когда TTF взять неоткуда (решение автора 08.12.2026). Глифы — прямо из fonts/spleen
+-- (5×8, 6×12, 8×16) и fonts/spleen_large (12×24, 16×32, 32×64): одно место данных.
+-- Текст — UTF-8, буквы режет core.str.letters, код буквы — fonts/raster.code_of: ASCII,
+-- кириллица А–я, Ё, ё и длинное тире (дефис, растянутый на ширину буквы); прочее — «?».
+-- Глиф — группа строк-масок, левый пиксель — старший бит ширины (у 32×64 строка — два
+-- числа по 16 бит); ink — цвет из graphics.color.
 --
--- Face { glyphs, width, height } — шрифт; FACE_SMALL 8×16, FACE_TEXT 12×24,
---     FACE_TITLE 16×32
--- Point { value, width } — код символа и сколько байт он занял
--- letters_decode(bytes, index) -> Point
+-- Face { glyphs, width, height } — шрифт; FACE_MICRO 5×8, FACE_NARROW 6×12, FACE_SMALL
+--     8×16, FACE_TEXT 12×24, FACE_TITLE 16×32, FACE_HUGE 32×64
 -- glyph_index(code) -> номер глифа в таблице
--- row_value(glyph, row) -> биты ряда
--- paint_glyph(screen, face, x, y, code, ink)
--- paint_bytes(screen, face, x, y, bytes, ink) / paint_text(…, line, ink) -> x
---     после последнего символа; за правый край не рисует
+-- glyph_of(face, code) / letter_glyph(face, letter) -> глиф по коду / по букве UTF-8
+-- row_bits(face, glyph, row, code) -> маска ряда до 16 точек (у длинного тире — во всю ширину)
+-- bit_on(face, glyph, code, row, column) -> yes, если точка закрашена (любая ширина,
+--     в том числе 32 — для рисующих по своему холсту)
+-- paint_glyph(screen, face, x, y, code, ink) — только шрифты до 16 точек шириной
+-- paint_text(screen, face, x, y, line, ink) -> x после последнего символа; за правый
+--     край не рисует
 
 use core.str
-use core.num
 use core.mem
 use core.group
-use registry.libraries.graphics.write.lettering.glyphs
+use registry.libraries.graphics.write.fonts.spleen
+use registry.libraries.graphics.write.fonts.spleen_large
+use registry.libraries.graphics.write.fonts.raster
 use registry.libraries.graphics.draw.graphics.graphics
 use core.usize
 use core.address
@@ -25,7 +33,8 @@ use core.u32
 BITS = [32768, 16384, 8192, 4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1]
 UNKNOWN = 31
 EM_DASH = 8212
-EM_DASH_GLYPH = 161
+HYPHEN_GLYPH = 13
+HALF = 16
 
 Face = Box {
     glyphs = [],
@@ -33,75 +42,39 @@ Face = Box {
     height = 16
 }
 
-Point = Box {
-    value = 32,
-    width = 1
+FACE_MICRO = Face {
+    glyphs = spleen.GLYPHS_5X8,
+    width = 5,
+    height = 8
 }
-
+FACE_NARROW = Face {
+    glyphs = spleen.GLYPHS_6X12,
+    width = 6,
+    height = 12
+}
 FACE_SMALL = Face {
-    glyphs = glyphs.GLYPHS_8X16,
+    glyphs = spleen.GLYPHS_8X16,
     width = 8,
     height = 16
 }
 FACE_TEXT = Face {
-    glyphs = glyphs.GLYPHS_12X24,
+    glyphs = spleen_large.GLYPHS_12X24,
     width = 12,
     height = 24
 }
 FACE_TITLE = Face {
-    glyphs = glyphs.GLYPHS_16X32,
+    glyphs = spleen_large.GLYPHS_16X32,
     width = 16,
     height = 32
 }
+FACE_HUGE = Face {
+    glyphs = spleen_large.GLYPHS_32X64,
+    width = 32,
+    height = 64
+}
 
 Lettering = Box {
-    skill letters_decode(bytes, index) {
-        @first = group.get(bytes, index)
-        (first < 194) {
-            out Point {
-                value = first
-            }
-        }
-        (first > 239) {
-            out Point {
-                value = UNKNOWN + 32,
-                width = 4
-            }
-        }
-        (index + 1 >= group.count(bytes)) {
-            out Point {
-                value = first
-            }
-        }
-        @second = group.get(bytes, index + 1)
-        (second < 128) {
-            out Point {
-                value = first
-            }
-        }
-        (second > 191) {
-            out Point {
-                value = first
-            }
-        }
-        (first > 223) {
-            (index + 2 >= group.count(bytes)) {
-                out Point {
-                    value = UNKNOWN + 32,
-                    width = 2
-                }
-            }
-            @third = group.get(bytes, index + 2)
-            out Point {
-                value = (first - 224) * 4096 + (second - 128) * 64 + third - 128,
-                width = 3
-            }
-        }
-        out Point {
-            value = (first - 192) * 64 + second - 128,
-            width = 2
-        }
-    }
+    raster_ops = Raster {}
 
     skill glyph_index(code) {
         pick {
@@ -112,7 +85,7 @@ Lettering = Box {
                 out 160
             }
             (code == EM_DASH) {
-                out EM_DASH_GLYPH
+                out HYPHEN_GLYPH
             }
         }
         ((code > 31) ○ (code < 127)) {
@@ -124,23 +97,46 @@ Lettering = Box {
         out UNKNOWN
     }
 
-    skill row_value(glyph, row) {
-        @value = 0
-        drum (4) {
-            value = value * 16 + num.hex_value(str.get(glyph, row * 4 + beat))
+    skill glyph_of(face, code) {
+        out group.get(face.glyphs, glyph_index(code))
+    }
+
+    skill letter_glyph(face, letter) {
+        out glyph_of(face, raster_ops.code_of(letter))
+    }
+
+    skill row_bits(face, glyph, row, code) {
+        @bits = group.get(glyph, row)
+        ((code == EM_DASH) ○ (bits > 0)) {
+            out group.get(BITS, HALF - face.width) * 2 - 1
         }
-        out value
+        out bits
+    }
+
+    skill bit_on(face, glyph, code, row, column) {
+        @bits = 0
+        @place = HALF - face.width + column
+        pick {
+            (face.width > HALF) {
+                bits = group.get(glyph, row * 2 + column / HALF)
+                place = column % HALF
+            }
+            {
+                bits = row_bits(face, glyph, row, code)
+            }
+        }
+        out ((bits / group.get(BITS, place)) % 2 == 1)
     }
 
     skill paint_glyph(screen, face, x, y, code, ink) {
-        @glyph = group.get(face.glyphs, glyph_index(code))
+        @glyph = glyph_of(face, code)
         drum (face.height) {
             @row = beat
-            @bits = row_value(glyph, row)
+            @bits = row_bits(face, glyph, row, code)
             (bits > 0) {
                 @line = ((y + row) * screen.stride + x) * graphics.PIXEL_BYTES
                 drum (face.width) {
-                    @shifted = bits / group.get(BITS, 16 - face.width + beat)
+                    @shifted = bits / group.get(BITS, HALF - face.width + beat)
                     (shifted % 2 == 1) {
                         mem.store32(address.from(screen.memory), usize.from(line + beat * graphics.PIXEL_BYTES), u32.from(ink))
                     }
@@ -150,27 +146,15 @@ Lettering = Box {
         out none
     }
 
-    skill paint_bytes(screen, face, x, y, bytes, ink) {
-        @index = 0
+    skill paint_text(screen, face, x, y, line, ink) {
         @left = x
-        drum (bytes) {
-            (index < group.count(bytes)) {
-                @point = letters_decode(bytes, index)
-                (left + face.width <= screen.width) {
-                    paint_glyph(screen, face, left, y, point.value, ink)
-                }
-                left = left + face.width
-                index = index + point.width
+        @letters_2 = str.letters(line)
+        drum (letters_2) {
+            (left + face.width <= screen.width) {
+                paint_glyph(screen, face, left, y, raster_ops.code_of(group.get(letters_2, beat)), ink)
             }
+            left = left + face.width
         }
         out left
-    }
-
-    skill paint_text(screen, face, x, y, line, ink) {
-        @bytes = []
-        drum (str.bytes(line)) {
-            bytes = group.add(bytes, str.byte(line, beat))
-        }
-        out paint_bytes(screen, face, x, y, bytes, ink)
     }
 }

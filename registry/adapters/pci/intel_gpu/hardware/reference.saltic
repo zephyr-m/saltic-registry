@@ -1,20 +1,25 @@
 -- hardware/reference — общий эталон процессора для проверок железа 3D (smooth,
 -- blend); program() нет — прогонщик just hardware его не собирает. Кадр 64×64,
--- точка — u32 0xAARRGGBB. Треугольник: центр точки (x + ½, y + ½), функции рёбер
--- в удвоенных целых координатах (без дробей); точка с центром ровно на ребре —
--- UNSURE (правило «верх-лево» отдаёт её одному из соседей), её не сравнивают.
+-- точка — u32 0xAARRGGBB. Координаты — в 1/256 точки (SUBPIXELS, как у растра),
+-- центр точки — 256·x + 128, функции рёбер — в целых. Точка ближе к ребру, чем
+-- slack/256 точки (slack · наибольшая проекция ребра; у вершин Sketch slack 0 —
+-- ровно на ребре), — UNSURE (правило «верх-лево» или снап вершины), не сравнивается.
 -- Канал внутри = (c0·e0 + c1·e1 + c2·e2) / площадь с округлением к ближнему;
 -- «поверх»: канал = (s·a + d·(255 − a) + 127) / 255, альфа = (a·255 + d_a·(255 −
 -- a) + 127) / 255; на UNSURE «поверх» остаётся UNSURE.
 --
 -- Reference — frame(buffer) -> graphics.Screen над буфером; edge(ax, ay, bx, by,
---     px, py) -> функция ребра; vertex_at(view, index) -> [2x, 2y, rgba] вершины кисти
+--     px, py) -> функция ребра; vertex_at(view, index) -> [256x, 256y, rgba] вершины кисти
 --     Sketch; level(value, shift) -> канал (байт shift); atop(src, dst) -> точка «поверх»
--- triangle(mirror, a, b, c, blending) — треугольник в эталон mirror (blending —
---     «поверх» того, что там); traced(brush, mirror, blending) — все треугольники кисти
--- within_one(got, want) -> yes, если каналы разнятся не больше чем на 1
--- tallied(view, mirror) -> [сверено, вне допуска, пропущено, не точно]; первые
+-- triangle(mirror, a, b, c, blending, slack) — треугольник в эталон mirror (blending —
+--     «поверх» того, что там); traced(brush, mirror, blending) — все треугольники кисти;
+--     scattered(points, mirror, slack) — треугольники [X, Y, rgba] (в 1/256) без смешения;
+--     longest(a, b) -> наибольшая проекция ребра
+-- tallied(view, mirror) -> [сверено, вне допуска ±1 по каналу, пропущено, не точно]; первые
 --     точки вне допуска печатает (координаты, видеокарта, эталон)
+-- mapped(corners, pixels, matrix) -> треугольники для scattered: вершины
+--     [x, y] через матрицу k/65536 (gen12/turn) и окно 64×64 — X = m·v / 8 + 8192 в
+--     1/256 точки; background(view) -> сколько точек кадра — фон
 -- WIDE, TALL, POINTS, BACKGROUND (0xFF202020), UNSURE
 
 use io
@@ -37,6 +42,10 @@ SIGN_EDGE = 32768
 FULL = 255
 HALF = 127
 SHOWN = 6
+SUBPIXELS = 256
+CENTER = 8192
+EIGHTH = 8
+OPAQUE = 4278190080
 
 Reference = Box {
     skill frame(buffer) {
@@ -67,7 +76,7 @@ Reference = Box {
         (y >= SIGN_EDGE) {
             y = y - HALF_WORD
         }
-        out [x * 2, y * 2, rgba]
+        out [x * SUBPIXELS, y * SUBPIXELS, rgba]
     }
 
     skill level(value, shift) {
@@ -92,7 +101,22 @@ Reference = Box {
         out made + (alpha * FULL + level(dst, 3) * (FULL - alpha) + HALF) / FULL * step
     }
 
-    skill triangle(mirror, a, b, c, blending) {
+    skill longest(a, b) {
+        @dx = group.get(b, 0) - group.get(a, 0)
+        @dy = group.get(b, 1) - group.get(a, 1)
+        (dx < 0) {
+            dx = 0 - dx
+        }
+        (dy < 0) {
+            dy = 0 - dy
+        }
+        (dy > dx) {
+            out dy
+        }
+        out dx
+    }
+
+    skill triangle(mirror, a, b, c, blending, slack) {
         @area = edge(group.get(a, 0), group.get(a, 1), group.get(b, 0), group.get(b, 1), group.get(c, 0), group.get(c, 1))
         @turn = 1
         (area < 0) {
@@ -102,16 +126,19 @@ Reference = Box {
         (area == 0) {
             out none
         }
+        @s0 = slack * longest(b, c)
+        @s1 = slack * longest(c, a)
+        @s2 = slack * longest(a, b)
         drum (POINTS) {
-            @px = beat % WIDE * 2 + 1
-            @py = beat / WIDE * 2 + 1
+            @px = beat % WIDE * SUBPIXELS + SUBPIXELS / 2
+            @py = beat / WIDE * SUBPIXELS + SUBPIXELS / 2
             @e0 = turn * edge(group.get(b, 0), group.get(b, 1), group.get(c, 0), group.get(c, 1), px, py)
             @e1 = turn * edge(group.get(c, 0), group.get(c, 1), group.get(a, 0), group.get(a, 1), px, py)
             @e2 = turn * edge(group.get(a, 0), group.get(a, 1), group.get(b, 0), group.get(b, 1), px, py)
             @at = usize.from(beat * 4)
-            ((e0 >= 0) ○ (e1 >= 0) ○ (e2 >= 0)) {
+            ((e0 >= 0 - s0) ○ (e1 >= 0 - s1) ○ (e2 >= 0 - s2)) {
                 @value = UNSURE
-                ((e0 > 0) ○ (e1 > 0) ○ (e2 > 0)) {
+                ((e0 > s0) ○ (e1 > s1) ○ (e2 > s2)) {
                     @made = []
                     drum (4) {
                         @sum = level(group.get(a, 2), beat) * e0 + level(group.get(b, 2), beat) * e1 + level(group.get(c, 2), beat) * e2
@@ -131,19 +158,17 @@ Reference = Box {
     skill traced(brush, mirror, blending) {
         drum (brush.count / 3) {
             @first = beat * 3
-            triangle(mirror, vertex_at(brush.memory, first), vertex_at(brush.memory, first + 1), vertex_at(brush.memory, first + 2), blending)
+            triangle(mirror, vertex_at(brush.memory, first), vertex_at(brush.memory, first + 1), vertex_at(brush.memory, first + 2), blending, 0)
         }
         out none
     }
 
-    skill within_one(got, want) {
-        drum (4) {
-            @gap = level(got, beat) - level(want, beat)
-            ((gap > 1) ○○ (gap < -1)) {
-                out no
-            }
+    skill scattered(points, mirror, slack) {
+        drum (group.count(points) / 3) {
+            @first = beat * 3
+            triangle(mirror, group.get(points, first), group.get(points, first + 1), group.get(points, first + 2), no, slack)
         }
-        out yes
+        out none
     }
 
     skill tallied(view, mirror) {
@@ -163,7 +188,14 @@ Reference = Box {
                 ((got == want) == no) {
                     inexact = inexact + 1
                 }
-                (within_one(got, want) == no) {
+                @close = yes
+                drum (4) {
+                    @gap = level(got, beat) - level(want, beat)
+                    ((gap > 1) ○○ (gap < -1)) {
+                        close = no
+                    }
+                }
+                (close == no) {
                     wrong = wrong + 1
                     (wrong <= SHOWN) {
                         @wx = beat % WIDE
@@ -174,5 +206,30 @@ Reference = Box {
             }
         }
         out [checked, wrong, skipped, inexact]
+    }
+
+    skill mapped(corners, pixels, matrix) {
+        @points = []
+        drum (corners) {
+            @corner = group.get(corners, beat)
+            @x = group.get(corner, 0)
+            @y = group.get(corner, 1)
+            @across = group.get(matrix, 0) * x + group.get(matrix, 1) * y + group.get(matrix, 3)
+            @down = group.get(matrix, 4) * x + group.get(matrix, 5) * y + group.get(matrix, 7)
+            @pixel = group.get(pixels, beat)
+            @rgba = pixel / 65536 % 256 + pixel / 256 % 256 * 256 + pixel % 256 * 65536 + OPAQUE
+            points = group.add(points, [(across * 2 + EIGHTH) / (EIGHTH * 2) + CENTER, (down * 2 + EIGHTH) / (EIGHTH * 2) + CENTER, rgba])
+        }
+        out points
+    }
+
+    skill background(view) {
+        @count = 0
+        drum (POINTS) {
+            (num.from(mem.load32(address.from(view), usize.from(beat * 4))) == BACKGROUND) {
+                count = count + 1
+            }
+        }
+        out count
     }
 }

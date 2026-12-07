@@ -1,0 +1,164 @@
+-- lettering — проверка аварийного Spleen: глифы читаются прямо из fonts/spleen и
+-- fonts/spleen_large, без своей копии. На холсте в памяти хоста (memfd): каждая точка буквы
+-- A (8×16) совпадает с битом глифа Spleen; длинное тире — дефис на всю ширину; Ё, ё и Я
+-- рисуются всех трёх кеглей (12×24, 16×32 — из spleen_large); bit_on совпадает с paint_glyph,
+-- работает для 5×8 и 32×64 (две половины строки); paint_text возвращает x
+-- после последнего символа, UTF-8 декодируется по буквам.
+-- Собирать из корня реестра.
+--
+-- program() -> none; TestsFailed
+-- LetteringTrial — хозяин навыков файла: canvas(name) -> чистый холст;
+--     lit(screen, x, y) -> yes, если точка закрашена; inked(screen, face, x, y) -> сколько
+--     точек буквы закрашено
+
+use core.descriptor
+use core.mem
+use core.num
+use core.usize
+use core.group
+use core.address
+use craft.mantis
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.write.lettering.lettering
+use registry.libraries.graphics.write.fonts.spleen
+
+WIDE = 96
+HIGH = 48
+INK = 16777215
+
+LetteringTrial = Box {
+    skill canvas(name) {
+        @fd = descriptor.memory(name)
+        descriptor.resize(fd, WIDE * HIGH * graphics.PIXEL_BYTES)
+        out graphics.Screen {
+            width = WIDE,
+            height = HIGH,
+            stride = WIDE,
+            format = graphics.FORMAT_BGR,
+            frame = 0,
+            memory = descriptor.map(fd, WIDE * HIGH * graphics.PIXEL_BYTES, 0),
+            accel = [],
+            vsync = no
+        }
+    }
+
+    skill lit(screen, x, y) {
+        @at = (y * screen.stride + x) * graphics.PIXEL_BYTES
+        (num.from(mem.load32(address.from(screen.memory), usize.from(at))) == 0) {
+            out no
+        }
+        out yes
+    }
+
+    skill inked(screen, face, x, y) {
+        @count = 0
+        drum (face.height) {
+            @row = beat
+            drum (face.width) {
+                (lit(screen, x + beat, y + row) == yes) {
+                    count = count + 1
+                }
+            }
+        }
+        out count
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = LetteringTrial {}
+    @lettering_ops = Lettering {}
+    @screen = trial.canvas("lettering-a")
+    lettering_ops.paint_text(screen, lettering.FACE_SMALL, 0, 0, "A", INK)
+    @glyph = group.get(spleen.GLYPHS_8X16, 33)
+    @wrong = 0
+    drum (16) {
+        @row = beat
+        drum (8) {
+            @want = group.get(glyph, row) / group.get([128, 64, 32, 16, 8, 4, 2, 1], beat) % 2
+            @got = 0
+            (trial.lit(screen, beat, row) == yes) {
+                got = 1
+            }
+            ((want == got) == no) {
+                wrong = wrong + 1
+            }
+        }
+    }
+    exam.equal("lettering: буква A 8×16 — каждая точка как в Spleen", wrong, 0)
+    exam.confirms("lettering: у A есть точки", (trial.inked(screen, lettering.FACE_SMALL, 0, 0) > 8))
+    @dash = trial.canvas("lettering-dash")
+    lettering_ops.paint_text(dash, lettering.FACE_SMALL, 0, 0, "—", INK)
+    @hyphen = trial.canvas("lettering-hyphen")
+    lettering_ops.paint_text(hyphen, lettering.FACE_SMALL, 0, 0, "-", INK)
+    exam.equal("lettering: у длинного тире точек столько, сколько ширина буквы", trial.inked(dash, lettering.FACE_SMALL, 0, 0), 8)
+    exam.confirms("lettering: у дефиса точек меньше", (trial.inked(hyphen, lettering.FACE_SMALL, 0, 0) < 8))
+    @text = trial.canvas("lettering-text")
+    @after = lettering_ops.paint_text(text, lettering.FACE_SMALL, 3, 0, "Ёё—Я", INK)
+    exam.equal("lettering: четыре буквы UTF-8 — x после них", after, 3 + 4 * 8)
+    exam.confirms("lettering: Ё нарисована", (trial.inked(text, lettering.FACE_SMALL, 3, 0) > 8))
+    exam.confirms("lettering: Я нарисована", (trial.inked(text, lettering.FACE_SMALL, 3 + 3 * 8, 0) > 8))
+    @big = trial.canvas("lettering-big")
+    lettering_ops.paint_text(big, lettering.FACE_TEXT, 0, 0, "Я", INK)
+    exam.confirms("lettering: Я 12×24 из spleen_large", (trial.inked(big, lettering.FACE_TEXT, 0, 0) > 20))
+    @huge = trial.canvas("lettering-huge")
+    lettering_ops.paint_text(huge, lettering.FACE_TITLE, 0, 0, "Я", INK)
+    exam.confirms("lettering: Я 16×32 из spleen_large", (trial.inked(huge, lettering.FACE_TITLE, 0, 0) > 30))
+    @bound = trial.canvas("lettering-bound")
+    @end = lettering_ops.paint_text(bound, lettering.FACE_SMALL, 90, 0, "ЯЯ", INK)
+    exam.equal("lettering: за правый край не рисует", trial.inked(bound, lettering.FACE_SMALL, 90, 0), 0)
+    exam.equal("lettering: за правым краем x всё равно идёт дальше", end, 90 + 2 * 8)
+    @ink_of = lettering_ops.glyph_of(lettering.FACE_SMALL, 65)
+    @agree = 0
+    drum (16) {
+        @bit_row = beat
+        drum (8) {
+            @seen = 0
+            (trial.lit(screen, beat, bit_row) == yes) {
+                seen = 1
+            }
+            @told = 0
+            (lettering_ops.bit_on(lettering.FACE_SMALL, ink_of, 65, bit_row, beat) == yes) {
+                told = 1
+            }
+            (seen == told) {
+                agree = agree + 1
+            }
+        }
+    }
+    exam.equal("lettering: bit_on и paint_glyph согласны на каждой точке A 8×16", agree, 128)
+    exam.equal("lettering: letter_glyph по букве — тот же глиф, что glyph_of по коду", lettering_ops.letter_glyph(lettering.FACE_SMALL, "Я"), lettering_ops.glyph_of(lettering.FACE_SMALL, 1071))
+    exam.equal("lettering: ё и Ё — разные глифы", (lettering_ops.letter_glyph(lettering.FACE_SMALL, "ё") == lettering_ops.letter_glyph(lettering.FACE_SMALL, "Ё")), no)
+    @huge_glyph = lettering_ops.letter_glyph(lettering.FACE_HUGE, "Я")
+    @huge_left = 0
+    @huge_right = 0
+    drum (64) {
+        @huge_row = beat
+        drum (32) {
+            (lettering_ops.bit_on(lettering.FACE_HUGE, huge_glyph, 1071, huge_row, beat) == yes) {
+                pick {
+                    (beat < 16) {
+                        huge_left = huge_left + 1
+                    }
+                    {
+                        huge_right = huge_right + 1
+                    }
+                }
+            }
+        }
+    }
+    exam.confirms("lettering: у Я 32×64 точки в обеих половинах строки", ((huge_left > 20) ○ (huge_right > 20)))
+    @micro_glyph = lettering_ops.letter_glyph(lettering.FACE_MICRO, "A")
+    @micro_lit = 0
+    drum (8) {
+        @micro_row = beat
+        drum (5) {
+            (lettering_ops.bit_on(lettering.FACE_MICRO, micro_glyph, 65, micro_row, beat) == yes) {
+                micro_lit = micro_lit + 1
+            }
+        }
+    }
+    exam.confirms("lettering: A 5×8 — точки есть, но не все", ((micro_lit > 5) ○ (micro_lit < 40)))
+    exam.equal("lettering: длинное тире 5×8 — одна полная строка", lettering_ops.bit_on(lettering.FACE_MICRO, lettering_ops.glyph_of(lettering.FACE_MICRO, 8212), 8212, 4, 4), yes)
+    out none
+}

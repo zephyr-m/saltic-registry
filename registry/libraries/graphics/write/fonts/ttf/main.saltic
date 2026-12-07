@@ -1,0 +1,179 @@
+-- ttf — разбор шрифта TrueType (docs/ideas/os/FONTS.md, решение автора 11.11.2026):
+-- таблицы head, maxp, hhea, hmtx и cmap (формат 4). Числа в файле — big-endian.
+-- Контуры букв (loca, glyf) — ребёнок ttf/outlines (вынесено 08.12.2026: Ttf
+-- дорос до 15 навыков).
+--
+-- Source { data, memory, raw } — откуда читать байты файла: буфер core.bytes
+--     (from_bytes, Linux) или память (from_memory: адрес числом, как его даёт
+--     core.address; Acer — файл, который прошивка прочла в страницы, без копии)
+-- Font { data, units, glyphs, ascent, descent, gap, long_loca, metrics, loca,
+--     glyf, hmtx, cmap } — data — Source всего файла, остальное — смещения
+--     таблиц и числа из них
+-- ttf_open(source) -> Font; NotTrueType (нет нужной таблицы), NoUnicodeMap (нет
+--     cmap формата 4)
+-- ttf_glyph_of(font, code) -> номер буквы для кода Unicode (0 — «нет такой»)
+-- advance(font, glyph) -> ширина буквы в единицах шрифта
+-- Внутри: u8, u16, i16, u32 — числа файла; ttf_table(data, tag) -> смещение;
+--     unicode_map(data) -> смещение cmap формата 4
+
+use core.str
+use core.bytes
+use core.num
+use core.mem
+use core.usize
+use core.address
+
+Source = Box {
+    data = bytes.new(0),
+    memory = 0,
+    raw = no
+}
+
+Font = Box {
+    data = Source {},
+    units = 1000,
+    glyphs = 0,
+    ascent = 0,
+    descent = 0,
+    gap = 0,
+    long_loca = no,
+    metrics = 0,
+    loca = 0,
+    glyf = 0,
+    hmtx = 0,
+    cmap = 0
+}
+
+Ttf = Box {
+    skill from_bytes(buffer) {
+        out Source {
+            data = buffer
+        }
+    }
+
+    skill from_memory(memory) {
+        out Source {
+            memory = memory,
+            raw = yes
+        }
+    }
+
+    skill u8(data, at) {
+        (data.raw == yes) {
+            out num.from(mem.load8(address.from(data.memory), usize.from(at)))
+        }
+        out bytes.get(data.data, at)
+    }
+
+    skill u16(data, at) {
+        out u8(data, at) * 256 + u8(data, at + 1)
+    }
+
+    skill i16(data, at) {
+        @value = u16(data, at)
+        (value >= 32768) {
+            out value - 65536
+        }
+        out value
+    }
+
+    skill u32(data, at) {
+        out u16(data, at) * 65536 + u16(data, at + 2)
+    }
+
+    skill ttf_table(data, tag) {
+        @count = u16(data, 4)
+        drum (count) {
+            @record = 12 + beat * 16
+            @name = ""
+            drum (4) {
+                name = str.concat(name, str.from_byte(u8(data, record + beat)))
+            }
+            (name == tag) {
+                out u32(data, record + 8)
+            }
+        }
+        out error.NotTrueType
+    }
+
+    skill unicode_map(data) {
+        @cmap = ttf_table(data, "cmap")
+        @count = u16(data, cmap + 2)
+        drum (count) {
+            @record = cmap + 4 + beat * 8
+            @platform = u16(data, record)
+            @encoding = u16(data, record + 2)
+            @at = cmap + u32(data, record + 4)
+            @windows = (platform == 3)
+            @unicode = (platform == 0)
+            (windows == yes) {
+                (encoding == 1) { (u16(data, at) == 4) {
+                    out at
+                } }
+            }
+            (unicode == yes) { (u16(data, at) == 4) {
+                out at
+            } }
+        }
+        out error.NoUnicodeMap
+    }
+
+    skill ttf_open(data) {
+        @head = ttf_table(data, "head")
+        @maxp = ttf_table(data, "maxp")
+        @hhea = ttf_table(data, "hhea")
+        out Font {
+            data = data,
+            units = u16(data, head + 18),
+            glyphs = u16(data, maxp + 4),
+            ascent = i16(data, hhea + 4),
+            descent = i16(data, hhea + 6),
+            gap = i16(data, hhea + 8),
+            long_loca = (i16(data, head + 50) == 1),
+            metrics = u16(data, hhea + 34),
+            loca = ttf_table(data, "loca"),
+            glyf = ttf_table(data, "glyf"),
+            hmtx = ttf_table(data, "hmtx"),
+            cmap = unicode_map(data)
+        }
+    }
+
+    skill ttf_glyph_of(font, code) {
+        @data = font.data
+        @at = font.cmap
+        @segments = u16(data, at + 6) / 2
+        @ends = at + 14
+        @starts = ends + segments * 2 + 2
+        @deltas = starts + segments * 2
+        @ranges = deltas + segments * 2
+        drum (segments) {
+            @end = u16(data, ends + beat * 2)
+            (code <= end) {
+                @start = u16(data, starts + beat * 2)
+                (code < start) {
+                    out 0
+                }
+                @delta = i16(data, deltas + beat * 2)
+                @range_at = ranges + beat * 2
+                @range = u16(data, range_at)
+                (range == 0) {
+                    out (code + delta + 65536) % 65536
+                }
+                @glyph = u16(data, range_at + range + (code - start) * 2)
+                (glyph == 0) {
+                    out 0
+                }
+                out (glyph + delta + 65536) % 65536
+            }
+        }
+        out 0
+    }
+
+    skill advance(font, glyph) {
+        @index = glyph
+        (index >= font.metrics) {
+            index = font.metrics - 1
+        }
+        out u16(font.data, font.hmtx + index * 4)
+    }
+}

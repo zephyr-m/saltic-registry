@@ -1,0 +1,219 @@
+-- intel_gpu/gen12/turn — вершины поворачивает видеокарта (шаг 5е): шейдер вершин
+-- SIMD8 умножает позицию на матрицу 4×4 из push-констант, дальше — фиксированный
+-- конвейер: настоящая обрезка (CLIP: Viewport XY и Guardband ±1 — всё, что за
+-- кадром, режет клиппер, без запаса MARGIN) и перевод в окно (SF_CLIP_VIEWPORT:
+-- x = W/2·x_ndc + W/2, y = H/2·y_ndc + H/2 — y вниз, как у кадра). Процессор только
+-- командует: вершины лежат в своём буфере Mesh один раз, новая порция меняет лишь
+-- константы. Вход VS (том 9 «SIMD8 VS Thread Payload»): r0, r1 — ручки URB восьми
+-- вершин, r2, r3 — матрица (строки по 4 float), r4…r7 — x, y, z, w, r8…r11 — цвет.
+-- Строка: mul t = w·m3, затем три mad t += x·m0, y·m1, z·m2. Выход — две посылки
+-- URB SIMD8 Dword Write (заголовок — копия r1): с оворда 0 — заголовок VUE (нули)
+-- и позиция, с оворда 2 — цвет (EOT). Точки красит шейдер gen12/smooth (цвет —
+-- атрибут 0 по барицентрикам). Проверено на карте: SF — Deref Block Size per poly
+-- (том 2d: VS последний и ручек VS < 192 — иначе вершины VS не доходят до растра);
+-- указатель константы 0 — смещение от Dynamic State Base, не адрес (том 2d пишет
+-- «virtual address», но в контексте i915 он относительный — проверено на карте).
+--
+-- Mesh { buffer, count, live } — вершины: x, y, z, R, G, B, A (float, шаг 28 байт)
+-- Turn — mesh(node, corners, pixels) -> Mesh: треугольники corners ([x, y] целые,
+--     по 3) с цветом pixels (0xRRGGBB, альфа 1.0) у каждой вершины; File
+-- vertex_kernel() -> слова шейдера вершин
+-- sixteenths(k) -> биты float k / 65536 (точно при |k| < 2^24)
+-- projected(node, mesh, surface, matrix) -> yes, если порция исполнена за срок:
+--     matrix — 16 чисел строками, каждое k значит k / 65536; MeshReleased
+-- release(node, mesh) — освободить буфер вершин; повторно — MeshReleased
+-- Внутри: geometry(mesh, kernel_at, constants_at) — константы, вход VF, VS и
+--     выключенные HS…STREAMOUT; clipped_raster() — CLIP, SF (перевод в окно) и
+--     остальной растр; clip_viewport(width, height) -> 16 слов SF_CLIP_VIEWPORT
+-- Раскладка буфера состояния сверх gen12/draw: SF_CLIP_VIEWPORT — 1280,
+--     матрица — 1408, шейдер вершин — 1536
+
+use core.group
+use registry.libraries.numbers.count.ieee754.ieee754
+use registry.libraries.numbers.count.ieee754.arithmetic
+use registry.machines.gpu.intel_xe.intel_xe
+use registry.machines.gpu.intel_xe.intel_xe.registers
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+use registry.machines.gpu.intel_xe.intel_xe.send
+use registry.machines.gpu.intel_xe.intel_xe.order
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.commands
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.draw
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.smooth
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.pipeline
+use registry.adapters.pci.intel_gpu.intel_gpu.linux.drm
+
+SF_CLIP_AT = 1280
+CONSTANTS_AT = 1408
+VS_AT = 1536
+MESH_PITCH = 28
+UNIT = 65536
+PUSH_ALLOC_VS = 2031222784
+PUSH_SIZE = 2
+CONSTANT_VS = 2014642185
+MATRIX_ROWS = 2
+SF_CLIP_POINTERS = 2015428608
+COLOR_ELEMENT = 33554444
+VS_READ = 2099200
+VS_ON = 264241159
+VS_OUTPUT = 2162688
+CLIP_ON = 2483027968
+VIEWPORT_ON = 2
+PER_POLY_DEREF = 536870912
+HANDLES = 1
+MATRIX = 2
+VERTEX_IN = 4
+COLOR_IN = 8
+FIRST_OUT = 20
+LAST_OUT = 112
+ONE_ATTRIBUTE = 1
+
+Mesh = Box {
+    buffer = 0,
+    count = 0,
+    live = yes
+}
+
+Turn = Box {
+    commands_ops = Commands {},
+    draw_ops = Draw {},
+    smooth_ops = Smooth {},
+    pipeline_ops = Pipeline {},
+    drm_ops = Drm {},
+    order_ops = Order {},
+    numbers = Arithmetic {},
+    formats = Ieee754 {}
+
+    skill sixteenths(k) {
+        @single = formats.single()
+        out draw_ops.bits_of(numbers.ratio(numbers.integer(single, k), numbers.integer(single, UNIT)))
+    }
+
+    skill mesh(node, corners, pixels) {
+        @count = group.count(corners)
+        @buffer = drm_ops.gem_buffer(node, count * MESH_PITCH)
+        @words = []
+        drum (count) {
+            @corner = group.get(corners, beat)
+            @pixel = group.get(pixels, beat)
+            words = group.concat(words, [draw_ops.integral(group.get(corner, 0)), draw_ops.integral(group.get(corner, 1)), 0])
+            words = group.concat(words, [draw_ops.unit(pixel / 65536 % 256), draw_ops.unit(pixel / 256 % 256), draw_ops.unit(pixel % 256), draw_ops.unit(255)])
+        }
+        draw_ops.lay_words(buffer, 0, words)
+        out Mesh {
+            buffer = buffer,
+            count = count
+        }
+    }
+
+    skill release(node, mesh) {
+        (mesh.live == no) {
+            out error.MeshReleased
+        }
+        drm_ops.gem_free(node, mesh.buffer)
+        mesh.live = no
+        out none
+    }
+
+    skill vertex_kernel() {
+        @xe = intel_xe.Assembler {}
+        @none_wait = order_ops.after(0)
+        @steps = [xe.alu(instruction.MOV, xe.vector(FIRST_OUT, registers.UD), [xe.vector(HANDLES, registers.UD)], none_wait)]
+        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(LAST_OUT, registers.UD), [xe.vector(HANDLES, registers.UD)], none_wait))
+        drum (4) {
+            steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(LAST_OUT + 1 + beat, registers.F), [xe.vector(COLOR_IN + beat, registers.F)], none_wait))
+            steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(FIRST_OUT + 1 + beat, registers.F), [xe.constant(0, registers.F)], none_wait))
+        }
+        drum (4) {
+            @row = MATRIX + beat / 2
+            @half = beat % 2 * 16
+            @place = xe.vector(FIRST_OUT + 5 + beat, registers.F)
+            steps = group.add(steps, xe.alu(instruction.MUL, place, [xe.vector(VERTEX_IN + 3, registers.F), xe.scalar(row, half + 12, registers.F)], none_wait))
+            drum (3) {
+                steps = group.add(steps, xe.alu(instruction.MAD, place, [place, xe.vector(VERTEX_IN + beat, registers.F), xe.scalar(row, half + beat * 4, registers.F)], order_ops.after(1)))
+            }
+        }
+        @header_place = send.Note {
+            sfid = send.SFID_URB,
+            function = send.URB_WRITE,
+            mlen = 9,
+            header = yes,
+            payload = FIRST_OUT
+        }
+        steps = group.add(steps, xe.mail(header_place, order_ops.paired(1, 0)))
+        @colors = send.Note {
+            sfid = send.SFID_URB,
+            function = send.URB_WRITE + 2 * send.URB_OWORD,
+            mlen = 5,
+            header = yes,
+            payload = LAST_OUT,
+            ending = yes
+        }
+        steps = group.add(steps, xe.mail(colors, order_ops.after(1)))
+        out xe.assemble(steps)
+    }
+
+    skill clip_viewport(width, height) {
+        @half_wide = draw_ops.integral(width / 2)
+        @half_tall = draw_ops.integral(height / 2)
+        @one = draw_ops.integral(1)
+        @minus = draw_ops.integral(-1)
+        @made = [half_wide, half_tall, one, half_wide, half_tall, 0, 0, 0]
+        out group.concat(made, [minus, one, minus, one, 0, draw_ops.integral(width - 1), 0, draw_ops.integral(height - 1)])
+    }
+
+    skill geometry(mesh, kernel_at, constants_at) {
+        @made = [PUSH_ALLOC_VS, PUSH_SIZE]
+        made = group.concat(made, [CONSTANT_VS, MATRIX_ROWS, 0, constants_at % 4294967296, constants_at / 4294967296, 0, 0, 0, 0, 0, 0])
+        made = group.concat(made, [pipeline.VERTEX_BUFFERS, pipeline.BUFFER_ZERO + MESH_PITCH, mesh.buffer.at % 4294967296, mesh.buffer.at / 4294967296, mesh.count * MESH_PITCH])
+        made = group.concat(made, [pipeline.VERTEX_ELEMENTS, pipeline.PLACE_ELEMENT, pipeline.PLACE_XYZ1, COLOR_ELEMENT, pipeline.COLOR_XYZW])
+        made = group.concat(made, [pipeline.VF_TOPOLOGY, pipeline.TRILIST])
+        made = group.concat(made, [pipeline.VS, kernel_at, 0, 0, 0, 0, VS_READ, VS_ON, VS_OUTPUT])
+        made = group.concat(made, pipeline_ops.hollow(pipeline.HS, 8))
+        made = group.concat(made, pipeline_ops.hollow(pipeline.TE, 4))
+        made = group.concat(made, pipeline_ops.hollow(pipeline.DS, 10))
+        made = group.concat(made, pipeline_ops.hollow(pipeline.GS, 9))
+        out group.concat(made, pipeline_ops.hollow(pipeline.STREAMOUT, 4))
+    }
+
+    skill clipped_raster() {
+        @made = [pipeline.CLIP, 0, CLIP_ON, 0]
+        made = group.concat(made, [pipeline.SF, VIEWPORT_ON, PER_POLY_DEREF, 0])
+        made = group.concat(made, [pipeline.RASTER, pipeline.CULL_NONE, 0, 0, 0])
+        made = group.concat(made, [pipeline.SBE, pipeline.VUE_ROW_AFTER_HEADER + pipeline.ONE_ATTRIBUTE, 0, 0, pipeline.ATTRIBUTE_XYZW, 0])
+        made = group.concat(made, pipeline_ops.hollow(pipeline.SBE_SWIZ, 10))
+        made = group.concat(made, [pipeline.WM, pipeline.PIXEL_BARYCENTRIC])
+        made = group.concat(made, pipeline_ops.hollow(pipeline.WM_DEPTH_STENCIL, 3))
+        made = group.concat(made, pipeline_ops.hollow(pipeline.MULTISAMPLE, 1))
+        out group.concat(made, [pipeline.SAMPLE_MASK, pipeline.ONE_SAMPLE])
+    }
+
+    skill projected(node, mesh, surface, matrix) {
+        (mesh.live == no) {
+            out error.MeshReleased
+        }
+        @xe = intel_xe.Assembler {}
+        @place = draw_ops.staged(node, surface, smooth_ops.smooth_kernel())
+        draw_ops.lay_bytes(place, VS_AT, xe.kernel_bytes(vertex_kernel()))
+        draw_ops.lay_words(place, SF_CLIP_AT, clip_viewport(surface.width, surface.height))
+        @entries = []
+        drum (matrix) {
+            entries = group.add(entries, sixteenths(group.get(matrix, beat)))
+        }
+        draw_ops.lay_words(place, CONSTANTS_AT, entries)
+        @refresh = commands_ops.pipe_control(no, commands.CS_STALL + commands.INVALIDATE)
+        @words = group.concat(refresh, commands_ops.pipeline_select(commands.PIPELINE_3D))
+        words = group.concat(words, commands_ops.state_base_address(place.at))
+        words = group.concat(words, refresh)
+        words = group.concat(words, pipeline_ops.urb())
+        words = group.concat(words, geometry(mesh, VS_AT, CONSTANTS_AT))
+        words = group.concat(words, clipped_raster())
+        words = group.concat(words, pipeline_ops.depth_off())
+        words = group.concat(words, pipeline_ops.pixel(draw.KERNEL_AT, ONE_ATTRIBUTE, no))
+        words = group.concat(words, pipeline_ops.offsets(draw.BLEND_AT, draw.COLORS_AT, draw.VIEWPORT_AT, draw.TABLE_AT))
+        words = group.concat(words, [SF_CLIP_POINTERS, SF_CLIP_AT])
+        words = group.concat(words, pipeline_ops.rectangle(surface.width, surface.height))
+        words = group.concat(words, pipeline_ops.launch(mesh.count))
+        words = group.concat(words, commands_ops.pipe_control(no, commands.CS_STALL + commands.TARGET_FLUSH + commands.DC_FLUSH))
+        out draw_ops.submitted(node, place, words)
+    }
+}

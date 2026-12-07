@@ -1,0 +1,102 @@
+-- cells — покрытие пикселей по краям (ребёнок raster, вынесено 08.12.2026).
+-- Площадь точная (решение автора 03.12.2026, вместо строк выборки), как у
+-- растеризатора FreeType: каждый край в строке пикселей режется по клеткам,
+-- клетка получает площадь справа от куска (area) и полную высоту куска для клеток
+-- правее (cover) — со знаком направления края.
+--
+-- Cells — coverage_row(edges, low, high, shift, width) -> [areas, covers] клеток
+--     строки пикселей между высотами low…high; stretch — кусок края в строке,
+--     порезанный по клеткам; slab — кусок в одной клетке (площадь удвоена, чтобы
+--     делить на 2 не пришлось)
+
+use core.group
+use registry.libraries.graphics.write.fonts.raster.scale
+
+Cells = Box {
+    scale_ops = Scale {}
+
+    skill slab(row, cell, from_x, from_y, to_x, to_y, turn) {
+        @rise = to_y - from_y
+        (rise == 0) {
+            out row
+        }
+        (rise < 0) {
+            rise = 0 - rise
+        }
+        @at = cell
+        (at < 0) {
+            at = 0
+        }
+        (at >= group.count(group.get(row, 0))) {
+            at = group.count(group.get(row, 0)) - 1
+        }
+        @area = turn * rise * (2 * (cell + 1) * scale.FINE - from_x - to_x)
+        @areas = group.get(row, 0)
+        @covers = group.get(row, 1)
+        out [group.replaced(areas, at, group.get(areas, at) + area), group.replaced(covers, at, group.get(covers, at) + turn * rise * 2 * scale.FINE)]
+    }
+
+    skill stretch(row, from_x, from_y, to_x, to_y, turn) {
+        @made = row
+        @cell = scale_ops.raster_below(from_x, scale.FINE)
+        @last = scale_ops.raster_below(to_x, scale.FINE)
+        (cell == last) {
+            out slab(made, cell, from_x, from_y, to_x, to_y, turn)
+        }
+        @x = from_x
+        @y = from_y
+        @step = 1
+        (last < cell) {
+            step = -1
+        }
+        drum (step * (last - cell)) {
+            @border = (cell + 1) * scale.FINE
+            (step < 0) {
+                border = cell * scale.FINE
+            }
+            @border_y = from_y + (border - from_x) * (to_y - from_y) / (to_x - from_x)
+            made = slab(made, cell, x, y, border, border_y, turn)
+            x = border
+            y = border_y
+            cell = cell + step
+        }
+        out slab(made, cell, x, y, to_x, to_y, turn)
+    }
+
+    skill coverage_row(edges, low, high, shift, width) {
+        @zeros = []
+        drum (width + 1) {
+            zeros = group.add(zeros, 0)
+        }
+        @row = [zeros, zeros]
+        drum (edges) {
+            @edge = group.get(edges, beat)
+            @x0 = group.get(edge, 0) - shift
+            @y0 = group.get(edge, 1)
+            @x1 = group.get(edge, 2) - shift
+            @y1 = group.get(edge, 3)
+            @turn = 1
+            (y1 < y0) {
+                turn = -1
+                x0 = group.get(edge, 2) - shift
+                y0 = group.get(edge, 3)
+                x1 = group.get(edge, 0) - shift
+                y1 = group.get(edge, 1)
+            }
+            ((y1 > low) ○ (y0 < high)) {
+                @from_y = y0
+                (from_y < low) {
+                    from_y = low
+                }
+                @to_y = y1
+                (to_y > high) {
+                    to_y = high
+                }
+                @from_x = x0 + (from_y - y0) * (x1 - x0) / (y1 - y0)
+                @to_x = x0 + (to_y - y0) * (x1 - x0) / (y1 - y0)
+                row = stretch(row, from_x, from_y, to_x, to_y, turn)
+            }
+        }
+        out row
+    }
+}

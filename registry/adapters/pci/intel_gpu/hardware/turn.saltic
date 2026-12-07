@@ -1,0 +1,81 @@
+-- hardware/turn — проверка железа (не страж: прогон — just hardware): вершины
+-- поворачивает видеокарта (gen12/turn). Квадрат ±20 с цветом в каждом углу (два
+-- треугольника) лежит в буфере Mesh один раз. Первая порция — матрица поворота
+-- на 30° (cos ≈ 1774/2048, sin = 1/2) с переводом в NDC (÷32): квадрат по центру
+-- кадра. Вторая порция — те же вершины, другая только матрица: поворот на 45° и
+-- растяжение в 5000 раз со сдвигом — вершины за ~3900 точек от кадра, левый угол
+-- ромба в центре кадра; что за кадром, режет клиппер (вместо запаса MARGIN).
+-- Эталон — hardware/reference: процессор переводит вершины той же матрицей в
+-- целых (X = m·v / 8 + 8192 в 1/256 точки — ровно то, что значат числа матрицы) и
+-- рисует; точки ближе SLACK/256 точки к ребру не сравниваем (видеокарта считает
+-- позицию во float и снапит её к своей 1/256 сетке), допуск ±1 на канал — как у
+-- smooth (барицентрики во float). Нет видеокарты Intel — честный пропуск.
+--
+-- Эталон: Reference.mapped (вершины через ту же матрицу), Reference
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.usize
+use core.address
+use core.group
+use core.time
+use craft.mantis
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.turn
+use registry.adapters.pci.intel_gpu.hardware.reference
+
+CORNERS = [[-20, -20], [20, -20], [20, 20], [-20, -20], [20, 20], [-20, 20]]
+PIXELS = [16711680, 65280, 255, 16711680, 255, 16777215]
+SPIN = [1774, -1024, 0, 0, 1024, 1774, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65536]
+FAR = [200000, -200000, 0, 8000000, 200000, 200000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65536]
+SLACK = 8
+
+program() {
+    @exam = Mantis {}
+    @probe = Reference {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @graphics_ops = Graphics {}
+    @turn_ops = Turn {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @target = gpu_ops.buffer(node, reference.POINTS * 4)
+    @mirror = gpu_ops.buffer(node, reference.POINTS * 4)
+    @surface = intel_gpu.Surface {
+        at = target.at,
+        pitch = reference.WIDE * 4,
+        width = reference.WIDE,
+        height = reference.TALL
+    }
+    @shape = turn_ops.mesh(node, CORNERS, PIXELS)
+    @passes = [SPIN, FAR]
+    @names = ["поворот на 30°", "45° ×5000 со сдвигом — режет клиппер"]
+    drum (passes) {
+        @matrix = group.get(passes, beat)
+        @name = group.get(names, beat)
+        graphics_ops.gfx_cpu_fill(probe.frame(target), 0, 0, reference.WIDE, reference.TALL, reference.BACKGROUND)
+        graphics_ops.gfx_cpu_fill(probe.frame(mirror), 0, 0, reference.WIDE, reference.TALL, reference.BACKGROUND)
+        @began = time.now()
+        exam.confirms("{name}: порция исполнена (VS, матрица из констант)", turn_ops.projected(node, shape, surface, matrix))
+        @spent = time.now() - began
+        probe.scattered(probe.mapped(CORNERS, PIXELS, matrix), mirror.view, SLACK)
+        @result = probe.tallied(target.view, mirror.view)
+        @checked = group.get(result, 0)
+        @inexact = group.get(result, 3)
+        @skipped = group.get(result, 2)
+        exam.equal("{name}: точек вне допуска ±1 против эталона процессора", group.get(result, 1), 0)
+        exam.confirms("{name}: сверено больше 3800 точек", (checked > 3800))
+        exam.confirms("{name}: фигура есть — не фон больше 1000 точек", (reference.POINTS - probe.background(target.view) > 1000))
+        io.show("{name}: сверено {checked}, не точно (±1) {inexact}, у рёбер пропущено {skipped}; {spent} мс")
+    }
+    turn_ops.release(node, shape)
+    @again = turn_ops.release(node, shape) rescue |err| { err }
+    exam.confirms("повторное освобождение вершин — отказ MeshReleased", (again == error.MeshReleased))
+    out exam.done()
+}

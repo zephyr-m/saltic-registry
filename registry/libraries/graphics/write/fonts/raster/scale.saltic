@@ -1,0 +1,79 @@
+-- scale — доли пикселя у растра букв (ребёнок raster, вынесено 08.12.2026: Raster
+-- дорос до 26 навыков). Координаты — целые в FINE долях пикселя, квадратичная
+-- кривая режется на STEPS отрезков. Общее у всех детей raster и его потребителей.
+--
+-- FINE — долей пикселя; STEPS — отрезков на кривую
+-- Glyph { width, height, left, top, advance, mask, lcd } — маска width × height
+--     (core.bytes, построчно сверху), left — сдвиг от пера вправо, top — сколько
+--     над базовой линией, advance — шаг пера, всё в пикселях; lcd — маска
+--     субпиксельная: в строке width × 3 байт, покрытие полосок точки
+-- Image { width, height, pixels } — строка текста серым (255 — чернила)
+-- Scale — raster_below / above(value, by) -> деление вниз / вверх; raster_scaled(point,
+--     size, units) -> точка в долях пикселя; middle(a, b) -> середина;
+--     raster_line(edges, from, to) -> края с отрезком (горизонтальный пропущен);
+--     raster_curve(edges, from, control, to) -> края с кривой отрезками
+
+use core.group
+use core.bytes
+
+FINE = 64
+STEPS = 8
+
+Glyph = Box {
+    width = 0,
+    height = 0,
+    left = 0,
+    top = 0,
+    advance = 0,
+    mask = bytes.new(0),
+    lcd = no
+}
+
+Image = Box {
+    width = 0,
+    height = 0,
+    pixels = bytes.new(0)
+}
+
+Scale = Box {
+    skill raster_below(value, by) {
+        (value >= 0) {
+            out value / by
+        }
+        out 0 - (0 - value + by - 1) / by
+    }
+
+    skill above(value, by) {
+        out 0 - raster_below(0 - value, by)
+    }
+
+    skill raster_scaled(point, size, units) {
+        out [raster_below(group.get(point, 0) * size * FINE, units), raster_below(group.get(point, 1) * size * FINE, units)]
+    }
+
+    skill middle(a, b) {
+        out [raster_below(group.get(a, 0) + group.get(b, 0), 2), raster_below(group.get(a, 1) + group.get(b, 1), 2)]
+    }
+
+    skill raster_line(edges, from, to) {
+        (group.get(from, 1) == group.get(to, 1)) {
+            out edges
+        }
+        out group.add(edges, [group.get(from, 0), group.get(from, 1), group.get(to, 0), group.get(to, 1)])
+    }
+
+    skill raster_curve(edges, from, control, to) {
+        @made = edges
+        @previous = from
+        @whole = STEPS * STEPS
+        drum (STEPS) {
+            @i = beat + 1
+            @rest = STEPS - i
+            @x = raster_below(rest * rest * group.get(from, 0) + 2 * i * rest * group.get(control, 0) + i * i * group.get(to, 0), whole)
+            @y = raster_below(rest * rest * group.get(from, 1) + 2 * i * rest * group.get(control, 1) + i * i * group.get(to, 1), whole)
+            made = raster_line(made, previous, [x, y])
+            previous = [x, y]
+        }
+        out made
+    }
+}

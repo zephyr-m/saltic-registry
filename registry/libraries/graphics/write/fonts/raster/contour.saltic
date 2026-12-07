@@ -1,0 +1,92 @@
+-- contour — контур буквы в края (ребёнок raster, вынесено 08.12.2026): точки
+-- контура в долях пикселя с хинтингом, кривые отрезками.
+--
+-- Contour — flat(contour, size, units, zones) -> края [x0, y0, x1, y1] (y вверх);
+--     outline_edges(font, glyph, size) -> края буквы после хинтинга — общее у
+--     raster_render и raster_lcd
+
+use core.group
+use registry.libraries.graphics.write.fonts.ttf.outlines
+use registry.libraries.graphics.write.fonts.raster.scale
+use registry.libraries.graphics.write.fonts.raster.hint
+
+Contour = Box {
+    outlines_ops = Outlines {},
+    scale_ops = Scale {},
+    hint_ops = Hint {}
+
+    skill flat(contour, size, units, zones) {
+        @count = group.count(contour)
+        (count < 2) {
+            out []
+        }
+        @points = []
+        @kinds = []
+        drum (contour) {
+            @entry = group.get(contour, beat)
+            @spot = scale_ops.raster_scaled(entry, size, units)
+            points = group.add(points, [group.get(spot, 0), hint_ops.hinted(group.get(spot, 1), zones)])
+            kinds = group.add(kinds, group.get(entry, 2))
+        }
+        @start = group.get(points, 0)
+        @order = group.slice(points, 1, count)
+        @order_kinds = group.slice(kinds, 1, count)
+        (group.get(kinds, 0) == 0) {
+            (group.get(kinds, count - 1) == 1) {
+                start = group.get(points, count - 1)
+                order = group.slice(points, 0, count - 1)
+                order_kinds = group.slice(kinds, 0, count - 1)
+            }
+            (group.get(kinds, count - 1) == 0) {
+                start = scale_ops.middle(group.get(points, count - 1), group.get(points, 0))
+                order = points
+                order_kinds = kinds
+            }
+        }
+        order = group.add(order, start)
+        order_kinds = group.add(order_kinds, 1)
+        @edges = []
+        @current = start
+        @control = start
+        @pending = no
+        drum (order) {
+            @point = group.get(order, beat)
+            (group.get(order_kinds, beat) == 1) {
+                pick {
+                    (pending == yes) {
+                        edges = scale_ops.raster_curve(edges, current, control, point)
+                    }
+                    (pending == no) {
+                        edges = scale_ops.raster_line(edges, current, point)
+                    }
+                }
+                current = point
+                pending = no
+            }
+            (group.get(order_kinds, beat) == 0) {
+                (pending == yes) {
+                    @mid = scale_ops.middle(control, point)
+                    edges = scale_ops.raster_curve(edges, current, control, mid)
+                    current = mid
+                }
+                control = point
+                pending = yes
+            }
+        }
+        out edges
+    }
+
+    skill outline_edges(font, glyph, size) {
+        @edges = []
+        @levels = hint_ops.zones(font, size)
+        @entrys = outlines_ops.outline(font, glyph)
+        drum (entrys) {
+            @entry = group.get(entrys, beat)
+            edges = group.concat(edges, flat(entry, size, font.units, levels))
+        }
+        ((group.count(edges) > 0) ○ (hint_ops.proportional(font) == yes)) {
+            edges = hint_ops.straightened(edges, levels)
+        }
+        out edges
+    }
+}

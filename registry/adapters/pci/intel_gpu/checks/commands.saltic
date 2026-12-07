@@ -1,0 +1,154 @@
+-- commands — слова команд и описаний драйвера Intel Gen12 против таблиц PRM
+-- (Tiger Lake 12.21): том 2a — команды (PIPE_CONTROL, PIPELINE_SELECT,
+-- STATE_BASE_ADDRESS, MEDIA_*, GPGPU_WALKER, 3DSTATE_*, 3DPRIMITIVE), том 2d —
+-- тела *_BODY и структуры (RENDER_SURFACE_STATE, BLEND_STATE_ENTRY,
+-- INTERFACE_DESCRIPTOR_DATA, CC_VIEWPORT), том 2b — перечисления (формат,
+-- множители смешения, Shader Channel Select, топология). Каждое ожидаемое слово
+-- сложено вручную из полей таблиц: «значение в поле [старший:младший]» —
+-- bits_at(значение, младший бит); заголовок — Command Type 31:29 = 3, SubType
+-- 28:27, Opcode 26:24, SubOpcode 23:16, DWord Length 7:0 («слов − 2»). Выход
+-- драйвера в ожидания не копируется; расхождение с PRM остаётся красным случаем.
+--
+-- Trial — bits_at(value, low) -> value на бите low; pack(fields) -> число из пар
+--     [значение, младший бит]; head(sub, op, subop, length) -> слово 0 команды;
+--     quiet(header, count) -> заголовок и count нулевых слов; chain(parts) ->
+--     группы одна за другой; hex(words) / part(words, from, to) -> «0x… 0x…»
+--     rastered(attrs) / painted(attrs, blending) -> эталон слов raster и pixel
+-- program() -> none; TestsFailed
+
+use core.group
+use core.num
+use core.str
+use craft.mantis
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.commands
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.state
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.pipeline
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.blend
+
+Trial = Box {
+    skill bits_at(value, low) {
+        out num.shift_left(value, low)
+    }
+
+    skill pack(fields) {
+        @sum = 0
+        drum (fields) {
+            @pair = group.get(fields, beat)
+            sum = sum + bits_at(group.get(pair, 0), group.get(pair, 1))
+        }
+        out sum
+    }
+
+    skill head(sub, op, subop, length) {
+        out pack([[3, 29], [sub, 27], [op, 24], [subop, 16], [length, 0]])
+    }
+
+    skill quiet(header, count) {
+        @made = [header]
+        drum (count) {
+            made = group.add(made, 0)
+        }
+        out made
+    }
+
+    skill chain(parts) {
+        @made = []
+        drum (parts) {
+            made = group.concat(made, group.get(parts, beat))
+        }
+        out made
+    }
+
+    skill hex(words) {
+        @text = ""
+        drum (words) {
+            @word = group.get(words, beat)
+            @digits = ""
+            drum (8) {
+                @digit = num.hex_char(word % 16)
+                digits = "{digit}{digits}"
+                word = word / 16
+            }
+            (beat > 0) {
+                text = "{text} "
+            }
+            @upper = str.upper(digits)
+            text = "{text}0x{upper}"
+        }
+        out text
+    }
+
+    skill part(words, from, to) {
+        out hex(group.slice(words, from, to))
+    }
+
+    skill rastered(attrs) {
+        @clip = quiet(head(3, 0, 18, 2), 3)
+        @sf = quiet(head(3, 0, 19, 2), 3)
+        @raster = [head(3, 0, 80, 3), pack([[1, 16]]), 0, 0, 0]
+        @sbe = [head(3, 0, 31, 4), pack([[1, 29], [1, 28], [attrs, 22], [1, 11], [1, 5]]), 0, 0, pack([[3 * attrs, 0]]), 0]
+        @swiz = quiet(head(3, 0, 81, 9), 10)
+        @wm = [head(3, 0, 20, 0), pack([[attrs, 11]])]
+        @depth = quiet(head(3, 0, 78, 2), 3)
+        @sample = quiet(head(3, 0, 13, 0), 1)
+        out chain([clip, sf, raster, sbe, swiz, wm, depth, sample, [head(3, 0, 24, 0), 1]])
+    }
+
+    skill painted(attrs, blending) {
+        @ps = [head(3, 0, 32, 10), 256, 0, pack([[1, 18]]), 0, 0, pack([[31, 23], [1, 0]]), pack([[2 + 2 * attrs, 16]]), 0, 0, 0, 0]
+        @extra = [head(3, 0, 79, 0), pack([[1, 31], [attrs, 8]])]
+        @mix = pack([[1, 30]])
+        (blending == yes) {
+            mix = pack([[1, 30], [1, 29], [1, 24], [19, 19], [3, 14], [19, 9], [1, 7]])
+        }
+        out chain([ps, extra, [head(3, 0, 77, 0), mix]])
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = Trial {}
+    @cmd = Commands {}
+    @pipe = Pipeline {}
+    @mem = State {}
+    @over = Blend {}
+    exam.equal("2a PIPE_CONTROL с.1120: DW0 3,3,2,0 длина 4; DW1 CS Stall 20, Instruction Cache 11, State Cache 2", trial.hex(cmd.pipe_control(no, trial.pack([[1, 20], [1, 11], [1, 2]]))), trial.hex([trial.head(3, 2, 0, 4), trial.pack([[1, 20], [1, 11], [1, 2]]), 0, 0, 0, 0]))
+    exam.equal("2a PIPE_CONTROL с.1120: DW0 HDC Pipeline Flush 9; DW1 CS Stall 20, Render Target Cache 12, DC Flush 5", trial.hex(cmd.pipe_control(yes, trial.pack([[1, 20], [1, 12], [1, 5]]))), trial.hex([trial.head(3, 2, 0, 4) + trial.bits_at(1, 9), trial.pack([[1, 20], [1, 12], [1, 5]]), 0, 0, 0, 0]))
+    exam.equal("2a PIPELINE_SELECT с.1131: Sub 1, Op 1, 04h; Mask 15:8 = 3, Pipeline Selection 1:0 = 2 (GPGPU)", trial.hex(cmd.pipeline_select(2)), trial.hex([trial.pack([[3, 29], [1, 27], [1, 24], [4, 16], [3, 8], [2, 0]])]))
+    exam.equal("2a PIPELINE_SELECT с.1131: Mask 15:8 = 3, Pipeline Selection 1:0 = 0 (3D)", trial.hex(cmd.pipeline_select(0)), trial.hex([trial.pack([[3, 29], [1, 27], [1, 24], [4, 16], [3, 8], [0, 0]])]))
+    @base = trial.pack([[256, 12], [1, 0]])
+    @size = trial.pack([[1048575, 12], [1, 0]])
+    exam.equal("2a STATE_BASE_ADDRESS с.1256: Sub 0, Op 1, 01h, длина 20; базы DW1/4/6/8/10 = 31:12 + Modify 0; размеры DW12-15 31:12 + Modify 0", trial.hex(cmd.state_base_address(1048576)), trial.hex([trial.head(0, 1, 1, 20), base, 0, 0, base, 0, base, 0, base, 0, base, 0, size, size, size, size, 0, 0, 0, 0, 0, 0]))
+    exam.equal("2a MEDIA_VFE_STATE с.695: Media 2, Op 0, 0, длина 7; DW3 Max Threads 31:16 (n-1), URB Entries 15:8, Fused EU 6 = 1; DW5 URB Entry Size 31:16", trial.hex(cmd.vfe_state(64, 4, 2)), trial.hex([trial.head(2, 0, 0, 7), 0, 0, trial.pack([[63, 16], [4, 8], [1, 6]]), 0, trial.pack([[2, 16]]), 0, 0, 0]))
+    exam.equal("2a MEDIA_INTERFACE_DESCRIPTOR_LOAD с.677: Media 2, Op 0, 02h, длина 2; DW2 Total Length 16:0, DW3 Start Address", trial.hex(cmd.descriptor_load(64, 1024)), trial.hex([trial.head(2, 0, 2, 2), 0, trial.pack([[64, 0]]), trial.pack([[1024, 0]])]))
+    exam.equal("2a GPGPU_WALKER с.465: Media 2, Op 1, 05h, длина 13; DW4 SIMD Size 31:30 = 0; DW7 X Dim, DW10 Y Dim, DW12 Z Dim, DW13/14 Execution Masks", trial.hex(cmd.walker(12)), trial.hex([trial.head(2, 1, 5, 13), 0, 0, 0, trial.pack([[0, 30]]), 0, 0, 12, 0, 0, 1, 0, 1, trial.pack([[255, 0]]), trial.pack([[4294967295, 0]])]))
+    exam.equal("2a MEDIA_STATE_FLUSH с.693: Media 2, Op 0, 04h, длина 0; DW1 — нули (Flush to GO 7, Descriptor Offset 5:0)", trial.hex(cmd.state_flush()), trial.hex([trial.head(2, 0, 4, 0), 0]))
+    @urb_rest = trial.pack([[5, 25]])
+    exam.equal("2a 3DSTATE_URB_VS/HS/DS/GS 30h-33h + 2d *_URB_*_BODY: Starting Address 31:25 (по 8 КБ), Alloc Size 24:16 (U9-1), Entries 15:0", trial.hex(pipe.urb()), trial.hex([trial.head(3, 0, 48, 0), trial.pack([[4, 25], [1, 16], [64, 0]]), trial.head(3, 0, 49, 0), urb_rest, trial.head(3, 0, 50, 0), urb_rest, trial.head(3, 0, 51, 0), urb_rest]))
+    @off = trial.chain([trial.quiet(trial.head(3, 0, 16, 7), 8), trial.quiet(trial.head(3, 0, 27, 7), 8), trial.quiet(trial.head(3, 0, 28, 3), 4), trial.quiet(trial.head(3, 0, 29, 9), 10), trial.quiet(trial.head(3, 0, 17, 8), 9), trial.quiet(trial.head(3, 0, 30, 3), 4)])
+    exam.equal("2a 3DSTATE_VS 10h (длина 7), HS 1Bh (7), TE 1Ch (3), DS 1Dh (9), GS 11h (8), STREAMOUT 1Eh (3): тела — нули (Function Enable 0)", trial.hex(pipe.stages_off()), trial.hex(off))
+    @flat = trial.pack([[1, 28], [1, 24], [1, 20], [3, 16]])
+    exam.equal("2a 3DSTATE_VERTEX_BUFFERS 08h с.143 + 2d VERTEX_BUFFER_STATE (Modify 14, Pitch 11:0) + VERTEX_ELEMENT_STATE (Valid 25, Format 24:16, Comp 30:28/26:24/22:20/18:16; 2b: SRC 1, 0 2, 1.0 3, R32G32B32 40h) + VF_TOPOLOGY 4Bh RECTLIST 0Fh", trial.hex(pipe.vertices(4294971392, 3)), trial.hex([trial.head(3, 0, 8, 3), trial.pack([[1, 14], [12, 0]]), 4096, 1, 36, trial.head(3, 0, 9, 3), trial.bits_at(1, 25), trial.pack([[2, 28], [2, 24], [2, 20], [2, 16]]), trial.pack([[1, 25], [64, 16]]), flat, trial.head(3, 0, 75, 0), 15]))
+    @header = [trial.bits_at(1, 25), trial.pack([[2, 28], [2, 24], [2, 20], [2, 16]])]
+    @place = [trial.pack([[1, 25], [246, 16]]), trial.pack([[1, 28], [1, 24], [2, 20], [3, 16]])]
+    @color = [trial.pack([[1, 25], [199, 16], [4, 0]]), trial.pack([[1, 28], [1, 24], [1, 20], [1, 16]])]
+    exam.equal("2a/2d/2b VF: те же поля, формат R16G16_SSCALED 0F6h, R8G8B8A8_UNORM 0C7h со смещением 4, TRILIST 04h, VERTEX_ELEMENTS длина 5", trial.hex(pipe.sketched(8192, 5)), trial.hex(trial.chain([[trial.head(3, 0, 8, 3), trial.pack([[1, 14], [8, 0]]), 8192, 0, 40, trial.head(3, 0, 9, 5)], header, place, color, [trial.head(3, 0, 75, 0), 4]])))
+    exam.equal("2a/2d CLIP 12h, SF 13h, RASTER 50h (Cull Mode 17:16 = 1), SBE 1Fh (Force 29/28, Attrs 27:22, Read Length 15:11, Offset 10:5, Attr 0 Format 1:0), SBE_SWIZ 51h, WM 14h (Barycentric 16:11), WM_DEPTH_STENCIL 4Eh, MULTISAMPLE 0Dh, SAMPLE_MASK 18h: без атрибутов", trial.hex(pipe.raster(0)), trial.hex(trial.rastered(0)))
+    exam.equal("2d SBE Attrs = 1 и Attr 0 = 3 (.xyzw, 2b Attribute_Component_Format), WM Barycentric бит 0 (Perspective Pixel) = бит 11", trial.hex(pipe.raster(1)), trial.hex(trial.rastered(1)))
+    exam.equal("2a DEPTH_BUFFER 05h (длина 6; DW1 Surface Type 31:29 = 7 NULL, Format 26:24 = 1 D32_FLOAT), HIER_DEPTH_BUFFER 07h (3), STENCIL_BUFFER 06h (6; Surface Type 31:29 = 7)", trial.hex(pipe.depth_off()), trial.hex(trial.chain([[trial.head(3, 0, 5, 6), trial.pack([[7, 29], [1, 24]]), 0, 0, 0, 0, 0, 0], trial.quiet(trial.head(3, 0, 7, 3), 4), [trial.head(3, 0, 6, 6), trial.pack([[7, 29]]), 0, 0, 0, 0, 0, 0]])))
+    exam.equal("2a/2d PS 20h с.68 (длина 10; DW3 Binding Table Entry Count 25:18, DW6 Max Fused Threads 31:23 + 8 Pixel Dispatch 0, DW7 GRF Start 22:16), PS_EXTRA 4Fh (Valid 31, Attribute 8), PS_BLEND 4Dh (Has RT 30): без атрибутов", trial.hex(pipe.pixel(256, 0, no)), trial.hex(trial.painted(0, no)))
+    exam.equal("2d PS_BLEND_BODY: Color Blend 29, Src Alpha 28:24 = ONE 01h, Dst Alpha 23:19 и Dst 13:9 = INV_SRC_ALPHA 13h, Src 18:14 = SRC_ALPHA 03h (2b), Independent Alpha 7; setup с r4", trial.hex(pipe.pixel(256, 1, yes)), trial.hex(trial.painted(1, yes)))
+    exam.equal("2a BLEND_STATE_POINTERS 24h и CC_STATE_POINTERS 0Eh (31:6 + Valid 0), VIEWPORT_STATE_POINTERS_CC 23h (31:5), BINDING_TABLE_POINTERS_PS 2Ah (15:5)", trial.hex(pipe.offsets(512, 640, 704, 1152)), trial.hex([trial.head(3, 0, 36, 0), trial.pack([[8, 6], [1, 0]]), trial.head(3, 0, 14, 0), trial.pack([[10, 6], [1, 0]]), trial.head(3, 0, 35, 0), trial.pack([[22, 5]]), trial.head(3, 0, 42, 0), trial.pack([[36, 5]])]))
+    exam.equal("2a 3DSTATE_DRAWING_RECTANGLE с.51: Sub 3, Op 1 (NONPIPELINED), 00h, длина 2; DW2 Y Max 31:16, X Max 15:0", trial.hex(pipe.rectangle(1280, 720)), trial.hex([trial.head(3, 1, 0, 2), 0, trial.pack([[719, 16], [1279, 0]]), 0]))
+    exam.equal("2a 3DPRIMITIVE с.1: Op 3, 00h, длина 5; DW1 Access Type 8 = 0; DW2 Vertex Count, DW4 Instance Count = 1", trial.hex(pipe.launch(3)), trial.hex([trial.head(3, 3, 0, 5), trial.bits_at(0, 8), 3, 0, 1, 0, 0]))
+    exam.equal("2d INTERFACE_DESCRIPTOR_DATA с.647: DW0 Kernel Start 31:6; DW6 Number of Threads 9:0", trial.hex(mem.interface_descriptor(16384, 8)), trial.hex([trial.pack([[256, 6]]), 0, 0, 0, 0, 0, trial.pack([[8, 0]]), 0]))
+    @crooked = mem.interface_descriptor(16400, 8) rescue |err| { err }
+    exam.confirms("2d INTERFACE_DESCRIPTOR_DATA: Kernel Start 5:0 Reserved — адрес не на 64 байта, отказ NotAligned", (crooked == error.NotAligned))
+    @paper = mem.paper(4294975488, 1280, 720, 5120)
+    exam.equal("2d RENDER_SURFACE_STATE с.784/810: DW0 Type 31:29 = 1, Format 26:18 = C0h (2b), VALIGN 17:16 = 1, HALIGN 15:14 = 3, Tile 13:12 = 0; DW1 Unorm Path 31; DW2 Height 29:16/Width 13:0 (U14-1); DW3 Pitch 17:0 (U18-1); DW7 SCS R 27:25 = 4, G 5, B 6, A 7 (2b); DW8-9 Base", trial.hex(paper), trial.hex([trial.pack([[1, 29], [192, 18], [1, 16], [3, 14], [0, 12]]), trial.bits_at(1, 31), trial.pack([[719, 16], [1279, 0]]), trial.pack([[5119, 0]]), 0, 0, 0, trial.pack([[4, 25], [5, 22], [6, 19], [7, 16]]), 8192, 1, 0, 0, 0, 0, 0, 0]))
+    @shifted = mem.paper(100, 1280, 720, 5120) rescue |err| { err }
+    exam.confirms("2d RENDER_SURFACE_STATE: адрес не на 64 байта, отказ NotAligned", (shifted == error.NotAligned))
+    exam.equal("2d CC_VIEWPORT с.236: DW0 Minimum Depth, DW1 Maximum Depth (IEEE float: 1.0 — порядок 127 в 30:23)", trial.hex(mem.viewport()), trial.hex([0, trial.pack([[127, 23]])]))
+    exam.equal("2d BLEND_STATE с.203: DW0 Independent Alpha 30; BLEND_STATE_ENTRY с.199: Enable 31, Src 30:26 = 03h, Dst 25:21 = 13h, Func 20:18, Src Alpha 17:13 = 01h, Dst Alpha 12:8 = 13h, Alpha Func 7:5", trial.hex(over.over_state()), trial.hex([trial.pack([[1, 30]]), trial.pack([[1, 31], [3, 26], [19, 21], [0, 18], [1, 13], [19, 8], [0, 5]]), 0]))
+    out exam.done()
+}

@@ -1,0 +1,210 @@
+-- raster — буква TTF в маску покрытия со сглаживанием: каждая точка маски — 0…255,
+-- насколько пиксель закрыт буквой. Покрытие — точная площадь (решение автора
+-- 03.12.2026), как у растеризатора FreeType; яркость — модуль суммы покрытий
+-- (ненулевая обмотка для непересекающихся контуров), 2 × FINE × FINE — 255.
+-- Устройство — детьми в raster/: scale (доли пикселя, Glyph, Image), hint (хинтинг),
+-- contour (контур → края), cells (покрытие клеток); подробности — README.md.
+--
+-- Glyph, Image, FINE — у scale (raster/scale); пути у потребителей — через него
+-- raster_render(font, code, size) -> Glyph — буква кода Unicode размером size
+--     пикселей на кегль (em), с лёгким хинтингом (hint)
+-- raster_lcd(font, code, size) -> Glyph с lcd (03.12.2026): та же буква с тем же
+--     хинтингом, растр втрое точнее по горизонтали, потом фильтр FILTER (как
+--     LCD-фильтр FreeType: без него край буквы цветной)
+-- raster_filled(edges) -> Glyph без шага пера — маска любых краёв [x0, y0, x1, y1]
+--     в долях пикселя, y вверх (так рисуются и значки, os/icons)
+-- line_image(font, text, size) -> Image — строка текста серым, для проверки
+-- code_of(letter) -> код Unicode одной буквы UTF-8
+
+use core.str
+use core.group
+use core.bytes
+use registry.libraries.graphics.write.fonts.ttf
+use registry.libraries.graphics.write.fonts.raster.scale
+use registry.libraries.graphics.write.fonts.raster.contour
+use registry.libraries.graphics.write.fonts.raster.cells
+
+FILTER = [8, 77, 86, 77, 8]
+
+Raster = Box {
+    ttf_ops = Ttf {},
+    scale_ops = Scale {},
+    contour_ops = Contour {},
+    cells_ops = Cells {}
+
+    skill raster_render(font, code, size) {
+        @glyph = ttf_ops.ttf_glyph_of(font, code)
+        @advance = scale_ops.raster_below(ttf_ops.advance(font, glyph) * size, font.units)
+        @edges = contour_ops.outline_edges(font, glyph, size)
+        (group.count(edges) == 0) {
+            out scale.Glyph {
+                advance = advance
+            }
+        }
+        @made = raster_filled(edges)
+        made.advance = advance
+        out made
+    }
+
+    skill raster_lcd(font, code, size) {
+        @glyph = ttf_ops.ttf_glyph_of(font, code)
+        @advance = scale_ops.raster_below(ttf_ops.advance(font, glyph) * size, font.units)
+        @edges = contour_ops.outline_edges(font, glyph, size)
+        (group.count(edges) == 0) {
+            out scale.Glyph {
+                advance = advance,
+                lcd = yes
+            }
+        }
+        @wide = []
+        drum (edges) {
+            @edge = group.get(edges, beat)
+            wide = group.add(wide, [group.get(edge, 0) * 3, group.get(edge, 1), group.get(edge, 2) * 3, group.get(edge, 3)])
+        }
+        @fine = raster_filled(wide)
+        @first = scale_ops.raster_below(fine.left - 2, 3)
+        @width = scale_ops.above(fine.left + fine.width + 2, 3) - first
+        @row_bytes = width * 3
+        @mask = bytes.new(row_bytes * fine.height)
+        drum (fine.height) {
+            @line = beat
+            drum (row_bytes) {
+                @center = first * 3 + beat - fine.left
+                @sum = 0
+                drum (5) {
+                    @at = center + beat - 2
+                    ((at >= 0) ○ (at < fine.width)) {
+                        sum = sum + group.get(FILTER, beat) * bytes.get(fine.mask, line * fine.width + at)
+                    }
+                }
+                bytes.set(mask, line * row_bytes + beat, sum / 256)
+            }
+        }
+        out scale.Glyph {
+            width = width,
+            height = fine.height,
+            left = first,
+            top = fine.top,
+            advance = advance,
+            mask = mask,
+            lcd = yes
+        }
+    }
+
+    skill raster_filled(edges) {
+        (group.count(edges) == 0) {
+            out scale.Glyph {}
+        }
+        @low_x = group.get(group.get(edges, 0), 0)
+        @high_x = low_x
+        @low_y = group.get(group.get(edges, 0), 1)
+        @high_y = low_y
+        drum (edges) {
+            @edge = group.get(edges, beat)
+            @entries = [[group.get(edge, 0), group.get(edge, 1)], [group.get(edge, 2), group.get(edge, 3)]]
+            drum (entries) {
+                @entry = group.get(entries, beat)
+                @x = group.get(entry, 0)
+                @y = group.get(entry, 1)
+                (x < low_x) {
+                    low_x = x
+                }
+                (x > high_x) {
+                    high_x = x
+                }
+                (y < low_y) {
+                    low_y = y
+                }
+                (y > high_y) {
+                    high_y = y
+                }
+            }
+        }
+        @left = scale_ops.raster_below(low_x, scale.FINE)
+        @top = scale_ops.above(high_y, scale.FINE)
+        @width = scale_ops.above(high_x, scale.FINE) - left
+        @height = top - scale_ops.raster_below(low_y, scale.FINE)
+        @mask = bytes.new(width * height)
+        @shift = left * scale.FINE
+        @full = 2 * scale.FINE * scale.FINE
+        drum (height) {
+            @line = beat
+            @high = (top - line) * scale.FINE
+            @strip = cells_ops.coverage_row(edges, high - scale.FINE, high, shift, width)
+            @areas = group.get(strip, 0)
+            @covers = group.get(strip, 1)
+            @running = 0
+            drum (width) {
+                @value = running + group.get(areas, beat)
+                running = running + group.get(covers, beat)
+                (value < 0) {
+                    value = 0 - value
+                }
+                (value > full) {
+                    value = full
+                }
+                bytes.set(mask, line * width + beat, value * 255 / full)
+            }
+        }
+        out scale.Glyph {
+            width = width,
+            height = height,
+            left = left,
+            top = top,
+            mask = mask
+        }
+    }
+
+    skill code_of(letter) {
+        @first = str.byte(letter, 0)
+        (first < 128) {
+            out first
+        }
+        (first < 224) {
+            out (first - 192) * 64 + str.byte(letter, 1) - 128
+        }
+        (first < 240) {
+            out (first - 224) * 4096 + (str.byte(letter, 1) - 128) * 64 + str.byte(letter, 2) - 128
+        }
+        out (first - 240) * 262144 + (str.byte(letter, 1) - 128) * 4096 + (str.byte(letter, 2) - 128) * 64 + str.byte(letter, 3) - 128
+    }
+
+    skill line_image(font, text, size) {
+        @rise = scale_ops.above(font.ascent * size, font.units)
+        @height = rise + scale_ops.above((0 - font.descent) * size, font.units)
+        @glyphs = []
+        @width = 0
+        @letters_2 = str.letters(text)
+        drum (letters_2) {
+            @letter = group.get(letters_2, beat)
+            @made = raster_render(font, code_of(letter), size)
+            glyphs = group.add(glyphs, made)
+            width = width + made.advance
+        }
+        @pixels = bytes.new(width * height)
+        @pen = 0
+        drum (glyphs) {
+            @glyph = group.get(glyphs, beat)
+            drum (glyph.height) {
+                @row = rise - glyph.top + beat
+                ((row >= 0) ○ (row < height)) {
+                    drum (glyph.width) {
+                        @column = pen + glyph.left + beat
+                        ((column >= 0) ○ (column < width)) {
+                            @value = bytes.get(glyph.mask, (row - rise + glyph.top) * glyph.width + beat)
+                            (value > bytes.get(pixels, row * width + column)) {
+                                bytes.set(pixels, row * width + column, value)
+                            }
+                        }
+                    }
+                }
+            }
+            pen = pen + glyph.advance
+        }
+        out scale.Image {
+            width = width,
+            height = height,
+            pixels = pixels
+        }
+    }
+}
