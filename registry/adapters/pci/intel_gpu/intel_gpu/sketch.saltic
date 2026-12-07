@@ -1,0 +1,195 @@
+-- intel_gpu/sketch — список треугольников процессором: не зависит ни от способа
+-- доступа к видеокарте, ни от поколения. Фигура обрезается по экрану с запасом
+-- MARGIN (за пределом координат растеризатора движок зависал) и веером
+-- треугольников пишется прямо в буфер вершин (painter.memory, core.mem).
+-- Вершина — VERTEX_BYTES = 2 слова: x | y·65536 (int16) и цвет RGBA8.
+--
+-- begin(painter) — пустой список треугольников
+-- add_quad(painter, corners, pixel, width, height) — четырёхугольник [x, y, …]
+--     цвета pixel (0xRRGGBB) веером треугольников, обрезанный по экрану
+-- add_shape(painter, points, pixel, alpha, width, height) — то же для выпуклого
+--     многоугольника любого числа углов с альфой alpha (0…255)
+-- add_smooth(painter, corners, pixels, width, height) — свой цвет в каждом
+--     углу, видеокарта плавно смешивает; целиком на экране с запасом
+--     (on_screen) — два треугольника без обрезки
+-- clip(points, edge, limit, keep_below) -> многоугольник, обрезанный по
+--     прямой x = limit (edge 0) или y = limit (edge 1) — Сазерленд — Ходжман;
+--     остальные числа точки (цвет, глубина) на срезе делятся в той же доле
+-- Внутри: vertex(painter, point, rgba) — вершина в буфер; inside / crossing —
+--     для clip; rgba_of(pixel) — 0xRRGGBB в RGBA8 с альфой 255
+-- VERTEX_LIMIT — вершин в буфере (по uefi/batches.VERTEX_PAGES); HALF_WORD — 65536
+
+use core.group
+use core.mem
+use core.usize
+use core.address
+use core.u32
+
+VERTEX_LIMIT = 131070
+VERTEX_BYTES = 8
+HALF_WORD = 65536
+MARGIN = 1000
+
+Sketch = Box {
+    skill begin(painter) {
+        painter.count = 0
+        out none
+    }
+
+    skill vertex(painter, point, rgba) {
+        @x = group.get(point, 0)
+        @y = group.get(point, 1)
+        @at = painter.count * VERTEX_BYTES
+        mem.store32(address.from(painter.memory), usize.from(at), u32.from((x + HALF_WORD) % HALF_WORD + (y + HALF_WORD) % HALF_WORD * HALF_WORD))
+        mem.store32(address.from(painter.memory), usize.from(at + 4), u32.from(rgba))
+        painter.count = painter.count + 1
+        out none
+    }
+
+    skill inside(point, edge, limit, keep_below) {
+        @value = group.get(point, edge)
+        (keep_below == yes) {
+            out (value <= limit)
+        }
+        out (value >= limit)
+    }
+
+    skill crossing(a, b, edge, limit) {
+        @other = 1 - edge
+        @av = group.get(a, edge)
+        @bv = group.get(b, edge)
+        @ao = group.get(a, other)
+        @bo = group.get(b, other)
+        @cut = ao + (bo - ao) * (limit - av) / (bv - av)
+        @made = [cut, limit]
+        (edge == 0) {
+            made = [limit, cut]
+        }
+        drum (group.count(a) - 2) {
+            @from = group.get(a, beat + 2)
+            made = group.add(made, from + (group.get(b, beat + 2) - from) * (limit - av) / (bv - av))
+        }
+        out made
+    }
+
+    skill clip(points, edge, limit, keep_below) {
+        @kept = []
+        @count = group.count(points)
+        drum (count) {
+            @a = group.get(points, beat)
+            @b = group.get(points, (beat + 1) % count)
+            @a_in = inside(a, edge, limit, keep_below)
+            @b_in = inside(b, edge, limit, keep_below)
+            (a_in == yes) {
+                kept = group.add(kept, a)
+            }
+            ((a_in == b_in) == no) {
+                kept = group.add(kept, crossing(a, b, edge, limit))
+            }
+        }
+        out kept
+    }
+
+    skill add_quad(painter, corners, pixel, width, height) {
+        out add_shape(painter, corners, pixel, 255, width, height)
+    }
+
+    skill add_shape(painter, points, pixel, alpha, width, height) {
+        @shape = clip(points, 0, -MARGIN, no)
+        shape = clip(shape, 0, width + MARGIN, yes)
+        shape = clip(shape, 1, -MARGIN, no)
+        shape = clip(shape, 1, height + MARGIN, yes)
+        @count = group.count(shape)
+        (count < 3) {
+            out none
+        }
+        (painter.count + (count - 2) * 3 > VERTEX_LIMIT) {
+            painter.dropped = painter.dropped + 1
+            out none
+        }
+        @red = pixel / 65536 % 256
+        @green = pixel / 256 % 256
+        @blue = pixel % 256
+        @rgba = red + green * 256 + blue * 65536 + alpha * 16777216
+        @first = group.get(shape, 0)
+        drum (count - 2) {
+            vertex(painter, first, rgba)
+            vertex(painter, group.get(shape, beat + 1), rgba)
+            vertex(painter, group.get(shape, beat + 2), rgba)
+        }
+        out none
+    }
+
+    skill rgba_of(pixel) {
+        out pixel / 65536 % 256 + pixel / 256 % 256 * 256 + pixel % 256 * 65536 + 4278190080
+    }
+
+    skill on_screen(corners, width, height) {
+        drum (4) {
+            @corner = group.get(corners, beat)
+            @x = group.get(corner, 0)
+            @y = group.get(corner, 1)
+            (x < -MARGIN) {
+                out no
+            }
+            (x > width + MARGIN) {
+                out no
+            }
+            (y < -MARGIN) {
+                out no
+            }
+            (y > height + MARGIN) {
+                out no
+            }
+        }
+        out yes
+    }
+
+    skill add_smooth(painter, corners, pixels, width, height) {
+        (on_screen(corners, width, height) == yes) {
+            (painter.count + 6 > VERTEX_LIMIT) {
+                painter.dropped = painter.dropped + 1
+                out none
+            }
+            @a = group.get(corners, 0)
+            @c = group.get(corners, 2)
+            @ca = rgba_of(group.get(pixels, 0))
+            @cc = rgba_of(group.get(pixels, 2))
+            vertex(painter, a, ca)
+            vertex(painter, group.get(corners, 1), rgba_of(group.get(pixels, 1)))
+            vertex(painter, c, cc)
+            vertex(painter, a, ca)
+            vertex(painter, c, cc)
+            out vertex(painter, group.get(corners, 3), rgba_of(group.get(pixels, 3)))
+        }
+        @points = []
+        drum (4) {
+            @corner = group.get(corners, beat)
+            @pixel = group.get(pixels, beat)
+            points = group.add(points, [group.get(corner, 0), group.get(corner, 1), pixel / 65536 % 256, pixel / 256 % 256, pixel % 256])
+        }
+        @shape = clip(points, 0, -MARGIN, no)
+        shape = clip(shape, 0, width + MARGIN, yes)
+        shape = clip(shape, 1, -MARGIN, no)
+        shape = clip(shape, 1, height + MARGIN, yes)
+        @count = group.count(shape)
+        (count < 3) {
+            out none
+        }
+        (painter.count + (count - 2) * 3 > VERTEX_LIMIT) {
+            painter.dropped = painter.dropped + 1
+            out none
+        }
+        @rgba = []
+        drum (count) {
+            @point = group.get(shape, beat)
+            rgba = group.add(rgba, group.get(point, 2) + group.get(point, 3) * 256 + group.get(point, 4) * 65536 + 4278190080)
+        }
+        drum (count - 2) {
+            vertex(painter, group.get(shape, 0), group.get(rgba, 0))
+            vertex(painter, group.get(shape, beat + 1), group.get(rgba, beat + 1))
+            vertex(painter, group.get(shape, beat + 2), group.get(rgba, beat + 2))
+        }
+        out none
+    }
+}

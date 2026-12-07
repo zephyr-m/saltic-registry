@@ -1,0 +1,102 @@
+-- intel_gpu — встроенная видеокарта Intel: общий вход пакета. Два движка:
+-- блиттер (BCS) заливает и копирует прямоугольники, рендер (RCS) выполняет
+-- порции команд 3D. Процессор только кладёт команды в кольцо. Здесь — то, что
+-- не зависит ни от способа доступа, ни от поколения (слова блиттера XY_*_BLT);
+-- остальное — у детей: uefi/ — доступ без ОС (Acer: MMIO, кольца, GGTT:
+-- chip, engines, ggtt, batches), gen9/ — рендер Gen9 (render и порции
+-- generated/), sketch — список треугольников процессором.
+--
+-- Surface { at, pitch, width, height } — поверхность: адрес GGTT, шаг строки
+--     в байтах, размеры в пикселях (32 бита на пиксель, BGRA)
+-- gpu_open(base) -> uefi/chip.Gpu или none — нет видеокарты Intel / не проснулась
+-- map_identity(gpu, place, pages) -> place — разметить буфер «один в один»;
+--     BufferTooLow, BufferTooHigh
+-- screen_at(gpu, frame) -> адрес GGTT точки экрана GOP по её адресу в окне
+-- gpu_fill(gpu, at, pitch, x, y, width, height, color) — залить прямоугольник
+--     поверхности at (шаг строки pitch байт, 32 бита на пиксель)
+-- gpu_copy(gpu, from, to, pitch, x, y, width, height) — скопировать прямоугольник
+--     (те же x, y и шаг строки в обеих поверхностях: задний буфер и экран)
+-- wait(gpu) -> yes, если блиттер записал последнюю отметку
+-- wait_vblank(gpu) -> yes, когда сменился счётчик кадров (vblank)
+-- frames(gpu) -> счётчик кадров дисплея A (32 бита по кругу)
+-- tails(gpu) -> [хвост рендера, хвост копирования] — байт в кольце
+-- painter(gpu, base) -> uefi/batches.Painter — буферы порций и вершин
+-- render_draw(painter, target, texture, x, y, width, height) -> yes —
+--     прямоугольник цели, растянутая на него текстура (gen9/render)
+-- triangles(painter, target) -> yes — нарисовать треугольники sketch
+-- COLOR_BLT, COPY_BLT — команды блиттера; DEPTH_32, ROP_* — их второе слово
+
+use registry.adapters.pci.intel_gpu.intel_gpu.uefi.chip
+use registry.adapters.pci.intel_gpu.intel_gpu.uefi.ggtt
+use registry.adapters.pci.intel_gpu.intel_gpu.uefi.engines
+use registry.adapters.pci.intel_gpu.intel_gpu.uefi.batches
+use registry.adapters.pci.intel_gpu.intel_gpu.gen9.render
+
+COLOR_BLT = 1412431877
+COPY_BLT = 1425014792
+DEPTH_32 = 50331648
+ROP_COPY = 13369344
+ROP_FILL = 15728640
+
+Surface = Box {
+    at = 0,
+    pitch = 0,
+    width = 0,
+    height = 0
+}
+
+IntelGpu = Box {
+    chip_ops = Chip {},
+    ggtt_ops = Ggtt {},
+    engines_ops = Engines {},
+    batches_ops = Batches {},
+    render_ops = Render {}
+
+    skill gpu_open(base) {
+        out chip_ops.gpu_open(base)
+    }
+
+    skill map_identity(gpu, place, pages) {
+        out ggtt_ops.map_identity(gpu, place, pages)
+    }
+
+    skill screen_at(gpu, frame) {
+        out ggtt_ops.screen_at(gpu, frame)
+    }
+
+    skill gpu_fill(gpu, at, pitch, x, y, width, height, color) {
+        out engines_ops.submit(gpu, [COLOR_BLT, DEPTH_32 + ROP_FILL + pitch, y * 65536 + x, (y + height) * 65536 + x + width, at, 0, color])
+    }
+
+    skill gpu_copy(gpu, from, to, pitch, x, y, width, height) {
+        out engines_ops.submit(gpu, [COPY_BLT, DEPTH_32 + ROP_COPY + pitch, y * 65536 + x, (y + height) * 65536 + x + width, to, 0, y * 65536 + x, pitch, from, 0])
+    }
+
+    skill wait(gpu) {
+        out engines_ops.wait(gpu)
+    }
+
+    skill wait_vblank(gpu) {
+        out chip_ops.wait_vblank(gpu)
+    }
+
+    skill frames(gpu) {
+        out chip_ops.frames(gpu)
+    }
+
+    skill tails(gpu) {
+        out engines_ops.tails(gpu)
+    }
+
+    skill painter(gpu, base) {
+        out batches_ops.painter(gpu, base)
+    }
+
+    skill render_draw(painter, target, texture, x, y, width, height) {
+        out render_ops.render_draw(painter, target, texture, x, y, width, height)
+    }
+
+    skill triangles(painter, target) {
+        out render_ops.triangles(painter, target)
+    }
+}

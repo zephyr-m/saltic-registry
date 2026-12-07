@@ -1,0 +1,60 @@
+-- intel_gpu/uefi/ggtt — свои адреса видеокарты (GGTT) без ОС. Таблица страниц
+-- GTT лежит в окне регистров с 8 МБ (GTT), запись — 64 бита: физический адрес
+-- страницы | 1. Прошивка разметила первые 64 МБ (там экран GOP: GGTT 0 = окно
+-- BAR2, aperture); выше — мусор. Буферы размечаются «один в один»: адрес GGTT =
+-- свой физический адрес — одна и та же страница всегда на одном месте, и
+-- запомненный видеокартой перевод (TLB) не устаревает. Кольца и страницы
+-- отметок — у верха таблицы (REGION, около 4 ГБ: там нет ОЗУ).
+--
+-- map_slots(gpu, slot, place, pages) -> адрес GGTT — страницы place (по 4 КБ) в
+--     таблицу с номера slot, затем сброс перевода (FLUSH_GTT)
+-- map_identity(gpu, place, pages) -> place — разметить «один в один»;
+--     BufferTooLow (ниже LOWEST — там экран прошивки), BufferTooHigh (в REGION)
+-- map(gpu, slot, place, pages) -> адрес GGTT — на участке данных с номера slot
+-- screen_at(gpu, frame) -> адрес GGTT точки экрана GOP по её адресу в окне
+-- SCREEN — адрес GGTT экрана GOP; DATA — первый слот участка данных; PAGE —
+--     страница; REGION — первый слот колец
+
+use registry.adapters.uefi_x86_64.firmware.firmware
+
+GTT = 8388608
+FLUSH_GTT = 1052680
+REGION = 1046528
+DATA = 1046784
+LOWEST = 16384
+SCREEN = 0
+PAGE = 4096
+
+Ggtt = Box {
+    firmware_ops = Firmware {}
+
+    skill map_slots(gpu, slot, place, pages) {
+        @gtt = firmware_ops.add(gpu.mmio, GTT)
+        drum (pages) {
+            firmware_ops.write64(gtt, gpu.base, (slot + beat) * 8, firmware_ops.number(firmware_ops.add(place, beat * PAGE) + 1))
+        }
+        firmware_ops.write_phys32(gpu.mmio, gpu.base, FLUSH_GTT, 1)
+        firmware_ops.fw_read32(gpu.mmio, gpu.base, FLUSH_GTT)
+        out slot * PAGE
+    }
+
+    skill map_identity(gpu, place, pages) {
+        @slot = place / PAGE
+        (slot < LOWEST) {
+            out error.BufferTooLow
+        }
+        (slot + pages > REGION) {
+            out error.BufferTooHigh
+        }
+        map_slots(gpu, slot, place, pages)
+        out place
+    }
+
+    skill screen_at(gpu, frame) {
+        out frame - gpu.aperture
+    }
+
+    skill map(gpu, slot, place, pages) {
+        out map_slots(gpu, DATA + slot, place, pages)
+    }
+}

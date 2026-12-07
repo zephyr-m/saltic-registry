@@ -1,0 +1,152 @@
+-- intel_gpu/uefi/engines — кольца команд движков без ОС: блиттер (BCS) и рендер
+-- (RCS). Старый режим кольца (без execlists) у Gen9 работает (как
+-- i915.enable_execlists=0). Процессор только кладёт команды в кольцо и двигает
+-- TAIL. Кольца — в GGTT у верха таблицы: блиттер с ggtt.REGION, рендер с
+-- ggtt.REGION + RENDER_SLOTS. Порция блиттера начинается со сброса TLB
+-- (MI_FLUSH_DW, MI_INVALIDATE_TLB).
+-- Отметки: «движок дочитал кольцо» ещё не значит «сделал». Поэтому каждая
+-- порция кончается записью номера в память (блиттер — MI_FLUSH_DW, рендер —
+-- PIPE_CONTROL после сброса цели), и wait ждёт этот номер (как fence в i915).
+-- Слово отметки — на странице за кольцом, по FENCE; счётчик номеров — общий,
+-- в странице таблицы UEFI gpu.kept (BLIT_SEQ_KEPT, RENDER_SEQ_KEPT): номера
+-- не повторяются и между программами.
+--
+-- start_ring(gpu, engine, slot) -> физический адрес нового кольца
+-- submit(gpu, words) — порция команд блиттеру (сброс TLB впереди, отметка в конце)
+-- submit_render(gpu, words) — порция команд рендеру, в конце — отметка
+-- wait(gpu) / wait_render(gpu) -> yes, если движок записал последнюю отметку
+--     (не дольше WAITS опросов, рендер — RENDER_WAITS)
+-- tails(gpu) -> [хвост рендера, хвост копирования] — байт в кольце RING_BYTES
+-- Внутри: drained(gpu, engine) — дочитал ли кольцо (в HEAD выше HEAD_OFFSET —
+--     счётчик оборотов); fenced(…) — ждать номер; gpu_push(…) — слова в кольцо;
+--     next_seq(gpu, at) — следующий номер отметки
+-- BLITTER, RENDER — окна регистров движков; TAIL/HEAD/START/CONTROL/GFX_MODE —
+--     регистры кольца от окна; RING_PAGES, RING_ON, NO_EXECLISTS — для запуска
+
+use core.group
+use registry.adapters.uefi_x86_64.firmware.firmware
+use registry.adapters.uefi_x86_64.firmware.firmware.uefi
+use registry.adapters.pci.intel_gpu.intel_gpu.uefi.ggtt
+
+BLITTER = 139264
+RENDER = 8192
+TAIL = 48
+HEAD = 52
+START = 56
+CONTROL = 60
+GFX_MODE = 668
+NO_EXECLISTS = 2147483648
+RING_PAGES = 4
+RING_BYTES = 16384
+RING_ON = 12289
+HEAD_OFFSET = 2097152
+RENDER_SLOTS = 8
+WAITS = 200000
+RENDER_WAITS = 2000000
+FLUSH_TLB = 319045634
+USE_GTT = 4
+NOOP = 0
+FENCE = 64
+FLUSH_FENCE = 318783491
+RENDER_FENCE = 2046820356
+RENDER_FENCE_FLAGS = 17846304
+SEQ_LIMIT = 1073741824
+BLIT_SEQ_KEPT = 12
+RENDER_SEQ_KEPT = 16
+
+Engines = Box {
+    uefi_ops = Uefi {},
+    firmware_ops = Firmware {},
+    ggtt_ops = Ggtt {}
+
+    skill start_ring(gpu, engine, slot) {
+        @base = gpu.base
+        @ring = uefi_ops.pages_below_4g(base, RING_PAGES + 1)
+        drum ((RING_PAGES + 1) * ggtt.PAGE / 4) {
+            firmware_ops.write_phys32(ring, base, beat * 4, NOOP)
+        }
+        ggtt_ops.map_slots(gpu, slot, ring, RING_PAGES + 1)
+        @mmio = gpu.mmio
+        firmware_ops.write_phys32(mmio, base, engine + GFX_MODE, NO_EXECLISTS)
+        firmware_ops.write_phys32(mmio, base, engine + CONTROL, 0)
+        firmware_ops.write_phys32(mmio, base, engine + HEAD, 0)
+        firmware_ops.write_phys32(mmio, base, engine + TAIL, 0)
+        firmware_ops.write_phys32(mmio, base, engine + START, slot * ggtt.PAGE)
+        firmware_ops.write_phys32(mmio, base, engine + CONTROL, RING_ON)
+        out ring
+    }
+
+    skill drained(gpu, engine) {
+        @tail = firmware_ops.fw_read32(gpu.mmio, gpu.base, engine + TAIL)
+        drum (WAITS) {
+            @head = firmware_ops.fw_read32(gpu.mmio, gpu.base, engine + HEAD) % HEAD_OFFSET
+            (head - head % 4 == tail) {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill fenced(gpu, ring, seq, limit) {
+        drum (limit) {
+            (firmware_ops.fw_read32(ring, gpu.base, RING_PAGES * ggtt.PAGE + FENCE) == seq) {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill wait(gpu) {
+        out fenced(gpu, gpu.ring, gpu.blit_seq, WAITS)
+    }
+
+    skill wait_render(gpu) {
+        out fenced(gpu, gpu.render, gpu.render_seq, RENDER_WAITS)
+    }
+
+    skill gpu_push(gpu, engine, ring, words) {
+        @all = words
+        (group.count(all) % 2 == 1) {
+            all = group.add(all, NOOP)
+        }
+        drained(gpu, engine)
+        @base = gpu.base
+        @tail = firmware_ops.fw_read32(gpu.mmio, base, engine + TAIL)
+        (tail + group.count(all) * 4 >= RING_BYTES) {
+            drum ((RING_BYTES - tail) / 4) {
+                firmware_ops.write_phys32(ring, base, tail + beat * 4, NOOP)
+            }
+            firmware_ops.write_phys32(gpu.mmio, base, engine + TAIL, 0)
+            drained(gpu, engine)
+            tail = 0
+        }
+        drum (all) {
+            firmware_ops.write_phys32(ring, base, tail + beat * 4, group.get(all, beat))
+        }
+        out firmware_ops.write_phys32(gpu.mmio, base, engine + TAIL, tail + group.count(all) * 4)
+    }
+
+    skill next_seq(gpu, at) {
+        @seq = (firmware_ops.fw_read32(gpu.kept, gpu.base, at) + 1) % SEQ_LIMIT
+        firmware_ops.write_phys32(gpu.kept, gpu.base, at, seq)
+        out seq
+    }
+
+    skill submit(gpu, words) {
+        @mark = (ggtt.REGION + RING_PAGES) * ggtt.PAGE
+        gpu.blit_seq = next_seq(gpu, BLIT_SEQ_KEPT)
+        @fence = [FLUSH_FENCE, mark + FENCE + USE_GTT, 0, gpu.blit_seq, 0]
+        out gpu_push(gpu, BLITTER, gpu.ring, group.concat(group.concat([FLUSH_TLB, mark + USE_GTT, 0, 0], words), fence))
+    }
+
+    skill submit_render(gpu, words) {
+        @mark = (ggtt.REGION + RENDER_SLOTS + RING_PAGES) * ggtt.PAGE
+        gpu.render_seq = next_seq(gpu, RENDER_SEQ_KEPT)
+        @fence = [RENDER_FENCE, RENDER_FENCE_FLAGS, mark + FENCE, 0, gpu.render_seq, 0]
+        out gpu_push(gpu, RENDER, gpu.render, group.concat(words, fence))
+    }
+
+    skill tails(gpu) {
+        out [firmware_ops.fw_read32(gpu.mmio, gpu.base, RENDER + TAIL), firmware_ops.fw_read32(gpu.mmio, gpu.base, BLITTER + TAIL)]
+    }
+}

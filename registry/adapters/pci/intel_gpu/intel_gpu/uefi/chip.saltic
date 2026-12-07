@@ -1,0 +1,168 @@
+-- intel_gpu/uefi/chip — видеокарта Intel HD 620 (Kaby Lake, Gen9.5; 8086:5916)
+-- без ОС, по документации Intel (PRM), i915 в Linux и igt: найти на шине PCI,
+-- разбудить (forcewake), поднять кольца, сбросить зависший рендер, читать
+-- счётчик кадров дисплея.
+-- Видеокарта запоминает перевод адресов (TLB): страницы колец поэтому
+-- постоянные на всё включение — первая программа выделяет их и кладёт в
+-- таблицу конфигурации UEFI (GUID ниже; слово 0 — кольцо блиттера, слово 4 —
+-- рендера, слово 8 — MAGIC, иначе слово 4 — мусор), остальные берут те же.
+--
+-- Gpu { base, mmio, aperture, ring, render, kept, blit_seq, render_seq } —
+--     открытая видеокарта; aperture — адрес окна BAR2 (экран GOP в нём); ring
+--     / render — физические адреса колец блиттера и рендера; kept — страница
+--     таблицы UEFI; *_seq — номер последней отметки (fence) этой копии. Копий
+--     Gpu у программы несколько (у каждого буфера своя), счётчик — общий в kept
+-- gpu_open(base) -> Gpu или none — нет видеокарты Intel / не проснулась
+-- reset_render(gpu) -> yes, если сброс прошёл: зависший движок рендера —
+--     «готов к сбросу» (RESET_CONTROL), сброс домена рендера (GDRST), кольцо
+--     заново на том же месте (как i915 gen8_reset_engines)
+-- frames(gpu) -> счётчик кадров дисплея A (PIPE_FRMCOUNT, 32 бита по кругу)
+-- wait_vblank(gpu) -> yes, когда сменился PIPE_FRMCOUNT (vblank; VBLANK_WAITS)
+-- Внутри: gpu_wake(mmio, base, register, ack) — пробуждение движка (forcewake)
+
+use registry.adapters.uefi_x86_64.firmware.firmware
+use registry.adapters.uefi_x86_64.firmware.firmware.uefi
+use registry.adapters.pci.intel_gpu.intel_gpu.uefi.ggtt
+use registry.adapters.pci.intel_gpu.intel_gpu.uefi.engines
+
+VENDOR_INTEL = 32902
+MODEL_HD620 = 22806
+WAKE_BLITTER = 41352
+ACK_BLITTER = 1245252
+WAKE_RENDER = 41592
+ACK_RENDER = 3460
+WAKE = 65537
+RENDER_KEPT = 4
+MAGIC_KEPT = 8
+MAGIC = 1196446258
+GUID = [83, 65, 76, 84, 73, 67, 45, 71, 80, 85, 0, 0, 0, 0, 0, 1]
+RESET_CONTROL = 208
+REQUEST_RESET = 65537
+READY_TO_RESET = 2
+GDRST = 37916
+RESET_RENDER = 2
+FRAME_COUNT = 458816
+VBLANK_WAITS = 2000000
+
+Gpu = Box {
+    base = 0,
+    mmio = 0,
+    aperture = 0,
+    ring = 0,
+    render = 0,
+    kept = 0,
+    blit_seq = 0,
+    render_seq = 0
+}
+
+Chip = Box {
+    uefi_ops = Uefi {},
+    firmware_ops = Firmware {},
+    engines_ops = Engines {}
+
+    skill gpu_wake(mmio, base, register, ack) {
+        firmware_ops.write_phys32(mmio, base, register, WAKE)
+        drum (1000) {
+            (firmware_ops.fw_read32(mmio, base, ack) % 2 == 1) {
+                out yes
+            }
+            uefi_ops.poll_key(base, 10)
+        }
+        out no
+    }
+
+    skill gpu_open(base) {
+        @config = firmware_ops.find_device(base, firmware_ops.ecam(base), VENDOR_INTEL, MODEL_HD620) rescue |err| {
+            out none
+        }
+        @bar = firmware_ops.fw_read32(config, base, 16)
+        @mmio = bar - bar % 16
+        (gpu_wake(mmio, base, WAKE_BLITTER, ACK_BLITTER) == no) {
+            out none
+        }
+        (gpu_wake(mmio, base, WAKE_RENDER, ACK_RENDER) == no) {
+            out none
+        }
+        @window = firmware_ops.fw_read32(config, base, 24)
+        @gpu = Gpu {
+            base = base,
+            mmio = mmio,
+            aperture = window - window % 16
+        }
+        @fence = engines.RING_PAGES * ggtt.PAGE + engines.FENCE
+        @kept = uefi_ops.find_table(base, GUID)
+        (kept == 0) {
+            kept = uefi_ops.pages_below_4g(base, 1)
+            drum (ggtt.PAGE / 4) {
+                firmware_ops.write_phys32(kept, base, beat * 4, 0)
+            }
+            uefi_ops.add_table(base, GUID, kept)
+        }
+        gpu.ring = firmware_ops.fw_read32(kept, base, 0)
+        (gpu.ring == 0) {
+            gpu.ring = engines_ops.start_ring(gpu, engines.BLITTER, ggtt.REGION)
+            firmware_ops.write_phys32(kept, base, 0, gpu.ring)
+        }
+        ((firmware_ops.fw_read32(kept, base, MAGIC_KEPT) == MAGIC) == no) {
+            firmware_ops.write_phys32(kept, base, RENDER_KEPT, 0)
+            firmware_ops.write_phys32(kept, base, engines.BLIT_SEQ_KEPT, firmware_ops.fw_read32(gpu.ring, base, fence))
+            firmware_ops.write_phys32(kept, base, engines.RENDER_SEQ_KEPT, 0)
+            firmware_ops.write_phys32(kept, base, MAGIC_KEPT, MAGIC)
+        }
+        gpu.render = firmware_ops.fw_read32(kept, base, RENDER_KEPT)
+        (gpu.render == 0) {
+            gpu.render = engines_ops.start_ring(gpu, engines.RENDER, ggtt.REGION + engines.RENDER_SLOTS)
+            firmware_ops.write_phys32(kept, base, RENDER_KEPT, gpu.render)
+        }
+        gpu.kept = kept
+        gpu.blit_seq = firmware_ops.fw_read32(gpu.ring, base, fence)
+        gpu.render_seq = firmware_ops.fw_read32(gpu.render, base, fence)
+        out gpu
+    }
+
+    skill reset_render(gpu) {
+        @mmio = gpu.mmio
+        @base = gpu.base
+        @render = engines.RENDER
+        firmware_ops.write_phys32(mmio, base, render + RESET_CONTROL, REQUEST_RESET)
+        drum (1000) {
+            (firmware_ops.fw_read32(mmio, base, render + RESET_CONTROL) / READY_TO_RESET % 2 == 1) {
+                leave
+            }
+            uefi_ops.poll_key(base, 10)
+        }
+        firmware_ops.write_phys32(mmio, base, GDRST, RESET_RENDER)
+        @cleared = no
+        drum (1000) {
+            (cleared == no) {
+                cleared = (firmware_ops.fw_read32(mmio, base, GDRST) / RESET_RENDER % 2 == 0)
+                uefi_ops.poll_key(base, 10)
+            }
+        }
+        (cleared == no) {
+            out no
+        }
+        gpu_wake(mmio, base, WAKE_RENDER, ACK_RENDER)
+        firmware_ops.write_phys32(mmio, base, render + engines.GFX_MODE, engines.NO_EXECLISTS)
+        firmware_ops.write_phys32(mmio, base, render + engines.CONTROL, 0)
+        firmware_ops.write_phys32(mmio, base, render + engines.HEAD, 0)
+        firmware_ops.write_phys32(mmio, base, render + engines.TAIL, 0)
+        firmware_ops.write_phys32(mmio, base, render + engines.START, (ggtt.REGION + engines.RENDER_SLOTS) * ggtt.PAGE)
+        firmware_ops.write_phys32(mmio, base, render + engines.CONTROL, engines.RING_ON)
+        out yes
+    }
+
+    skill frames(gpu) {
+        out firmware_ops.fw_read32(gpu.mmio, gpu.base, FRAME_COUNT)
+    }
+
+    skill wait_vblank(gpu) {
+        @start = firmware_ops.fw_read32(gpu.mmio, gpu.base, FRAME_COUNT)
+        drum (VBLANK_WAITS) {
+            ((firmware_ops.fw_read32(gpu.mmio, gpu.base, FRAME_COUNT) == start) == no) {
+                out yes
+            }
+        }
+        out no
+    }
+}

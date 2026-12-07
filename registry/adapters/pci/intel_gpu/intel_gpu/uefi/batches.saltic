@@ -1,0 +1,59 @@
+-- intel_gpu/uefi/batches — буферы порций и вершин рендера без ОС: страницы в
+-- окне прошивки, размеченные в GGTT «один в один» (ggtt.map_identity), и запись
+-- слова порции по физическому адресу.
+--
+-- Painter { gpu, batch, strip, vertices, memory, count, broken, misses,
+--     missed, dropped } — буферы порций и вершин (memory — для core.mem:
+--     вершины пишутся прямо в память), count — вершин; misses — сбоев подряд,
+--     missed — всего; broken — GIVE_UP подряд: рисовать процессором; dropped —
+--     фигур, не влезших в буфер
+-- painter(gpu, base) -> Painter — буферы; MemoryExhausted
+-- render_put(painter, place, index, value) — слово index порции place
+-- BATCH_PAGES — страниц порции; VERTEX_PAGES — страниц буфера вершин
+
+use registry.adapters.uefi_x86_64.firmware.firmware
+use registry.adapters.uefi_x86_64.firmware.firmware.uefi
+use registry.adapters.pci.intel_gpu.intel_gpu.uefi.ggtt
+use registry.adapters.pci.intel_gpu.intel_gpu.uefi.chip
+
+BATCH_PAGES = 2
+VERTEX_PAGES = 256
+
+Painter = Box {
+    gpu = chip.Gpu {},
+    batch = 0,
+    strip = 0,
+    vertices = 0,
+    memory = 0,
+    count = 0,
+    broken = no,
+    misses = 0,
+    missed = 0,
+    dropped = 0
+}
+
+Batches = Box {
+    uefi_ops = Uefi {},
+    firmware_ops = Firmware {},
+    ggtt_ops = Ggtt {}
+
+    skill painter(gpu, base) {
+        @batch = uefi_ops.pages_in_window(base, BATCH_PAGES)
+        ggtt_ops.map_identity(gpu, batch, BATCH_PAGES)
+        @strip = uefi_ops.pages_in_window(base, BATCH_PAGES)
+        ggtt_ops.map_identity(gpu, strip, BATCH_PAGES)
+        @vertices = uefi_ops.pages_in_window(base, VERTEX_PAGES)
+        ggtt_ops.map_identity(gpu, vertices, VERTEX_PAGES)
+        out Painter {
+            gpu = gpu,
+            batch = batch,
+            strip = strip,
+            vertices = vertices,
+            memory = firmware_ops.guest(vertices, base)
+        }
+    }
+
+    skill render_put(painter, place, index, value) {
+        out firmware_ops.write_phys32(place, painter.gpu.base, index * 4, value)
+    }
+}
