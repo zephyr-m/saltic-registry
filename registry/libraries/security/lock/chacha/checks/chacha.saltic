@@ -5,10 +5,9 @@
 -- чужой aad — Forged; пример RFC 8439 §2.8.2 (seal и open; с chacha 8).
 -- RFC_KEY, RFC_NONCE, RFC_AAD, RFC_TEXT, RFC_SEALED — пример §2.8.2 (hex)
 --
--- Chacha { stream, mac, box } — from_hex(text) -> core.bytes; hex(buffer) -> текст
+-- Chacha { stream, mac, box, code } — code — hex.Hex: decode — текст в core.bytes, encode — обратно
 --     check(row) -> yes, если случай сошёлся
 -- program() -> none; TestsFailed
--- HEX — цифры
 
 use io
 use core.str
@@ -20,8 +19,8 @@ use registry.libraries.security.lock.chacha.chacha
 use registry.libraries.security.lock.chacha.poly1305
 use registry.libraries.security.lock.chacha.aead
 use registry.libraries.security.lock.chacha.checks.cases
+use registry.libraries.data.encode.hex.hex
 
-HEX = "0123456789abcdef"
 RFC_KEY = "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
 RFC_NONCE = "070000004041424344454647"
 RFC_AAD = "50515253c0c1c2c3c4c5c6c7"
@@ -31,45 +30,29 @@ RFC_SEALED = "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63d
 Checks = Box {
     stream = Chacha {},
     mac = Poly1305 {},
-    box = Aead {}
-
-    skill from_hex(text) {
-        @made = bytes.new(str.bytes(text) / 2)
-        drum (bytes.count(made)) {
-            bytes.set(made, beat, num.hex_value(str.get(text, beat * 2)) * 16 + num.hex_value(str.get(text, beat * 2 + 1)))
-        }
-        out made
-    }
-
-    skill hex(buffer) {
-        @parts = []
-        drum (bytes.count(buffer)) {
-            @value = bytes.get(buffer, beat)
-            parts = group.add(parts, str.slice(HEX, value / 16, value / 16 + 1))
-            parts = group.add(parts, str.slice(HEX, value % 16, value % 16 + 1))
-        }
-        out str.join(parts, "")
-    }
+    box = Aead {},
+    code = Hex {}
 
     skill check(row) {
         @kind = group.get(row, 0)
         pick {
             (kind == "stream") {
-                @made = stream.cipher(from_hex(group.get(row, 1)), group.get(row, 2), from_hex(group.get(row, 3)), from_hex(group.get(row, 4)))
-                out (hex(made) == group.get(row, 5))
+                @made = stream.cipher(code.decode(group.get(row, 1)), group.get(row, 2), code.decode(group.get(row, 3)), code.decode(group.get(row, 4)))
+                out (code.encode(made) == group.get(row, 5))
             }
             (kind == "poly") {
-                out (hex(mac.tag(from_hex(group.get(row, 1)), from_hex(group.get(row, 2)))) == group.get(row, 3))
+                out (code.encode(mac.tag(code.decode(group.get(row, 1)), code.decode(group.get(row, 2)))) == group.get(row, 3))
             }
         }
-        @sealed = box.seal(from_hex(group.get(row, 1)), from_hex(group.get(row, 2)), from_hex(group.get(row, 3)), from_hex(group.get(row, 4)))
-        out (hex(sealed) == group.get(row, 5))
+        @sealed = box.seal(code.decode(group.get(row, 1)), code.decode(group.get(row, 2)), code.decode(group.get(row, 3)), code.decode(group.get(row, 4)))
+        out (code.encode(sealed) == group.get(row, 5))
     }
 }
 
 program() {
     @exam = Mantis {}
     @probe = Checks {}
+    @code = Hex {}
     @box = Aead {}
     @wrong = 0
     drum (CASES) {
@@ -83,12 +66,12 @@ program() {
     @count = group.count(CASES)
     io.show("chacha: случаев {count}, расхождений {wrong}")
     exam.equal("как у OpenSSL", wrong, 0)
-    @key = probe.from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
-    @nonce = probe.from_hex("070000004041424344454647")
-    @aad = probe.from_hex("50515253c0c1c2c3c4c5c6c7")
-    @text = probe.from_hex("48656c6c6f2c2053616c74696321")
+    @key = code.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    @nonce = code.decode("070000004041424344454647")
+    @aad = code.decode("50515253c0c1c2c3c4c5c6c7")
+    @text = code.decode("48656c6c6f2c2053616c74696321")
     @sealed = box.seal(key, nonce, aad, text)
-    exam.equal("свой seal открывается", probe.hex(box.open(key, nonce, aad, sealed)), probe.hex(text))
+    exam.equal("свой seal открывается", code.encode(box.open(key, nonce, aad, sealed)), code.encode(text))
     bytes.set(sealed, 3, num.xor(bytes.get(sealed, 3), 1))
     @broken = "нет"
     box.open(key, nonce, aad, sealed) rescue |err| {
@@ -97,12 +80,12 @@ program() {
     exam.equal("испорченный байт — Forged", broken, "Forged")
     bytes.set(sealed, 3, num.xor(bytes.get(sealed, 3), 1))
     @stranger = "нет"
-    box.open(key, nonce, probe.from_hex("00"), sealed) rescue |err| {
+    box.open(key, nonce, code.decode("00"), sealed) rescue |err| {
         stranger = "{err}"
     }
     exam.equal("чужой aad — Forged", stranger, "Forged")
-    @rfc = box.seal(probe.from_hex(RFC_KEY), probe.from_hex(RFC_NONCE), probe.from_hex(RFC_AAD), probe.from_hex(RFC_TEXT))
-    exam.equal("RFC 8439 §2.8.2 — шифротекст и метка", probe.hex(rfc), RFC_SEALED)
-    exam.equal("RFC 8439 §2.8.2 — open", probe.hex(box.open(probe.from_hex(RFC_KEY), probe.from_hex(RFC_NONCE), probe.from_hex(RFC_AAD), rfc)), RFC_TEXT)
+    @rfc = box.seal(code.decode(RFC_KEY), code.decode(RFC_NONCE), code.decode(RFC_AAD), code.decode(RFC_TEXT))
+    exam.equal("RFC 8439 §2.8.2 — шифротекст и метка", code.encode(rfc), RFC_SEALED)
+    exam.equal("RFC 8439 §2.8.2 — open", code.encode(box.open(code.decode(RFC_KEY), code.decode(RFC_NONCE), code.decode(RFC_AAD), rfc)), RFC_TEXT)
     out exam.done()
 }

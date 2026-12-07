@@ -4,17 +4,17 @@
 -- же). Хеш — SHA-512. Секрет — 32 байта зерна, открытый ключ — 32 байта,
 -- подпись — 64 байта R ‖ S. Не за постоянное время.
 --
--- Ed25519 { space, hash, math, known, origin } — space — field.Field, hash —
---     sha512.Sha512, math — magnitude.Magnitude; known — константы кривой и
+-- Ed25519 { space, hash, math, code, known, origin } — space — field.Field, hash —
+--     sha512.Sha512, math — magnitude.Magnitude, code — hex.Hex; known — константы кривой и
 --     origin — базовая точка, считаются один раз при первом обращении
 --     public_of(seed) -> открытый ключ; sign(seed, message) -> подпись
 --     verify(public, message, signature) -> yes, если подпись верна
---     plus(p, q) / times(k, p) / encode(p) / decode(buffer, from) — точки;
---     decode — BadPoint, если байты не точка
+--     plus(p, q) / times(k, p) / point_bytes(p) / point_from(buffer, from) — точки
+--     (байты точки и точка из байт; имена не encode/decode — те у hex.Hex);
+--     point_from — BadPoint, если байты не точка
 --     base() -> базовая точка; constant(i) -> d, 2d, √−1, L (i = 0…3)
 --     scalar(buffer, from, count) -> магнитуда младшим байтом вперёд
---     secret(seed) -> [a, префикс];
---     from_hex(text) -> буфер
+--     secret(seed) -> [a, префикс]
 -- BASE_Y — y базовой точки (4/5), ORDER — L, CURVE_D — d = −121665/121666,
 -- TWICE_D — 2d, ROOT_MINUS_ONE — √−1 = 2^((p − 1)/4): младшим вперёд в hex,
 -- посчитаны заранее (workbench/references/ed25519.py их сверяет)
@@ -26,6 +26,7 @@ use core.group
 use registry.libraries.numbers.count.bignum.magnitude
 use registry.libraries.security.agree.x25519.field
 use registry.libraries.security.seal.sha512.sha512
+use registry.libraries.data.encode.hex.hex
 
 BASE_Y = "5866666666666666666666666666666666666666666666666666666666666666"
 ORDER = "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
@@ -37,16 +38,9 @@ Ed25519 = Box {
     space = Field {},
     hash = Sha512 {},
     math = Magnitude {},
+    code = Hex {},
     known = [],
     origin = []
-
-    skill from_hex(text) {
-        @made = bytes.new(str.bytes(text) / 2)
-        drum (bytes.count(made)) {
-            bytes.set(made, beat, num.hex_value(str.get(text, beat * 2)) * 16 + num.hex_value(str.get(text, beat * 2 + 1)))
-        }
-        out made
-    }
 
     skill scalar(buffer, from, count) {
         @value = []
@@ -58,7 +52,7 @@ Ed25519 = Box {
 
     skill constant(name) {
         (group.count(known) == 0) {
-            known = [scalar(from_hex(CURVE_D), 0, 32), scalar(from_hex(TWICE_D), 0, 32), scalar(from_hex(ROOT_MINUS_ONE), 0, 32), scalar(from_hex(ORDER), 0, 32)]
+            known = [scalar(code.decode(CURVE_D), 0, 32), scalar(code.decode(TWICE_D), 0, 32), scalar(code.decode(ROOT_MINUS_ONE), 0, 32), scalar(code.decode(ORDER), 0, 32)]
         }
         out group.get(known, name)
     }
@@ -88,7 +82,7 @@ Ed25519 = Box {
         out result
     }
 
-    skill encode(p) {
+    skill point_bytes(p) {
         @back = space.inverse(group.get(p, 2))
         @x = space.mul(group.get(p, 0), back)
         @y = space.mul(group.get(p, 1), back)
@@ -99,7 +93,7 @@ Ed25519 = Box {
         out made
     }
 
-    skill decode(buffer, from) {
+    skill point_from(buffer, from) {
         @raw = bytes.slice(buffer, from, from + 32)
         @sign = num.shift_right(bytes.get(raw, 31), 7)
         bytes.set(raw, 31, num.and(bytes.get(raw, 31), 127))
@@ -134,7 +128,7 @@ Ed25519 = Box {
 
     skill base() {
         (group.count(origin) == 0) {
-            origin = decode(from_hex(BASE_Y), 0)
+            origin = point_from(code.decode(BASE_Y), 0)
         }
         out origin
     }
@@ -148,15 +142,15 @@ Ed25519 = Box {
     }
 
     skill public_of(seed) {
-        out encode(times(group.get(secret(seed), 0), base()))
+        out point_bytes(times(group.get(secret(seed), 0), base()))
     }
 
     skill sign(seed, message) {
         @parts = secret(seed)
         @a = group.get(parts, 0)
-        @public = encode(times(a, base()))
+        @public = point_bytes(times(a, base()))
         @r = group.get(math.split(scalar(hash.digest(bytes.joined([group.get(parts, 1), message])), 0, 64), constant(3)), 1)
-        @big_r = encode(times(r, base()))
+        @big_r = point_bytes(times(r, base()))
         @k = group.get(math.split(scalar(hash.digest(bytes.joined([big_r, public, message])), 0, 64), constant(3)), 1)
         @s = group.get(math.split(math.sum(r, math.product(k, a)), constant(3)), 1)
         out bytes.joined([big_r, math.number_bytes(s, 32, no)])
@@ -170,15 +164,15 @@ Ed25519 = Box {
         ((math.order(s, constant(3)) < 0) == no) {
             out no
         }
-        @point_a = decode(public, 0) rescue |err| {
+        @point_a = point_from(public, 0) rescue |err| {
             out no
         }
-        @point_r = decode(signature, 0) rescue |err| {
+        @point_r = point_from(signature, 0) rescue |err| {
             out no
         }
         @k = group.get(math.split(scalar(hash.digest(bytes.joined([bytes.slice(signature, 0, 32), public, message])), 0, 64), constant(3)), 1)
-        @left = encode(times(s, base()))
-        @right = encode(plus(point_r, times(k, point_a)))
+        @left = point_bytes(times(s, base()))
+        @right = point_bytes(plus(point_r, times(k, point_a)))
         drum (32) {
             ((bytes.get(left, beat) == bytes.get(right, beat)) == no) {
                 out no
