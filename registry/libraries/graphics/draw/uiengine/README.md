@@ -79,7 +79,7 @@ UIEngine — библиотека реестра (`git@github.com:zephyr-m/salti
 - `registry/libraries/graphics/draw/uiengine/jtml/atom.saltic` — атомы: виды узлов, Node, конструкторы.
 - `registry/libraries/graphics/draw/uiengine/jtml/slider.saltic` — ползунок без дерева: пределы, шаг, щелчок,
   рисунок.
-- `registry/libraries/graphics/draw/uiengine/jtml/read/` — текст JTML → дерево атомов (main; дети properties, residents, charts).
+- `registry/libraries/graphics/draw/uiengine/jtml/read/` — текст JTML → дерево атомов (main; дети properties, residents, charts, plots).
 - `registry/libraries/graphics/draw/uiengine/jtml/reader.saltic` — разбор JSON-подмножества (переехал из
   uiengine).
 - Проверка — `uiengine/checks/jtml.saltic` (разбор, жители) и `uiengine/checks/line.saltic` (атом LINE).
@@ -100,6 +100,8 @@ UIEngine — библиотека реестра (`git@github.com:zephyr-m/salti
            "at": [x, y] (свободное место от угла внутренности родителя, вне раскладки),
            "scroll": "x" | "y" | "xy" (окно прокрутки), "offset_x", "offset_y" (сдвиг детей),
            "share", "whole", "chart" (полоска-доля: длину считает атлас — jtml/read/charts),
+           "plot": {"points": [числа], "ceiling", "tone", "border"} (ломаная по значениям:
+           точки считает атлас — jtml/read/plots; нужны width и height),
            "justify": "start" | "center" |
            "end" | "between", "align": "start" | "center" | "end" | "stretch",
            "children": [узлы]
@@ -211,18 +213,25 @@ LINE (draw/lines): тело — четырёхугольник толщиной 
 
 Счётчик кадров (uiengine 48, решение автора 07.12.2026: один житель вместо трёх
 самодельных — пульт, Тессеракт, Сцена) — житель `frame-counter` (3-й этаж: pane,
-readout, hint, gap, mono-cut; столбики — bar в слоте `bars`) и его хозяин
-`library/frames.saltic`: `Frames {}` копит кадры — `frame_counted([[имя, мс], …])`
-(кадр — сумма частей, к/с — за прошлую секунду, история — `SPAN` кадров по кругу) — и
-отдаёт JTML жителя `frame_jtml(x, y)` размером `frames.WIDE × frames.HIGH`:
+readout, hint, gap, trend, mono-cut) и его хозяин `library/frames.saltic`: `Frames {}`
+копит кадры — `frame_counted([[имя, мс], …])` (кадр — сумма частей, к/с — за прошлую
+секунду, история — `SPAN` кадров по кругу, `history()` — их мс, старые первыми) — и
+отдаёт JTML жителя `frame_jtml(x, y)` размером `frames.WIDE × frames.HIGH`. История —
+ломаная `trend` (uiengine 49, решение автора 07.12.2026: «как в диспетчере задач» вместо
+92 столбиков `bar`) с потолком `CEILING` мс; цвет — по худшему кадру истории: до 16 мс
+`accent`, до 33 — `mustard`, дольше — `down`:
 
 ```json
 {"frame-counter": {"at": [1084, 768], "width": 300, "height": 116, "rate": 59,
-  "cost": 17, "bars": [{"bar": {"width": 2, "height": 11, "tone": "mustard", "radius": 0}}],
+  "cost": 17, "points": [12, 9, 31, 17], "ceiling": 50, "span": 276, "tone": "mustard",
   "split": "текст и разбор 6 · мерка 3 · места 2 · стрелки 0 · рисунок 6"}}
 ```
 
-Проверка — `checks/frames.saltic`.
+Житель `trend` (2-й этаж) — ломаная по значениям: `{"trend": {"points": [числа],
+"ceiling": 0, "width", "height", "tone"}}`; ceiling 0 — по наибольшему значению; под
+графиком — тонкая черта `line`. Точки считает атлас (box `plot`, jtml/read/plots).
+
+Проверки — `checks/frames.saltic`, `checks/trend.saltic`.
 
 ## Старый uiengine
 
