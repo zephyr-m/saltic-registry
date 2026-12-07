@@ -1,0 +1,113 @@
+-- intel_gpu/linux/finder — найти узел рендера видеокарты Intel: перебрать
+-- /dev/dri/renderD128 … (RENDER_FIRST, RENDER_COUNT узлов); свой — тот, у кого
+-- в sysfs device/vendor — Intel (0x8086, VENDOR_INTEL), и драйвер ядра по
+-- DRM_IOCTL_VERSION — i915 (DRIVER). Чужой (NVIDIA, AMD, xe) пропускается,
+-- не открываясь (vendor) или закрываясь сразу (драйвер).
+--
+-- render_open(args) -> дескриптор открытого узла Intel; NoIntelGpu — ни одного;
+--     File — отказ ядра на узле Intel (права, занято) — в лицо, не пропуском
+-- intel_at(index, args) -> дескриптор renderD<index>; NoNode — узла нет,
+--     NotIntel — узел чужой; File — отказ ядра
+-- Внутри: driver_is_i915(fd, args) -> yes, если имя драйвера — DRIVER;
+--     vendor_of(index) -> число из sysfs; File — нет файла; hex_number(text) ->
+--     число из «0x8086» (до первого чужого знака)
+-- VERSION_AT, NAME_AT — место struct drm_version и имени в странице args
+
+use io.file
+use core.str
+use core.num
+use core.mem
+use core.usize
+use core.address
+use core.socket
+use core.device
+use registry.adapters.pci.intel_gpu.intel_gpu.linux.ioctl
+
+VENDOR_INTEL = 32902
+DRIVER = "i915"
+RENDER_FIRST = 128
+RENDER_COUNT = 8
+DRM_VERSION = 3225445376
+VERSION_AT = 3840
+VERSION_BYTES = 64
+NAME_AT = 3904
+NAME_BYTES = 16
+
+Finder = Box {
+    ioctl_ops = Ioctl {}
+
+    skill hex_number(text) {
+        @value = 0
+        @from = 0
+        (str.starts_with(text, "0x") == yes) {
+            from = 2
+        }
+        @going = yes
+        drum (str.bytes(text) - from) {
+            (going == yes) {
+                @digit = num.hex_value(str.get(text, from + beat)) rescue |err| { -1 }
+                (digit < 0) {
+                    going = no
+                }
+                (digit >= 0) {
+                    value = value * 16 + digit
+                }
+            }
+        }
+        out value
+    }
+
+    skill vendor_of(index) {
+        out hex_number(file.read("/sys/class/drm/renderD{index}/device/vendor"))
+    }
+
+    skill driver_is_i915(fd, args) {
+        ioctl_ops.args_clean(args, VERSION_AT, VERSION_BYTES + NAME_BYTES)
+        ioctl_ops.args_put(args, VERSION_AT + 16, NAME_BYTES)
+        ioctl_ops.args_put(args, VERSION_AT + 24, args + NAME_AT)
+        device.control(fd, DRM_VERSION, args + VERSION_AT)
+        ((ioctl_ops.args_take(args, VERSION_AT + 16) == str.bytes(DRIVER)) == no) {
+            out no
+        }
+        drum (str.bytes(DRIVER)) {
+            ((num.from(mem.load8(address.from(args), usize.from(NAME_AT + beat))) == str.byte(DRIVER, beat)) == no) {
+                out no
+            }
+        }
+        out yes
+    }
+
+    skill intel_at(index, args) {
+        @vendor = vendor_of(index) rescue |err| {
+            out error.NoNode
+        }
+        ((vendor == VENDOR_INTEL) == no) {
+            out error.NotIntel
+        }
+        @fd = device.open("/dev/dri/renderD{index}")
+        (driver_is_i915(fd, args) == no) {
+            socket.close(fd)
+            out error.NotIntel
+        }
+        out fd
+    }
+
+    skill render_open(args) {
+        drum (RENDER_COUNT) {
+            @skipped = no
+            @fd = intel_at(RENDER_FIRST + beat, args) rescue |err| {
+                ((err == error.NoNode) ○○ (err == error.NotIntel)) {
+                    skipped = yes
+                }
+                (skipped == no) {
+                    out err
+                }
+                -1
+            }
+            (skipped == no) {
+                out fd
+            }
+        }
+        out error.NoIntelGpu
+    }
+}
