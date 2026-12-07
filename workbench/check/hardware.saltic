@@ -1,0 +1,68 @@
+-- hardware — прогон проверок железа пакетов реестра: каждый
+-- registry/**/hardware/*.saltic с program() собирается родным x86-64 и
+-- запускается из корня реестра, по одной (железо — одно: видеокарта, окно
+-- Wayland). Страж checks их не берёт (его шаблон — checks/), pre-push — тоже:
+-- это проверки, которым нужна своя машина. Нет железа — проверка сама пишет
+-- «пропущено: причина» и выходит зелёной. SALTIC_SCRATCH — своя чистая папка
+-- у каждой (RUN), как у checks. Вывод — на экран целиком; в конце — итог.
+--
+-- program() -> none; HardwareFailed (упавшие — списком), NoSalticHome
+-- BUILD — папка собранного; RUN — чистые папки прогона; HEAP — куча проверки;
+--     HOME_KEY — переменная дома Saltic
+
+use io
+use core.str
+use core.group
+use core.process
+
+BUILD = ".cache/build/hardware"
+RUN = ".cache/build/hardware-run"
+HEAP = "268435456"
+HOME_KEY = "SALTIC_HOME"
+
+program() {
+    @saltic = process.variable(HOME_KEY) rescue |err| {
+        io.show("hardware: нет SALTIC_HOME — дом Saltic задаёт justfile реестра")
+        out error.NoSalticHome
+    }
+    @here = process.capture(["pwd"], "", [])
+    @root = str.slice(here.output, 0, str.bytes(here.output) - 1)
+    process.run(["rm", "-rf", RUN], "", [])
+    process.run(["mkdir", "-p", BUILD], "", [])
+    @listed = process.capture(["git", "ls-files", "-co", "--exclude-standard", "registry/*/hardware/*.saltic"], "", [])
+    @paths = group.without(str.lines(listed.output), "")
+    @failed = []
+    drum (paths) {
+        @path = group.get(paths, beat)
+        @name = str.join(str.split(str.slice(path, 0, str.bytes(path) - 7), "/"), "_")
+        @binary = "{root}/{BUILD}/{name}"
+        @scratch = "{root}/{RUN}/{name}"
+        process.run(["mkdir", "-p", scratch], "", [])
+        io.show("== {path}")
+        @built = process.capture(["{saltic}/bootstrap/saltic", path, binary, HEAP, "x86_64"], "", [])
+        ((built.code == 0) == no) {
+            io.show(built.output)
+            io.show("hardware: не собралась")
+            failed = group.add(failed, path)
+        }
+        (built.code == 0) {
+            @ran = process.capture([binary], "", ["SALTIC_SCRATCH={scratch}"])
+            io.show(ran.output)
+            ((ran.code == 0) == no) {
+                io.show("hardware: упала, код {ran.code}")
+                failed = group.add(failed, path)
+            }
+        }
+    }
+    @total = group.count(paths)
+    @fallen = group.count(failed)
+    (fallen > 0) {
+        io.show("hardware: из {total} упало {fallen}:")
+        drum (failed) {
+            @entry = group.get(failed, beat)
+            io.show("  {entry}")
+        }
+        out error.HardwareFailed
+    }
+    out io.show("hardware: все {total} прошли")
+}

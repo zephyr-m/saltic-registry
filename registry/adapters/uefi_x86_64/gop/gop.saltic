@@ -3,8 +3,9 @@
 -- буфер — такой же холст в обычной памяти: всё рисуется в него, а present
 -- копирует в видеопамять только изменившиеся куски строк (CopyMem прошивки).
 -- Запись в видеопамять в разы дороже записи в ОЗУ, и экран не мигает. Буфер,
--- размеченный для блиттера видеокарты (intel_gpu), заливается и показывается
--- ею. Переехал из Saltic os/screen/graphics 22.11.2026.
+-- размеченный для блиттера видеокарты (intel_gpu), показывается ею, а крупные
+-- заливки делает рука intel_gpu.Hand в screen.accel (graphics.gfx_fill зовёт её
+-- сам, 07.12.2026). Переехал из Saltic os/screen/graphics 22.11.2026.
 --
 -- gop_open(base) -> Screen видеопамяти — средняя половина ширины; NoGraphics.
 --     Левая четверть — сетевой журнал, правая — системная панель; программы
@@ -14,8 +15,6 @@
 -- canvas_at(base, place, width, height, like) -> Screen в обычной памяти place
 --     (stride = width, формат как у like) — рисовать панель без мерцания
 -- gop_put(base, canvas, whole, left) — холст на экран whole с колонки left
--- gop_fill(screen, x, y, width, height, value) — у размеченного буфера от BIG
---     точек — блиттером видеокарты, иначе graphics.fill
 -- Frames — front (видеопамять), back (рисовать сюда), last (что сейчас на экране)
 -- open_frames(base) -> Frames; MemoryExhausted
 -- present(frames) -> текст «строк N, пикселей M» — показать дельту; с
@@ -37,6 +36,7 @@ use registry.libraries.graphics.draw.graphics.graphics
 use registry.adapters.uefi_x86_64.firmware.firmware
 use registry.adapters.uefi_x86_64.firmware.firmware.uefi
 use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.hand
 
 BOOT_LOCATE_PROTOCOL = 320
 GOP_GUID = [222, 169, 66, 144, 220, 35, 56, 74, 150, 251, 122, 222, 208, 128, 81, 106]
@@ -47,7 +47,6 @@ INFO_WIDTH = 4
 INFO_HEIGHT = 8
 INFO_FORMAT = 12
 INFO_STRIDE = 32
-BIG = 4096
 PAGE_BYTES = 4096
 BOOT_COPY_MEM = 352
 SIDE_SHARE = 4
@@ -129,39 +128,6 @@ Gop = Box {
         }
     }
 
-    skill gop_fill(screen, x0, y0, width0, height0, value) {
-        @x = x0
-        @y = y0
-        @width = width0
-        @height = height0
-        (x < 0) {
-            width = width + x
-            x = 0
-        }
-        (y < 0) {
-            height = height + y
-            y = 0
-        }
-        (x + width > screen.width) {
-            width = screen.width - x
-        }
-        (y + height > screen.height) {
-            height = screen.height - y
-        }
-        (width <= 0) {
-            out none
-        }
-        (height <= 0) {
-            out none
-        }
-        ((group.count(screen.accel) > 0) ○ (width * height >= BIG)) {
-            @gpu = group.get(screen.accel, 0)
-            intel_gpu_ops.gpu_fill(gpu, screen.frame, screen.stride * graphics.PIXEL_BYTES, x, y, width, height, value)
-            out intel_gpu_ops.wait(gpu)
-        }
-        out graphics_ops.gfx_fill(screen, x, y, width, height, value)
-    }
-
     skill buffer_pages(front) {
         out (front.stride * front.height * graphics.PIXEL_BYTES + PAGE_BYTES - 1) / PAGE_BYTES
     }
@@ -173,7 +139,9 @@ Gop = Box {
         (gpu) |gpu| {
             @mapped = intel_gpu_ops.map_identity(gpu, place, buffer_pages(front)) rescue |err| { -1 }
             (mapped == place) {
-                accel = [gpu]
+                accel = [Hand {
+                    gpu = gpu
+                }]
             }
         }
         out graphics.Screen {
@@ -189,9 +157,9 @@ Gop = Box {
 
     skill gop_push(base, to, from) {
         (group.count(from.accel) > 0) {
-            @gpu = group.get(from.accel, 0)
+            @blitter = group.get(from.accel, 0)
             (from.vsync == yes) {
-                intel_gpu_ops.wait_vblank(gpu)
+                intel_gpu_ops.wait_vblank(blitter.gpu)
             }
         }
         out copy_rect(base, to, from, 0, 0, from.width, from.height)
@@ -204,7 +172,8 @@ Gop = Box {
             }
             out none
         }
-        @gpu = group.get(from.accel, 0)
+        @blitter = group.get(from.accel, 0)
+        @gpu = blitter.gpu
         @target = to.frame
         (group.count(to.accel) == 0) {
             (to.frame < gpu.aperture) {

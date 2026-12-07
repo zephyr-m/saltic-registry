@@ -1,0 +1,45 @@
+-- hand — рука видеокарты для холста graphics (07.12.2026): кто открыл холст на
+-- буфере видеокарты (gop на UEFI, wayland gpu_frame на Linux), кладёт руку в
+-- screen.accel, и graphics.gfx_fill отдаёт ей прямоугольник. Рука решает сама:
+-- крупный — блиттер (IntelGpu.gpu_fill по screen.frame — адресу буфера у
+-- видеокарты — и ждать исполнения), мелкий — процессор (gfx_cpu_fill).
+-- BIG = 4096 точек (как было у gop.gop_fill): 16 КБ процессор пишет быстрее, чем
+-- порция блиттера проходит ядро и кольцо туда и обратно.
+-- Ждём после каждой заливки: иначе процессор (текст, растры) нарисует поверх
+-- раньше, чем блиттер — под.
+--
+-- Hand { gpu, name, poured, painted } — открытая видеокарта (IntelGpu.gpu_open);
+--     name — кто рисует (видно в журнале и пробнике); poured — заливок блиттером,
+--     painted — процессором
+-- pour(screen, x, y, width, height, value) — прямоугольник, обрезанный по краям холста
+
+use core.group
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.adapters.pci.intel_gpu.intel_gpu
+
+BIG = 4096
+
+Hand = Box {
+    gpu_ops = intel_gpu.IntelGpu {},
+    graphics_ops = Graphics {},
+    gpu = 0,
+    name = "блиттер Intel",
+    poured = 0,
+    painted = 0
+
+    skill pour(screen, x, y, width, height, value) {
+        @part = graphics_ops.gfx_clip(screen, x, y, width, height)
+        (group.count(part) == 0) {
+            out none
+        }
+        @wide = group.get(part, 2)
+        @tall = group.get(part, 3)
+        (wide * tall < BIG) {
+            painted = painted + 1
+            out graphics_ops.gfx_cpu_fill(screen, x, y, width, height, value)
+        }
+        poured = poured + 1
+        gpu_ops.gpu_fill(gpu, screen.frame, screen.stride * graphics.PIXEL_BYTES, group.get(part, 0), group.get(part, 1), wide, tall, value)
+        out gpu_ops.wait(gpu)
+    }
+}

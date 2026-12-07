@@ -1,0 +1,149 @@
+-- jtml_gpu — пробник 4б: дерево JTML из прямоугольников на буфере видеокарты.
+-- Холст окна — gpu_frame.frame_screen с рукой intel_gpu.Hand: graphics.gfx_fill
+-- отдаёт ей прямоугольники, крупные (фон, панель) заливает блиттер, мелкие
+-- (квадраты, рамка по 1 точке) — процессор. То же дерево на холсте без руки
+-- (memfd) рисует один процессор — точки обоих холстов должны совпасть все.
+-- Потом окно Wayland показывает буфер видеокарты без копии (gpu_frame).
+--
+-- Trial — canvas_cpu() -> холст в memfd без руки; apart(a, b) -> точек, где
+--     холсты расходятся; page() -> текст дерева JTML
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.usize
+use core.address
+use core.bytes
+use core.group
+use core.str
+use core.time
+use core.descriptor
+use craft.mantis
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.uiengine.jtml
+use registry.libraries.graphics.draw.uiengine.jtml.read
+use registry.libraries.graphics.draw.uiengine.draw.atoms
+use registry.libraries.graphics.draw.uiengine.themes
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.hand
+use registry.adapters.linux.wayland.wayland.screen
+use registry.adapters.linux.wayland.wayland.wire
+use registry.adapters.linux.wayland.wayland.talk
+use registry.adapters.linux.wayland.wayland.gpu_frame
+
+WIDE = 640
+TALL = 400
+HOLD_MS = 2000
+
+Trial = Box {
+    read_ops = Read {},
+    jtml_ops = Jtml {},
+    atoms_ops = Atoms {}
+
+    skill canvas_cpu() {
+        @fd = descriptor.memory("jtml-cpu")
+        descriptor.resize(fd, WIDE * TALL * graphics.PIXEL_BYTES)
+        out graphics.Screen {
+            width = WIDE,
+            height = TALL,
+            stride = WIDE,
+            format = graphics.FORMAT_BGR,
+            frame = 0,
+            memory = descriptor.map(fd, WIDE * TALL * graphics.PIXEL_BYTES, 0),
+            accel = [],
+            vsync = no
+        }
+    }
+
+    skill drawn(canvas, palette) {
+        @runtime = jtml_ops.mount(canvas, atoms_ops.fitted(read_ops.sheet_page(page()), no, palette))
+        out atoms_ops.ui_draw(canvas, runtime, palette)
+    }
+
+    skill apart(a, b) {
+        @left = address.from(a.memory)
+        @right = address.from(b.memory)
+        @count = 0
+        drum (WIDE * TALL) {
+            @one = num.from(mem.load32(left, usize.from(beat * 4))) % 16777216
+            @other = num.from(mem.load32(right, usize.from(beat * 4))) % 16777216
+            ((one == other) == no) {
+                count = count + 1
+            }
+        }
+        out count
+    }
+
+    skill page() {
+        out "\{\"box\": \{\"flow\": \"column\", \"padding\": 20, \"gap\": 16, \"children\": [\{\"box\": \{\"width\": 400, \"height\": 160, \"tone\": \"panel\", \"children\": []\}\}, \{\"box\": \{\"flow\": \"row\", \"gap\": 12, \"children\": [\{\"box\": \{\"width\": 40, \"height\": 40, \"tone\": \"accent\", \"children\": []\}\}, \{\"box\": \{\"width\": 40, \"height\": 40, \"tone\": \"up\", \"children\": []\}\}, \{\"box\": \{\"width\": 200, \"height\": 60, \"tone\": \"down\", \"children\": []\}\}]\}\}, \{\"box\": \{\"width\": 300, \"height\": 50, \"border\": 1, \"tone\": \"ink\", \"children\": []\}\}]\}\}"
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = Trial {}
+    @themes_ops = Themes {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @canvas = gpu_ops.buffer(node, WIDE * TALL * graphics.PIXEL_BYTES)
+    @talk_ops = Talk {}
+    (str.bytes(talk_ops.socket_path()) == 0) {
+        out io.show("пропущено: нет Wayland (WAYLAND_DISPLAY не задан)")
+    }
+    @screen_ops = Screen {}
+    @opened = screen_ops.wayland_sized("Saltic — JTML блиттером", WIDE, TALL)
+    exam.equal("окно Wayland открыто", group.count(opened), 2)
+    @link = group.get(opened, 1)
+    @frame = gpu_frame.GpuFrame {
+        link = link,
+        width = WIDE,
+        height = TALL
+    }
+    @blitter = Hand {
+        gpu = node
+    }
+    @gpu_canvas = frame.frame_screen(canvas, [blitter])
+    @cpu_canvas = trial.canvas_cpu()
+    @began = time.now()
+    trial.drawn(gpu_canvas, themes_ops.theme_named("soft", gpu_canvas))
+    @gpu_ms = time.now() - began
+    began = time.now()
+    trial.drawn(cpu_canvas, themes_ops.theme_named("soft", cpu_canvas))
+    @cpu_ms = time.now() - began
+    @who = blitter.name
+    @poured = blitter.poured
+    @painted = blitter.painted
+    io.show("рука «{who}»: блиттером {poured}, процессором {painted}; кадр с рукой {gpu_ms} мс, без руки {cpu_ms} мс")
+    exam.confirms("крупные прямоугольники залил блиттер", (poured > 0))
+    exam.confirms("мелкие прямоугольники залил процессор", (painted > 0))
+    exam.equal("все 256 000 точек: с рукой — как одним процессором", trial.apart(gpu_canvas, cpu_canvas), 0)
+    frame.show_gpu_frame(canvas)
+    @wire_ops = Wire {}
+    link.way_synced = no
+    @sync = wire_ops.request(screen.DISPLAY, 0, 12)
+    wire_ops.put32(sync, 8, screen.CALLBACK)
+    descriptor.write(link.way_fd, sync, bytes.count(sync))
+    @packet = bytes.new(8192)
+    @hold = bytes.new(4096)
+    @joined = bytes.new(12288)
+    screen_ops.roundtrip(link, packet, hold, joined, yes)
+    exam.confirms("композитор принял кадр видеокарты", link.way_synced)
+    @reason = link.way_error
+    exam.equal("причины отказа нет", reason, "")
+    @shown = time.now()
+    always {
+        (time.now() - shown > HOLD_MS) {
+            leave
+        }
+        screen_ops.pump(link, packet, hold, joined)
+        time.sleep(20)
+    }
+    exam.denies("окно прожило {HOLD_MS} мс без отказа", link.way_failed)
+    out exam.done()
+}

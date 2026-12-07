@@ -1,0 +1,126 @@
+-- math — счёт ядра EU Gen12: MOV, ADD, MUL, MAD и MATH над местами registers
+-- (PRM Tiger Lake, том 2d «EU_INSTRUCTION_BASIC_ONE_SRC» — mov, «…TWO_SRC» —
+-- add, mul, «…THREE_SRC» — mad, «EU_INSTRUCTION_MATH»; том 2b «MathFC»,
+-- «TernaryDataType», «TernaryVertStride»). Непосредственное число — только у
+-- последнего источника (у mov — у единственного); mad — только float из регистров.
+--
+-- Math { channels, unmasked } — сколько каналов у следующих команд (8 — SIMD8) и
+--     без ли маски каналов
+-- alu(opcode, dst, sources, waits) -> слова команды: один источник — mov, два —
+--     add / mul, три — mad (dst = src0 + src1 × src2); ImmediateFirst, NoTernaryImmediate
+-- math(function, dst, sources, waits) -> слова MATH (function — INV: 1 / src0)
+-- Внутри: dst_fields, source_fields — поля мест одно- и двухисточниковых
+--     команд; ternary_fields — поля mad; INV — код функции
+
+use core.group
+use registry.machines.gpu.intel_xe.intel_xe.registers
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+
+INV = 1
+TERNARY_F = 2
+
+Math = Box {
+    instruction_ops = Instruction {},
+    registers_ops = Registers {},
+    channels = 8,
+    unmasked = no
+
+    skill dst_fields(words, dst) {
+        @made = instruction_ops.field(words, 63, 50, registers_ops.direct(dst))
+        made = instruction_ops.field(made, 49, 48, registers_ops.stride_code(dst.horizontal))
+        out instruction_ops.field(made, 39, 36, dst.type)
+    }
+
+    skill source_fields(words, place, second) {
+        @made = words
+        (place.given == yes) {
+            (second == yes) {
+                made = instruction_ops.field(made, 47, 47, 1)
+            }
+            (second == no) {
+                made = instruction_ops.field(made, 46, 46, 1)
+            }
+            made = instruction_ops.field(made, 127, 96, place.value)
+            (second == yes) {
+                out instruction_ops.field(made, 91, 88, place.type)
+            }
+            out instruction_ops.field(made, 43, 40, place.type)
+        }
+        (second == yes) {
+            made = instruction_ops.field(made, 111, 98, registers_ops.direct(place))
+            made = instruction_ops.field(made, 119, 116, registers_ops.stride_code(place.vertical))
+            made = instruction_ops.field(made, 115, 113, registers_ops.width_code(place.width))
+            made = instruction_ops.field(made, 97, 96, registers_ops.stride_code(place.horizontal))
+            out instruction_ops.field(made, 91, 88, place.type)
+        }
+        made = instruction_ops.field(made, 79, 66, registers_ops.direct(place))
+        made = instruction_ops.field(made, 87, 84, registers_ops.stride_code(place.vertical))
+        made = instruction_ops.field(made, 83, 81, registers_ops.width_code(place.width))
+        made = instruction_ops.field(made, 65, 64, registers_ops.stride_code(place.horizontal))
+        out instruction_ops.field(made, 43, 40, place.type)
+    }
+
+    skill ternary_fields(words, dst, sources) {
+        @first = group.get(sources, 0)
+        @second = group.get(sources, 1)
+        @third = group.get(sources, 2)
+        @made = instruction_ops.field(words, 63, 50, registers_ops.direct(dst))
+        made = instruction_ops.field(made, 39, 36, 8 + TERNARY_F)
+        made = instruction_ops.field(made, 79, 66, registers_ops.direct(first))
+        made = instruction_ops.field(made, 65, 64, registers_ops.stride_code(first.horizontal))
+        made = instruction_ops.field(made, 43, 40, TERNARY_F + ternary_stride(first) / 2 * 8)
+        made = instruction_ops.field(made, 35, 35, ternary_stride(first) % 2)
+        made = instruction_ops.field(made, 111, 98, registers_ops.direct(second))
+        made = instruction_ops.field(made, 97, 96, registers_ops.stride_code(second.horizontal))
+        made = instruction_ops.field(made, 91, 88, TERNARY_F + ternary_stride(second) / 2 * 8)
+        made = instruction_ops.field(made, 83, 83, ternary_stride(second) % 2)
+        made = instruction_ops.field(made, 127, 114, registers_ops.direct(third))
+        made = instruction_ops.field(made, 113, 112, registers_ops.stride_code(third.horizontal))
+        out instruction_ops.field(made, 82, 80, TERNARY_F)
+    }
+
+    skill ternary_stride(place) {
+        pick {
+            (place.vertical == 0) {
+                out 0
+            }
+            (place.vertical == 1) {
+                out 1
+            }
+            (place.vertical == 4) {
+                out 2
+            }
+        }
+        out 3
+    }
+
+    skill alu(opcode, dst, sources, waits) {
+        @count = group.count(sources)
+        @made = instruction_ops.header(instruction_ops.blank(), opcode, waits)
+        made = instruction_ops.controls(made, channels, unmasked)
+        (count == 3) {
+            drum (sources) {
+                @each = group.get(sources, beat)
+                (each.given == yes) {
+                    out error.NoTernaryImmediate
+                }
+            }
+            out ternary_fields(made, dst, sources)
+        }
+        made = dst_fields(made, dst)
+        @first = group.get(sources, 0)
+        (count == 1) {
+            out source_fields(made, first, no)
+        }
+        (first.given == yes) {
+            out error.ImmediateFirst
+        }
+        made = source_fields(made, first, no)
+        out source_fields(made, group.get(sources, 1), yes)
+    }
+
+    skill math(function, dst, sources, waits) {
+        @made = alu(instruction.MATH, dst, sources, waits)
+        out instruction_ops.field(made, 95, 92, function)
+    }
+}

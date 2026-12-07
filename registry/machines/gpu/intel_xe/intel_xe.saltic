@@ -1,0 +1,89 @@
+-- intel_xe — машина «ядро EU» видеокарты Intel Gen12 (Xe-LP: Tiger Lake, Alder
+-- Lake): свой ассемблер шейдеров. Что такое ядро EU: в видеокарте десятки
+-- исполнительных блоков (EU), у каждого — потоки со своими 128 регистрами по 32
+-- байта (r0…r127). Конвейер (вершины, точки) или GPGPU запускает поток на
+-- каждые 8 или 16 точек, кладёт входные данные в первые регистры и исполняет
+-- ядро — программу из команд по 128 бит: одна команда считает сразу все каналы
+-- (SIMD8, SIMD16). Результат ядро отдаёт посылкой (send) общей функции: в
+-- картинку, в URB для следующей ступени; последняя посылка кончает поток (EOT).
+-- Порядок команд ядро держит само (order, у Intel — SWSB). Машина о драйвере не
+-- знает: драйвер (intel_gpu) берёт слова ядра и кладёт их в память видеокарты.
+-- Источник — только открытые PRM Intel (Tiger Lake, 12.21; ссылки в шапках детей).
+--
+-- Assembler — лицо машины:
+--     vector(reg, type) / scalar(reg, sub, type) / constant(value, type) /
+--         void(type) -> места (registers)
+--     simd(channels, unmasked) — каналы следующих команд (8, 16) и без маски ли
+--     alu(opcode, dst, sources, waits) -> слова: mov, add, mul, mad (instruction.MOV …)
+--     math(function, dst, sources, waits) -> слова MATH (math.INV)
+--     mail(note, waits) -> слова SEND (send.Note)
+--     sync_op(function, waits) / nop_op(waits) -> слова SYNC / NOP
+--     assemble(steps) -> слова программы; kernel_bytes(words) -> core.bytes
+-- Байт порядка (waits) — Order (intel_xe/order): after, token, written, read_done, paired
+
+use registry.machines.gpu.intel_xe.intel_xe.registers
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+use registry.machines.gpu.intel_xe.intel_xe.math
+use registry.machines.gpu.intel_xe.intel_xe.send
+use registry.machines.gpu.intel_xe.intel_xe.order
+use registry.machines.gpu.intel_xe.intel_xe.kernel
+
+Assembler = Box {
+    registers_ops = Registers {},
+    math_ops = Math {},
+    send_ops = Send {},
+    order_ops = Order {},
+    kernel_ops = Kernel {}
+
+    skill vector(reg, type) {
+        out registers_ops.vector(reg, type)
+    }
+
+    skill scalar(reg, sub, type) {
+        out registers_ops.scalar(reg, sub, type)
+    }
+
+    skill constant(value, type) {
+        out registers_ops.constant(value, type)
+    }
+
+    skill void(type) {
+        out registers_ops.void(type)
+    }
+
+    skill simd(channels, unmasked) {
+        math_ops.channels = channels
+        math_ops.unmasked = unmasked
+        send_ops.channels = channels
+        send_ops.unmasked = unmasked
+        out none
+    }
+
+    skill alu(opcode, dst, sources, waits) {
+        out math_ops.alu(opcode, dst, sources, waits)
+    }
+
+    skill math(function, dst, sources, waits) {
+        out math_ops.math(function, dst, sources, waits)
+    }
+
+    skill mail(note, waits) {
+        out send_ops.mail(note, waits)
+    }
+
+    skill sync_op(function, waits) {
+        out order_ops.sync_op(function, waits)
+    }
+
+    skill nop_op(waits) {
+        out order_ops.nop_op(waits)
+    }
+
+    skill assemble(steps) {
+        out kernel_ops.assemble(steps)
+    }
+
+    skill kernel_bytes(words) {
+        out kernel_ops.kernel_bytes(words)
+    }
+}

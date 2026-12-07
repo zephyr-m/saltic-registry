@@ -1,0 +1,84 @@
+-- words — слова команд ассемблера EU Gen12 против таблиц PRM (Tiger Lake 12.21,
+-- том 2d: EU_INSTRUCTION_BASIC_ONE_SRC / TWO_SRC / THREE_SRC / MATH / SEND /
+-- SYNC / NOP, Header, SWSB, DirectOperand; том 2b — коды полей; том 9 — коды
+-- операций). Каждое ожидаемое слово сложено вручную из полей таблиц PRM (поле →
+-- его биты, значение из перечисления), без чужих ассемблеров и дизассемблеров.
+--
+-- Trial — hex(words) -> «0x… 0x… 0x… 0x…» для сравнения и показа
+-- program() -> none; TestsFailed
+
+use core.group
+use core.num
+use core.str
+use core.bytes
+use craft.mantis
+use registry.machines.gpu.intel_xe.intel_xe
+use registry.machines.gpu.intel_xe.intel_xe.registers
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+use registry.machines.gpu.intel_xe.intel_xe.math
+use registry.machines.gpu.intel_xe.intel_xe.send
+use registry.machines.gpu.intel_xe.intel_xe.order
+
+Trial = Box {
+    skill hex(words) {
+        @text = ""
+        drum (words) {
+            @word = group.get(words, beat)
+            @digits = ""
+            drum (8) {
+                @digit = num.hex_char(word % 16)
+                digits = "{digit}{digits}"
+                word = word / 16
+            }
+            (beat > 0) {
+                text = "{text} "
+            }
+            @upper = str.upper(digits)
+            text = "{text}0x{upper}"
+        }
+        out text
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = Trial {}
+    @xe = intel_xe.Assembler {}
+    @order_ops = Order {}
+    @one = xe.constant(1065353216, registers.F)
+    @mov = xe.alu(instruction.MOV, xe.vector(10, registers.F), [one], order_ops.after(0))
+    exam.equal("mov (8) r10:f 1.0:f", trial.hex(mov), "0x00030061 0x0A054AA0 0x00000000 0x3F800000")
+    @add = xe.alu(instruction.ADD, xe.vector(12, registers.F), [xe.vector(10, registers.F), xe.vector(11, registers.F)], order_ops.after(1))
+    exam.equal("add (8) r12:f r10:f r11:f, ждать @1", trial.hex(add), "0x00030140 0x0C050AA0 0x0A460A05 0x00460B05")
+    @mad = xe.alu(instruction.MAD, xe.vector(20, registers.F), [xe.vector(21, registers.F), xe.scalar(22, 4, registers.F), xe.vector(23, registers.F)], order_ops.after(0))
+    exam.equal("mad (8) r20:f r21:f r22.1<0;1,0>:f r23:f", trial.hex(mad), "0x0003005B 0x14040AA8 0x02021505 0x17051624")
+    @inverse = xe.math(math.INV, xe.vector(30, registers.F), [xe.vector(31, registers.F)], order_ops.after(0))
+    exam.equal("math.inv (8) r30:f r31:f", trial.hex(inverse), "0x00030038 0x1E050AA0 0x10461F05 0x00000000")
+    xe.simd(8, yes)
+    @note = send.Note {
+        sfid = send.SFID_URB,
+        function = 7,
+        mlen = 2,
+        header = yes,
+        payload = 112,
+        ending = yes
+    }
+    @mailed = xe.mail(note, order_ops.after(0))
+    exam.equal("send (8) null r112 URB, mlen 2, заголовок, EOT, без маски", trial.hex(mailed), "0x80030031 0x00000004 0x600E7014 0x02000000")
+    exam.equal("sync.allwr", trial.hex(xe.sync_op(order.SYNC_ALL_WRITTEN, order_ops.after(0))), "0x80000001 0x00000000 0x30000000 0x00000000")
+    exam.equal("nop, ждать @1", trial.hex(xe.nop_op(order_ops.after(1))), "0x00000160 0x00000000 0x00000000 0x00000000")
+    exam.equal("порядок: жетон $3", order_ops.token(3), 67)
+    exam.equal("порядок: ждать запись $3", order_ops.written(3), 35)
+    exam.equal("порядок: ждать чтение $3", order_ops.read_done(3), 51)
+    exam.equal("порядок: @2 и $5 вместе", order_ops.paired(2, 5), 165)
+    @immediate = xe.alu(instruction.ADD, xe.vector(10, registers.F), [xe.constant(1, registers.F), xe.vector(11, registers.F)], 0) rescue |err| { err }
+    exam.confirms("непосредственное число первым — отказ ImmediateFirst", (immediate == error.ImmediateFirst))
+    @wide = xe.alu(instruction.MOV, xe.vector(200, registers.F), [one], 0) rescue |err| { err }
+    exam.confirms("регистра r200 нет (на поток 128) — NoSuchRegister", (wide == error.NoSuchRegister))
+    @code = xe.assemble([mov, add, mailed])
+    exam.equal("программа — 12 слов", group.count(code), 12)
+    @laid = xe.kernel_bytes(code)
+    exam.equal("байтами — 48", bytes.count(laid), 48)
+    exam.equal("младший байт первым: 0x61 (код mov)", bytes.get(laid, 0), 97)
+    out exam.done()
+}

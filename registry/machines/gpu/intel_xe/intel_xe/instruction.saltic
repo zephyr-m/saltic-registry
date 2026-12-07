@@ -1,0 +1,80 @@
+-- instruction — команда EU Gen12: 128 бит, четыре слова по 32 бита, младшее —
+-- первое (PRM Tiger Lake, том 2d «EU_INSTRUCTION_BASIC_ONE_SRC / TWO_SRC /
+-- THREE_SRC / MATH / SEND / SYNC / NOP», «Header»; том 9 «Opcode Encoding»).
+-- Общее у всех: биты 6:0 — код операции, 15:8 — порядок (order: SWSB), 18:16 —
+-- сколько каналов (ExecSize), 31 — без маски каналов (MaskCtrl). Компактная
+-- 64-битная форма не нужна: всегда родная 128-битная (бит 29 — 0).
+--
+-- blank() -> [0, 0, 0, 0]; field(words, high, low, value) -> слова с полем
+--     high:low (поле не пересекает границу слова, ложится на нули); WideField —
+--     значение шире поля, CrossedWord — поле через границу слова
+-- header(words, opcode, order) -> слова с кодом операции и порядком
+-- controls(words, channels, unmasked) -> ExecSize по числу каналов (1, 2, 4,
+--     8, 16, 32) и MaskCtrl (yes — без маски)
+-- MOV, ADD, MUL, MAD, MATH, SEND, SYNC, NOP — коды операций (том 9)
+
+use core.group
+
+MOV = 97
+ADD = 64
+MUL = 65
+MAD = 91
+MATH = 56
+SEND = 49
+SYNC = 1
+NOP = 96
+WORD = 4294967296
+
+Instruction = Box {
+    skill blank() {
+        out [0, 0, 0, 0]
+    }
+
+    skill field(words, high, low, value) {
+        @at = low / 32
+        ((high / 32 == at) == no) {
+            out error.CrossedWord
+        }
+        @shift = 1
+        drum (low % 32) {
+            shift = shift * 2
+        }
+        @room = 1
+        drum (high - low + 1) {
+            room = room * 2
+        }
+        ((value < 0) ○○ (value >= room)) {
+            out error.WideField
+        }
+        @made = []
+        drum (4) {
+            @word = group.get(words, beat)
+            (beat == at) {
+                word = word + value * shift
+            }
+            made = group.add(made, word % WORD)
+        }
+        out made
+    }
+
+    skill header(words, opcode, order) {
+        @made = field(words, 6, 0, opcode)
+        out field(made, 15, 8, order)
+    }
+
+    skill controls(words, channels, unmasked) {
+        @code = 0
+        @size = 1
+        drum (6) {
+            (size == channels) {
+                code = beat
+            }
+            size = size * 2
+        }
+        @made = field(words, 18, 16, code)
+        (unmasked == yes) {
+            made = field(made, 31, 31, 1)
+        }
+        out made
+    }
+}

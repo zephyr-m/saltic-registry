@@ -1,0 +1,70 @@
+-- constant — ядро «залей цветом» в словах (пробник 5а, без исполнения): четыре
+-- mov кладут цвет R, G, B, A (float, SIMD8) в r112…r115, send отдаёт их
+-- рендер-кэшу записью в цель и кончает поток (EOT). Описатель — «Message
+-- Descriptor - Render Target Write» (PRM Tiger Lake, том 2d): Message Type
+-- 10:8 = 100b (SIMD8, слоты 7:0), Last Render Target Select 12, Data Format 30 =
+-- 0 (32 бита); mlen 4, ответа нет. Исполнить его на карте можно только с
+-- конвейером точек (3DSTATE_PS и др. — кусок 5б), поэтому здесь проверено, что
+-- ядро складывается и поля посылки стоят там, где велит PRM.
+--
+-- Trial — bits(word, high, low) -> поле слова
+-- program() -> none; TestsFailed
+
+use core.group
+use craft.mantis
+use registry.machines.gpu.intel_xe.intel_xe
+use registry.machines.gpu.intel_xe.intel_xe.registers
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+use registry.machines.gpu.intel_xe.intel_xe.send
+use registry.machines.gpu.intel_xe.intel_xe.order
+
+SIMD8_LO = 4
+LAST_TARGET = 4096
+COLOR = [1065353216, 1056964608, 0, 1065353216]
+
+Trial = Box {
+    skill bits(word, high, low) {
+        @shift = 1
+        drum (low) {
+            shift = shift * 2
+        }
+        @room = 1
+        drum (high - low + 1) {
+            room = room * 2
+        }
+        out word / shift % room
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = Trial {}
+    @xe = intel_xe.Assembler {}
+    @order_ops = Order {}
+    @steps = []
+    drum (COLOR) {
+        @value = xe.constant(group.get(COLOR, beat), registers.F)
+        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(112 + beat, registers.F), [value], order_ops.after(0)))
+    }
+    xe.simd(8, no)
+    @note = send.Note {
+        sfid = send.SFID_RENDER,
+        function = SIMD8_LO * 256 + LAST_TARGET,
+        mlen = 4,
+        payload = 112,
+        ending = yes
+    }
+    steps = group.add(steps, xe.mail(note, order_ops.after(1)))
+    @code = xe.assemble(steps)
+    exam.equal("ядро — пять команд, 20 слов", group.count(code), 20)
+    exam.equal("последняя — send (0x31)", trial.bits(group.get(code, 16), 6, 0), instruction.SEND)
+    exam.equal("send ждёт последний mov (@1)", trial.bits(group.get(code, 16), 15, 8), 1)
+    exam.equal("EOT — бит 34 (слово 1, бит 2)", trial.bits(group.get(code, 17), 2, 2), 1)
+    exam.equal("SFID рендер-кэша — биты 95:92", trial.bits(group.get(code, 18), 31, 28), send.SFID_RENDER)
+    exam.equal("тип сообщения SIMD8 — Desc[10:8] в битах 91:89", trial.bits(group.get(code, 18), 27, 25), SIMD8_LO)
+    exam.equal("mlen 4 — Desc[28:25] в битах 70:67", trial.bits(group.get(code, 18), 6, 3), 4)
+    exam.equal("цвет из r112 — Src0.RegNum в битах 79:72", trial.bits(group.get(code, 18), 15, 8), 112)
+    exam.equal("последняя цель — Desc[12] в битах 121:113 (бит 1)", trial.bits(group.get(code, 19), 18, 18), 1)
+    exam.equal("красный 1.0 — непосредственное число первого mov", group.get(code, 3), 1065353216)
+    out exam.done()
+}

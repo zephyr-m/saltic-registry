@@ -1,25 +1,26 @@
 -- graphics — холст: 32-битные точки в памяти, адрес точки — (y * stride + x) * 4
 -- от memory. Рисует только процессор, о железе и прошивке не знает: холст
 -- открывает тот, кто даёт память (gop на UEFI, Wayland на Linux, поверхность
--- на Android), а рисуют по нему все одинаково. Ускорение видеокартой — у
--- того, кто холст открыл (gop.fill для буфера, размеченного для блиттера).
+-- на Android), а рисуют по нему все одинаково. Ускорение видеокартой — рука в
+-- accel от того, кто холст открыл (gop на UEFI, wayland gpu_frame на Linux): gfx_fill
+-- отдаёт ей прямоугольник, рука решает сама (07.12.2026: один путь, железо — не здесь).
 -- Переехал из Saltic os/screen/graphics 22.11.2026.
 --
 -- Screen — ширина, высота, stride, формат, frame (адрес), memory (для core.mem),
---     accel — [видеокарта] у буфера, размеченного для её блиттера, иначе [];
+--     accel — [рука] у холста, заливки которого берёт видеокарта (навык pour), иначе [];
 --     vsync — показывать ли кадр по обратному ходу луча (смысл — у gop)
 -- FORMAT_RGB / FORMAT_BGR — порядок каналов; PIXEL_BYTES — байт на точку
 -- color(screen, red, green, blue) -> пиксель
--- gfx_fill(screen, x, y, width, height, value) — прямоугольник, обрезанный по краям холста
+-- gfx_fill(screen, x, y, width, height, value) — прямоугольник, обрезанный по краям холста:
+--     есть рука — рука.pour(…), иначе gfx_cpu_fill; gfx_cpu_fill(…) — то же процессором;
+--     gfx_clip(screen, x, y, width, height) -> [x, y, ширина, высота] в краях холста или []
 -- gfx_blend(screen, x, y, width, height, value, alpha) — то же полупрозрачно: alpha 0…255
 -- gfx_mix(under, over, alpha) -> точка: over поверх under, каждый канал отдельно
 -- canvas_dot(screen, x, y, value, alpha) — одна точка; за краем холста — ничего
 -- canvas_line(screen, x0, y0, x1, y1, value, alpha) — отрезок по Брезенхему, оба конца
 -- canvas_polygon(screen, points, value, alpha) — залитый многоугольник, points — [[x, y], …];
 --     точка закрашена, если её центр внутри (левый край включён, правый нет),
---     внутри — по правилу чёт-нечет
--- canvas_edges(points, y) -> первые точки справа от рёбер на строке y, по возрастанию;
---     ceiling_of(top, under) -> ⌈top / under⌉ при under > 0 — внутри polygon
+--     внутри — по правилу чёт-нечет (рёбра и ⌈top / under⌉ — ребёнок graphics/edges, Edges)
 -- canvas_copy(from, to, part, at, blended) — перенос прямоугольника part [x, y, ширина,
 --     высота] холста from на холст to в at [x, y]; обрезка по краям обоих холстов (решение
 --     автора 07.12.2026: один на всех). blended no — точки как есть; yes — у точки from
@@ -36,6 +37,7 @@ use core.group
 use core.usize
 use core.address
 use core.u32
+use registry.libraries.graphics.draw.graphics.graphics.edges
 
 FORMAT_RGB = 0
 FORMAT_BGR = 1
@@ -53,6 +55,8 @@ Screen = Box {
 }
 
 Graphics = Box {
+    edges_ops = Edges {}
+
     skill color(screen, red, green, blue) {
         (screen.format == FORMAT_RGB) {
             out blue * 65536 + green * 256 + red
@@ -75,30 +79,14 @@ Graphics = Box {
         (alpha <= 0) {
             out none
         }
-        @x = x0
-        @y = y0
-        @width = width0
-        @height = height0
-        (x < 0) {
-            width = width + x
-            x = 0
-        }
-        (y < 0) {
-            height = height + y
-            y = 0
-        }
-        (x + width > screen.width) {
-            width = screen.width - x
-        }
-        (y + height > screen.height) {
-            height = screen.height - y
-        }
-        (width <= 0) {
+        @part = gfx_clip(screen, x0, y0, width0, height0)
+        (group.count(part) == 0) {
             out none
         }
-        (height <= 0) {
-            out none
-        }
+        @x = group.get(part, 0)
+        @y = group.get(part, 1)
+        @width = group.get(part, 2)
+        @height = group.get(part, 3)
         @base = address.from(screen.memory)
         @back = 255 - alpha
         @blue = value % 256 * alpha
@@ -119,6 +107,14 @@ Graphics = Box {
     }
 
     skill gfx_fill(screen, x0, y0, width0, height0, value) {
+        (group.count(screen.accel) > 0) {
+            @hand = group.get(screen.accel, 0)
+            out hand.pour(screen, x0, y0, width0, height0, value)
+        }
+        out gfx_cpu_fill(screen, x0, y0, width0, height0, value)
+    }
+
+    skill gfx_clip(screen, x0, y0, width0, height0) {
         @x = x0
         @y = y0
         @width = width0
@@ -137,12 +133,21 @@ Graphics = Box {
         (y + height > screen.height) {
             height = screen.height - y
         }
-        (width <= 0) {
+        ((width <= 0) ○○ (height <= 0)) {
+            out []
+        }
+        out [x, y, width, height]
+    }
+
+    skill gfx_cpu_fill(screen, x0, y0, width0, height0, value) {
+        @part = gfx_clip(screen, x0, y0, width0, height0)
+        (group.count(part) == 0) {
             out none
         }
-        (height <= 0) {
-            out none
-        }
+        @x = group.get(part, 0)
+        @y = group.get(part, 1)
+        @width = group.get(part, 2)
+        @height = group.get(part, 3)
         @base = address.from(screen.memory)
         @point = u32.from(value)
         drum (height) {
@@ -239,51 +244,6 @@ Graphics = Box {
         out none
     }
 
-    skill canvas_edges(points, y) {
-        @count = group.count(points)
-        @scan = y * 2 + 1
-        @found = []
-        drum (count) {
-            @a = group.get(points, beat)
-            @b = group.get(points, (beat + 1) % count)
-            @ay = group.get(a, 1) * 2
-            @by = group.get(b, 1) * 2
-            (((ay <= scan) ○ (by > scan)) ○○ ((by <= scan) ○ (ay > scan))) {
-                @ax = group.get(a, 0)
-                @under = by - ay
-                @shift = (scan - ay) * (group.get(b, 0) - ax) * 2
-                (under < 0) {
-                    under = 0 - under
-                    shift = 0 - shift
-                }
-                @x = ceiling_of((ax * 2 - 1) * under + shift, under * 2)
-                @sorted = []
-                @placed = no
-                drum (found) {
-                    @entry = group.get(found, beat)
-                    ((placed == no) ○ (x < entry)) {
-                        sorted = group.add(sorted, x)
-                        placed = yes
-                    }
-                    sorted = group.add(sorted, entry)
-                }
-                (placed == no) {
-                    sorted = group.add(sorted, x)
-                }
-                found = sorted
-            }
-        }
-        out found
-    }
-
-    skill ceiling_of(top, under) {
-        @whole = top / under
-        ((top > 0) ○ (whole * under < top)) {
-            out whole + 1
-        }
-        out whole
-    }
-
     skill canvas_polygon(screen, points, value, alpha) {
         (group.count(points) < 3) {
             out none
@@ -314,10 +274,10 @@ Graphics = Box {
         }
         drum (bottom - top + 1) {
             @y = top + beat
-            @edges = canvas_edges(points, y)
-            drum (group.count(edges) / 2) {
-                @left = group.get(edges, beat * 2)
-                @right = group.get(edges, beat * 2 + 1)
+            @crossings = edges_ops.canvas_edges(points, y)
+            drum (group.count(crossings) / 2) {
+                @left = group.get(crossings, beat * 2)
+                @right = group.get(crossings, beat * 2 + 1)
                 gfx_blend(screen, left, y, right - left, 1, value, alpha)
             }
         }
@@ -428,22 +388,22 @@ Graphics = Box {
             bottom = to.height
         }
         (sx < 0) {
-            @start_x = dx + ceiling_of((0 - sx) * dw, sw)
+            @start_x = dx + edges_ops.ceiling_of((0 - sx) * dw, sw)
             (start_x > left) {
                 left = start_x
             }
         }
         (sy < 0) {
-            @start_y = dy + ceiling_of((0 - sy) * dh, sh)
+            @start_y = dy + edges_ops.ceiling_of((0 - sy) * dh, sh)
             (start_y > top) {
                 top = start_y
             }
         }
-        @end_x = dx + ceiling_of((from.width - sx) * dw, sw)
+        @end_x = dx + edges_ops.ceiling_of((from.width - sx) * dw, sw)
         (end_x < right) {
             right = end_x
         }
-        @end_y = dy + ceiling_of((from.height - sy) * dh, sh)
+        @end_y = dy + edges_ops.ceiling_of((from.height - sy) * dh, sh)
         (end_y < bottom) {
             bottom = end_y
         }

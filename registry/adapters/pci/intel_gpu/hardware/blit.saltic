@@ -1,0 +1,111 @@
+-- hardware/blit — проверка железа (не страж: прогон — just hardware): блиттер Intel (i915, Gen12)
+-- через общий вход IntelGpu (gpu_open, buffer, gpu_fill, gpu_copy, wait — ребёнок linux/access), буферы,
+-- порция и ожидание — linux/drm. Залить буфер A цветом, скопировать часть A в
+-- буфер B, процессором сверить все точки обоих. Время — мс (time.now).
+--
+-- Probe — сверка точек: painted(view, value), counted(view, x, y, width, height,
+--     inside, outside) -> сколько точек как ждали; fill_words / copy_words — слова
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.usize
+use core.u32
+use core.address
+use core.time
+use core.group
+use craft.mantis
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.linux.drm
+use registry.adapters.pci.intel_gpu.intel_gpu.linux.finder
+use core.descriptor
+
+SIDE = 64
+PITCH = 256
+SURFACE = 16384
+COLOR = 16746496
+DIRT = 286331153
+LEFT = 8
+TOP = 16
+WIDE = 32
+TALL = 24
+
+Probe = Box {
+    skill painted(view, value) {
+        drum (SIDE * SIDE) {
+            mem.store32(address.from(view), usize.from(beat * 4), u32.from(value))
+        }
+    }
+
+    skill counted(view, x, y, width, height, inside, outside) {
+        @count = 0
+        drum (SIDE * SIDE) {
+            @px = beat % SIDE
+            @py = beat / SIDE
+            @want = outside
+            ((px >= x) ○ (px < x + width) ○ (py >= y) ○ (py < y + height)) {
+                want = inside
+            }
+            (num.from(mem.load32(address.from(view), usize.from(beat * 4))) == want) {
+                count = count + 1
+            }
+        }
+        out count
+    }
+
+    skill fill_words(at, x, y, width, height, color) {
+        out [intel_gpu.COLOR_BLT, intel_gpu.DEPTH_32 + intel_gpu.ROP_FILL + PITCH, y * 65536 + x, (y + height) * 65536 + x + width, at, 0, color]
+    }
+
+    skill copy_words(from, to, x, y, width, height) {
+        out [intel_gpu.COPY_BLT, intel_gpu.DEPTH_32 + intel_gpu.ROP_COPY + PITCH, y * 65536 + x, (y + height) * 65536 + x + width, to, 0, y * 65536 + x, PITCH, from, 0]
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @probe = Probe {}
+    @drm_ops = Drm {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @a = gpu_ops.buffer(node, SURFACE)
+    @b = gpu_ops.buffer(node, SURFACE)
+    probe.painted(a.view, DIRT)
+    probe.painted(b.view, DIRT)
+    @began = time.now()
+    exam.equal("заливка ушла в ядро", gpu_ops.gpu_fill(node, a.at, PITCH, 0, 0, SIDE, SIDE, COLOR), 0)
+    exam.confirms("заливка исполнена за 1 с", gpu_ops.wait(node))
+    @filled = time.now()
+    exam.equal("A: все 4096 точек — цвет", probe.counted(a.view, 0, 0, SIDE, SIDE, COLOR, DIRT), SIDE * SIDE)
+    exam.equal("копия ушла в ядро", gpu_ops.gpu_copy(node, a.at, b.at, PITCH, LEFT, TOP, WIDE, TALL), 0)
+    exam.confirms("копия исполнена за 1 с", gpu_ops.wait(node))
+    @copied = time.now()
+    exam.equal("B: 768 точек копии — цвет, 3328 вне — нетронуты", probe.counted(b.view, LEFT, TOP, WIDE, TALL, COLOR, DIRT), SIDE * SIDE)
+    exam.equal("A после копии не тронута", probe.counted(a.view, 0, 0, SIDE, SIDE, COLOR, DIRT), SIDE * SIDE)
+    @fill_ms = filled - began
+    @copy_ms = copied - filled
+    io.show("время: заливка {fill_ms} мс, копия {copy_ms} мс (с ожиданием, time.now)")
+    @finder_ops = Finder {}
+    @foreign = finder_ops.intel_at(129, node.args) rescue |err| { err }
+    exam.confirms("renderD129 (NVIDIA) — NotIntel", (foreign == error.NotIntel))
+    @absent = finder_ops.intel_at(135, node.args) rescue |err| { err }
+    exam.confirms("renderD135 — NoNode", (absent == error.NoNode))
+    @own = finder_ops.intel_at(128, node.args)
+    exam.confirms("renderD128 — Intel i915, дескриптор", (own > 0))
+    descriptor.close(own)
+    drm_ops.gem_free(node, b)
+    exam.equal("после gem_free в узле один буфер", group.count(node.buffers), 1)
+    @twice = drm_ops.gem_free(node, b) rescue |err| { err }
+    exam.confirms("второй GEM_CLOSE того же — отказ ядра File", (twice == error.File))
+    drm_ops.node_close(node)
+    exam.equal("после node_close буферов нет", group.count(node.buffers), 0)
+    @closed = drm_ops.gem_wait(node) rescue |err| { err }
+    exam.confirms("ожидание на закрытом узле — File, не no", (closed == error.File))
+    exam.done()
+}

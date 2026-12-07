@@ -11,17 +11,18 @@
 -- RenderNode { fd, page, args, batch, buffers, next_at } — открытый узел: page —
 --     memfd страницы аргументов, args — её адрес; batch — GemBuffer порции;
 --     buffers — группа GemBuffer; next_at — адрес видеокарты следующего
--- GemBuffer { handle, at, view, bytes } — объект GEM: at — адрес видеокарты,
---     view — адрес отображения у процессора
+-- GemBuffer { handle, at, view, bytes, shared } — объект GEM: at — адрес видеокарты,
+--     view — адрес отображения у процессора, shared — он же дескриптором dma-buf
+--     (PRIME_HANDLE_TO_FD: окно Wayland показывает его без копии, wayland/gpu_frame)
 -- node_open() -> RenderNode; NoIntelGpu, File (linux/finder)
 -- node_close(node) — закрыть все буферы, порцию, узел и memfd; File
--- gem_buffer(node, bytes) -> GemBuffer (страницами по 4 КБ); File; TooManyBuffers
--- gem_free(node, buffer) — закрыть объект (GEM_CLOSE) и убрать из buffers; File
+-- gem_buffer(node, bytes) -> GemBuffer (страницами по 4 КБ) с shared; File; TooManyBuffers
+-- gem_free(node, buffer) — закрыть объект (GEM_CLOSE) и shared, убрать из buffers; File
 -- gem_submit(node, words) -> 0 — порция блиттеру (прежняя дождана); File
 -- gem_wait(node) -> yes — порция исполнена; no — не успела за WAIT_NS (ядро
 --     обнулило остаток timeout_ns, ABI i915); отказ ядра — его File в лицо
 -- Внутри: gem_create, gem_view, gem_object, gem_place (объект с адресом без
---     учёта в buffers — порция), gem_close (GEM_CLOSE по handle)
+--     учёта в buffers — порция), gem_close (GEM_CLOSE по handle), gem_share -> shared
 -- Отображения остаются до выхода: munmap в core нет
 
 use core.mem
@@ -42,6 +43,8 @@ GEM_MMAP_OFFSET = 3223348324
 GEM_EXECBUFFER2 = 1077961833
 GEM_WAIT = 3222299756
 GEM_CLOSE = 1074291721
+PRIME_HANDLE_TO_FD = 3222037549
+PRIME_FLAGS = 524290
 MMAP_WB = 2
 EXEC_BLT = 3
 NO_RELOC = 2048
@@ -53,6 +56,7 @@ ARGS_CREATE = 0
 ARGS_VIEW = 64
 ARGS_WAIT = 128
 ARGS_CLOSE = 144
+ARGS_PRIME = 160
 ARGS_EXEC = 192
 ARGS_OBJECTS = 256
 OBJECT_BYTES = 56
@@ -71,7 +75,8 @@ GemBuffer = Box {
     handle = 0,
     at = 0,
     view = 0,
-    bytes = 0
+    bytes = 0,
+    shared = -1
 }
 
 Drm = Box {
@@ -120,17 +125,27 @@ Drm = Box {
         out made
     }
 
+    skill gem_share(node, buffer) {
+        ioctl_ops.args_clean(node.args, ARGS_PRIME, 16)
+        ioctl_ops.args_put(node.args, ARGS_PRIME, buffer.handle)
+        ioctl_ops.args_put(node.args, ARGS_PRIME + 4, PRIME_FLAGS)
+        device.control(node.fd, PRIME_HANDLE_TO_FD, node.args + ARGS_PRIME)
+        out ioctl_ops.args_take(node.args, ARGS_PRIME + 8) % ioctl.WORD
+    }
+
     skill gem_buffer(node, bytes) {
         (group.count(node.buffers) >= BUFFER_LIMIT) {
             out error.TooManyBuffers
         }
         @made = gem_place(node, bytes)
+        made.shared = gem_share(node, made)
         node.buffers = group.add(node.buffers, made)
         out made
     }
 
     skill gem_free(node, buffer) {
         gem_close(node, buffer.handle)
+        descriptor.close(buffer.shared)
         @kept = []
         drum (node.buffers) {
             @each = group.get(node.buffers, beat)
@@ -160,6 +175,7 @@ Drm = Box {
         drum (node.buffers) {
             @each = group.get(node.buffers, beat)
             gem_close(node, each.handle)
+            descriptor.close(each.shared)
         }
         node.buffers = []
         gem_close(node, node.batch.handle)

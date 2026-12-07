@@ -1,0 +1,59 @@
+-- order — порядок команд ядра EU Gen12: кто кого ждёт. Аппаратного табло
+-- зависимостей у Gen12 нет: каждая команда сама говорит, чего ждать, байтом в
+-- битах 15:8 (по-интеловски это SWSB, Software Scoreboard; PRM Tiger Lake, том 2d
+-- «SWSB», «Header»; том 2b «SyncFC»; том 9 «Native Instruction BNF»).
+-- Два вида ожидания: «через N команд» (RegDist — результат команды, стоящей на
+-- N раньше, в регистрах; 1…7) и «жетон» (SBID 0…15 — у долгих команд вроде
+-- send: команда с жетоном его ставит, другая ждёт, когда тот дочитан или записан).
+--
+-- after(distance) -> байт: ждать команду на distance раньше (0 — не ждать)
+-- token(sbid) -> байт: поставить жетон (SBID.set)
+-- written(sbid) -> байт: ждать, пока долгая команда с жетоном запишет (SBID.dst)
+-- read_done(sbid) -> байт: ждать, пока она дочитает источники (SBID.src)
+-- paired(distance, sbid) -> байт: и то и другое (DualInfo)
+-- sync_op(function, waits) -> слова SYNC (SyncFC: SYNC_NOP, SYNC_ALL_READ,
+--     SYNC_ALL_WRITTEN); nop_op(waits) -> слова NOP
+
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+
+SYNC_NOP = 0
+SYNC_ALL_READ = 2
+SYNC_ALL_WRITTEN = 3
+SET = 64
+DST = 32
+SRC = 48
+DUAL = 128
+
+Order = Box {
+    instruction_ops = Instruction {}
+
+    skill after(distance) {
+        out distance
+    }
+
+    skill token(sbid) {
+        out SET + sbid
+    }
+
+    skill written(sbid) {
+        out DST + sbid
+    }
+
+    skill read_done(sbid) {
+        out SRC + sbid
+    }
+
+    skill paired(distance, sbid) {
+        out DUAL + distance * 16 + sbid
+    }
+
+    skill sync_op(function, waits) {
+        @made = instruction_ops.header(instruction_ops.blank(), instruction.SYNC, waits)
+        made = instruction_ops.controls(made, 1, yes)
+        out instruction_ops.field(made, 95, 92, function)
+    }
+
+    skill nop_op(waits) {
+        out instruction_ops.header(instruction_ops.blank(), instruction.NOP, waits)
+    }
+}

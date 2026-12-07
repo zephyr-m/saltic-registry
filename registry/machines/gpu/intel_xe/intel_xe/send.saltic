@@ -1,0 +1,86 @@
+-- send — посылка ядра EU Gen12 общей функции: запись в картинку (порт данных
+-- рендера), в URB (выход вершин), конец потока (EOT) — командой SEND (PRM Tiger
+-- Lake, том 2d «EU_INSTRUCTION_SEND», «ExMsgDesc»; том 2b «SFID»). Описатель
+-- (desc, 32 бита) несёт длины и управление функцией, расширенный (exdesc) —
+-- длину второй части и своё управление; Gen12 раскладывает оба по кускам команды.
+-- Свои описатели «запись в цель» и «запись в URB» — с конвейером (5в, 5е), здесь
+-- общая упаковка: function — биты 18:0 описателя функции, extended — 31:11
+-- расширенного.
+--
+-- Note { sfid, function, mlen, rlen, header, dst, payload, extra, extra_len,
+--     extended, ending } — посылка: payload — первый регистр сообщения (mlen штук),
+--     extra — второй кусок (extra_len штук, −1 — нет), dst — куда ответ (rlen
+--     штук, −1 — null), ending — конец потока (EOT)
+-- Send { channels, unmasked } — каналы следующих посылок
+-- mail(note, waits) -> слова SEND
+-- descriptor(note) -> 32 бита описателя: function | header·2^19 | rlen·2^20 | mlen·2^25
+-- SFID_GATEWAY, SFID_URB, SFID_RENDER, SFID_SPAWNER, SFID_DATA — коды функций (том 2b)
+
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+
+SFID_GATEWAY = 3
+SFID_RENDER = 5
+SFID_URB = 6
+SFID_SPAWNER = 7
+SFID_DATA = 10
+
+Note = Box {
+    sfid = 0,
+    function = 0,
+    mlen = 1,
+    rlen = 0,
+    header = no,
+    dst = -1,
+    payload = 0,
+    extra = -1,
+    extra_len = 0,
+    extended = 0,
+    ending = no
+}
+
+Send = Box {
+    instruction_ops = Instruction {},
+    channels = 8,
+    unmasked = no
+
+    skill descriptor(note) {
+        @made = note.function + note.rlen * 1048576 + note.mlen * 33554432
+        (note.header == yes) {
+            made = made + 524288
+        }
+        out made
+    }
+
+    skill mail(note, waits) {
+        @desc = descriptor(note)
+        @ex = note.extended
+        @made = instruction_ops.header(instruction_ops.blank(), instruction.SEND, waits)
+        made = instruction_ops.controls(made, channels, unmasked)
+        made = instruction_ops.field(made, 95, 92, note.sfid)
+        made = instruction_ops.field(made, 91, 81, desc % 2048)
+        made = instruction_ops.field(made, 121, 113, desc / 2048 % 512)
+        made = instruction_ops.field(made, 55, 51, desc / 1048576 % 32)
+        made = instruction_ops.field(made, 70, 67, desc / 33554432 % 16)
+        made = instruction_ops.field(made, 71, 71, desc / 536870912 % 2)
+        made = instruction_ops.field(made, 123, 122, desc / 1073741824 % 4)
+        made = instruction_ops.field(made, 66, 66, 1)
+        made = instruction_ops.field(made, 79, 72, note.payload)
+        (note.dst >= 0) {
+            made = instruction_ops.field(made, 50, 50, 1)
+            made = instruction_ops.field(made, 63, 56, note.dst)
+        }
+        (note.extra >= 0) {
+            made = instruction_ops.field(made, 98, 98, 1)
+            made = instruction_ops.field(made, 111, 104, note.extra)
+            made = instruction_ops.field(made, 103, 99, note.extra_len)
+        }
+        made = instruction_ops.field(made, 47, 35, ex / 2048 % 8192)
+        made = instruction_ops.field(made, 65, 64, ex / 16777216 % 4)
+        made = instruction_ops.field(made, 97, 96, ex / 67108864 % 4)
+        made = instruction_ops.field(made, 127, 124, ex / 268435456 % 16)
+        (note.ending == yes) {
+            made = instruction_ops.field(made, 34, 34, 1)
+        }
+        out made
+    }
+}

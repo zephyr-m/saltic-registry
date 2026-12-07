@@ -1,0 +1,110 @@
+-- gpu_frame — кадр видеокарты в окне Wayland без копии (решение автора
+-- 07.12.2026: наше имя «кадр видеокарты»; по-линуксовому это zwp_linux_dmabuf_v1).
+-- Буфер видеокарты приходит дескриптором (dma-buf, поле shared буфера —
+-- intel_gpu.buffer); композитор берёт его память сам: процессор пикселей не
+-- копирует. Формат XRGB8888, строки подряд (шаг — ширина × 4), модификатор
+-- LINEAR (плитка — потом). Дескриптор уходит композитору приложенным к сообщению
+-- add (socket.send, как memfd у wl_shm). Отказ композитора — link.way_failed и
+-- link.way_error (причина) после ближайшего pump.
+--
+-- GpuFrame { link, width, height, bound, made, next_id } — кадры окна link
+--     размером width × height; made — [дескриптор, wl_buffer] уже показанных
+--     буферов; next_id — номер следующего объекта (с FIRST_ID; номера у сервера
+--     идут подряд без дыр: screen — 1…14, cursor — 15…17, кадры — с FRAMES = 18)
+-- show_gpu_frame(buffer) — показать буфер видеокарты в окне (attach, damage,
+--     commit); NoGpuFrame — композитор кадры видеокарты не принимает
+-- frame_screen(buffer, hands) -> graphics.Screen на памяти буфера (memory — view,
+--     frame — адрес у видеокарты); hands — [рука] для заливок (intel_gpu.Hand) или []
+-- Внутри: frame_bound() — привязать объект кадров один раз; frame_buffer(buffer)
+--     -> wl_buffer этого буфера (создать при первом показе: create_params,
+--     add, create_immed)
+
+use core.group
+use core.socket
+use registry.adapters.linux.wayland.wayland.screen
+use registry.adapters.linux.wayland.wayland.talk
+use registry.adapters.linux.wayland.wayland.wire
+use registry.libraries.graphics.draw.graphics.graphics
+
+FRAMES = 18
+FIRST_ID = 19
+FRAMES_VERSION = 3
+FORMAT_XRGB = 875713112
+PIXEL = 4
+
+GpuFrame = Box {
+    talk_ops = Talk {},
+    wire_ops = Wire {},
+    link = screen.Link {},
+    width = 0,
+    height = 0,
+    bound = no,
+    made = [],
+    next_id = FIRST_ID
+
+    skill frame_bound() {
+        (bound == yes) {
+            out yes
+        }
+        (link.way_dmabuf_name == 0) {
+            out error.NoGpuFrame
+        }
+        @version = talk_ops.cap(link.way_dmabuf_version, FRAMES_VERSION)
+        talk_ops.bind(link.way_fd, link.way_dmabuf_name, "zwp_linux_dmabuf_v1", version, FRAMES)
+        bound = yes
+        out yes
+    }
+
+    skill frame_buffer(buffer) {
+        drum (made) {
+            @pair = group.get(made, beat)
+            (group.get(pair, 0) == buffer.shared) {
+                out group.get(pair, 1)
+            }
+        }
+        @params = next_id
+        @wl_buffer = next_id + 1
+        next_id = next_id + 2
+        @create = wire_ops.request(FRAMES, 1, 12)
+        wire_ops.put32(create, 8, params)
+        talk_ops.send_buffer(link.way_fd, create)
+        @add = wire_ops.request(params, 1, 28)
+        wire_ops.put32(add, 16, width * PIXEL)
+        socket.send(link.way_fd, add, 28, buffer.shared)
+        @immediate = wire_ops.request(params, 3, 28)
+        wire_ops.put32(immediate, 8, wl_buffer)
+        wire_ops.put32(immediate, 12, width)
+        wire_ops.put32(immediate, 16, height)
+        wire_ops.put32(immediate, 20, FORMAT_XRGB)
+        talk_ops.send_buffer(link.way_fd, immediate)
+        talk_ops.send_buffer(link.way_fd, wire_ops.request(params, 0, 8))
+        made = group.add(made, [buffer.shared, wl_buffer])
+        out wl_buffer
+    }
+
+    skill frame_screen(buffer, hands) {
+        out graphics.Screen {
+            width = width,
+            height = height,
+            stride = width,
+            format = graphics.FORMAT_BGR,
+            frame = buffer.at,
+            memory = buffer.view,
+            accel = hands,
+            vsync = no
+        }
+    }
+
+    skill show_gpu_frame(buffer) {
+        frame_bound()
+        @shown = frame_buffer(buffer)
+        @attach = wire_ops.request(screen.SURFACE, 1, 20)
+        wire_ops.put32(attach, 8, shown)
+        talk_ops.send_buffer(link.way_fd, attach)
+        @damage = wire_ops.request(screen.SURFACE, 2, 24)
+        wire_ops.put32(damage, 16, width)
+        wire_ops.put32(damage, 20, height)
+        talk_ops.send_buffer(link.way_fd, damage)
+        out talk_ops.send_buffer(link.way_fd, wire_ops.request(screen.SURFACE, 6, 8))
+    }
+}
