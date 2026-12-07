@@ -1,0 +1,68 @@
+-- hardware/kernel — проверка железа (не страж: прогон — just hardware): наше ядро
+-- EU исполняется на видеокарте Intel Gen12 (Xe-LP, i915). Ядро «залей цветом»
+-- собирает машина intel_xe, запускает gen12/render конвейером GPGPU на кольце
+-- RENDER: каждый поток SIMD8 пишет цвет в восемь своих точек (A64 scattered
+-- write). Процессор сверяет все точки буфера. Нет видеокарты Intel — честный пропуск.
+--
+-- Probe — painted(view, value) — залить процессором; matching(view, value) ->
+--     сколько точек равны value
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.usize
+use core.u32
+use core.address
+use core.time
+use craft.mantis
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.render
+
+POINTS = 4096
+SURFACE = 16384
+COLOR = 16746496
+OTHER = 3381759
+DIRT = 286331153
+
+Probe = Box {
+    skill painted(view, value) {
+        drum (POINTS) {
+            mem.store32(address.from(view), usize.from(beat * 4), u32.from(value))
+        }
+    }
+
+    skill matching(view, value) {
+        @count = 0
+        drum (POINTS) {
+            (num.from(mem.load32(address.from(view), usize.from(beat * 4))) == value) {
+                count = count + 1
+            }
+        }
+        out count
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @probe = Probe {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @render_ops = Render {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @target = gpu_ops.buffer(node, SURFACE)
+    probe.painted(target.view, DIRT)
+    exam.equal("до ядра — ни одной точки цвета", probe.matching(target.view, COLOR), 0)
+    @began = time.now()
+    exam.confirms("ядро исполнено за срок (GPGPU, кольцо RENDER)", render_ops.fill(node, target, COLOR))
+    @spent = time.now() - began
+    exam.equal("все 4096 точек — цвет ядра", probe.matching(target.view, COLOR), POINTS)
+    exam.confirms("второй запуск другим цветом исполнен", render_ops.fill(node, target, OTHER))
+    exam.equal("все 4096 точек — второй цвет", probe.matching(target.view, OTHER), POINTS)
+    io.show("время первого запуска с ожиданием: {spent} мс")
+    out exam.done()
+}

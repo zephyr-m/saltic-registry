@@ -1,0 +1,179 @@
+-- intel_gpu/gen12/pipeline — команды конвейера 3D Gen12 (Xe-LP) для одной
+-- прямоугольной заливки шейдером точек (PRM Tiger Lake 12.21, том 2a — команды,
+-- том 2d — их тела *_BODY, том 2b — перечисления; том 9 «3D Primitive Topology»).
+-- Каждый навык отдаёт слова команд; заголовок 3D — тип 3, подтип 3, код и подкод,
+-- длина «всего слов − 2». Всё, что конвейер читает, задано явно — без надежды на
+-- нули свежего контекста: стадии вершин выключены (VS, HS, TE, DS, GS, вывод
+-- потока), вершины идут прямо из буфера в URB, отсечение выключено и перевод в
+-- окно выключен (RECTLIST требует экранных координат, W = 1.0), глубина и
+-- трафарет — пустые поверхности, отбраковки нет (CULLMODE_NONE — у нуля
+-- CULLMODE_BOTH, он выбросил бы всё), один отсчёт на точку.
+--
+-- urb() -> слова 3DSTATE_URB_VS/HS/DS/GS: VS — с 32 КБ, 64 записи по 128 байт;
+--     остальным записей нет
+-- stages_off() -> слова 3DSTATE_VS, HS, TE, DS, GS, STREAMOUT с нулями (выключены)
+-- vertices(at, count) -> VERTEX_BUFFERS (с адреса at, шаг 12: x, y, z float),
+--     VERTEX_ELEMENTS (заголовок VUE — нули; место — x, y, z, w = 1.0), VF_TOPOLOGY RECTLIST
+-- sketched(at, count) -> то же для вершин Sketch (шаг 8: x, y int16 → R16G16_SSCALED,
+--     цвет RGBA8 → R8G8B8A8_UNORM — атрибут 0 в VUE после места), TRILIST
+-- raster(attributes) -> CLIP, SF, RASTER, SBE, SBE_SWIZ, WM, WM_DEPTH_STENCIL,
+--     MULTISAMPLE, SAMPLE_MASK: из VUE строка после заголовка; attributes (0 или 1) —
+--     атрибут 0 целиком (.xyzw) и барицентрики «perspective pixel» в вход шейдера
+-- depth_off() -> DEPTH_BUFFER и STENCIL_BUFFER — SURFTYPE_NULL, HIER_DEPTH_BUFFER — нет
+-- pixel(kernel_at, attributes, blending) -> PS (SIMD8, ядро с kernel_at от Instruction Base, одна
+--     запись привязок; данные setup с r2 или, с атрибутом, с r4 — после r2, r3
+--     барицентрик), PS_EXTRA (шейдер есть; атрибуты), PS_BLEND (цель пишется; blending —
+--     «поверх»: цвет src·a + dst·(1 − a), альфа src + dst·(1 − a), как BLEND_STATE)
+-- offsets(blend, colors, viewport, table) -> указатели BLEND_STATE, COLOR_CALC_STATE,
+--     CC_VIEWPORT (от Dynamic State Base) и таблицы привязок PS (от Surface State Base)
+-- rectangle(width, height) -> 3DSTATE_DRAWING_RECTANGLE на всю цель
+-- launch(count) -> 3DPRIMITIVE: count вершин подряд, один экземпляр
+-- Внутри: hollow(header, count) -> заголовок и count нулей; заголовки команд —
+--     константы по именам команд
+
+use core.group
+
+URB_VS = 2016411648
+URB_HS = 2016477184
+URB_DS = 2016542720
+URB_GS = 2016608256
+VS = 2014314503
+HS = 2015035399
+TE = 2015100931
+DS = 2015166473
+GS = 2014380040
+STREAMOUT = 2015232003
+VERTEX_BUFFERS = 2013790211
+VERTEX_ELEMENTS = 2013855747
+VF_TOPOLOGY = 2018181120
+CLIP = 2014445570
+SF = 2014511106
+RASTER = 2018508803
+SBE = 2015297540
+SBE_SWIZ = 2018574345
+WM = 2014576640
+WM_DEPTH_STENCIL = 2018377730
+MULTISAMPLE = 2014117888
+SAMPLE_MASK = 2014838784
+DEPTH_BUFFER = 2013593606
+HIER_DEPTH_BUFFER = 2013724675
+STENCIL_BUFFER = 2013659142
+PS = 2015363082
+PS_EXTRA = 2018443264
+PS_BLEND = 2018312192
+BLEND_POINTERS = 2015625216
+COLOR_POINTERS = 2014183424
+VIEWPORT_POINTERS = 2015559680
+TABLE_POINTERS = 2016018432
+DRAWING_RECTANGLE = 2030043138
+PRIMITIVE = 2063597573
+VS_ENTRIES = 134283328
+OTHER_ENTRIES = 167772160
+VERTEX_PITCH = 12
+BUFFER_ZERO = 16384
+HEADER_ELEMENT = 33554432
+HEADER_ZEROS = 572653568
+PLACE_ELEMENT = 37748736
+PLACE_XYZ1 = 286457856
+RECTLIST = 15
+TRILIST = 4
+SKETCH_ELEMENTS = 2013855749
+SKETCH_PITCH = 8
+SKETCH_PLACE = 49676288
+SKETCH_XY01 = 287506432
+SKETCH_COLOR = 46596100
+COLOR_XYZW = 286326784
+ONE_ATTRIBUTE = 4194304
+ATTRIBUTE_XYZW = 3
+PIXEL_BARYCENTRIC = 2048
+ATTRIBUTES_ON = 256
+BARYCENTRIC_GRFS = 131072
+CULL_NONE = 65536
+VUE_ROW_AFTER_HEADER = 805308448
+SURFACE_NULL = 3758096384
+DEPTH_NULL = 3774873600
+ONE_TABLE_ENTRY = 262144
+PS_SIMD8 = 260046849
+SETUP_GRF = 131072
+SHADER_VALID = 2147483648
+WRITES_TARGET = 1073741824
+BLENDING_OVER = 563668608
+ONE_SAMPLE = 1
+CHANGED = 1
+ROW = 65536
+
+Pipeline = Box {
+    skill hollow(header, count) {
+        @made = [header]
+        drum (count) {
+            made = group.add(made, 0)
+        }
+        out made
+    }
+
+    skill urb() {
+        out [URB_VS, VS_ENTRIES, URB_HS, OTHER_ENTRIES, URB_DS, OTHER_ENTRIES, URB_GS, OTHER_ENTRIES]
+    }
+
+    skill stages_off() {
+        @made = hollow(VS, 8)
+        made = group.concat(made, hollow(HS, 8))
+        made = group.concat(made, hollow(TE, 4))
+        made = group.concat(made, hollow(DS, 10))
+        made = group.concat(made, hollow(GS, 9))
+        out group.concat(made, hollow(STREAMOUT, 4))
+    }
+
+    skill vertices(at, count) {
+        @made = [VERTEX_BUFFERS, BUFFER_ZERO + VERTEX_PITCH, at % 4294967296, at / 4294967296, count * VERTEX_PITCH]
+        made = group.concat(made, [VERTEX_ELEMENTS, HEADER_ELEMENT, HEADER_ZEROS, PLACE_ELEMENT, PLACE_XYZ1])
+        out group.concat(made, [VF_TOPOLOGY, RECTLIST])
+    }
+
+    skill sketched(at, count) {
+        @made = [VERTEX_BUFFERS, BUFFER_ZERO + SKETCH_PITCH, at % 4294967296, at / 4294967296, count * SKETCH_PITCH]
+        made = group.concat(made, [SKETCH_ELEMENTS, HEADER_ELEMENT, HEADER_ZEROS, SKETCH_PLACE, SKETCH_XY01, SKETCH_COLOR, COLOR_XYZW])
+        out group.concat(made, [VF_TOPOLOGY, TRILIST])
+    }
+
+    skill raster(attributes) {
+        @made = hollow(CLIP, 3)
+        made = group.concat(made, hollow(SF, 3))
+        made = group.concat(made, [RASTER, CULL_NONE, 0, 0, 0])
+        made = group.concat(made, [SBE, VUE_ROW_AFTER_HEADER + attributes * ONE_ATTRIBUTE, 0, 0, attributes * ATTRIBUTE_XYZW, 0])
+        made = group.concat(made, hollow(SBE_SWIZ, 10))
+        made = group.concat(made, [WM, attributes * PIXEL_BARYCENTRIC])
+        made = group.concat(made, hollow(WM_DEPTH_STENCIL, 3))
+        made = group.concat(made, hollow(MULTISAMPLE, 1))
+        out group.concat(made, [SAMPLE_MASK, ONE_SAMPLE])
+    }
+
+    skill depth_off() {
+        @made = [DEPTH_BUFFER, DEPTH_NULL, 0, 0, 0, 0, 0, 0]
+        made = group.concat(made, hollow(HIER_DEPTH_BUFFER, 4))
+        out group.concat(made, [STENCIL_BUFFER, SURFACE_NULL, 0, 0, 0, 0, 0, 0])
+    }
+
+    skill pixel(kernel_at, attributes, blending) {
+        @writes = WRITES_TARGET
+        (blending == yes) {
+            writes = writes + BLENDING_OVER
+        }
+        @setup = SETUP_GRF + attributes * BARYCENTRIC_GRFS
+        @made = [PS, kernel_at, 0, ONE_TABLE_ENTRY, 0, 0, PS_SIMD8, setup, 0, 0, 0, 0]
+        out group.concat(made, [PS_EXTRA, SHADER_VALID + attributes * ATTRIBUTES_ON, PS_BLEND, writes])
+    }
+
+    skill offsets(blend, colors, viewport, table) {
+        @made = [BLEND_POINTERS, blend + CHANGED, COLOR_POINTERS, colors + CHANGED]
+        out group.concat(made, [VIEWPORT_POINTERS, viewport, TABLE_POINTERS, table])
+    }
+
+    skill rectangle(width, height) {
+        out [DRAWING_RECTANGLE, 0, (height - 1) * ROW + width - 1, 0]
+    }
+
+    skill launch(count) {
+        out [PRIMITIVE, 0, count, 0, 1, 0, 0]
+    }
+}

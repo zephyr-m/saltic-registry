@@ -1,0 +1,169 @@
+-- intel_gpu/gen12/draw — заливка прямоугольника конвейером 3D Gen12 (Xe-LP) под
+-- Linux (шаг 5в). Три вершины RECTLIST (том 9: V0 — правый нижний, V1 — левый
+-- нижний, V2 — левый верхний, четвёртую конвейер достраивает) в экранных точках
+-- идут без шейдера вершин прямо в растр; каждая восьмёрка точек прямоугольника —
+-- поток шейдера точек SIMD8. Шейдер собирает машина intel_xe: четыре mov кладут
+-- цвет R, G, B, A (float 0…1) в r112…r115, sendc пишет их в цель — посылка
+-- рендер-кэшу «Render Target Write» (том 2a MSD_RTW_SIMD8: тип 0Ch, SIMD8, слоты
+-- 7:0, последняя цель, BTI 0 — первая запись таблицы привязок) и кончает поток.
+-- Цель — RENDER_SURFACE_STATE (gen12/state.paper), формат B8G8R8A8_UNORM: точка в
+-- памяти — тот же u32 0xAARRGGBB, что у процессора. Порция: PIPE_CONTROL,
+-- PIPELINE_SELECT(3D), STATE_BASE_ADDRESS (все базы — буфер состояния), снова
+-- PIPE_CONTROL, состояние конвейера (gen12/pipeline), 3DPRIMITIVE, PIPE_CONTROL
+-- (слить кэш цели) — на кольцо RENDER (node.engine). Буфер состояния — свой на
+-- вызов, после ожидания освобождается.
+--
+-- Draw — paint_kernel(color) -> слова шейдера точек: залить цветом color (0xAARRGGBB)
+-- paint(node, surface, x, y, width, height, color) -> yes, если порция исполнена
+--     за срок gem_wait: прямоугольник поверхности surface (intel_gpu.Surface) с
+--     угла x, y залит цветом color
+-- staged(node, surface, kernel) -> новый буфер состояния: ядро (слова kernel),
+--     CC_VIEWPORT, поверхность, таблица привязок (общее с gen12/smooth)
+-- issue(node, place, surface, front, attributes, blending, count) -> yes, если исполнено:
+--     порция с буфером состояния place, входом вершин front (слова VF —
+--     pipeline.vertices / sketched), attributes атрибутов на точку (0 или 1 —
+--     цвет), blending — смешивать с целью (BLEND_STATE в place кладёт gen12/blend), count вершин
+-- Внутри: unit(level) -> биты float level / 255; integral(n) -> биты float целого n;
+--     bits_of(number) -> u32 из float32; spanned(x, y, width, height) -> 9 слов
+--     вершин; lay_words(place, at, words) / lay_bytes(place, at, laid) — в буфер
+-- Раскладка буфера состояния (байт от начала, он же все базы): ядро — 0,
+--     вершины — 256, BLEND_STATE — 512, COLOR_CALC_STATE — 640, CC_VIEWPORT —
+--     704, поверхность — 1024, таблица привязок — 1152; BLEND (без gen12/blend) и COLOR_CALC —
+--     нули (смешения нет, запись всех каналов, тестов нет)
+
+use core.mem
+use core.group
+use core.usize
+use core.u32
+use core.u8
+use core.address
+use core.bytes
+use registry.libraries.numbers.count.ieee754.ieee754
+use registry.libraries.numbers.count.ieee754.arithmetic
+use registry.libraries.numbers.count.ieee754.coder
+use registry.machines.gpu.intel_xe.intel_xe
+use registry.machines.gpu.intel_xe.intel_xe.registers
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+use registry.machines.gpu.intel_xe.intel_xe.send
+use registry.machines.gpu.intel_xe.intel_xe.order
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.commands
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.state
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.pipeline
+use registry.adapters.pci.intel_gpu.intel_gpu.linux.drm
+
+STATE_BYTES = 4096
+KERNEL_AT = 0
+VERTICES_AT = 256
+BLEND_AT = 512
+COLORS_AT = 640
+VIEWPORT_AT = 704
+SURFACE_AT = 1024
+TABLE_AT = 1152
+VERTICES = 3
+COLOR_REGISTER = 112
+LEVELS = 255
+
+Draw = Box {
+    commands_ops = Commands {},
+    state_ops = State {},
+    pipeline_ops = Pipeline {},
+    drm_ops = Drm {},
+    order_ops = Order {},
+    numbers = Arithmetic {},
+    coder_ops = Coder {},
+    formats = Ieee754 {}
+
+    skill bits_of(number) {
+        @laid = coder_ops.bytes_of(number)
+        out bytes.get(laid, 0) + bytes.get(laid, 1) * 256 + bytes.get(laid, 2) * 65536 + bytes.get(laid, 3) * 16777216
+    }
+
+    skill integral(n) {
+        out bits_of(numbers.integer(formats.single(), n))
+    }
+
+    skill unit(level) {
+        @single = formats.single()
+        out bits_of(numbers.ratio(numbers.integer(single, level), numbers.integer(single, LEVELS)))
+    }
+
+    skill paint_kernel(color) {
+        @xe = intel_xe.Assembler {}
+        @levels = [color / 65536 % 256, color / 256 % 256, color % 256, color / 16777216 % 256]
+        @steps = []
+        drum (levels) {
+            @value = xe.constant(unit(group.get(levels, beat)), registers.F)
+            steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(COLOR_REGISTER + beat, registers.F), [value], order_ops.after(0)))
+        }
+        @write = send.Note {
+            sfid = send.SFID_RENDER,
+            function = send.TARGET_WRITE + send.TARGET_SIMD8 + send.LAST_TARGET,
+            mlen = 4,
+            payload = COLOR_REGISTER,
+            ending = yes,
+            conditional = yes
+        }
+        steps = group.add(steps, xe.mail(write, order_ops.after(1)))
+        out xe.assemble(steps)
+    }
+
+    skill spanned(x, y, width, height) {
+        @left = integral(x)
+        @top = integral(y)
+        @right = integral(x + width)
+        @bottom = integral(y + height)
+        out [right, bottom, 0, left, bottom, 0, left, top, 0]
+    }
+
+    skill lay_words(place, at, words) {
+        drum (words) {
+            mem.store32(address.from(place.view), usize.from(at + beat * 4), u32.from(group.get(words, beat)))
+        }
+    }
+
+    skill lay_bytes(place, at, laid) {
+        drum (bytes.count(laid)) {
+            mem.store8(address.from(place.view), usize.from(at + beat), u8.from(bytes.get(laid, beat)))
+        }
+    }
+
+    skill staged(node, surface, kernel) {
+        @xe = intel_xe.Assembler {}
+        @place = drm_ops.gem_buffer(node, STATE_BYTES)
+        lay_bytes(place, KERNEL_AT, xe.kernel_bytes(kernel))
+        lay_words(place, VIEWPORT_AT, state_ops.viewport())
+        lay_words(place, SURFACE_AT, state_ops.paper(surface.at, surface.width, surface.height, surface.pitch))
+        lay_words(place, TABLE_AT, [SURFACE_AT])
+        out place
+    }
+
+    skill paint(node, surface, x, y, width, height, color) {
+        @place = staged(node, surface, paint_kernel(color))
+        lay_words(place, VERTICES_AT, spanned(x, y, width, height))
+        out issue(node, place, surface, pipeline_ops.vertices(place.at + VERTICES_AT, VERTICES), 0, no, VERTICES)
+    }
+
+    skill issue(node, place, surface, front, attributes, blending, count) {
+        @refresh = commands_ops.pipe_control(no, commands.CS_STALL + commands.INVALIDATE)
+        @words = group.concat(refresh, commands_ops.pipeline_select(commands.PIPELINE_3D))
+        words = group.concat(words, commands_ops.state_base_address(place.at))
+        words = group.concat(words, refresh)
+        words = group.concat(words, pipeline_ops.urb())
+        words = group.concat(words, pipeline_ops.stages_off())
+        words = group.concat(words, front)
+        words = group.concat(words, pipeline_ops.raster(attributes))
+        words = group.concat(words, pipeline_ops.depth_off())
+        words = group.concat(words, pipeline_ops.pixel(KERNEL_AT, attributes, blending))
+        words = group.concat(words, pipeline_ops.offsets(BLEND_AT, COLORS_AT, VIEWPORT_AT, TABLE_AT))
+        words = group.concat(words, pipeline_ops.rectangle(surface.width, surface.height))
+        words = group.concat(words, pipeline_ops.launch(count))
+        words = group.concat(words, commands_ops.pipe_control(no, commands.CS_STALL + commands.TARGET_FLUSH + commands.DC_FLUSH))
+        @was = node.engine
+        node.engine = drm.EXEC_RENDER
+        drm_ops.gem_submit(node, words)
+        node.engine = was
+        @done = drm_ops.gem_wait(node)
+        drm_ops.gem_free(node, place)
+        out done
+    }
+}

@@ -1,0 +1,92 @@
+-- hardware/smooth — проверка железа (не страж: прогон — just hardware):
+-- треугольники с цветом по вершинам конвейером 3D Gen12 (Xe-LP, i915). Sketch
+-- кладёт в кисть gen12/smooth два четырёхугольника со своим цветом в каждом углу
+-- (add_smooth — по два треугольника, косые края) и плоский пятиугольник с альфой
+-- 200 (add_shape — три треугольника); видеокарта рисует их одной порцией.
+-- Эталон — hardware/reference (те же вершины из кисти, центры точек, рёбра в
+-- целых; на ребре — не сравниваем, сколько — печатаем). Допуск ±1 на канал:
+-- видеокарта считает барицентрики и MAD во float32 и округляет в UNORM8 сама —
+-- у значений возле x.5 / 255 расходится последний бит; фон вокруг — точно.
+-- Нет видеокарты Intel — честный пропуск.
+--
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.usize
+use core.u32
+use core.address
+use core.group
+use core.time
+use craft.mantis
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.sketch
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.smooth
+use registry.adapters.pci.intel_gpu.intel_gpu.linux.drm
+use registry.adapters.pci.intel_gpu.hardware.reference
+
+FLAT = 3358621888
+
+program() {
+    @exam = Mantis {}
+    @probe = Reference {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @graphics_ops = Graphics {}
+    @sketch_ops = Sketch {}
+    @smooth_ops = Smooth {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @target = gpu_ops.buffer(node, reference.POINTS * 4)
+    @mirror = gpu_ops.buffer(node, reference.POINTS * 4)
+    graphics_ops.gfx_cpu_fill(probe.frame(target), 0, 0, reference.WIDE, reference.TALL, reference.BACKGROUND)
+    graphics_ops.gfx_cpu_fill(probe.frame(mirror), 0, 0, reference.WIDE, reference.TALL, reference.BACKGROUND)
+    @surface = intel_gpu.Surface {
+        at = target.at,
+        pitch = reference.WIDE * 4,
+        width = reference.WIDE,
+        height = reference.TALL
+    }
+    @brush = smooth_ops.brush(node)
+    sketch_ops.begin(brush)
+    sketch_ops.add_smooth(brush, [[4, 4], [36, 6], [30, 34], [6, 28]], [16711680, 65280, 255, 16777215], reference.WIDE, reference.TALL)
+    sketch_ops.add_shape(brush, [[44, 4], [60, 10], [58, 26], [46, 28], [40, 14]], 3178688, 200, reference.WIDE, reference.TALL)
+    sketch_ops.add_smooth(brush, [[10, 40], [60, 38], [56, 62], [4, 60]], [1056816, 15786192, 8453888, 65535], reference.WIDE, reference.TALL)
+    exam.equal("Sketch положил вершин: 2·6 + 3·3", brush.count, 21)
+    @began = time.now()
+    exam.confirms("треугольники нарисованы за срок (3D, TRILIST, кольцо RENDER)", smooth_ops.shaded(node, brush, surface))
+    @spent = time.now() - began
+    probe.traced(brush, mirror.view, no)
+    @result = probe.tallied(target.view, mirror.view)
+    @checked = group.get(result, 0)
+    @skipped = group.get(result, 2)
+    @inexact = group.get(result, 3)
+    exam.equal("точек вне допуска ±1 против эталона процессора", group.get(result, 1), 0)
+    exam.confirms("сверено больше 3900 точек из 4096", (checked > 3900))
+    exam.equal("пятиугольник плоский: точка 50, 16 — ровно 0x3080C0 с альфой 200", num.from(mem.load32(address.from(target.view), usize.from((16 * reference.WIDE + 50) * 4))), FLAT)
+    io.show("сверено точек: {checked}, из них не точно (±1): {inexact}, на рёбрах пропущено: {skipped}; время порции с ожиданием: {spent} мс")
+    @held = group.count(node.buffers)
+    smooth_ops.release(node, brush)
+    exam.equal("кисть освобождена — буферов узла на один меньше", group.count(node.buffers), held - 1)
+    @again = smooth_ops.release(node, brush) rescue |err| { err }
+    exam.confirms("повторное освобождение — отказ BrushReleased", (again == error.BrushReleased))
+    @late = smooth_ops.shaded(node, brush, surface) rescue |err| { err }
+    exam.confirms("рисовать освобождённой кистью — отказ BrushReleased", (late == error.BrushReleased))
+    @drawn = 0
+    drum (drm.BUFFER_LIMIT + 5) {
+        @each = smooth_ops.brush(node)
+        sketch_ops.add_smooth(each, [[4, 4], [20, 4], [20, 20], [4, 20]], [16711680, 65280, 255, 16777215], reference.WIDE, reference.TALL)
+        (smooth_ops.shaded(node, each, surface) == yes) {
+            drawn = drawn + 1
+        }
+        smooth_ops.release(node, each)
+    }
+    exam.equal("кистей подряд больше BUFFER_LIMIT (63 + 5) — все нарисовали", drawn, drm.BUFFER_LIMIT + 5)
+    exam.equal("после них буферов узла — как до", group.count(node.buffers), held - 1)
+    out exam.done()
+}

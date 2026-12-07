@@ -1,0 +1,178 @@
+-- hardware/reference — общий эталон процессора для проверок железа 3D (smooth,
+-- blend); program() нет — прогонщик just hardware его не собирает. Кадр 64×64,
+-- точка — u32 0xAARRGGBB. Треугольник: центр точки (x + ½, y + ½), функции рёбер
+-- в удвоенных целых координатах (без дробей); точка с центром ровно на ребре —
+-- UNSURE (правило «верх-лево» отдаёт её одному из соседей), её не сравнивают.
+-- Канал внутри = (c0·e0 + c1·e1 + c2·e2) / площадь с округлением к ближнему;
+-- «поверх»: канал = (s·a + d·(255 − a) + 127) / 255, альфа = (a·255 + d_a·(255 −
+-- a) + 127) / 255; на UNSURE «поверх» остаётся UNSURE.
+--
+-- Reference — frame(buffer) -> graphics.Screen над буфером; edge(ax, ay, bx, by,
+--     px, py) -> функция ребра; vertex_at(view, index) -> [2x, 2y, rgba] вершины кисти
+--     Sketch; level(value, shift) -> канал (байт shift); atop(src, dst) -> точка «поверх»
+-- triangle(mirror, a, b, c, blending) — треугольник в эталон mirror (blending —
+--     «поверх» того, что там); traced(brush, mirror, blending) — все треугольники кисти
+-- within_one(got, want) -> yes, если каналы разнятся не больше чем на 1
+-- tallied(view, mirror) -> [сверено, вне допуска, пропущено, не точно]; первые
+--     точки вне допуска печатает (координаты, видеокарта, эталон)
+-- WIDE, TALL, POINTS, BACKGROUND (0xFF202020), UNSURE
+
+use io
+use core.mem
+use core.num
+use core.usize
+use core.u32
+use core.address
+use core.group
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.adapters.pci.intel_gpu.intel_gpu.sketch
+
+WIDE = 64
+TALL = 64
+POINTS = 4096
+BACKGROUND = 4280295456
+UNSURE = 1
+HALF_WORD = 65536
+SIGN_EDGE = 32768
+FULL = 255
+HALF = 127
+SHOWN = 6
+
+Reference = Box {
+    skill frame(buffer) {
+        out graphics.Screen {
+            width = WIDE,
+            height = TALL,
+            stride = WIDE,
+            format = graphics.FORMAT_BGR,
+            frame = 0,
+            memory = buffer.view,
+            accel = [],
+            vsync = no
+        }
+    }
+
+    skill edge(ax, ay, bx, by, px, py) {
+        out (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+    }
+
+    skill vertex_at(view, index) {
+        @place = num.from(mem.load32(address.from(view), usize.from(index * sketch.VERTEX_BYTES)))
+        @rgba = num.from(mem.load32(address.from(view), usize.from(index * sketch.VERTEX_BYTES + 4)))
+        @x = place % HALF_WORD
+        @y = place / HALF_WORD
+        (x >= SIGN_EDGE) {
+            x = x - HALF_WORD
+        }
+        (y >= SIGN_EDGE) {
+            y = y - HALF_WORD
+        }
+        out [x * 2, y * 2, rgba]
+    }
+
+    skill level(value, shift) {
+        @step = 1
+        drum (shift) {
+            step = step * 256
+        }
+        out value / step % 256
+    }
+
+    skill atop(src, dst) {
+        (dst == UNSURE) {
+            out UNSURE
+        }
+        @alpha = level(src, 3)
+        @made = 0
+        @step = 1
+        drum (3) {
+            made = made + (level(src, beat) * alpha + level(dst, beat) * (FULL - alpha) + HALF) / FULL * step
+            step = step * 256
+        }
+        out made + (alpha * FULL + level(dst, 3) * (FULL - alpha) + HALF) / FULL * step
+    }
+
+    skill triangle(mirror, a, b, c, blending) {
+        @area = edge(group.get(a, 0), group.get(a, 1), group.get(b, 0), group.get(b, 1), group.get(c, 0), group.get(c, 1))
+        @turn = 1
+        (area < 0) {
+            turn = -1
+            area = 0 - area
+        }
+        (area == 0) {
+            out none
+        }
+        drum (POINTS) {
+            @px = beat % WIDE * 2 + 1
+            @py = beat / WIDE * 2 + 1
+            @e0 = turn * edge(group.get(b, 0), group.get(b, 1), group.get(c, 0), group.get(c, 1), px, py)
+            @e1 = turn * edge(group.get(c, 0), group.get(c, 1), group.get(a, 0), group.get(a, 1), px, py)
+            @e2 = turn * edge(group.get(a, 0), group.get(a, 1), group.get(b, 0), group.get(b, 1), px, py)
+            @at = usize.from(beat * 4)
+            ((e0 >= 0) ○ (e1 >= 0) ○ (e2 >= 0)) {
+                @value = UNSURE
+                ((e0 > 0) ○ (e1 > 0) ○ (e2 > 0)) {
+                    @made = []
+                    drum (4) {
+                        @sum = level(group.get(a, 2), beat) * e0 + level(group.get(b, 2), beat) * e1 + level(group.get(c, 2), beat) * e2
+                        made = group.add(made, (sum * 2 + area) / (area * 2))
+                    }
+                    value = group.get(made, 3) * 16777216 + group.get(made, 0) * 65536 + group.get(made, 1) * 256 + group.get(made, 2)
+                    (blending == yes) {
+                        value = atop(value, num.from(mem.load32(address.from(mirror), at)))
+                    }
+                }
+                mem.store32(address.from(mirror), at, u32.from(value))
+            }
+        }
+        out none
+    }
+
+    skill traced(brush, mirror, blending) {
+        drum (brush.count / 3) {
+            @first = beat * 3
+            triangle(mirror, vertex_at(brush.memory, first), vertex_at(brush.memory, first + 1), vertex_at(brush.memory, first + 2), blending)
+        }
+        out none
+    }
+
+    skill within_one(got, want) {
+        drum (4) {
+            @gap = level(got, beat) - level(want, beat)
+            ((gap > 1) ○○ (gap < -1)) {
+                out no
+            }
+        }
+        out yes
+    }
+
+    skill tallied(view, mirror) {
+        @checked = 0
+        @wrong = 0
+        @skipped = 0
+        @inexact = 0
+        drum (POINTS) {
+            @at = usize.from(beat * 4)
+            @want = num.from(mem.load32(address.from(mirror), at))
+            (want == UNSURE) {
+                skipped = skipped + 1
+            }
+            ((want == UNSURE) == no) {
+                checked = checked + 1
+                @got = num.from(mem.load32(address.from(view), at))
+                ((got == want) == no) {
+                    inexact = inexact + 1
+                }
+                (within_one(got, want) == no) {
+                    wrong = wrong + 1
+                    (wrong <= SHOWN) {
+                        @wx = beat % WIDE
+                        @wy = beat / WIDE
+                        io.show("  вне допуска: точка {wx}, {wy} — видеокарта {got}, эталон {want}")
+                    }
+                }
+            }
+        }
+        out [checked, wrong, skipped, inexact]
+    }
+}

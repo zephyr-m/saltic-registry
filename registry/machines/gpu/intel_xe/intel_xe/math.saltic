@@ -8,6 +8,11 @@
 --     без ли маски каналов
 -- alu(opcode, dst, sources, waits) -> слова команды: один источник — mov, два —
 --     add / mul, три — mad (dst = src0 + src1 × src2); ImmediateFirst, NoTernaryImmediate
+-- vector_rule(dst, place) -> none; VectorStride — у вектора :v / :uv шаг места
+--     назначения ровно слово, у :vf — двойное слово, начало по 16 байт (том 9,
+--     «Immediate»: «destination must be 128-bit aligned with destination
+--     horizontal stride equivalent to a word for … (v)»); mov :v прямо в :ud
+--     даёт не те числа — проверено на карте в 5б
 -- math(function, dst, sources, waits) -> слова MATH (function — INV: 1 / src0)
 -- Внутри: dst_fields, source_fields — поля мест одно- и двухисточниковых
 --     команд; ternary_fields — поля mad; INV — код функции
@@ -94,8 +99,37 @@ Math = Box {
         out 3
     }
 
+    skill vector_rule(dst, place) {
+        @step = registers_ops.element_bytes(dst.type) * dst.horizontal
+        @wanted = 0
+        (place.type == registers.V) {
+            wanted = 2
+        }
+        (place.type == registers.UV) {
+            wanted = 2
+        }
+        (place.type == registers.VF) {
+            wanted = 4
+        }
+        (wanted == 0) {
+            out none
+        }
+        (step == wanted) {
+            (dst.sub % 16 == 0) {
+                out none
+            }
+        }
+        out error.VectorStride
+    }
+
     skill alu(opcode, dst, sources, waits) {
         @count = group.count(sources)
+        drum (sources) {
+            @each = group.get(sources, beat)
+            (each.given == yes) {
+                vector_rule(dst, each)
+            }
+        }
         @made = instruction_ops.header(instruction_ops.blank(), opcode, waits)
         made = instruction_ops.controls(made, channels, unmasked)
         (count == 3) {

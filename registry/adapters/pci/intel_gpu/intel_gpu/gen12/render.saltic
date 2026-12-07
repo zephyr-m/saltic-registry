@@ -1,0 +1,133 @@
+-- intel_gpu/gen12/render — порции рендера Gen12 (Xe-LP) под Linux: первое — ядро
+-- EU «залей цветом» конвейером GPGPU (05б). Ядро собирает машина intel_xe
+-- (драйвер знает машину, машина драйвер — нет): поток SIMD8 считает адреса восьми
+-- своих точек (номер группы из r0.1 × 32 + номер канала × 4 + адрес буфера;
+-- номера каналов — вектор :v в :uw, потом в :ud: у :v тип счёта — слово, прямо в
+-- :ud машина откажет VectorStride) и пишет цвет посылкой порта данных 1 «A64 Dword
+-- Scattered Write» (том 2a MSD1W_A64_DWS: тип 1Ah, подтип 1; BTI FFh — без
+-- поверхности, когерентно в группе: FDh нельзя, у двух потоков общая строка 64 Б),
+-- потом кончает поток посылкой TS_EOT (том 2d) с копией r0 в r127 (EOT — из r112…r127).
+-- Порция: PIPE_CONTROL, PIPELINE_SELECT(GPGPU), STATE_BASE_ADDRESS, MEDIA_VFE_STATE,
+-- MEDIA_INTERFACE_DESCRIPTOR_LOAD, GPGPU_WALKER, MEDIA_STATE_FLUSH, PIPE_CONTROL
+-- (слить порт данных) — на кольцо RENDER (node.engine).
+--
+-- fill_kernel(at, color) -> слова ядра: залить цветом color буфер с адресом at
+-- fill(node, target, color) -> yes, если порция исполнена за срок gem_wait;
+--     буфер состояния (ядро с 0, описатель с DESCRIPTOR_AT) — свой на вызов,
+--     после ожидания освобождается
+-- Внутри: doubled(reg, times, steps) -> шаги «reg += reg» times раз
+-- THREADS, ENTRIES, ENTRY_SIZE — MEDIA_VFE_STATE; DESCRIPTOR_AT — смещение описателя
+
+use core.mem
+use core.group
+use core.usize
+use core.u32
+use core.u8
+use core.address
+use core.bytes
+use registry.machines.gpu.intel_xe.intel_xe
+use registry.machines.gpu.intel_xe.intel_xe.registers
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+use registry.machines.gpu.intel_xe.intel_xe.send
+use registry.machines.gpu.intel_xe.intel_xe.order
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.commands
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.state
+use registry.adapters.pci.intel_gpu.intel_gpu.linux.drm
+
+LANES = 1985229328
+SCATTERED_WRITE = 426495
+END_THREAD = 0
+SFID_DATA1 = 12
+STATE_BYTES = 4096
+DESCRIPTOR_AT = 2048
+THREADS = 256
+ENTRIES = 2
+ENTRY_SIZE = 2
+GROUP_BYTES = 32
+
+Render = Box {
+    commands_ops = Commands {},
+    state_ops = State {},
+    drm_ops = Drm {},
+    order_ops = Order {}
+
+    skill doubled(reg, times, steps) {
+        @xe = intel_xe.Assembler {}
+        @made = steps
+        drum (times) {
+            made = group.add(made, xe.alu(instruction.ADD, xe.vector(reg, registers.UD), [xe.vector(reg, registers.UD), xe.vector(reg, registers.UD)], order_ops.after(1)))
+        }
+        out made
+    }
+
+    skill fill_kernel(at, color) {
+        @xe = intel_xe.Assembler {}
+        @none_wait = order_ops.after(0)
+        @steps = [xe.alu(instruction.MOV, xe.vector(8, registers.UW), [xe.constant(LANES, registers.V)], none_wait)]
+        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(2, registers.UD), [xe.vector(8, registers.UW)], order_ops.after(1)))
+        steps = doubled(2, 2, steps)
+        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(3, registers.UD), [xe.scalar(0, 4, registers.UD)], none_wait))
+        steps = doubled(3, 5, steps)
+        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(2, registers.UD), [xe.vector(2, registers.UD), xe.vector(3, registers.UD)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(2, registers.UD), [xe.vector(2, registers.UD), xe.constant(at, registers.UD)], order_ops.after(1)))
+        @low = registers.Place {
+            reg = 4,
+            type = registers.UD,
+            horizontal = 2
+        }
+        @high = registers.Place {
+            reg = 4,
+            sub = 4,
+            type = registers.UD,
+            horizontal = 2
+        }
+        steps = group.add(steps, xe.alu(instruction.MOV, low, [xe.vector(2, registers.UD)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MOV, high, [xe.constant(0, registers.UD)], none_wait))
+        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(6, registers.UD), [xe.constant(color, registers.UD)], none_wait))
+        @write = send.Note {
+            sfid = SFID_DATA1,
+            function = SCATTERED_WRITE,
+            mlen = 3,
+            payload = 4
+        }
+        steps = group.add(steps, xe.mail(write, order_ops.paired(1, 0)))
+        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(127, registers.UD), [xe.vector(0, registers.UD)], none_wait))
+        @ending = send.Note {
+            sfid = send.SFID_SPAWNER,
+            function = END_THREAD,
+            mlen = 1,
+            payload = 127,
+            ending = yes
+        }
+        steps = group.add(steps, xe.mail(ending, order_ops.after(1)))
+        out xe.assemble(steps)
+    }
+
+    skill fill(node, target, color) {
+        @xe = intel_xe.Assembler {}
+        @place = drm_ops.gem_buffer(node, STATE_BYTES)
+        @laid = xe.kernel_bytes(fill_kernel(target.at, color))
+        drum (bytes.count(laid)) {
+            mem.store8(address.from(place.view), usize.from(beat), u8.from(bytes.get(laid, beat)))
+        }
+        @descriptor = state_ops.interface_descriptor(place.at, 1)
+        drum (descriptor) {
+            mem.store32(address.from(place.view), usize.from(DESCRIPTOR_AT + beat * 4), u32.from(group.get(descriptor, beat)))
+        }
+        @words = commands_ops.pipe_control(no, commands.CS_STALL + commands.INVALIDATE)
+        words = group.concat(words, commands_ops.pipeline_select(commands.GPGPU))
+        words = group.concat(words, commands_ops.state_base_address(0))
+        words = group.concat(words, commands_ops.vfe_state(THREADS, ENTRIES, ENTRY_SIZE))
+        words = group.concat(words, commands_ops.descriptor_load(state.DESCRIPTOR_BYTES, place.at + DESCRIPTOR_AT))
+        words = group.concat(words, commands_ops.walker(target.bytes / GROUP_BYTES))
+        words = group.concat(words, commands_ops.state_flush())
+        words = group.concat(words, commands_ops.pipe_control(yes, commands.CS_STALL + commands.DC_FLUSH))
+        @was = node.engine
+        node.engine = drm.EXEC_RENDER
+        drm_ops.gem_submit(node, words)
+        node.engine = was
+        @done = drm_ops.gem_wait(node)
+        drm_ops.gem_free(node, place)
+        out done
+    }
+}

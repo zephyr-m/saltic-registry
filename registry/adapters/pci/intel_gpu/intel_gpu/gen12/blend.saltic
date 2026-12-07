@@ -1,0 +1,43 @@
+-- intel_gpu/gen12/blend — прозрачность конвейера 3D Gen12 (Xe-LP) под Linux (шаг
+-- 5д): треугольники кисти gen12/smooth смешиваются с тем, что уже в цели, по
+-- альфе своей точки — «поверх»: цвет = src·a + dst·(1 − a), альфа = a + dst_a·(1 −
+-- a). Смешивает сама цель (рендер-кэш, Color Calculator), шейдер тот же, что у
+-- smooth: альфа вершин протягивается вместе с цветом. Состояние — BLEND_STATE
+-- (том 2d: заголовок — Independent Alpha Blend Enable, бит 30; запись цели 0 —
+-- BLEND_STATE_ENTRY: Color Buffer Blend Enable 31, Source Blend Factor 30:26 =
+-- SRC_ALPHA, Destination 25:21 = INV_SRC_ALPHA, функция 20:18 = ADD, альфа 17:13 =
+-- ONE, 12:8 = INV_SRC_ALPHA, 7:5 = ADD; все каналы пишутся) и то же самое в
+-- 3DSTATE_PS_BLEND (pipeline.pixel с blending). Коды множителей — том 2b
+-- «3D_Color_Buffer_Blend_Factor»: ONE 01h, SRC_ALPHA 03h, INV_SRC_ALPHA 13h.
+--
+-- Blend — over_state() -> 3 слова: заголовок BLEND_STATE и запись цели 0
+-- overlaid(node, brush, surface) -> yes, если порция исполнена за срок: треугольники
+--     кисти (smooth.Brush) поверх поверхности surface; BrushReleased
+
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.draw
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.smooth
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.pipeline
+
+INDEPENDENT_ALPHA = 1073741824
+OVER_ENTRY = 2388669184
+ONE_ATTRIBUTE = 1
+
+Blend = Box {
+    draw_ops = Draw {},
+    smooth_ops = Smooth {},
+    pipeline_ops = Pipeline {}
+
+    skill over_state() {
+        out [INDEPENDENT_ALPHA, OVER_ENTRY, 0]
+    }
+
+    skill overlaid(node, brush, surface) {
+        (brush.live == no) {
+            out error.BrushReleased
+        }
+        @place = draw_ops.staged(node, surface, smooth_ops.smooth_kernel())
+        draw_ops.lay_words(place, draw.BLEND_AT, over_state())
+        @front = pipeline_ops.sketched(brush.buffer.at, brush.count)
+        out draw_ops.issue(node, place, surface, front, ONE_ATTRIBUTE, yes, brush.count)
+    }
+}

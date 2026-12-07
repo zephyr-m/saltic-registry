@@ -1,0 +1,107 @@
+-- intel_gpu/gen12/smooth — треугольники с цветом по вершинам конвейером 3D Gen12
+-- (Xe-LP) под Linux (шаг 5г). Вершины считает процессор — Sketch (экранные точки
+-- int16 и цвет RGBA8 в каждой вершине) — прямо в буфер видеокарты кисти Brush;
+-- конвейер берёт их как есть (pipeline.sketched: TRILIST, цвет — атрибут 0).
+-- Цвет протягивает шейдер точек: на вход ему приходят барицентрики b1, b2 точки
+-- (r2, r3 — «perspective pixel location», у нас W = 1.0, то есть линейные) и для
+-- каждого канала атрибута a0 — значение в вершине 0, a1, a2 — разности вершин 1 и
+-- 2 с вершиной 0 (setup с r4: r4 — x, y, r5 — z, w; в половине регистра слова
+-- a1, a2, —, a0; том 9 «PS Thread Payload for Normal Dispatch»). Канал = a0 +
+-- a1·b1 + a2·b2 (том 9, «Barycentric Attribute Interpolation») — у Gen12 нет PLN
+-- Gen9, поэтому два MAD на канал: t = a0 + b1·a1, потом t = t + b2·a2. Каналы R,
+-- G, B, A — в r112…r115, дальше запись в цель sendc (по порядку точек), как у gen12/draw.
+--
+-- Brush { buffer, memory, count, dropped, live } — кисть: буфер видеокарты под вершины
+--     (Sketch пишет в memory, считает count и dropped — как у painter Gen9); live —
+--     буфер ещё не освобождён
+-- Smooth — smooth_kernel() -> слова шейдера точек «цвет по барицентрикам»
+-- brush(node) -> Brush на sketch.VERTEX_LIMIT вершин; File, TooManyBuffers
+-- shaded(node, brush, surface) -> yes, если порция исполнена за срок: все
+--     треугольники кисти в поверхность surface (intel_gpu.Surface); BrushReleased
+-- release(node, brush) -> none — освободить буфер кисти (звать после shaded — та
+--     ждёт исполнения); повторно — BrushReleased
+-- Внутри: BARY_ONE, BARY_TWO — регистры b1, b2; SETUP — первый регистр setup
+
+use core.group
+use registry.machines.gpu.intel_xe.intel_xe
+use registry.machines.gpu.intel_xe.intel_xe.registers
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+use registry.machines.gpu.intel_xe.intel_xe.send
+use registry.machines.gpu.intel_xe.intel_xe.order
+use registry.adapters.pci.intel_gpu.intel_gpu.sketch
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.draw
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.pipeline
+use registry.adapters.pci.intel_gpu.intel_gpu.linux.drm
+
+BARY_ONE = 2
+BARY_TWO = 3
+SETUP = 4
+COLOR_REGISTER = 112
+CHANNELS = 4
+ONE_ATTRIBUTE = 1
+
+Brush = Box {
+    buffer = 0,
+    memory = 0,
+    count = 0,
+    dropped = 0,
+    live = yes
+}
+
+Smooth = Box {
+    draw_ops = Draw {},
+    pipeline_ops = Pipeline {},
+    drm_ops = Drm {},
+    order_ops = Order {}
+
+    skill smooth_kernel() {
+        @xe = intel_xe.Assembler {}
+        @steps = []
+        drum (CHANNELS) {
+            @reg = SETUP + beat / 2
+            @half = beat % 2 * 16
+            @color = xe.vector(COLOR_REGISTER + beat, registers.F)
+            @start = xe.scalar(reg, half + 12, registers.F)
+            @first = xe.alu(instruction.MAD, color, [start, xe.vector(BARY_ONE, registers.F), xe.scalar(reg, half, registers.F)], order_ops.after(0))
+            @second = xe.alu(instruction.MAD, color, [color, xe.vector(BARY_TWO, registers.F), xe.scalar(reg, half + 4, registers.F)], order_ops.after(1))
+            steps = group.add(group.add(steps, first), second)
+        }
+        @write = send.Note {
+            sfid = send.SFID_RENDER,
+            function = send.TARGET_WRITE + send.TARGET_SIMD8 + send.LAST_TARGET,
+            mlen = 4,
+            payload = COLOR_REGISTER,
+            ending = yes,
+            conditional = yes
+        }
+        steps = group.add(steps, xe.mail(write, order_ops.after(1)))
+        out xe.assemble(steps)
+    }
+
+    skill brush(node) {
+        @buffer = drm_ops.gem_buffer(node, sketch.VERTEX_LIMIT * sketch.VERTEX_BYTES)
+        out Brush {
+            buffer = buffer,
+            memory = buffer.view
+        }
+    }
+
+    skill release(node, brush) {
+        (brush.live == no) {
+            out error.BrushReleased
+        }
+        drm_ops.gem_free(node, brush.buffer)
+        brush.live = no
+        brush.memory = 0
+        out none
+    }
+
+    skill shaded(node, brush, surface) {
+        (brush.live == no) {
+            out error.BrushReleased
+        }
+        @place = draw_ops.staged(node, surface, smooth_kernel())
+        @front = pipeline_ops.sketched(brush.buffer.at, brush.count)
+        out draw_ops.issue(node, place, surface, front, ONE_ATTRIBUTE, no, brush.count)
+    }
+}

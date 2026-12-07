@@ -1,0 +1,78 @@
+-- intel_gpu/gen12/commands — команды кольца рендера Gen12 (Xe-LP) для запуска
+-- ядер EU конвейером GPGPU (PRM Tiger Lake 12.21, том 2a: PIPE_CONTROL,
+-- PIPELINE_SELECT, STATE_BASE_ADDRESS, MEDIA_VFE_STATE,
+-- MEDIA_INTERFACE_DESCRIPTOR_LOAD, GPGPU_WALKER, MEDIA_STATE_FLUSH). Каждый навык
+-- отдаёт слова команды; длина в слове 0 — «всего слов − 2».
+-- Базы STATE_BASE_ADDRESS — одна на всех (base): у GPGPU 0 — адреса состояния и ядра —
+-- сами адреса видеокарты (softpin, ниже 4 ГБ); у 3D — буфер состояния (смещения
+-- таблицы привязок — 16 бит); размеры — наибольшие; MOCS — 0 (таблицу
+-- заполняет ядро Linux).
+--
+-- pipe_control(hdc, flags) -> 6 слов: hdc — слить конвейер HDC (слово 0, бит 9),
+--     flags — слово 1 (CS_STALL, DC_FLUSH …)
+-- pipeline_select(pipeline) -> 1 слово (маска 1:0 и выбор: GPGPU)
+-- state_base_address(base) -> 22 слова: все базы — base (по 4 КБ) с «изменить»,
+--     размеры 0xFFFFF·4 КБ
+-- vfe_state(threads, entries, entry_size) -> 9 слов: наибольшее число потоков,
+--     записей URB и их размер (по 32 байта); CURBE нет; потоки не сливаются
+-- descriptor_load(length, at) -> 4 слова: описатели ядер (байт length) с адреса at
+-- walker(groups) -> 15 слов: groups групп по X, в группе один поток SIMD8
+-- state_flush() -> 2 слова
+-- GPGPU, PIPELINE_3D, CS_STALL, DC_FLUSH, TARGET_FLUSH (кэш цели), INVALIDATE (кэш
+--     команд EU и кэш состояния) — значения полей
+
+GPGPU = 2
+PIPELINE_3D = 0
+TARGET_FLUSH = 4096
+CS_STALL = 1048576
+DC_FLUSH = 32
+HDC_FLUSH = 512
+INVALIDATE = 2052
+PIPE_CONTROL = 2046820356
+PIPELINE_SELECT = 1761869824
+MASK_SELECTION = 768
+STATE_BASE_ADDRESS = 1627455508
+MODIFY = 1
+LARGEST = 4294963201
+VFE_STATE = 1879048199
+LEGACY_DISPATCH = 64
+DESCRIPTOR_LOAD = 1879179266
+WALKER = 1896153101
+STATE_FLUSH = 1879310336
+RIGHT_SIMD8 = 255
+ALL = 4294967295
+
+Commands = Box {
+    skill pipe_control(hdc, flags) {
+        @first = PIPE_CONTROL
+        (hdc == yes) {
+            first = first + HDC_FLUSH
+        }
+        out [first, flags, 0, 0, 0, 0]
+    }
+
+    skill pipeline_select(pipeline) {
+        out [PIPELINE_SELECT + MASK_SELECTION + pipeline]
+    }
+
+    skill state_base_address(base) {
+        @at = base + MODIFY
+        out [STATE_BASE_ADDRESS, at, 0, 0, at, 0, at, 0, at, 0, at, 0, LARGEST, LARGEST, LARGEST, LARGEST, 0, 0, 0, 0, 0, 0]
+    }
+
+    skill vfe_state(threads, entries, entry_size) {
+        out [VFE_STATE, 0, 0, (threads - 1) * 65536 + entries * 256 + LEGACY_DISPATCH, 0, entry_size * 65536, 0, 0, 0]
+    }
+
+    skill descriptor_load(length, at) {
+        out [DESCRIPTOR_LOAD, 0, length, at]
+    }
+
+    skill walker(groups) {
+        out [WALKER, 0, 0, 0, 0, 0, 0, groups, 0, 0, 1, 0, 1, RIGHT_SIMD8, ALL]
+    }
+
+    skill state_flush() {
+        out [STATE_FLUSH, 0]
+    }
+}
