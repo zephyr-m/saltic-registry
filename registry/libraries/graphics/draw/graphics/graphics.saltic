@@ -20,6 +20,11 @@
 --     внутри — по правилу чёт-нечет
 -- canvas_edges(points, y) -> первые точки справа от рёбер на строке y, по возрастанию;
 --     ceiling_of(top, under) -> ⌈top / under⌉ при under > 0 — внутри polygon
+-- canvas_copy(from, to, part, at, blended) — перенос прямоугольника part [x, y, ширина,
+--     высота] холста from на холст to в at [x, y]; обрезка по краям обоих холстов (решение
+--     автора 07.12.2026: один на всех). blended no — точки как есть; yes — у точки from
+--     старший байт — прозрачность (0 — непрозрачная, 255 — пустая), цвет уже умножен на
+--     долю: итог — цвет + под ним × прозрачность / 255 (кэш растра Attacus)
 -- format_name(screen) -> текст
 
 use core.mem
@@ -311,6 +316,81 @@ Graphics = Box {
                 @left = group.get(edges, beat * 2)
                 @right = group.get(edges, beat * 2 + 1)
                 gfx_blend(screen, left, y, right - left, 1, value, alpha)
+            }
+        }
+        out none
+    }
+
+    skill canvas_copy(from, to, part, at, blended) {
+        @sx = group.get(part, 0)
+        @sy = group.get(part, 1)
+        @width = group.get(part, 2)
+        @height = group.get(part, 3)
+        @dx = group.get(at, 0)
+        @dy = group.get(at, 1)
+        (sx < 0) {
+            dx = dx - sx
+            width = width + sx
+            sx = 0
+        }
+        (sy < 0) {
+            dy = dy - sy
+            height = height + sy
+            sy = 0
+        }
+        (dx < 0) {
+            sx = sx - dx
+            width = width + dx
+            dx = 0
+        }
+        (dy < 0) {
+            sy = sy - dy
+            height = height + dy
+            dy = 0
+        }
+        (sx + width > from.width) {
+            width = from.width - sx
+        }
+        (sy + height > from.height) {
+            height = from.height - sy
+        }
+        (dx + width > to.width) {
+            width = to.width - dx
+        }
+        (dy + height > to.height) {
+            height = to.height - dy
+        }
+        ((width <= 0) ○○ (height <= 0)) {
+            out none
+        }
+        @source = address.from(from.memory)
+        @target = address.from(to.memory)
+        drum (height) {
+            @read = ((sy + beat) * from.stride + sx) * PIXEL_BYTES
+            @write = ((dy + beat) * to.stride + dx) * PIXEL_BYTES
+            drum (width) {
+                @here = usize.from(read + beat * PIXEL_BYTES)
+                @there = usize.from(write + beat * PIXEL_BYTES)
+                pick {
+                    (blended == no) {
+                        mem.store32(target, there, mem.load32(source, here))
+                    }
+                    {
+                        @clear = num.from(mem.load8(source, usize.from(read + beat * PIXEL_BYTES + 3)))
+                        pick {
+                            (clear == 0) {
+                                mem.store32(target, there, mem.load32(source, here))
+                            }
+                            (clear < 255) {
+                                @under = num.from(mem.load32(target, there))
+                                @b = num.from(mem.load8(source, here)) + under % 256 * clear / 255
+                                @g = num.from(mem.load8(source, usize.from(read + beat * PIXEL_BYTES + 1))) + under / 256 % 256 * clear / 255
+                                @r = num.from(mem.load8(source, usize.from(read + beat * PIXEL_BYTES + 2))) + under / 65536 % 256 * clear / 255
+                                mem.store32(target, there, u32.from(r * 65536 + g * 256 + b))
+                            }
+                        }
+                    }
+                }
             }
         }
         out none

@@ -1,0 +1,258 @@
+-- rasters — кэш растра узла Attacus (решение автора 07.12.2026: Mind рисовал 44 карточки
+-- заново каждый кадр). Box с "cache": "yes" рисуется один раз в свой холст, дальше в кадре —
+-- перенос (graphics.canvas_copy с прозрачностью). Ключ — отпечаток поддерева: все поля
+-- узлов, что меняют рисунок и раскладку, и размер места (масштаб — уже в размерах), —
+-- правка любого узла даёт новый ключ, устаревшего вида не бывает; место на экране в ключ
+-- не входит (прокрутка и тяга — попадание). Не кэшируется поддерево с полем, ползунком
+-- (их вид — в runtime), box с fill ground (сетка точек и свет — от экрана), LINE и
+-- свободным at внутри (могут выйти за площадь). Прозрачность края и тени — из двух
+-- рисунков: на чёрном (цвет, уже умноженный на долю) и на белом (разница — прозрачность).
+-- Память — один кусок POOL точек (memfd, открывается при первом промахе; нет — кэша нет,
+-- узел рисуется как раньше) и запасной холст MOST точек; новое место — первая подходящая
+-- дыра, нет её — вытесняется давний (used — когда брали). Больше MOST точек — не в кэш.
+--
+-- Raster { key, offset, width, height, used } — растр в куске: offset — в точках
+-- Rasters { room, pool, spare, opened, failed, kept, stamp } — room — точек в куске (POOL),
+--     pool — кусок, spare — запасной холст, kept — записи, stamp — счёт взятий
+--     raster_key(node, width, height) -> ключ или "" — не кэшируется
+--     raster_kept(key) -> номер записи или −1; raster_room(key, width, height) -> номер
+--     новой записи (вытесняя давние) или −1; raster_view(index) / raster_spare(index) ->
+--     холст записи / запасной того же размера; raster_sealed(index) — свести чёрный и
+--     белый рисунок в прозрачность; raster_laid(screen, index, at) — перенести на экран
+-- Внутри: raster_opened() -> yes, если память есть; raster_hole(points) -> место или −1;
+--     raster_evicted() — убрать давний; raster_mark(node) -> отпечаток узла или ""
+-- POOL, MOST — точек в куске и в самом большом растре
+
+use core.str
+use core.group
+use core.mem
+use core.num
+use core.u8
+use core.usize
+use core.address
+use core.socket
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.uiengine.jtml.atom
+
+POOL = 8388608
+MOST = 1048576
+
+Raster = Box {
+    key = "",
+    offset = 0,
+    width = 0,
+    height = 0,
+    used = 0
+}
+
+Rasters = Box {
+    room = POOL,
+    pool = 0,
+    spare = 0,
+    opened = no,
+    failed = no,
+    kept = [],
+    stamp = 0,
+    graphics_ops = Graphics {}
+
+    skill raster_opened() {
+        (opened == yes) {
+            out yes
+        }
+        (failed == yes) {
+            out no
+        }
+        failed = yes
+        @pool_fd = socket.memory("attacus-rasters") rescue |err| {
+            out no
+        }
+        socket.resize(pool_fd, room * graphics.PIXEL_BYTES) rescue |err| {
+            out no
+        }
+        @pool_at = socket.map(pool_fd, room * graphics.PIXEL_BYTES) rescue |err| {
+            out no
+        }
+        @spare_fd = socket.memory("attacus-rasters-spare") rescue |err| {
+            out no
+        }
+        socket.resize(spare_fd, MOST * graphics.PIXEL_BYTES) rescue |err| {
+            out no
+        }
+        @spare_at = socket.map(spare_fd, MOST * graphics.PIXEL_BYTES) rescue |err| {
+            out no
+        }
+        pool = pool_at
+        spare = spare_at
+        failed = no
+        opened = yes
+        out yes
+    }
+
+    skill raster_mark(node) {
+        pick {
+            (node.kind == atom.Kind.FIELD) {
+                out ""
+            }
+            (node.kind == atom.Kind.SLIDER) {
+                out ""
+            }
+            (node.kind == atom.Kind.LINE) {
+                out ""
+            }
+            (node.fill == "ground") {
+                out ""
+            }
+        }
+        @inner = ""
+        drum (node.children) {
+            @child = group.get(node.children, beat)
+            (group.count(child.at) > 0) {
+                out ""
+            }
+            @part = raster_mark(child)
+            (part == "") {
+                out ""
+            }
+            inner = "{inner}({part})"
+        }
+        drum (node.layers) {
+            @part = raster_mark(group.get(node.layers, beat))
+            (part == "") {
+                out ""
+            }
+            inner = "{inner}[{part}]"
+        }
+        out "{node.kind}|{node.id}|{node.value}|{node.align}|{node.flow}|{node.width}|{node.height}|{node.grow}|{node.padding}|{node.gap}|{node.border}|{node.tone}|{node.size}|{node.weight}|{node.cut}|{node.caps}|{node.mono}|{node.pixels}|{node.leading}|{node.fade}|{node.inset}|{node.sides}|{node.fill}|{node.edge}|{node.radius}|{node.shadow}|{node.icon}|{node.ink}|{node.corners}|{node.justify}|{node.cross}|{node.natural}|{node.sweep}|{node.start}|{node.scroll}|{node.offset_x}|{node.offset_y}|{node.share}|{node.whole}{inner}"
+    }
+
+    skill raster_key(node, width, height) {
+        @mark = raster_mark(node)
+        (mark == "") {
+            out ""
+        }
+        out "{width}×{height}:{mark}"
+    }
+
+    skill raster_kept(key) {
+        drum (kept) {
+            @raster = group.get(kept, beat)
+            (raster.key == key) {
+                stamp = stamp + 1
+                raster.used = stamp
+                out beat
+            }
+        }
+        out 0 - 1
+    }
+
+    skill raster_hole(points) {
+        @starts = [0]
+        drum (kept) {
+            @raster = group.get(kept, beat)
+            starts = group.add(starts, raster.offset + raster.width * raster.height)
+        }
+        drum (starts) {
+            @start = group.get(starts, beat)
+            @free = (start + points <= room)
+            drum (kept) {
+                @raster = group.get(kept, beat)
+                ((start < raster.offset + raster.width * raster.height) ○ (raster.offset < start + points)) {
+                    free = no
+                }
+            }
+            (free == yes) {
+                out start
+            }
+        }
+        out 0 - 1
+    }
+
+    skill raster_evicted() {
+        @oldest = 0
+        drum (kept) {
+            @raster = group.get(kept, beat)
+            @best = group.get(kept, oldest)
+            (raster.used < best.used) {
+                oldest = beat
+            }
+        }
+        kept = group.concat(group.slice(kept, 0, oldest), group.slice(kept, oldest + 1, group.count(kept)))
+    }
+
+    skill raster_room(key, width, height) {
+        @points = width * height
+        ((points > MOST) ○○ (points <= 0)) {
+            out 0 - 1
+        }
+        (raster_opened() == no) {
+            out 0 - 1
+        }
+        @place = raster_hole(points)
+        drum (group.count(kept)) {
+            (place < 0) {
+                raster_evicted()
+                place = raster_hole(points)
+            }
+        }
+        (place < 0) {
+            out 0 - 1
+        }
+        stamp = stamp + 1
+        kept = group.add(kept, Raster {
+            key = key,
+            offset = place,
+            width = width,
+            height = height,
+            used = stamp
+        })
+        out group.count(kept) - 1
+    }
+
+    skill raster_view(index) {
+        @raster = group.get(kept, index)
+        out graphics.Screen {
+            width = raster.width,
+            height = raster.height,
+            stride = raster.width,
+            format = graphics.FORMAT_BGR,
+            frame = 0,
+            memory = pool + raster.offset * graphics.PIXEL_BYTES,
+            accel = [],
+            vsync = no
+        }
+    }
+
+    skill raster_spare(index) {
+        @raster = group.get(kept, index)
+        out graphics.Screen {
+            width = raster.width,
+            height = raster.height,
+            stride = raster.width,
+            format = graphics.FORMAT_BGR,
+            frame = 0,
+            memory = spare,
+            accel = [],
+            vsync = no
+        }
+    }
+
+    skill raster_sealed(index) {
+        @raster = group.get(kept, index)
+        @black = address.from(pool + raster.offset * graphics.PIXEL_BYTES)
+        @white = address.from(spare)
+        drum (raster.width * raster.height) {
+            @at = beat * graphics.PIXEL_BYTES + 1
+            @clear = num.from(mem.load8(white, usize.from(at))) - num.from(mem.load8(black, usize.from(at)))
+            (clear < 0) {
+                clear = 0
+            }
+            mem.store8(black, usize.from(at + 2), u8.from(clear))
+        }
+        out none
+    }
+
+    skill raster_laid(screen, index, at) {
+        @raster = group.get(kept, index)
+        out graphics_ops.canvas_copy(raster_view(index), screen, [0, 0, raster.width, raster.height], at, yes)
+    }
+}

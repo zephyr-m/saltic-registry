@@ -3,9 +3,11 @@
 -- диагональ — 16 точек, отрезок (2, 3)–(12, 7) — 11 точек и оба конца,
 -- квадрат 8 × 8 — 64 точки, прямоугольный треугольник с катетами 16 — 120
 -- (центр точки внутри: x + y < 15), полупрозрачность — mix 50/50,
--- отрезок целиком за краем — ни одной точки, через край — 16 + 4 точки холста.
+-- отрезок целиком за краем — ни одной точки, через край — 16 + 4 точки холста; перенос
+-- canvas_copy: на место, обрезка у краёв обоих холстов, прозрачность старшего байта.
 --
 -- Checks { screen } — холст: clear() — залить нулём; lit() -> сколько точек не ноль;
+--     put(x, y, value, clear) — точка с прозрачностью в старшем байте;
 --     at(x, y) -> точка
 -- program() -> none; TestsFailed
 
@@ -13,6 +15,8 @@ use io
 use core.mem
 use core.num
 use core.usize
+use core.u32
+use core.u8
 use core.address
 use core.socket
 use craft.mantis
@@ -30,6 +34,13 @@ Checks = Box {
 
     skill at(x, y) {
         out num.from(mem.load32(address.from(screen.memory), usize.from((y * SIDE + x) * graphics.PIXEL_BYTES)))
+    }
+
+
+    skill put(x, y, value, clear) {
+        @at = usize.from((y * SIDE + x) * graphics.PIXEL_BYTES)
+        mem.store32(address.from(screen.memory), at, u32.from(value))
+        mem.store8(address.from(screen.memory), usize.from((y * SIDE + x) * graphics.PIXEL_BYTES + 3), u8.from(clear))
     }
 
     skill lit() {
@@ -91,5 +102,37 @@ program() {
     graphics_ops.canvas_line(screen, -5, 8, 20, 8, 255, 255)
     graphics_ops.canvas_line(screen, 3, -6, 3, 3, 255, 128)
     exam.equal("отрезки через край — только точки холста", canvas.lit(), 20)
+    @fd_from = socket.memory("graphics-check-from")
+    socket.resize(fd_from, SIDE * SIDE * graphics.PIXEL_BYTES)
+    @source = Checks {
+        screen = graphics.Screen {
+            width = SIDE,
+            height = SIDE,
+            stride = SIDE,
+            format = graphics.FORMAT_BGR,
+            frame = 0,
+            memory = socket.map(fd_from, SIDE * SIDE * graphics.PIXEL_BYTES),
+            accel = [],
+            vsync = no
+        }
+    }
+    @from = source.screen
+    graphics_ops.gfx_fill(from, 0, 0, SIDE, SIDE, 11189196)
+    canvas.clear()
+    graphics_ops.canvas_copy(from, screen, [2, 2, 4, 4], [10, 10], no)
+    exam.equal("перенос 4 × 4 — 16 точек на новом месте", [canvas.lit(), canvas.at(10, 10), canvas.at(13, 13), canvas.at(14, 14)], [16, 11189196, 11189196, 0])
+    canvas.clear()
+    graphics_ops.canvas_copy(from, screen, [0, 0, SIDE, SIDE], [12, -3], no)
+    exam.equal("обрезка у края: 4 × 13", canvas.lit(), 52)
+    canvas.clear()
+    graphics_ops.canvas_copy(from, screen, [-6, 0, 8, 2], [0, 0], no)
+    exam.equal("обрезка у края источника: 2 × 2 со сдвигом", [canvas.lit(), canvas.at(6, 0), canvas.at(5, 0)], [4, 11189196, 0])
+    graphics_ops.gfx_fill(screen, 0, 0, SIDE, SIDE, 200)
+    source.put(0, 0, 100, 0)
+    source.put(1, 0, 100, 255)
+    source.put(2, 0, 100 * 128 / 255, 127)
+    graphics_ops.canvas_copy(from, screen, [0, 0, 3, 1], [0, 0], yes)
+    exam.equal("прозрачность: непрозрачная, пустая, половина — как gfx_mix", [canvas.at(0, 0), canvas.at(1, 0), canvas.at(2, 0)], [100, 200, graphics_ops.gfx_mix(200, 100, 128)])
+    exam.equal("старший байт прозрачности не попал на холст", (canvas.at(0, 0) < 16777216), yes)
     out exam.done()
 }

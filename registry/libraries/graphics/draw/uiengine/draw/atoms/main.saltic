@@ -17,9 +17,13 @@
 --     чтения шрифта — как есть (вызывающий решает, рисовать ли Spleen)
 -- with_faces(palette, regular, bold, mono) -> Palette с готовыми Typeface
 -- with_icons(palette, set) -> Palette со значками os/icons (box с icon)
--- fitted(node, in_row, palette) -> копия дерева, у TEXT — ширина (в ряду) и высота
+-- fitted(node, in_row, palette) -> копия всего дерева (листья LINE, FIELD, SLIDER — тоже: общий
+--     узел у двух деревьев — два хозяина, OwnerTaken, uiengine 50), у TEXT — ширина (в ряду) и высота
 --     по шрифтам палитры (без TTF — bitmap.measured)
--- glow(palette) -> центр света для shapes.dots: [] или [x, y]
+-- glow(palette) -> центр света для shapes.dots: [] или [x, y]; glow_area(palette) -> [x, y, ширина,
+--     высота] пятна света (радиус shapes.TORCH и шаг сетки) или [] — для draw/regions при движении мыши
+-- ui_cached(screen, runtime, palette, node, place) -> yes, если box с cache лёг из растра
+--     (draw/rasters, кэш — palette.rasters); no — рисовать как обычно
 -- tone_color(palette, tone, fallback) -> пиксель (tones)
 -- ui_draw(screen, runtime, palette) — всё дерево runtime.root на screen по фону
 --     ground; ui_paint — то же без заливки фона (поверх своего рисунка программы)
@@ -49,6 +53,7 @@ use registry.libraries.graphics.draw.uiengine.draw.fit
 use registry.libraries.graphics.draw.uiengine.draw.atoms.tones
 use registry.libraries.graphics.draw.uiengine.draw.lines
 use registry.libraries.graphics.draw.uiengine.draw.atoms.bitmap
+use registry.libraries.graphics.draw.uiengine.draw.rasters
 
 REGULAR = "INTER.TTF"
 BOLD = "INTERB.TTF"
@@ -93,7 +98,8 @@ Palette = Box {
     side = 0,
     glow_x = -1,
     glow_y = -1,
-    shift = []
+    shift = [],
+    rasters = Rasters {}
 }
 
 Atoms = Box {
@@ -167,7 +173,7 @@ Atoms = Box {
             copy.layers = layers
             out copy
         }
-        out node
+        out fit_ops.copy_node(node, node.width, node.height, node.children)
     }
 
     skill glow(palette) {
@@ -175,6 +181,45 @@ Atoms = Box {
             out []
         }
         out [palette.glow_x, palette.glow_y]
+    }
+
+    skill glow_area(palette) {
+        (palette.glow_x < 0) {
+            out []
+        }
+        out [palette.glow_x - shapes.TORCH - shapes.GRID_STEP, palette.glow_y - shapes.TORCH - shapes.GRID_STEP, (shapes.TORCH + shapes.GRID_STEP) * 2, (shapes.TORCH + shapes.GRID_STEP) * 2]
+    }
+
+    skill ui_cached(screen, runtime, palette, node, place) {
+        @width = group.get(place, 2)
+        @height = group.get(place, 3)
+        @store = palette.rasters
+        @key = store.raster_key(node, width, height)
+        (key == "") {
+            out no
+        }
+        @pad = node.shadow * 2 + 2
+        @index = store.raster_kept(key)
+        (index < 0) {
+            index = store.raster_room(key, width + pad * 2, height + pad * 2)
+            (index < 0) {
+                out no
+            }
+            @black = store.raster_view(index)
+            @white = store.raster_spare(index)
+            graphics_ops.gfx_fill(black, 0, 0, black.width, black.height, 0)
+            graphics_ops.gfx_fill(white, 0, 0, white.width, white.height, 16777215)
+            @was = palette.shift
+            palette.shift = []
+            node.cache = no
+            ui_draw_node(black, runtime, palette, node, [pad, pad, width, height])
+            ui_draw_node(white, runtime, palette, node, [pad, pad, width, height])
+            node.cache = yes
+            palette.shift = was
+            store.raster_sealed(index)
+        }
+        store.raster_laid(screen, index, [group.get(place, 0) - pad, group.get(place, 1) - pad])
+        out yes
     }
 
     skill tone_color(palette, tone, fallback) {
@@ -212,6 +257,11 @@ Atoms = Box {
         }
         (y - node.shadow > screen.height) {
             out none
+        }
+        ((node.kind == atom.Kind.BOX) ○ (node.cache == yes)) {
+            (ui_cached(screen, runtime, palette, node, place) == yes) {
+                out none
+            }
         }
         pick {
             (node.kind == atom.Kind.TEXT) {

@@ -1,0 +1,144 @@
+-- rasters — проверка кэша растра узла и света фиксированного размера (uiengine 50) на холстах
+-- WIDE × HIGH в памяти хоста (memfd), тема soft (язык вида: сетка точек, свет за мышью):
+-- карточка с "cache": "yes" из растра — те же точки (до 4 в канале), что заново (тень, скругление
+-- и текст — поверх сетки); второй кадр — попадание (запись та же), правка текста — промах
+-- (новая запись), кусок на 2 карточки — давняя вытесняется, записей не больше двух; растр
+-- больше куска — не в кэш, рисуется как раньше; пятно света — TORCH точек, частичная
+-- перерисовка двух пятен (было и стало) даёт то же, что весь кадр со светом на новом месте.
+-- Собирать из корня реестра.
+--
+-- program() -> none; TestsFailed
+-- RastersTrial — хозяин навыков файла: canvas(name) -> холст в памяти хоста;
+--     drawn(screen, palette, page) -> runtime страницы, нарисованной целиком;
+--     apart(a, b) -> сколько каналов точек отличаются больше чем на 4 (округление смешений:
+--     тень и край из растра — цвет + прозрачность, заново — слой за слоем; замер — до 4);
+--     card(text, kept) -> текст JTML карточки в (40, 30), kept — "yes" — с кэшем
+
+use core.str
+use core.mem
+use core.num
+use core.usize
+use core.group
+use core.address
+use core.socket
+use craft.mantis
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.uiengine.jtml
+use registry.libraries.graphics.draw.uiengine.jtml.read
+use registry.libraries.graphics.draw.uiengine.draw.atoms
+use registry.libraries.graphics.draw.uiengine.draw.regions
+use registry.libraries.graphics.draw.uiengine.draw.rasters
+use registry.libraries.graphics.draw.uiengine.draw.shapes
+use registry.libraries.graphics.draw.uiengine.themes
+
+WIDE = 600
+HIGH = 400
+
+RastersTrial = Box {
+    read_ops = Read {},
+    jtml_ops = Jtml {},
+    atoms_ops = Atoms {}
+
+    skill canvas(name) {
+        @fd = socket.memory(name)
+        socket.resize(fd, WIDE * HIGH * graphics.PIXEL_BYTES)
+        out graphics.Screen {
+            width = WIDE,
+            height = HIGH,
+            stride = WIDE,
+            format = graphics.FORMAT_BGR,
+            frame = 0,
+            memory = socket.map(fd, WIDE * HIGH * graphics.PIXEL_BYTES),
+            accel = [],
+            vsync = no
+        }
+    }
+
+    skill drawn(screen, palette, page) {
+        @runtime = jtml_ops.mount(screen, atoms_ops.fitted(read_ops.sheet_page(page), no, palette))
+        atoms_ops.ui_draw(screen, runtime, palette)
+        out runtime
+    }
+
+    skill apart(a, b) {
+        @left = address.from(a.memory)
+        @right = address.from(b.memory)
+        @count = 0
+        drum (WIDE * HIGH * graphics.PIXEL_BYTES) {
+            @one = num.from(mem.load8(left, usize.from(beat)))
+            @other = num.from(mem.load8(right, usize.from(beat)))
+            ((beat % 4 < 3) ○ ((one - other > 4) ○○ (other - one > 4))) {
+                count = count + 1
+            }
+        }
+        out count
+    }
+
+    skill card(text, kept) {
+        out "\{\"box\": \{\"gap\": 0, \"children\": [\{\"box\": \{\"at\": [40, 30], \"cache\": \"{kept}\", \"width\": 220, \"shadow\": 8, \"gap\": 0, \"children\": [\{\"sheet\": \{\"radius\": 14, \"width\": 220, \"grow\": 0, \"children\": [\{\"box\": \{\"padding\": 12, \"gap\": 4, \"children\": [\{\"section-head\": \{\"text\": \"{text}\"\}\}, \{\"check-row\": \{\"id\": \"tick-1\", \"indent\": 0, \"text\": \"строка\"\}\}]\}\}]\}\}]\}\}]\}\}"
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = RastersTrial {}
+    @themes_ops = Themes {}
+    @regions_ops = Regions {}
+    @atoms_ops = Atoms {}
+    @fresh = trial.canvas("rasters-fresh")
+    @kept = trial.canvas("rasters-kept")
+    @plain = themes_ops.theme_named("soft", fresh)
+    @cached = themes_ops.theme_named("soft", kept)
+    @page = trial.card("Saltic", "yes")
+    @bare = trial.card("Saltic", "no")
+    trial.drawn(fresh, plain, bare)
+    trial.drawn(kept, cached, page)
+    @store = cached.rasters
+    exam.equal("первый кадр — промах: одна запись", group.count(store.kept), 1)
+    exam.equal("из растра — те же точки, что заново (с тенью, скруглением, текстом)", trial.apart(fresh, kept), 0)
+    trial.drawn(kept, cached, page)
+    exam.equal("второй кадр — попадание: запись та же", group.count(store.kept), 1)
+    trial.drawn(kept, cached, trial.card("Saltic!", "yes"))
+    exam.equal("правка текста — промах: новая запись", group.count(store.kept), 2)
+    trial.drawn(fresh, plain, trial.card("Saltic!", "no"))
+    exam.equal("после правки — снова как заново", trial.apart(fresh, kept), 0)
+
+    @tight = themes_ops.theme_named("soft", kept)
+    @first = store.kept
+    @one = group.get(first, 0)
+    tight.rasters = Rasters {
+        room = one.width * one.height * 2
+    }
+    trial.drawn(kept, tight, trial.card("а", "yes"))
+    trial.drawn(kept, tight, trial.card("б", "yes"))
+    trial.drawn(kept, tight, trial.card("в", "yes"))
+    @small = tight.rasters
+    exam.equal("кусок на две карточки — записей не больше двух", group.count(small.kept), 2)
+    @older = group.get(small.kept, 0)
+    exam.confirms("давняя («а») вытеснена", (str.contains(older.key, "|а|") == no))
+    @cramped = themes_ops.theme_named("soft", kept)
+    cramped.rasters = Rasters {
+        room = 100
+    }
+    trial.drawn(kept, cramped, page)
+    trial.drawn(fresh, plain, bare)
+    @nothing = cramped.rasters
+    exam.equal("растр больше куска — не в кэш", group.count(nothing.kept), 0)
+    exam.equal("и рисуется как раньше", trial.apart(fresh, kept), 0)
+
+    @lamp = themes_ops.theme_named("soft", kept)
+    @whole = themes_ops.theme_named("soft", fresh)
+    lamp.glow_x = 150
+    lamp.glow_y = 200
+    @lit = trial.drawn(kept, lamp, page)
+    @before = atoms_ops.glow_area(lamp)
+    exam.equal("пятно света — TORCH и шаг сетки с каждой стороны", group.get(before, 2), (shapes.TORCH + shapes.GRID_STEP) * 2)
+    lamp.glow_x = 420
+    lamp.glow_y = 180
+    regions_ops.redraw(kept, lit, lamp, regions_ops.merged([before, atoms_ops.glow_area(lamp)], WIDE, HIGH))
+    whole.glow_x = 420
+    whole.glow_y = 180
+    trial.drawn(fresh, whole, page)
+    exam.equal("мышь сдвинулась: два пятна заново — как весь кадр", trial.apart(fresh, kept), 0)
+    out exam.done()
+}
