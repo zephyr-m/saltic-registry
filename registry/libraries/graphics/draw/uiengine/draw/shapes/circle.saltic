@@ -1,0 +1,138 @@
+-- shapes/circle — круг, кольцо и дуга атома CIRCLE (ребёнок shapes, 08.12.2026: Shapes перерос
+-- 12 навыков): края по радиусу сглажены в 1/SUB точки; дуга — от start, по часовой.
+--
+-- Circle — shape_circle(screen, [x, y, w, h], [border, start, sweep], fill, edge) — круг
+--     поперечником в меньшую сторону: заливка fill (сектор, если sweep < 360) и кольцо edge
+--     толщиной border; дуга — sweep градусов от start (−90 — 12 часов); цвет −1 — не рисовать;
+--     места нет (сторона ≤ 0) — ничего; sine(degrees) -> синус × 1024 по таблице
+--     coverage.SINES (через 6°, между — по прямой); arc(dx, dy, start, sweep) -> yes, если точка
+--     в дуге; shape_cover(distance, edge) -> доля 0…SUB точки внутри радиуса edge
+-- Корень — core.num.root
+
+use core.group
+use core.num
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.uiengine.draw.shapes.coverage
+
+Circle = Box {
+    graphics_ops = Graphics {}
+
+    skill sine(degrees) {
+        @turn = degrees % 360
+        (turn < 0) {
+            turn = turn + 360
+        }
+        @sign = 1
+        (turn >= 180) {
+            sign = -1
+            turn = turn - 180
+        }
+        (turn > 90) {
+            turn = 180 - turn
+        }
+        @slot = turn / 6
+        @low = group.get(coverage.SINES, slot)
+        (slot >= 15) {
+            out sign * low
+        }
+        @high = group.get(coverage.SINES, slot + 1)
+        out sign * (low + (high - low) * (turn - slot * 6) / 6)
+    }
+
+    skill arc(dx, dy, start, sweep) {
+        (sweep >= 360) {
+            out yes
+        }
+        (sweep <= 0) {
+            out no
+        }
+        @first_x = sine(start + 90)
+        @first_y = sine(start)
+        @last_x = sine(start + sweep + 90)
+        @last_y = sine(start + sweep)
+        @after_first = (first_x * dy - first_y * dx >= 0)
+        @before_last = (dx * last_y - dy * last_x >= 0)
+        (sweep <= 180) {
+            (after_first == yes) {
+                out before_last
+            }
+            out no
+        }
+        (after_first == yes) {
+            out yes
+        }
+        out before_last
+    }
+
+    skill shape_cover(distance, edge) {
+        @inside = edge - distance + coverage.SUB / 2
+        (inside <= 0) {
+            out 0
+        }
+        (inside >= coverage.SUB) {
+            out coverage.SUB
+        }
+        out inside
+    }
+
+    skill shape_circle(screen, place, line, fill, edge) {
+        @sub = coverage.SUB
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        @size = group.get(place, 2)
+        (group.get(place, 3) < size) {
+            size = group.get(place, 3)
+        }
+        (size <= 0) {
+            out none
+        }
+        @border = group.get(line, 0)
+        @start = group.get(line, 1)
+        @sweep = group.get(line, 2)
+        @outer = size * sub / 2
+        @inner = outer - border * sub
+        @middle_x = x * sub + group.get(place, 2) * sub / 2
+        @middle_y = y * sub + group.get(place, 3) * sub / 2
+        @left = middle_x / sub - size / 2 - 1
+        @top = middle_y / sub - size / 2 - 1
+        drum (size + 2) {
+            @row = top + beat
+            @dy = row * sub + sub / 2 - middle_y
+            drum (size + 2) {
+                @column = left + beat
+                @dx = column * sub + sub / 2 - middle_x
+                @square = dx * dx + dy * dy
+                @far = outer + sub
+                ((square < far * far) ○ (arc(dx, dy, start, sweep) == yes)) {
+                    @body = sub
+                    @hole = 0
+                    @near = outer - sub
+                    (square >= near * near) {
+                        body = shape_cover(num.root(square), outer)
+                    }
+                    (inner > 0) {
+                        @deep = inner - sub
+                        @shore = inner + sub
+                        hole = sub
+                        (deep < 0) {
+                            hole = shape_cover(num.root(square), inner)
+                        }
+                        ((deep >= 0) ○ (square >= deep * deep)) {
+                            hole = shape_cover(num.root(square), inner)
+                        }
+                        (square > shore * shore) {
+                            hole = 0
+                        }
+                    }
+                    (fill >= 0) {
+                        graphics_ops.gfx_blend(screen, column, row, 1, 1, fill, coverage.OPAQUE * body / sub)
+                    }
+                    ((edge >= 0) ○ (border > 0)) {
+                        graphics_ops.gfx_blend(screen, column, row, 1, 1, edge, coverage.OPAQUE * (body - hole) / sub)
+                    }
+                }
+            }
+        }
+        out none
+    }
+}

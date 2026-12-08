@@ -9,8 +9,7 @@
 -- смешение «поверх» у обоих к ближайшему: ±1. Нет видеокарты Intel — честный пропуск.
 --
 -- Trial.Recorder { taken } — вместо рисовальщика: hull(screen, points, color) — запомнить
--- Trial { seed } — rolled(limit) -> 0…limit − 1; spread(view, mirror, allowed) -> [точек
---     дальше allowed, наибольшее расхождение по каналу]
+-- Trial { seed } — rolled(limit) -> 0…limit − 1; сверка точек — graphics/likeness.canvas_spread
 -- program() -> none; TestsFailed
 
 use io
@@ -25,6 +24,7 @@ use registry.adapters.pci.intel_gpu.intel_gpu
 use registry.adapters.pci.intel_gpu.intel_gpu.canvas.framing
 use registry.adapters.pci.intel_gpu.intel_gpu.canvas.shaping
 use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.graphics.graphics.likeness
 use registry.libraries.graphics.draw.uiengine.draw.atoms.lines
 use registry.libraries.graphics.draw.uiengine.draw.pen.processor
 
@@ -50,35 +50,6 @@ Trial = Box {
     skill rolled(limit) {
         seed = (seed * 75 + 74) % 65537
         out seed % limit
-    }
-
-    skill spread(view, mirror, allowed) {
-        @far = 0
-        @worst = 0
-        drum (WIDE * TALL) {
-            @at = usize.from(beat * PIXEL)
-            @got = num.from(mem.load32(address.from(view), at))
-            @want = num.from(mem.load32(address.from(mirror), at))
-            @step = 1
-            @most = 0
-            drum (3) {
-                @gap = got / step % 256 - want / step % 256
-                (gap < 0) {
-                    gap = 0 - gap
-                }
-                (gap > most) {
-                    most = gap
-                }
-                step = step * 256
-            }
-            (most > allowed) {
-                far = far + 1
-            }
-            (most > worst) {
-                worst = most
-            }
-        }
-        out [far, worst]
     }
 }
 
@@ -112,6 +83,15 @@ program() {
         memory = mirror.view,
         vsync = no
     }
+    @shown = graphics.Screen {
+        width = WIDE,
+        height = TALL,
+        stride = WIDE,
+        format = graphics.FORMAT_BGR,
+        memory = canvas.view,
+        vsync = no
+    }
+    @likeness_ops = Likeness {}
     @frame = framing_ops.frame_open(node, target)
     @cases = [["диагональ 2, стрелка в конце", [10, 10, 140, 100], 2, "end"], ["стрелки с двух концов", [20, 100, 150, 20], 3, "both"], ["горизонталь 1 без стрелок", [5, 60, 155, 60], 1, "none"], ["крутая короткая", [80, 5, 90, 50], 2, "end"], ["за край экрана", [-40, 30, 200, 90], 4, "end"]]
     drum (cases) {
@@ -136,7 +116,7 @@ program() {
         ((head == "none") == no) {
             allowed = 32
         }
-        @result = trial.spread(canvas.view, mirror.view, allowed)
+        @result = likeness_ops.canvas_spread(shown, copy, [0, 0, WIDE, TALL], allowed)
         @far = group.get(result, 0)
         @worst = group.get(result, 1)
         @polygons = group.count(recorder.taken)
@@ -155,7 +135,7 @@ program() {
         graphics_ops.gfx_blend(copy, x, y, 2, 2, color % 16777216, color / 16777216)
     }
     exam.confirms("точки: кадр исполнен за срок", framing_ops.frame_sent(node, frame))
-    @dots = trial.spread(canvas.view, mirror.view, 1)
+    @dots = likeness_ops.canvas_spread(shown, copy, [0, 0, WIDE, TALL], 1)
     @dot_worst = group.get(dots, 1)
     io.show("точки: наибольшее расхождение {dot_worst}")
     exam.equal("точки: 300 коробок поверх по альфе — точек дальше ±1 от gfx_blend", group.get(dots, 0), 0)

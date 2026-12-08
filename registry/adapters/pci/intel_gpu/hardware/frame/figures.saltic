@@ -12,7 +12,6 @@
 -- до 16; тень у shapes — слои целой альфы, у видеокарты те же слои непрерывно — до 4;
 -- полоса — точно. Нет видеокарты Intel — честный пропуск.
 --
--- Trial — spread(view, mirror, place) -> [точек вне ±1, наибольшее расхождение по каналу]
 -- program() -> none; TestsFailed
 
 use io
@@ -27,6 +26,7 @@ use registry.adapters.pci.intel_gpu.intel_gpu
 use registry.adapters.pci.intel_gpu.intel_gpu.canvas.framing
 use registry.adapters.pci.intel_gpu.intel_gpu.canvas.shaping
 use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.graphics.graphics.likeness
 use registry.libraries.graphics.draw.uiengine.draw.shapes
 
 WIDE = 256
@@ -41,45 +41,8 @@ EDGE_WORST = 96
 RING_WORST = 16
 SHADOW_WORST = 4
 
-Trial = Box {
-    skill spread(view, mirror, place) {
-        @far = 0
-        @worst = 0
-        @x0 = group.get(place, 0)
-        @y0 = group.get(place, 1)
-        drum (group.get(place, 3)) {
-            @row = y0 + beat
-            drum (group.get(place, 2)) {
-                @at = usize.from(((row * WIDE) + x0 + beat) * PIXEL)
-                @got = num.from(mem.load32(address.from(view), at))
-                @want = num.from(mem.load32(address.from(mirror), at))
-                @step = 1
-                @most = 0
-                drum (3) {
-                    @gap = got / step % 256 - want / step % 256
-                    (gap < 0) {
-                        gap = 0 - gap
-                    }
-                    (gap > most) {
-                        most = gap
-                    }
-                    step = step * 256
-                }
-                (most > 1) {
-                    far = far + 1
-                }
-                (most > worst) {
-                    worst = most
-                }
-            }
-        }
-        out [far, worst]
-    }
-}
-
 program() {
     @exam = Mantis {}
-    @trial = Trial {}
     @gpu_ops = intel_gpu.IntelGpu {}
     @framing_ops = framing.Framing {}
     @shaping_ops = shaping.Shaping {}
@@ -107,6 +70,15 @@ program() {
         memory = mirror.view,
         vsync = no
     }
+    @shown = graphics.Screen {
+        width = WIDE,
+        height = TALL,
+        stride = WIDE,
+        format = graphics.FORMAT_BGR,
+        memory = canvas.view,
+        vsync = no
+    }
+    @likeness_ops = Likeness {}
     @frame = framing_ops.frame_open(node, target)
     @cases = [["заливка", EDGE_WORST], ["рамка", RING_WORST], ["тень", SHADOW_WORST], ["полоса", 1]]
     drum (cases) {
@@ -140,13 +112,13 @@ program() {
             }
         }
         exam.confirms("{name}: кадр исполнен за срок", framing_ops.frame_sent(node, frame))
-        @result = trial.spread(canvas.view, mirror.view, checked)
+        @result = likeness_ops.canvas_spread(shown, copy, checked, 1)
         @far = group.get(result, 0)
         @worst = group.get(result, 1)
         io.show("{name}: точек вне ±1 — {far}, наибольшее расхождение — {worst}")
         exam.confirms("{name}: расхождение с shapes не больше {allowed}", (worst <= allowed))
         (kind == 0) {
-            exam.equal("заливка: внутри фигуры (без краёв и углов) — расхождение 0", group.get(trial.spread(canvas.view, mirror.view, [34, 22, 62, 56]), 1), 0)
+            exam.equal("заливка: внутри фигуры (без краёв и углов) — расхождение 0", group.get(likeness_ops.canvas_spread(shown, copy, [34, 22, 62, 56], 1), 1), 0)
         }
     }
     @radii = [0, 4, 12, 24]
@@ -160,7 +132,7 @@ program() {
         @corner = group.get(radii, beat)
         graphics_ops.gfx_cpu_fill(copy, 0, 0, WIDE, TALL, BACK)
         shapes_ops.shape(copy, 20, 20, 90, 60, corner, INK)
-        @result = trial.spread(canvas.view, mirror.view, group.get(quarters, beat))
+        @result = likeness_ops.canvas_spread(shown, copy, group.get(quarters, beat), 1)
         @worst = group.get(result, 1)
         io.show("четыре радиуса: угол {beat} (r = {corner}) — наибольшее расхождение {worst}")
         exam.confirms("четыре радиуса: угол r = {corner} против shape — не больше {EDGE_WORST}", (worst <= EDGE_WORST))
@@ -176,11 +148,11 @@ program() {
     framing_ops.box_added(frame, 60, 40, 30, 20, SHADE + 255)
     graphics_ops.gfx_cpu_fill(copy, 60, 40, 30, 20, SHADE + 255)
     exam.confirms("смесь: коробка, фигура, коробка — одной порцией за срок", framing_ops.frame_sent(node, frame))
-    @mixed = trial.spread(canvas.view, mirror.view, [0, 0, WIDE, TALL])
+    @mixed = likeness_ops.canvas_spread(shown, copy, [0, 0, WIDE, TALL], 1)
     @mixed_worst = group.get(mixed, 1)
     io.show("смесь: наибольшее расхождение {mixed_worst}")
     exam.confirms("смесь: порядок сохранён — расхождение только у краёв фигуры", (mixed_worst <= EDGE_WORST))
-    exam.equal("смесь: верхняя коробка поверх фигуры — точно", group.get(trial.spread(canvas.view, mirror.view, [60, 40, 30, 20]), 1), 0)
+    exam.equal("смесь: верхняя коробка поверх фигуры — точно", group.get(likeness_ops.canvas_spread(shown, copy, [60, 40, 30, 20], 1), 1), 0)
     framing_ops.free_frame(node, frame)
     out exam.done()
 }

@@ -1,20 +1,17 @@
 -- window/hardware/shown — проверка железа окна (кусок 10; не страж: прогон — just hardware): окно
 -- window под Linux с видеокартой Intel. FRAMES кадров JTML (квадрат едет на STEP точек за кадр)
 -- рисуются на холст окна (буфер видеокарты D с рукой блиттера) и на холст в памяти процессора;
--- каждый кадр: D — точка в точку как процессорный кадр, показ (window_shown), и показанный буфер S
--- — тоже точка в точку. В конце — ни одного показа неотпущенного буфера (stuck 0). Нет Wayland
+-- каждый кадр: D против процессорного — в допуске SLACK по каналу (кадр рисует видеокарта, pen/video:
+-- края и сетка смешиваются ею), показ (window_shown) и показанный буфер S против D — точно, 0 (это
+-- работа окна). В конце — ни одного показа неотпущенного буфера (stuck 0). Нет Wayland
 -- или видеокарты (окно показывает shm) — честный пропуск с причиной.
 --
 -- Shown — memory_canvas() -> холст в memfd без руки; scene_jtml(step) -> текст дерева кадра;
---     painted_at(canvas, palette, step) — кадр на холст; mismatched(a, b) -> точек, где холсты
---     расходятся; shown_canvas(canvas, at) -> холст над буфером видеокарты с адресом at
+--     painted_at(canvas, palette, step) — кадр на холст; shown_canvas(canvas, at) -> холст над
+--     буфером видеокарты с адресом at; сверка холстов — graphics/likeness (canvas_spread, RGB)
 -- program() -> none; TestsFailed
 
 use io
-use core.mem
-use core.num
-use core.usize
-use core.address
 use core.group
 use core.str
 use core.time
@@ -22,6 +19,7 @@ use core.descriptor
 use core.bytes
 use craft.mantis
 use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.graphics.graphics.likeness
 use registry.libraries.graphics.draw.uiengine.jtml
 use registry.libraries.graphics.draw.uiengine.jtml.read
 use registry.libraries.graphics.draw.uiengine.draw.atoms
@@ -35,6 +33,7 @@ TALL = 200
 FRAMES = 30
 STEP = 7
 FRAME_MS = 20
+SLACK = 8
 
 Shown = Box {
     read_ops = Read {},
@@ -66,19 +65,6 @@ Shown = Box {
         out atoms_ops.ui_draw(canvas, runtime, palette)
     }
 
-    skill mismatched(a, b) {
-        @left = address.from(a.memory)
-        @right = address.from(b.memory)
-        @count = 0
-        drum (WIDE * TALL) {
-            @one = num.from(mem.load32(left, usize.from(beat * 4))) % 16777216
-            @other = num.from(mem.load32(right, usize.from(beat * 4))) % 16777216
-            ((one == other) == no) {
-                count = count + 1
-            }
-        }
-        out count
-    }
 
     skill shown_canvas(canvas, at) {
         @blitter = group.get(canvas.accel, 0)
@@ -129,20 +115,28 @@ program() {
     @joined = bytes.new(12288)
     @drawn_apart = 0
     @shown_apart = 0
+    @worst = 0
     @showing = window_ops.showing_ops
+    @likeness_ops = Likeness {}
+    @whole = [0, 0, WIDE, TALL]
     drum (FRAMES) {
         @step = beat
         trial.painted_at(canvas, palette, step)
         trial.painted_at(cpu, palette, step)
-        drawn_apart = drawn_apart + trial.mismatched(canvas, cpu)
+        @spread = likeness_ops.canvas_spread(canvas, cpu, whole, SLACK)
+        drawn_apart = drawn_apart + group.get(spread, 0)
+        (group.get(spread, 1) > worst) {
+            worst = group.get(spread, 1)
+        }
         @target = group.get(showing.shows, showing.turn)
         window_ops.window_shown(canvas, link)
-        shown_apart = shown_apart + trial.mismatched(trial.shown_canvas(canvas, target), cpu)
+        shown_apart = shown_apart + group.get(likeness_ops.canvas_spread(trial.shown_canvas(canvas, target), canvas, whole, 0), 0)
         screen_ops.pump(link, packet, hold, joined)
         time.sleep(FRAME_MS)
     }
-    exam.equal("{FRAMES} кадров на холсте видеокарты — точка в точку как процессором", drawn_apart, 0)
-    exam.equal("{FRAMES} показанных буферов — точка в точку как процессорный кадр", shown_apart, 0)
+    io.show("холст против процессорного кадра: наибольшее расхождение в канале — {worst}")
+    exam.equal("{FRAMES} кадров на холсте — как процессорный кадр в допуске {SLACK} по каналу", drawn_apart, 0)
+    exam.equal("{FRAMES} показанных буферов — точка в точку как холст окна", shown_apart, 0)
     exam.equal("неотпущенный буфер ни разу не показан", showing.stuck, 0)
     exam.denies("композитор не отказал окну", link.way_failed)
     @reason = link.way_error

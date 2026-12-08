@@ -1,0 +1,115 @@
+-- shapes/coverage — край фигуры в 1/SUB точки (ребёнок shapes, 08.12.2026: Shapes перерос 12
+-- навыков): крайние точки строки смешаны с фоном по покрытию (graphics.gfx_blend); скруглённая
+-- заливка с альфой; четверть кольца — точной площадью растра букв (fonts/raster, 03.12.2026:
+-- построчная выборка рвала дугу там, где край почти горизонтален).
+--
+-- Coverage — corner(radius, row, height) -> отступ ряда от края в скруглении, в 1/SUB точки;
+--     shape_span(screen, from, to, y, color, alpha) — отрезок строки y с дробными краями (from,
+--     to — в 1/SUB); shape_rounded(screen, x, y, w, h, radius, color, alpha) — скруглённая
+--     заливка; arc_corner(screen, [cx, cy, sx, sy], outer, inner, color) — четверть кольца у
+--     центра скругления (sx, sy — ±1: в какую сторону)
+-- SUB — доли точки; SHIFT — сдвиг для деления отрицательных вниз; OPAQUE — непрозрачная альфа;
+-- SINES — синус × 1024 через 6° от 0 до 90 (общий с shapes/circle)
+
+use core.group
+use core.bytes
+use core.num
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.write.fonts.raster
+use registry.libraries.graphics.write.fonts.raster.scale
+
+SUB = 16
+SHIFT = 1048576
+OPAQUE = 255
+SINES = [0, 107, 213, 316, 416, 512, 602, 685, 761, 828, 887, 935, 974, 1002, 1018, 1024]
+
+Coverage = Box {
+    graphics_ops = Graphics {},
+    raster_ops = Raster {}
+
+    skill corner(radius, row, height) {
+        @k = row
+        (height - 1 - row < k) {
+            k = height - 1 - row
+        }
+        (k >= radius) {
+            out 0
+        }
+        @rise = radius * SUB - (k * SUB + SUB / 2)
+        out radius * SUB - num.root(radius * radius * SUB * SUB - rise * rise)
+    }
+
+    skill shape_span(screen, from, to, y, color, alpha) {
+        (to <= from) {
+            out none
+        }
+        @first = (from + SHIFT) / SUB - SHIFT / SUB
+        @last = (to - 1 + SHIFT) / SUB - SHIFT / SUB
+        (first == last) {
+            out graphics_ops.gfx_blend(screen, first, y, 1, 1, color, alpha * (to - from) / SUB)
+        }
+        graphics_ops.gfx_blend(screen, first, y, 1, 1, color, alpha * (first * SUB + SUB - from) / SUB)
+        graphics_ops.gfx_blend(screen, first + 1, y, last - first - 1, 1, color, alpha)
+        out graphics_ops.gfx_blend(screen, last, y, 1, 1, color, alpha * (to - last * SUB) / SUB)
+    }
+
+    skill shape_rounded(screen, x, y, width, height, radius, color, alpha) {
+        @round = radius
+        (round * 2 > width) {
+            round = width / 2
+        }
+        (round * 2 > height) {
+            round = height / 2
+        }
+        (round <= 0) {
+            out graphics_ops.gfx_blend(screen, x, y, width, height, color, alpha)
+        }
+        @left = x * SUB
+        @right = (x + width) * SUB
+        drum (round) {
+            @inset = corner(round, beat, height)
+            shape_span(screen, left + inset, right - inset, y + beat, color, alpha)
+            shape_span(screen, left + inset, right - inset, y + height - 1 - beat, color, alpha)
+        }
+        out graphics_ops.gfx_blend(screen, x, y + round, width, height - round * 2, color, alpha)
+    }
+
+    skill arc_corner(screen, spot, outer, inner, color) {
+        @center_x = group.get(spot, 0) * scale.FINE
+        @center_y = group.get(spot, 1) * scale.FINE
+        @side_x = group.get(spot, 2)
+        @side_y = group.get(spot, 3)
+        @points = []
+        drum (16) {
+            @across = group.get(SINES, 15 - beat)
+            @along = group.get(SINES, beat)
+            points = group.add(points, [center_x + side_x * outer * scale.FINE * across / 1024, center_y + side_y * outer * scale.FINE * along / 1024])
+        }
+        drum (16) {
+            @across = group.get(SINES, beat)
+            @along = group.get(SINES, 15 - beat)
+            points = group.add(points, [center_x + side_x * inner * scale.FINE * across / 1024, center_y + side_y * inner * scale.FINE * along / 1024])
+        }
+        @edges = []
+        @count = group.count(points)
+        drum (count) {
+            @from = group.get(points, beat)
+            @to = group.get(points, (beat + 1) % count)
+            ((group.get(from, 1) == group.get(to, 1)) == no) {
+                edges = group.add(edges, [group.get(from, 0), 0 - group.get(from, 1), group.get(to, 0), 0 - group.get(to, 1)])
+            }
+        }
+        @made = raster_ops.raster_filled(edges)
+        drum (made.height) {
+            @row = 0 - made.top + beat
+            @line = beat * made.width
+            drum (made.width) {
+                @alpha = bytes.get(made.mask, line + beat)
+                (alpha > 0) {
+                    graphics_ops.gfx_blend(screen, made.left + beat, row, 1, 1, color, alpha)
+                }
+            }
+        }
+        out none
+    }
+}

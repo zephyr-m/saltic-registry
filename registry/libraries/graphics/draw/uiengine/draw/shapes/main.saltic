@@ -1,0 +1,214 @@
+-- shapes — фигуры экрана со сглаженными краями (рисует pen/processor): скруглённые заливка и
+-- рамка, скругление с одной стороны, мягкая и внутренняя тень, свет сверху, рамка в точку;
+-- круг и сетка точек — у детей. Вход папки (08.12.2026: Shapes перерос 12 навыков и шапку):
+-- дети coverage (край в 1/SUB точки, скругление, четверть кольца), circle (атом CIRCLE),
+-- grid (сетка точек языка вида; GRID_STEP, TORCH — там).
+--
+-- Shapes — shape(screen, x, y, w, h, radius, color) — скруглённая заливка; shape_ring(screen,
+--     x, y, w, h, radius, thick, color) — скруглённая рамка: стороны — заливкой, углы —
+--     coverage.arc_corner; partly(screen, [x, y, w, h], radius, color, corners) — скругление с
+--     одной стороны (top, bottom, left, right); shape_frame(screen, x, y, w, h, color) — рамка
+--     в точку; shape_soft_shadow(screen, x, y, w, h, radius, blur, color) — тень слоями с
+--     прозрачностью SHADOW_ALPHA / blur, сдвиг вниз — треть; inner_shadow(screen, x, y, w,
+--     radius, depth, color) — полосы сверху до INSET_ALPHA; sheen(screen, [x, y, w, h],
+--     radius, color) — свет сверху панели: от SHEEN_ALPHA к нулю на верхних 2/5 и блик
+--     LIGHT_ALPHA во второй строке; лицо детей: shape_circle, sine (circle), dots_from,
+--     dots_spots (grid) — их смысл в шапках детей
+
+use core.group
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.uiengine.draw.shapes.coverage
+use registry.libraries.graphics.draw.uiengine.draw.shapes.circle
+use registry.libraries.graphics.draw.uiengine.draw.shapes.grid
+
+SHADOW_ALPHA = 70
+INSET_ALPHA = 60
+SHEEN_ALPHA = 6
+LIGHT_ALPHA = 11
+
+Shapes = Box {
+    graphics_ops = Graphics {},
+    coverage_ops = Coverage {},
+    circle_ops = Circle {},
+    grid_ops = Grid {}
+
+    skill shape_soft_shadow(screen, x, y, width, height, radius, blur, color) {
+        @drop = blur / 3
+        @step = SHADOW_ALPHA / blur
+        (step < 1) {
+            step = 1
+        }
+        drum (blur) {
+            @grow = blur - beat
+            coverage_ops.shape_rounded(screen, x - grow, y - grow + drop, width + grow * 2, height + grow * 2, radius + grow, color, step)
+        }
+        out none
+    }
+
+    skill inner_shadow(screen, x, y, width, radius, depth, color) {
+        drum (depth) {
+            graphics_ops.gfx_blend(screen, x + radius, y + beat, width - radius * 2, 1, color, INSET_ALPHA * (depth - beat) / depth)
+        }
+        out none
+    }
+
+    skill partly(screen, place, radius, color, corners) {
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        @width = group.get(place, 2)
+        @height = group.get(place, 3)
+        @round = radius
+        (round * 2 > width) {
+            round = width / 2
+        }
+        @top = (corners == "top")
+        pick {
+            (corners == "left") {
+                top = yes
+            }
+            (corners == "right") {
+                top = yes
+            }
+        }
+        @bottom = (corners == "bottom")
+        pick {
+            (corners == "left") {
+                bottom = yes
+            }
+            (corners == "right") {
+                bottom = yes
+            }
+        }
+        @rounds_left = (corners == "left")
+        @rounds_right = (corners == "right")
+        (((top == yes) ○ (bottom == no)) ○○ ((bottom == yes) ○ (top == no))) {
+            rounds_left = yes
+            rounds_right = yes
+        }
+        @both = (top == bottom)
+        (((both == yes) == no) ○ (round > height)) {
+            round = height
+        }
+        ((both == yes) ○ (round * 2 > height)) {
+            round = height / 2
+        }
+        (round <= 0) {
+            out graphics_ops.gfx_fill(screen, x, y, width, height, color)
+        }
+        @left = x * coverage.SUB
+        @right = (x + width) * coverage.SUB
+        @first = 0
+        @rows = height
+        drum (round) {
+            @inset = coverage_ops.corner(round, beat, round * 2)
+            @from = left
+            (rounds_left == yes) {
+                from = left + inset
+            }
+            @to = right
+            (rounds_right == yes) {
+                to = right - inset
+            }
+            (top == yes) {
+                coverage_ops.shape_span(screen, from, to, y + beat, color, coverage.OPAQUE)
+            }
+            (bottom == yes) {
+                coverage_ops.shape_span(screen, from, to, y + height - 1 - beat, color, coverage.OPAQUE)
+            }
+        }
+        (top == yes) {
+            first = round
+            rows = rows - round
+        }
+        (bottom == yes) {
+            rows = rows - round
+        }
+        out graphics_ops.gfx_fill(screen, x, y + first, width, rows, color)
+    }
+
+    skill shape(screen, x, y, width, height, radius, color) {
+        out coverage_ops.shape_rounded(screen, x, y, width, height, radius, color, coverage.OPAQUE)
+    }
+
+    skill shape_ring(screen, x, y, width, height, radius, thick, color) {
+        @round = radius
+        (round * 2 > width) {
+            round = width / 2
+        }
+        (round * 2 > height) {
+            round = height / 2
+        }
+        (round <= 0) {
+            graphics_ops.gfx_fill(screen, x, y, width, thick, color)
+            graphics_ops.gfx_fill(screen, x, y + height - thick, width, thick, color)
+            graphics_ops.gfx_fill(screen, x, y + thick, thick, height - thick * 2, color)
+            out graphics_ops.gfx_fill(screen, x + width - thick, y + thick, thick, height - thick * 2, color)
+        }
+        @inner = round - thick
+        (inner < 0) {
+            inner = 0
+        }
+        graphics_ops.gfx_fill(screen, x + round, y, width - round * 2, thick, color)
+        graphics_ops.gfx_fill(screen, x + round, y + height - thick, width - round * 2, thick, color)
+        graphics_ops.gfx_fill(screen, x, y + round, thick, height - round * 2, color)
+        graphics_ops.gfx_fill(screen, x + width - thick, y + round, thick, height - round * 2, color)
+        @corners = [[x + round, y + round, -1, -1], [x + width - round, y + round, 1, -1], [x + round, y + height - round, -1, 1], [x + width - round, y + height - round, 1, 1]]
+        drum (corners) {
+            @spot = group.get(corners, beat)
+            coverage_ops.arc_corner(screen, spot, round, inner, color)
+        }
+        out none
+    }
+
+    skill shape_frame(screen, x, y, width, height, color) {
+        graphics_ops.gfx_fill(screen, x, y, width, 1, color)
+        graphics_ops.gfx_fill(screen, x, y + height - 1, width, 1, color)
+        graphics_ops.gfx_fill(screen, x, y, 1, height, color)
+        out graphics_ops.gfx_fill(screen, x + width - 1, y, 1, height, color)
+    }
+
+    skill sheen(screen, place, radius, color) {
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        @width = group.get(place, 2)
+        @height = group.get(place, 3)
+        @round = radius
+        (round * 2 > width) {
+            round = width / 2
+        }
+        (round * 2 > height) {
+            round = height / 2
+        }
+        @deep = height * 2 / 5
+        (deep < 2) {
+            out none
+        }
+        @left = x * coverage.SUB
+        @right = (x + width) * coverage.SUB
+        drum (deep) {
+            @inset = coverage_ops.corner(round, beat, height)
+            @alpha = SHEEN_ALPHA * (deep - beat) / deep
+            (beat == 1) {
+                alpha = alpha + LIGHT_ALPHA
+            }
+            coverage_ops.shape_span(screen, left + inset, right - inset, y + beat, color, alpha)
+        }
+        out none
+    }
+
+    skill shape_circle(screen, place, line, fill, edge) {
+        out circle_ops.shape_circle(screen, place, line, fill, edge)
+    }
+
+    skill sine(degrees) {
+        out circle_ops.sine(degrees)
+    }
+
+    skill dots_from(screen, place, color, center, whole) {
+        out grid_ops.dots_from(screen, place, color, center, whole)
+    }
+
+    skill dots_spots(place, center, whole) {
+        out grid_ops.dots_spots(place, center, whole)
+    }
+}

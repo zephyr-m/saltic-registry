@@ -1,19 +1,15 @@
--- jtml_gpu — пробник 4б: дерево JTML из прямоугольников на буфере видеокарты.
--- Холст окна — gpu_frame.frame_screen с рукой intel_gpu.Hand: graphics.gfx_fill
--- отдаёт ей прямоугольники, крупные (фон, панель) заливает блиттер, мелкие
--- (квадраты, рамка по 1 точке) — процессор. То же дерево на холсте без руки
--- (memfd) рисует один процессор — точки обоих холстов должны совпасть все.
+-- hand — пробник 4б: прямоугольники graphics.gfx_fill на буфере видеокарты, без Pen
+-- (дерево JTML на видеокарте рисует pen/video — его пробник uiengine pen/video). Холст окна —
+-- gpu_frame.frame_screen с рукой intel_gpu.Hand: gfx_fill отдаёт ей прямоугольники, крупные
+-- (фон, панель) заливает блиттер, мелкие (квадраты, рамка по 1 точке) — процессор. Те же
+-- прямоугольники на холсте без руки (memfd) рисует один процессор — точки должны совпасть все.
 -- Потом окно Wayland показывает буфер видеокарты без копии (gpu_frame).
 --
--- Trial — canvas_cpu() -> холст в memfd без руки; apart(a, b) -> точек, где
---     холсты расходятся; page() -> текст дерева JTML
+-- Trial — canvas_cpu() -> холст в memfd без руки; drawn(canvas) — залить boxes() через gfx_fill;
+--     boxes() -> [[x, y, w, h, цвет], …]; сверка холстов — graphics/likeness (каналы RGB)
 -- program() -> none; TestsFailed
 
 use io
-use core.mem
-use core.num
-use core.usize
-use core.address
 use core.bytes
 use core.group
 use core.str
@@ -21,10 +17,7 @@ use core.time
 use core.descriptor
 use craft.mantis
 use registry.libraries.graphics.draw.graphics.graphics
-use registry.libraries.graphics.draw.uiengine.jtml
-use registry.libraries.graphics.draw.uiengine.jtml.read
-use registry.libraries.graphics.draw.uiengine.draw.atoms
-use registry.libraries.graphics.draw.uiengine.themes
+use registry.libraries.graphics.draw.graphics.graphics.likeness
 use registry.adapters.pci.intel_gpu.intel_gpu
 use registry.adapters.pci.intel_gpu.intel_gpu.hand
 use registry.adapters.linux.wayland.wayland.screen
@@ -38,9 +31,7 @@ TALL = 400
 HOLD_MS = 2000
 
 Trial = Box {
-    read_ops = Read {},
-    jtml_ops = Jtml {},
-    atoms_ops = Atoms {}
+    graphics_ops = graphics.Graphics {}
 
     skill canvas_cpu() {
         @fd = descriptor.memory("jtml-cpu")
@@ -57,34 +48,22 @@ Trial = Box {
         }
     }
 
-    skill drawn(canvas, palette) {
-        @runtime = jtml_ops.mount(canvas, atoms_ops.fitted(read_ops.sheet_page(page()), no, palette))
-        out atoms_ops.ui_draw(canvas, runtime, palette)
-    }
-
-    skill apart(a, b) {
-        @left = address.from(a.memory)
-        @right = address.from(b.memory)
-        @count = 0
-        drum (WIDE * TALL) {
-            @one = num.from(mem.load32(left, usize.from(beat * 4))) % 16777216
-            @other = num.from(mem.load32(right, usize.from(beat * 4))) % 16777216
-            ((one == other) == no) {
-                count = count + 1
-            }
+    skill drawn(canvas) {
+        drum (boxes()) {
+            @box = group.get(boxes(), beat)
+            graphics_ops.gfx_fill(canvas, group.get(box, 0), group.get(box, 1), group.get(box, 2), group.get(box, 3), group.get(box, 4))
         }
-        out count
+        out none
     }
 
-    skill page() {
-        out "\{\"box\": \{\"flow\": \"column\", \"padding\": 20, \"gap\": 16, \"children\": [\{\"box\": \{\"width\": 400, \"height\": 160, \"tone\": \"panel\", \"children\": []\}\}, \{\"box\": \{\"flow\": \"row\", \"gap\": 12, \"children\": [\{\"box\": \{\"width\": 40, \"height\": 40, \"tone\": \"accent\", \"children\": []\}\}, \{\"box\": \{\"width\": 40, \"height\": 40, \"tone\": \"up\", \"children\": []\}\}, \{\"box\": \{\"width\": 200, \"height\": 60, \"tone\": \"down\", \"children\": []\}\}]\}\}, \{\"box\": \{\"width\": 300, \"height\": 50, \"border\": 1, \"tone\": \"ink\", \"children\": []\}\}]\}\}"
+    skill boxes() {
+        out [[0, 0, WIDE, TALL, 15790320], [20, 20, 400, 160, 14737632], [20, 196, 40, 40, 3368652], [72, 196, 40, 40, 3394611], [124, 196, 200, 60, 13382451], [20, 272, 300, 1, 2236962], [20, 321, 300, 1, 2236962], [20, 272, 1, 50, 2236962], [319, 272, 1, 50, 2236962]]
     }
 }
 
 program() {
     @exam = Mantis {}
     @trial = Trial {}
-    @themes_ops = Themes {}
     @gpu_ops = intel_gpu.IntelGpu {}
     @node = gpu_ops.gpu_open(0) rescue |err| {
         (err == error.NoIntelGpu) {
@@ -112,10 +91,10 @@ program() {
     @gpu_canvas = frame.frame_screen(canvas, [blitter])
     @cpu_canvas = trial.canvas_cpu()
     @began = time.now()
-    trial.drawn(gpu_canvas, themes_ops.theme_named("soft", gpu_canvas))
+    trial.drawn(gpu_canvas)
     @gpu_ms = time.now() - began
     began = time.now()
-    trial.drawn(cpu_canvas, themes_ops.theme_named("soft", cpu_canvas))
+    trial.drawn(cpu_canvas)
     @cpu_ms = time.now() - began
     @who = blitter.name
     @poured = blitter.poured
@@ -123,7 +102,8 @@ program() {
     io.show("рука «{who}»: блиттером {poured}, процессором {painted}; кадр с рукой {gpu_ms} мс, без руки {cpu_ms} мс")
     exam.confirms("крупные прямоугольники залил блиттер", (poured > 0))
     exam.confirms("мелкие прямоугольники залил процессор", (painted > 0))
-    exam.equal("все 256 000 точек: с рукой — как одним процессором", trial.apart(gpu_canvas, cpu_canvas), 0)
+    @likeness_ops = Likeness {}
+    exam.equal("все 256 000 точек: с рукой — как одним процессором", group.get(likeness_ops.canvas_spread(gpu_canvas, cpu_canvas, [0, 0, WIDE, TALL], 0), 0), 0)
     frame.show_gpu_frame(canvas)
     @message_ops = Message {}
     @wire_ops = Wire {}

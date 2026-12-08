@@ -1,0 +1,181 @@
+-- pen/easel — подручное рисовальщика видеокартой (ребёнок pen, 08.12.2026): кадр видеокарты на
+-- холст (intel_gpu canvas/framing: Frame на адрес буфера цели — screen.frame; у окна их может
+-- быть несколько), какой холст — его (память в пределах цели кадра; холсты кэша растров и прочие —
+-- нет: их рисует процессор), область по холсту-окну confined (сдвиг от начала цели и
+-- region_set, корень — region_whole) и места в атласе кадра — у каждого кадра свои: маски букв и
+-- значков, растры кэша. Атлас полон — atlas_cleared, места забыты, кладём заново.
+--
+-- Easel { framing_ops, frames, targets, keys, spots, current, active, base, stride, wide, high,
+--     area } — frames и targets — кадры и адреса их целей; keys, spots — места атласа по кадрам
+--     (группы групп, по номеру кадра); current — нынешний кадр; base, stride, wide, high — память
+--     и размеры цели нынешнего кадра; area — ключ области, что задана кадру
+-- easel_opened(screen) -> "" — кадр рисует видеокарта, иначе причина отказа (руки нет, кадр не
+--     открылся — текст ошибки драйвера)
+-- easel_sent(screen) -> yes, если кадр исполнен; easel_owns(screen) -> yes — холст этого кадра
+-- easel_shift(screen) -> [dx, dy] — где холст начинается в цели; область кадра — по холсту
+-- easel_frame() -> нынешний Frame
+-- mask_spot(key, mask, width, height) -> место маски в атласе ([] — пустая); растр точки u32 —
+--     raster_spot(key, view) (view — graphics.Screen над памятью растра)
+-- Внутри: easel_kept(key) -> место из кэша или []; easel_noted(key, spot) — запомнить;
+--     easel_full() — атлас полон: очистить атлас и места кадра
+
+use core.str
+use core.group
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.framing
+
+Easel = Box {
+    framing_ops = framing.Framing {},
+    frames = [],
+    targets = [],
+    keys = [],
+    spots = [],
+    current = 0,
+    active = no,
+    base = 0,
+    stride = 0,
+    wide = 0,
+    high = 0,
+    area = ""
+
+    skill easel_opened(screen) {
+        active = no
+        (group.count(screen.accel) == 0) {
+            out "у холста нет руки видеокарты"
+        }
+        @hand = group.get(screen.accel, 0)
+        @found = -1
+        drum (targets) {
+            (group.get(targets, beat) == screen.frame) {
+                found = beat
+            }
+        }
+        (found < 0) {
+            @target = intel_gpu.Surface {
+                at = screen.frame,
+                pitch = screen.stride * graphics.PIXEL_BYTES,
+                width = screen.width,
+                height = screen.height
+            }
+            @opened = framing_ops.frame_open(hand.gpu, target) rescue |err| {
+                out "кадр видеокарты не открылся: {err}"
+            }
+            frames = group.add(frames, opened)
+            targets = group.add(targets, screen.frame)
+            keys = group.add(keys, [])
+            spots = group.add(spots, [])
+            found = group.count(frames) - 1
+        }
+        current = found
+        base = screen.memory
+        stride = screen.stride
+        wide = screen.width
+        high = screen.height
+        area = ""
+        active = yes
+        out ""
+    }
+
+    skill easel_sent(screen) {
+        (active == no) {
+            out no
+        }
+        active = no
+        @hand = group.get(screen.accel, 0)
+        out framing_ops.frame_sent(hand.gpu, easel_frame())
+    }
+
+    skill easel_owns(screen) {
+        (active == no) {
+            out no
+        }
+        @offset = screen.memory - base
+        out ((offset >= 0) ○ (offset < stride * high * graphics.PIXEL_BYTES))
+    }
+
+    skill easel_frame() {
+        out group.get(frames, current)
+    }
+
+    skill easel_shift(screen) {
+        @offset = (screen.memory - base) / graphics.PIXEL_BYTES
+        @dx = offset % stride
+        @dy = offset / stride
+        @key = "{dx}:{dy}:{screen.width}:{screen.height}"
+        ((key == area) == no) {
+            area = key
+            pick {
+                (((dx == 0) ○ (dy == 0)) ○ ((screen.width == wide) ○ (screen.height == high))) {
+                    framing_ops.region_whole(easel_frame())
+                }
+                {
+                    framing_ops.region_set(easel_frame(), dx, dy, screen.width, screen.height)
+                }
+            }
+        }
+        out [dx, dy]
+    }
+
+    skill easel_kept(key) {
+        @known = group.get(keys, current)
+        drum (known) {
+            (group.get(known, beat) == key) {
+                out group.get(group.get(spots, current), beat)
+            }
+        }
+        out []
+    }
+
+    skill easel_noted(key, spot) {
+        keys = group.replaced(keys, current, group.add(group.get(keys, current), key))
+        spots = group.replaced(spots, current, group.add(group.get(spots, current), spot))
+        out none
+    }
+
+    skill easel_full() {
+        framing_ops.atlas_cleared(easel_frame())
+        keys = group.replaced(keys, current, [])
+        spots = group.replaced(spots, current, [])
+        out none
+    }
+
+    skill mask_spot(key, mask, width, height) {
+        (width * height == 0) {
+            out []
+        }
+        @kept = easel_kept(key)
+        (group.count(kept) == 4) {
+            out kept
+        }
+        @spot = framing_ops.mask_placed(easel_frame(), mask, width, height) rescue |err| {
+            (err == error.AtlasFull) {
+                easel_full()
+                @again = framing_ops.mask_placed(easel_frame(), mask, width, height)
+                easel_noted(key, again)
+                out again
+            }
+            out err
+        }
+        easel_noted(key, spot)
+        out spot
+    }
+
+    skill raster_spot(key, view) {
+        @kept = easel_kept(key)
+        (group.count(kept) == 4) {
+            out kept
+        }
+        @spot = framing_ops.image_placed(easel_frame(), view.memory, view.stride, view.width, view.height) rescue |err| {
+            (err == error.AtlasFull) {
+                easel_full()
+                @again = framing_ops.image_placed(easel_frame(), view.memory, view.stride, view.width, view.height)
+                easel_noted(key, again)
+                out again
+            }
+            out err
+        }
+        easel_noted(key, spot)
+        out spot
+    }
+}
