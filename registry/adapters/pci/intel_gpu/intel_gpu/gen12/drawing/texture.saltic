@@ -16,7 +16,7 @@
 -- masked(node, target, mask, x, y, width, height, ink) -> yes, если порция исполнена за
 --     срок: прямоугольник target (intel_gpu.Surface) с угла x, y размером width ×
 --     height, маска mask (intel_gpu.Surface, R8: шаг строки — байт) растянута на него
--- over_kernel(ink) -> слова шейдера «поверх»; printed(node, target, mask, x, y, ink) ->
+-- over_kernel(ink) -> слова шейдера «поверх»; stenciled(node, target, mask, x, y, ink) ->
 --     yes — маска один к одному с угла x, y поверх цели по альфе
 -- Внутри: sampler_kernel(ink, blending) — общий ход двух шейдеров (blending — r, g, b
 --     чернил как есть, маска — в альфу); uv_corners(x, y, width, height) -> 15 слов вершин; uv_front(at) /
@@ -88,31 +88,31 @@ Texture = Box {
             reader = 3
         }
         drum (levels) {
-            @shade = xe.vector(COLOR_REGISTER + beat, registers.F)
-            @scale = xe.constant(draw_ops.unit(group.get(levels, beat)), registers.F)
+            @shade = xe.vector_place(COLOR_REGISTER + beat, registers.F)
+            @scale = xe.immediate_value(draw_ops.unit_float(group.get(levels, beat)), registers.F)
             pick {
                 (beat < reader) {
-                    steps = group.add(steps, xe.alu(instruction.MOV, shade, [scale], order_ops.after(0)))
+                    steps = group.add(steps, xe.operation(instruction.MOV, shade, [scale], order_ops.distance_wait(0)))
                 }
                 {
-                    @waits = order_ops.after(0)
+                    @waits = order_ops.distance_wait(0)
                     (beat == reader) {
-                        waits = order_ops.written(TOKEN)
+                        waits = order_ops.sbid_written(TOKEN)
                     }
-                    steps = group.add(steps, xe.alu(instruction.MUL, shade, [xe.vector(TEXEL, registers.F), scale], waits))
+                    steps = group.add(steps, xe.operation(instruction.MUL, shade, [xe.vector_place(TEXEL, registers.F), scale], waits))
                 }
             }
         }
-        out written_kernel(xe, steps, order_ops.after(1))
+        out written_kernel(xe, steps, order_ops.distance_wait(1))
     }
 
     skill sampling_steps(xe) {
         @steps = []
         drum (2) {
             @half = beat * 16
-            @coord = xe.vector(COORDS + beat, registers.F)
-            steps = group.add(steps, xe.alu(instruction.MAD, coord, [xe.scalar(SETUP, half + 12, registers.F), xe.vector(BARY_ONE, registers.F), xe.scalar(SETUP, half, registers.F)], order_ops.after(0)))
-            steps = group.add(steps, xe.alu(instruction.MAD, coord, [coord, xe.vector(BARY_TWO, registers.F), xe.scalar(SETUP, half + 4, registers.F)], order_ops.after(1)))
+            @coord = xe.vector_place(COORDS + beat, registers.F)
+            steps = group.add(steps, xe.operation(instruction.MAD, coord, [xe.scalar(SETUP, half + 12, registers.F), xe.vector_place(BARY_ONE, registers.F), xe.scalar(SETUP, half, registers.F)], order_ops.distance_wait(0)))
+            steps = group.add(steps, xe.operation(instruction.MAD, coord, [coord, xe.vector_place(BARY_TWO, registers.F), xe.scalar(SETUP, half + 4, registers.F)], order_ops.distance_wait(1)))
         }
         @fetch = send.Note {
             sfid = send.SFID_SAMPLER,
@@ -122,7 +122,7 @@ Texture = Box {
             payload = COORDS,
             dst = TEXEL
         }
-        out group.add(steps, xe.mail(fetch, order_ops.paired(1, TOKEN)))
+        out group.add(steps, xe.mail(fetch, order_ops.dual_wait(1, TOKEN)))
     }
 
     skill written_kernel(xe, steps, waits) {
@@ -134,7 +134,7 @@ Texture = Box {
             ending = yes,
             conditional = yes
         }
-        out xe.assemble(group.add(steps, xe.mail(write, waits)))
+        out xe.assembled(group.add(steps, xe.mail(write, waits)))
     }
 
     skill uv_corners(x, y, width, height) {
@@ -160,7 +160,7 @@ Texture = Box {
     }
 
     skill laid(node, target, mask, x, y, width, height, kernel) {
-        @place = draw_ops.staged(node, target, kernel, draw.STATE_BYTES)
+        @place = draw_ops.state_made(node, target, kernel, draw.STATE_BYTES)
         draw_ops.lay_words(place, draw.VERTICES_AT, uv_corners(x, y, width, height))
         draw_ops.lay_words(place, MASK_AT, state_ops.mask_paper(mask.at, mask.width, mask.height, mask.pitch))
         draw_ops.lay_words(place, draw.TABLE_AT, [draw.SURFACE_AT, MASK_AT])
@@ -173,7 +173,7 @@ Texture = Box {
         out sampled_run(node, place, target, no)
     }
 
-    skill printed(node, target, mask, x, y, ink) {
+    skill stenciled(node, target, mask, x, y, ink) {
         @place = laid(node, target, mask, x, y, mask.width, mask.height, over_kernel(ink))
         draw_ops.lay_words(place, draw.BLEND_AT, blend_ops.over_state())
         out sampled_run(node, place, target, yes)

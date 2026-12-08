@@ -14,16 +14,16 @@
 -- submitted(node, place, words) — то же и буфер состояния place (свой на вызов) освобождается.
 --
 -- Draw — paint_kernel(color) -> слова шейдера точек: залить цветом color (0xAARRGGBB)
--- paint(node, surface, x, y, width, height, color) -> yes, если порция исполнена
+-- rect_filled(node, surface, x, y, width, height, color) -> yes, если порция исполнена
 --     за срок gem_wait: прямоугольник поверхности surface (intel_gpu.Surface) с
 --     угла x, y залит цветом color
--- staged(node, surface, kernel, size) -> новый буфер состояния на size байт: ядро (слова kernel),
+-- state_made(node, surface, kernel, size) -> новый буфер состояния на size байт: ядро (слова kernel),
 --     CC_VIEWPORT, поверхность, таблица привязок (общее с gen12/drawing/smooth)
 -- issue(node, place, surface, front, attributes, blending, count) -> yes, если исполнено:
 --     порция с буфером состояния place, входом вершин front (слова VF —
 --     pipeline.vertices / sketched), attributes атрибутов на точку (0 или 1 —
 --     цвет), blending — смешивать с целью (BLEND_STATE в place кладёт gen12/drawing/blend), count вершин
--- Внутри: unit(level) -> биты float level / 255; integral(n) -> биты float целого n;
+-- Внутри: unit_float(level) -> биты float level / 255; integral(n) -> биты float целого n;
 --     bits_of(number) -> u32 из float32; corners_of(x, y, width, height) -> 9 слов
 --     вершин; lay_words(place, at, words) / lay_bytes(place, at, laid) — в буфер
 -- Раскладка буфера состояния (байт от начала, он же все базы): ядро — 0,
@@ -83,7 +83,7 @@ Draw = Box {
         out bits_of(numbers.integer(formats.single(), n))
     }
 
-    skill unit(level) {
+    skill unit_float(level) {
         @single = formats.single()
         out bits_of(numbers.ratio(numbers.integer(single, level), numbers.integer(single, LEVELS)))
     }
@@ -93,8 +93,8 @@ Draw = Box {
         @levels = [color / 65536 % 256, color / 256 % 256, color % 256, color / 16777216 % 256]
         @steps = []
         drum (levels) {
-            @value = xe.constant(unit(group.get(levels, beat)), registers.F)
-            steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(COLOR_REGISTER + beat, registers.F), [value], order_ops.after(0)))
+            @value = xe.immediate_value(unit_float(group.get(levels, beat)), registers.F)
+            steps = group.add(steps, xe.operation(instruction.MOV, xe.vector_place(COLOR_REGISTER + beat, registers.F), [value], order_ops.distance_wait(0)))
         }
         @write = send.Note {
             sfid = send.SFID_RENDER,
@@ -104,8 +104,8 @@ Draw = Box {
             ending = yes,
             conditional = yes
         }
-        steps = group.add(steps, xe.mail(write, order_ops.after(1)))
-        out xe.assemble(steps)
+        steps = group.add(steps, xe.mail(write, order_ops.distance_wait(1)))
+        out xe.assembled(steps)
     }
 
     skill corners_of(x, y, width, height) {
@@ -128,18 +128,18 @@ Draw = Box {
         }
     }
 
-    skill staged(node, surface, kernel, size) {
+    skill state_made(node, surface, kernel, size) {
         @xe = intel_xe.Assembler {}
         @place = drm_ops.gem_buffer(node, size)
         lay_bytes(place, KERNEL_AT, xe.kernel_bytes(kernel))
         lay_words(place, VIEWPORT_AT, state_ops.viewport())
-        lay_words(place, SURFACE_AT, state_ops.paper(surface.at, surface.width, surface.height, surface.pitch))
+        lay_words(place, SURFACE_AT, state_ops.surface_state(surface.at, surface.width, surface.height, surface.pitch))
         lay_words(place, TABLE_AT, [SURFACE_AT])
         out place
     }
 
-    skill paint(node, surface, x, y, width, height, color) {
-        @place = staged(node, surface, paint_kernel(color), STATE_BYTES)
+    skill rect_filled(node, surface, x, y, width, height, color) {
+        @place = state_made(node, surface, paint_kernel(color), STATE_BYTES)
         lay_words(place, VERTICES_AT, corners_of(x, y, width, height))
         out issue(node, place, surface, pipeline_ops.vertices(place.at + VERTICES_AT, VERTICES), 0, no, VERTICES)
     }
@@ -150,7 +150,7 @@ Draw = Box {
             invalidate = commands.CS_STALL + commands.INVALIDATE,
             geometry = group.concat(pipeline_ops.stages_off(), front),
             raster = pipeline_ops.raster(attributes, 0, no),
-            pixel = pipeline_ops.pixel(KERNEL_AT, attributes, blending),
+            pixel = pipeline_ops.pixel_stage(KERNEL_AT, attributes, blending),
             pointers = pipeline_ops.offsets(BLEND_AT, COLORS_AT, VIEWPORT_AT, TABLE_AT),
             width = surface.width,
             height = surface.height,

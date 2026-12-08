@@ -22,10 +22,11 @@
 --     (hull), PASTE (картинка), GLYPH (буква, значок — paster) — буфер фигур
 -- region_set(frame, x, y, width, height) -> none — дальше режет эта область (в краях цели);
 --     RegionsExhausted — сверх REGIONS; region_whole(frame) -> none — снова вся цель
--- frame_sent(node, frame) -> yes, если порция исполнена за срок; после кадр пуст, область —
+-- frame_sent(node, frame) -> yes, если порции исполнены за срок (кадр — порциями по PORTION_WORDS
+--     слов кусков: порция видеокарте — страница 4 КБ); после кадр пуст, область —
 --     вся цель; пустой — yes без порции; free_frame(node, frame) -> none; FrameReleased
 -- Внутри: segment_for(frame, kind) — кусок вида kind в текущей области; kind_state(frame,
---     kind) -> слова состояния вида; draws_of(frame) -> слова кусков (конец куска — начало
+--     kind) -> слова состояния вида; draws_of(frame) -> слова кусков по порциям (конец куска — начало
 --     следующего куска того же буфера)
 
 use core.group
@@ -59,6 +60,7 @@ CONSTANT_FIRST = 1
 SHAPE_ATTRIBUTES = 6
 SHAPE_CONSTANT = 62
 REGIONS = 64
+PORTION_WORDS = 512
 SCISSOR_AT = 2048
 SCISSOR_STEP = 32
 SHAPE_BLEND_AT = 576
@@ -119,7 +121,7 @@ Framer = Box {
         @steps = []
         drum (CHANNELS) {
             @start = xe.scalar(SETUP + beat / 2, beat % 2 * 16 + 12, registers.F)
-            steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(COLOR_REGISTER + beat, registers.F), [start], order_ops.after(0)))
+            steps = group.add(steps, xe.operation(instruction.MOV, xe.vector_place(COLOR_REGISTER + beat, registers.F), [start], order_ops.distance_wait(0)))
         }
         @write = send.Note {
             sfid = send.SFID_RENDER,
@@ -129,12 +131,12 @@ Framer = Box {
             ending = yes,
             conditional = yes
         }
-        out xe.assemble(group.add(steps, xe.mail(write, order_ops.after(1))))
+        out xe.assembled(group.add(steps, xe.mail(write, order_ops.distance_wait(1))))
     }
 
     skill frame_open(node, target) {
         @xe = intel_xe.Assembler {}
-        @place = draw_ops.staged(node, target, flat_kernel(), FRAME_STATE_BYTES)
+        @place = draw_ops.state_made(node, target, flat_kernel(), FRAME_STATE_BYTES)
         draw_ops.lay_words(place, SCISSOR_AT, state_ops.scissor_rect(0, 0, target.width, target.height))
         draw_ops.lay_words(place, SHAPE_BLEND_AT, blend_ops.over_state())
         draw_ops.lay_bytes(place, SHAPE_KERNEL_AT, xe.kernel_bytes(rounder_ops.shape_kernel()))
@@ -144,7 +146,7 @@ Framer = Box {
         draw_ops.lay_words(place, PASTE_BLEND_AT, [blend.INDEPENDENT_ALPHA, PASTE_ENTRY, 0])
         draw_ops.lay_words(place, FRAME_SAMPLER_AT, state_ops.sampler(LINEAR))
         @sheet = drm_ops.gem_buffer(node, ATLAS_SIDE * ATLAS_SIDE * 4)
-        draw_ops.lay_words(place, ATLAS_SURFACE_AT, state_ops.paper(sheet.at, ATLAS_SIDE, ATLAS_SIDE, ATLAS_SIDE * 4))
+        draw_ops.lay_words(place, ATLAS_SURFACE_AT, state_ops.surface_state(sheet.at, ATLAS_SIDE, ATLAS_SIDE, ATLAS_SIDE * 4))
         draw_ops.lay_words(place, draw.TABLE_AT, [draw.SURFACE_AT, ATLAS_SURFACE_AT])
         @points = drm_ops.gem_buffer(node, BOXES * CORNERS * sketch.VERTEX_BYTES)
         @figures = drm_ops.gem_buffer(node, FIGURES * 4 * CORNERS * rounder.VERTEX_BYTES)
@@ -254,7 +256,7 @@ Framer = Box {
             }
             @made = pipeline_ops.shaped(frame.shapes.at, frame.shape_count)
             made = group.concat(made, pipeline_ops.raster(SHAPE_ATTRIBUTES, SHAPE_CONSTANT, yes))
-            made = group.concat(made, pipeline_ops.pixel(kernel, SHAPE_ATTRIBUTES, yes))
+            made = group.concat(made, pipeline_ops.pixel_stage(kernel, SHAPE_ATTRIBUTES, yes))
             out group.concat(made, [pipeline.BLEND_POINTERS, SHAPE_BLEND_AT + pipeline.CHANGED])
         }
         @over = (kind == PANE)
@@ -264,11 +266,12 @@ Framer = Box {
         }
         @made = pipeline_ops.sketched(frame.vertices.at, frame.count, pipeline.RECTLIST)
         made = group.concat(made, pipeline_ops.raster(ONE_ATTRIBUTE, CONSTANT_FIRST, yes))
-        made = group.concat(made, pipeline_ops.pixel(draw.KERNEL_AT, ONE_ATTRIBUTE, over))
+        made = group.concat(made, pipeline_ops.pixel_stage(draw.KERNEL_AT, ONE_ATTRIBUTE, over))
         out group.concat(made, [pipeline.BLEND_POINTERS, blend_at + pipeline.CHANGED])
     }
 
     skill draws_of(frame) {
+        @chunks = []
         @made = []
         @shown = -1
         @segments = frame.segments
@@ -295,15 +298,23 @@ Framer = Box {
                 next = next + 1
             }
             (after > first) {
+                (group.count(made) > PORTION_WORDS) {
+                    chunks = group.add(chunks, made)
+                    made = []
+                    shown = -1
+                }
                 ((kind == shown) == no) {
                     made = group.concat(made, kind_state(frame, kind))
                     shown = kind
                 }
                 made = group.concat(made, [pipeline.SCISSOR_POINTERS, SCISSOR_AT + group.get(segment, 1) * SCISSOR_STEP])
-                made = group.concat(made, pipeline_ops.launch(first, after - first))
+                made = group.concat(made, pipeline_ops.draw_call(first, after - first))
             }
         }
-        out made
+        (group.count(made) > 0) {
+            chunks = group.add(chunks, made)
+        }
+        out chunks
     }
 
     skill vertex_room(frame, kind, count) {
@@ -349,9 +360,16 @@ Framer = Box {
             pointers = pipeline_ops.offsets(draw.BLEND_AT, draw.COLORS_AT, draw.VIEWPORT_AT, draw.TABLE_AT),
             width = frame.target.width,
             height = frame.target.height,
-            draws = draws_of(frame)
+            draws = []
         }
-        @done = draw_ops.ring_run(node, batching_ops.portion_words(portion))
+        @done = yes
+        @chunks = draws_of(frame)
+        drum (chunks) {
+            portion.draws = group.get(chunks, beat)
+            (draw_ops.ring_run(node, batching_ops.portion_words(portion)) == no) {
+                done = no
+            }
+        }
         frame.count = 0
         frame.shape_count = 0
         frame.regions = 1

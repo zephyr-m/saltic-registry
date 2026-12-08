@@ -12,10 +12,10 @@
 -- (слить порт данных) — на кольцо RENDER (node.engine).
 --
 -- fill_kernel(at, color) -> слова ядра: залить цветом color буфер с адресом at
--- fill(node, target, color) -> yes, если порция исполнена за срок gem_wait;
+-- flooded(node, target, color) -> yes, если порция исполнена за срок gem_wait;
 --     буфер состояния (ядро с 0, описатель с DESCRIPTOR_AT) — свой на вызов,
 --     после ожидания освобождается
--- Внутри: doubled(reg, times, steps) -> шаги «reg += reg» times раз
+-- Внутри: doublings(reg, times, steps) -> шаги «reg += reg» times раз
 -- THREADS, ENTRIES, ENTRY_SIZE — MEDIA_VFE_STATE; DESCRIPTOR_AT — смещение описателя
 
 use core.mem
@@ -51,25 +51,25 @@ Render = Box {
     drm_ops = Drm {},
     order_ops = Order {}
 
-    skill doubled(reg, times, steps) {
+    skill doublings(reg, times, steps) {
         @xe = intel_xe.Assembler {}
         @made = steps
         drum (times) {
-            made = group.add(made, xe.alu(instruction.ADD, xe.vector(reg, registers.UD), [xe.vector(reg, registers.UD), xe.vector(reg, registers.UD)], order_ops.after(1)))
+            made = group.add(made, xe.operation(instruction.ADD, xe.vector_place(reg, registers.UD), [xe.vector_place(reg, registers.UD), xe.vector_place(reg, registers.UD)], order_ops.distance_wait(1)))
         }
         out made
     }
 
     skill fill_kernel(at, color) {
         @xe = intel_xe.Assembler {}
-        @none_wait = order_ops.after(0)
-        @steps = [xe.alu(instruction.MOV, xe.vector(8, registers.UW), [xe.constant(LANES, registers.V)], none_wait)]
-        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(2, registers.UD), [xe.vector(8, registers.UW)], order_ops.after(1)))
-        steps = doubled(2, 2, steps)
-        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(3, registers.UD), [xe.scalar(0, 4, registers.UD)], none_wait))
-        steps = doubled(3, 5, steps)
-        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(2, registers.UD), [xe.vector(2, registers.UD), xe.vector(3, registers.UD)], order_ops.after(1)))
-        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(2, registers.UD), [xe.vector(2, registers.UD), xe.constant(at, registers.UD)], order_ops.after(1)))
+        @none_wait = order_ops.distance_wait(0)
+        @steps = [xe.operation(instruction.MOV, xe.vector_place(8, registers.UW), [xe.immediate_value(LANES, registers.V)], none_wait)]
+        steps = group.add(steps, xe.operation(instruction.MOV, xe.vector_place(2, registers.UD), [xe.vector_place(8, registers.UW)], order_ops.distance_wait(1)))
+        steps = doublings(2, 2, steps)
+        steps = group.add(steps, xe.operation(instruction.MOV, xe.vector_place(3, registers.UD), [xe.scalar(0, 4, registers.UD)], none_wait))
+        steps = doublings(3, 5, steps)
+        steps = group.add(steps, xe.operation(instruction.ADD, xe.vector_place(2, registers.UD), [xe.vector_place(2, registers.UD), xe.vector_place(3, registers.UD)], order_ops.distance_wait(1)))
+        steps = group.add(steps, xe.operation(instruction.ADD, xe.vector_place(2, registers.UD), [xe.vector_place(2, registers.UD), xe.immediate_value(at, registers.UD)], order_ops.distance_wait(1)))
         @low = registers.Place {
             reg = 4,
             type = registers.UD,
@@ -81,17 +81,17 @@ Render = Box {
             type = registers.UD,
             horizontal = 2
         }
-        steps = group.add(steps, xe.alu(instruction.MOV, low, [xe.vector(2, registers.UD)], order_ops.after(1)))
-        steps = group.add(steps, xe.alu(instruction.MOV, high, [xe.constant(0, registers.UD)], none_wait))
-        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(6, registers.UD), [xe.constant(color, registers.UD)], none_wait))
+        steps = group.add(steps, xe.operation(instruction.MOV, low, [xe.vector_place(2, registers.UD)], order_ops.distance_wait(1)))
+        steps = group.add(steps, xe.operation(instruction.MOV, high, [xe.immediate_value(0, registers.UD)], none_wait))
+        steps = group.add(steps, xe.operation(instruction.MOV, xe.vector_place(6, registers.UD), [xe.immediate_value(color, registers.UD)], none_wait))
         @write = send.Note {
             sfid = SFID_DATA1,
             function = SCATTERED_WRITE,
             mlen = 3,
             payload = 4
         }
-        steps = group.add(steps, xe.mail(write, order_ops.paired(1, 0)))
-        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(127, registers.UD), [xe.vector(0, registers.UD)], none_wait))
+        steps = group.add(steps, xe.mail(write, order_ops.dual_wait(1, 0)))
+        steps = group.add(steps, xe.operation(instruction.MOV, xe.vector_place(127, registers.UD), [xe.vector_place(0, registers.UD)], none_wait))
         @ending = send.Note {
             sfid = send.SFID_SPAWNER,
             function = END_THREAD,
@@ -99,11 +99,11 @@ Render = Box {
             payload = 127,
             ending = yes
         }
-        steps = group.add(steps, xe.mail(ending, order_ops.after(1)))
-        out xe.assemble(steps)
+        steps = group.add(steps, xe.mail(ending, order_ops.distance_wait(1)))
+        out xe.assembled(steps)
     }
 
-    skill fill(node, target, color) {
+    skill flooded(node, target, color) {
         @xe = intel_xe.Assembler {}
         @place = drm_ops.gem_buffer(node, STATE_BYTES)
         @laid = xe.kernel_bytes(fill_kernel(target.at, color))

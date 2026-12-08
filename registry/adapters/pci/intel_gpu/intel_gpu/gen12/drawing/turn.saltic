@@ -19,9 +19,9 @@
 --     по 3) с цветом pixels (0xRRGGBB, альфа 1.0) у каждой вершины; File
 -- vertex_kernel() -> слова шейдера вершин
 -- sixteenths(k) -> биты float k / 65536 (точно при |k| < 2^24)
--- projected(node, mesh, surface, matrix) -> yes, если порция исполнена за срок:
+-- mesh_drawn(node, mesh, surface, matrix) -> yes, если порция исполнена за срок:
 --     matrix — 16 чисел строками, каждое k значит k / 65536; MeshReleased
--- release(node, mesh) — освободить буфер вершин; повторно — MeshReleased
+-- mesh_freed(node, mesh) — освободить буфер вершин; повторно — MeshReleased
 -- Внутри: geometry(mesh, kernel_at, constants_at) — константы, вход VF, VS и
 --     выключенные HS…STREAMOUT; clipped_raster() — CLIP, SF (перевод в окно) и
 --     остальной растр; clip_viewport(width, height) -> 16 слов SF_CLIP_VIEWPORT
@@ -97,7 +97,7 @@ Turn = Box {
             @corner = group.get(corners, beat)
             @pixel = group.get(pixels, beat)
             words = group.concat(words, [draw_ops.integral(group.get(corner, 0)), draw_ops.integral(group.get(corner, 1)), 0])
-            words = group.concat(words, [draw_ops.unit(pixel / 65536 % 256), draw_ops.unit(pixel / 256 % 256), draw_ops.unit(pixel % 256), draw_ops.unit(255)])
+            words = group.concat(words, [draw_ops.unit_float(pixel / 65536 % 256), draw_ops.unit_float(pixel / 256 % 256), draw_ops.unit_float(pixel % 256), draw_ops.unit_float(255)])
         }
         draw_ops.lay_words(buffer, 0, words)
         out Mesh {
@@ -106,7 +106,7 @@ Turn = Box {
         }
     }
 
-    skill release(node, mesh) {
+    skill mesh_freed(node, mesh) {
         (mesh.live == no) {
             out error.MeshReleased
         }
@@ -117,20 +117,20 @@ Turn = Box {
 
     skill vertex_kernel() {
         @xe = intel_xe.Assembler {}
-        @none_wait = order_ops.after(0)
-        @steps = [xe.alu(instruction.MOV, xe.vector(FIRST_OUT, registers.UD), [xe.vector(HANDLES, registers.UD)], none_wait)]
-        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(LAST_OUT, registers.UD), [xe.vector(HANDLES, registers.UD)], none_wait))
+        @none_wait = order_ops.distance_wait(0)
+        @steps = [xe.operation(instruction.MOV, xe.vector_place(FIRST_OUT, registers.UD), [xe.vector_place(HANDLES, registers.UD)], none_wait)]
+        steps = group.add(steps, xe.operation(instruction.MOV, xe.vector_place(LAST_OUT, registers.UD), [xe.vector_place(HANDLES, registers.UD)], none_wait))
         drum (4) {
-            steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(LAST_OUT + 1 + beat, registers.F), [xe.vector(COLOR_IN + beat, registers.F)], none_wait))
-            steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(FIRST_OUT + 1 + beat, registers.F), [xe.constant(0, registers.F)], none_wait))
+            steps = group.add(steps, xe.operation(instruction.MOV, xe.vector_place(LAST_OUT + 1 + beat, registers.F), [xe.vector_place(COLOR_IN + beat, registers.F)], none_wait))
+            steps = group.add(steps, xe.operation(instruction.MOV, xe.vector_place(FIRST_OUT + 1 + beat, registers.F), [xe.immediate_value(0, registers.F)], none_wait))
         }
         drum (4) {
             @row = MATRIX + beat / 2
             @half = beat % 2 * 16
-            @place = xe.vector(FIRST_OUT + 5 + beat, registers.F)
-            steps = group.add(steps, xe.alu(instruction.MUL, place, [xe.vector(VERTEX_IN + 3, registers.F), xe.scalar(row, half + 12, registers.F)], none_wait))
+            @place = xe.vector_place(FIRST_OUT + 5 + beat, registers.F)
+            steps = group.add(steps, xe.operation(instruction.MUL, place, [xe.vector_place(VERTEX_IN + 3, registers.F), xe.scalar(row, half + 12, registers.F)], none_wait))
             drum (3) {
-                steps = group.add(steps, xe.alu(instruction.MAD, place, [place, xe.vector(VERTEX_IN + beat, registers.F), xe.scalar(row, half + beat * 4, registers.F)], order_ops.after(1)))
+                steps = group.add(steps, xe.operation(instruction.MAD, place, [place, xe.vector_place(VERTEX_IN + beat, registers.F), xe.scalar(row, half + beat * 4, registers.F)], order_ops.distance_wait(1)))
             }
         }
         @header_place = send.Note {
@@ -140,7 +140,7 @@ Turn = Box {
             header = yes,
             payload = FIRST_OUT
         }
-        steps = group.add(steps, xe.mail(header_place, order_ops.paired(1, 0)))
+        steps = group.add(steps, xe.mail(header_place, order_ops.dual_wait(1, 0)))
         @colors = send.Note {
             sfid = send.SFID_URB,
             function = send.URB_WRITE + 2 * send.URB_OWORD,
@@ -149,8 +149,8 @@ Turn = Box {
             payload = LAST_OUT,
             ending = yes
         }
-        steps = group.add(steps, xe.mail(colors, order_ops.after(1)))
-        out xe.assemble(steps)
+        steps = group.add(steps, xe.mail(colors, order_ops.distance_wait(1)))
+        out xe.assembled(steps)
     }
 
     skill clip_viewport(width, height) {
@@ -188,12 +188,12 @@ Turn = Box {
         out group.concat(made, [pipeline.SAMPLE_MASK, pipeline.ONE_SAMPLE])
     }
 
-    skill projected(node, mesh, surface, matrix) {
+    skill mesh_drawn(node, mesh, surface, matrix) {
         (mesh.live == no) {
             out error.MeshReleased
         }
         @xe = intel_xe.Assembler {}
-        @place = draw_ops.staged(node, surface, smooth_ops.smooth_kernel(), draw.STATE_BYTES)
+        @place = draw_ops.state_made(node, surface, smooth_ops.smooth_kernel(), draw.STATE_BYTES)
         draw_ops.lay_bytes(place, VS_AT, xe.kernel_bytes(vertex_kernel()))
         draw_ops.lay_words(place, SF_CLIP_AT, clip_viewport(surface.width, surface.height))
         @entries = []
@@ -206,7 +206,7 @@ Turn = Box {
             invalidate = commands.CS_STALL + commands.INVALIDATE,
             geometry = geometry(mesh, VS_AT, CONSTANTS_AT),
             raster = clipped_raster(),
-            pixel = pipeline_ops.pixel(draw.KERNEL_AT, ONE_ATTRIBUTE, no),
+            pixel = pipeline_ops.pixel_stage(draw.KERNEL_AT, ONE_ATTRIBUTE, no),
             pointers = group.concat(pipeline_ops.offsets(draw.BLEND_AT, draw.COLORS_AT, draw.VIEWPORT_AT, draw.TABLE_AT), [SF_CLIP_POINTERS, SF_CLIP_AT]),
             width = surface.width,
             height = surface.height,
