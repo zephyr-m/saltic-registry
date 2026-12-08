@@ -1,0 +1,179 @@
+-- window/linux/showing — окно под Linux (ребёнок платформы window, кусок 10, 08.12.2026): окно
+-- Wayland (wayland_sized) и, если композитор берёт кадры видеокарты и есть Intel, — холст на
+-- буфере видеокарты D с рукой intel_gpu.Hand в accel (заливки — блиттер; Pen видит руку). Показ:
+-- блиттер копирует D в один из двух буферов показа S (по очереди) и окно показывает его без
+-- копии процессором (gpu_frame, dma-buf). Холст всегда D: частичная перерисовка Attacus верна,
+-- программа ничего не знает. S, который композитор ещё держит (не было wl_buffer.release —
+-- link.way_released), не пишется: ждём, подкачивая события, не дольше WAIT_MS; не дождались —
+-- счёт stuck и одна строка на экран. Иначе — холст общей памяти (shm), причина — строкой.
+-- Закон одного хозяина: ни холст, ни ссылку, ни узел видеокарты, ни её буферы Showing не
+-- держит — только числа; узел берёт из руки холста, кадр gpu_frame строит на время показа.
+--
+-- Showing { name, card, width, height, drawn, shows, turn, held, stuck, bound, made, next_id }
+--     — card — кадр на видеокарте; drawn — адрес D у видеокарты; shows — адреса двух S;
+--     turn — какой S следующий; held — wl_buffer, которые композитор ещё держит
+--     window_opened(title, width, height) -> [холст, ссылка] или []; window_shown(canvas, link);
+--     window_parts(canvas, link, rects) — у видеокарты кадр целиком (S — копия всего D)
+-- Внутри: card_opened(link) -> ["", холст видеокарты] или [причина];
+--     buffer_swapped(canvas, link) — D в следующий S, показ
+-- WAIT_MS, POLL_MS — ожидание release; PACKET, HOLD, JOINED — байты подкачки (как у wayland_sized)
+
+use io
+use core.group
+use core.bytes
+use core.time
+use core.descriptor
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.hand
+use registry.adapters.linux.wayland.wayland.screen
+use registry.adapters.linux.wayland.wayland.gpu_frame
+
+WAIT_MS = 50
+POLL_MS = 5
+PACKET = 8192
+HOLD = 4096
+JOINED = 12288
+
+Showing = Box {
+    screen_ops = Screen {},
+    gpu_ops = intel_gpu.IntelGpu {},
+    name = "процессор (shm)",
+    card = no,
+    width = 0,
+    height = 0,
+    drawn = 0,
+    shows = [],
+    turn = 0,
+    held = [],
+    stuck = 0,
+    bound = no,
+    made = [],
+    next_id = gpu_frame.FIRST_ID,
+    packet = bytes.new(PACKET),
+    hold = bytes.new(HOLD),
+    joined = bytes.new(JOINED)
+
+    skill window_opened(title, width_asked, height_asked) {
+        @host = screen_ops.wayland_sized(title, width_asked, height_asked)
+        (group.count(host) == 0) {
+            out []
+        }
+        width = width_asked
+        height = height_asked
+        @tried = card_opened(group.get(host, 1))
+        (group.count(tried) == 1) {
+            @cause = group.get(tried, 0)
+            io.show("окно: кадр показывает {name} — {cause}")
+            out host
+        }
+        card = yes
+        name = "видеокарта Intel"
+        io.show("окно: кадр показывает {name} (холст и два буфера показа, dma-buf)")
+        out [group.get(tried, 1), group.get(host, 1)]
+    }
+
+    skill card_opened(link) {
+        (link.way_dmabuf_name == 0) {
+            out ["композитор не берёт кадры видеокарты (нет zwp_linux_dmabuf_v1)"]
+        }
+        @node = gpu_ops.gpu_open(0) rescue |err| {
+            out ["видеокарты Intel нет ({err})"]
+        }
+        @size = width * height * graphics.PIXEL_BYTES
+        @canvas = gpu_ops.buffer(node, size) rescue |err| {
+            out ["буфер холста ({err})"]
+        }
+        @first = gpu_ops.buffer(node, size) rescue |err| {
+            out ["буфер показа ({err})"]
+        }
+        @second = gpu_ops.buffer(node, size) rescue |err| {
+            out ["буфер показа ({err})"]
+        }
+        drawn = canvas.at
+        shows = [first.at, second.at]
+        @frame = gpu_frame.GpuFrame {
+            width = width,
+            height = height
+        }
+        @blitter = Hand {
+            gpu = node
+        }
+        out ["", frame.frame_screen(canvas, [blitter])]
+    }
+
+    skill window_shown(canvas, link) {
+        (card == no) {
+            out screen_ops.present(link)
+        }
+        out buffer_swapped(canvas, link)
+    }
+
+    skill window_parts(canvas, link, rects) {
+        (card == no) {
+            out screen_ops.present_parts(link, rects)
+        }
+        out buffer_swapped(canvas, link)
+    }
+
+    skill buffer_swapped(canvas, link) {
+        @blitter = group.get(canvas.accel, 0)
+        @node = blitter.gpu
+        @target = group.get(shows, turn)
+        @shown = []
+        drum (node.buffers) {
+            @each = group.get(node.buffers, beat)
+            (each.at == target) {
+                shown = [each]
+            }
+        }
+        @frame = gpu_frame.GpuFrame {
+            link = link,
+            width = width,
+            height = height,
+            bound = bound,
+            made = made,
+            next_id = next_id
+        }
+        frame.frame_bound()
+        @wl = frame.frame_buffer(group.get(shown, 0))
+        @started = time.now()
+        @foreign = (link.way_hold > 0)
+        always {
+            drum (link.way_released) {
+                held = group.without(held, group.get(link.way_released, beat))
+            }
+            link.way_released = []
+            @waiting = group.contains(held, wl)
+            @spent = (time.now() - started + time.DAY_MILLISECONDS) % time.DAY_MILLISECONDS
+            ((foreign == yes) ○○ (link.way_failed == yes)) {
+                leave
+            }
+            ((waiting == no) ○ (link.way_hold == 0)) {
+                leave
+            }
+            ((spent >= WAIT_MS) ○ (link.way_hold == 0)) {
+                leave
+            }
+            descriptor.poll(link.way_fd, POLL_MS) rescue |err| {
+                no
+            }
+            screen_ops.pump(link, packet, hold, joined)
+        }
+        (group.contains(held, wl) == yes) {
+            stuck = stuck + 1
+            (stuck == 1) {
+                io.show("окно: композитор держит буфер показа дольше {WAIT_MS} мс — показываю его неотпущенным")
+            }
+        }
+        gpu_ops.gpu_copy(node, drawn, target, width * graphics.PIXEL_BYTES, 0, 0, width, height)
+        gpu_ops.wait(node)
+        frame.show_gpu_frame(group.get(shown, 0))
+        held = group.add(held, wl)
+        turn = 1 - turn
+        bound = frame.bound
+        made = frame.made
+        next_id = frame.next_id
+        out none
+    }
+}

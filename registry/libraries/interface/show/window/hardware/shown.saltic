@@ -1,0 +1,151 @@
+-- window/hardware/shown — проверка железа окна (кусок 10; не страж: прогон — just hardware): окно
+-- window под Linux с видеокартой Intel. FRAMES кадров JTML (квадрат едет на STEP точек за кадр)
+-- рисуются на холст окна (буфер видеокарты D с рукой блиттера) и на холст в памяти процессора;
+-- каждый кадр: D — точка в точку как процессорный кадр, показ (window_shown), и показанный буфер S
+-- — тоже точка в точку. В конце — ни одного показа неотпущенного буфера (stuck 0). Нет Wayland
+-- или видеокарты (окно показывает shm) — честный пропуск с причиной.
+--
+-- Shown — memory_canvas() -> холст в memfd без руки; scene_jtml(step) -> текст дерева кадра;
+--     painted_at(canvas, palette, step) — кадр на холст; mismatched(a, b) -> точек, где холсты
+--     расходятся; shown_canvas(canvas, at) -> холст над буфером видеокарты с адресом at
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.usize
+use core.address
+use core.group
+use core.str
+use core.time
+use core.descriptor
+use core.bytes
+use craft.mantis
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.uiengine.jtml
+use registry.libraries.graphics.draw.uiengine.jtml.read
+use registry.libraries.graphics.draw.uiengine.draw.atoms
+use registry.libraries.graphics.draw.uiengine.themes
+use registry.libraries.interface.show.window.window
+use registry.adapters.linux.wayland.wayland.screen
+use registry.adapters.linux.wayland.wayland.talk
+
+WIDE = 320
+TALL = 200
+FRAMES = 30
+STEP = 7
+FRAME_MS = 20
+
+Shown = Box {
+    read_ops = Read {},
+    jtml_ops = Jtml {},
+    atoms_ops = Atoms {}
+
+    skill memory_canvas() {
+        @fd = descriptor.memory("window-cpu")
+        descriptor.resize(fd, WIDE * TALL * graphics.PIXEL_BYTES)
+        out graphics.Screen {
+            width = WIDE,
+            height = TALL,
+            stride = WIDE,
+            format = graphics.FORMAT_BGR,
+            frame = 0,
+            memory = descriptor.map(fd, WIDE * TALL * graphics.PIXEL_BYTES, 0),
+            accel = [],
+            vsync = no
+        }
+    }
+
+    skill scene_jtml(step) {
+        @left = step * STEP
+        out "\{\"box\": \{\"flow\": \"column\", \"padding\": 10, \"gap\": 8, \"children\": [\{\"box\": \{\"width\": 280, \"height\": 90, \"tone\": \"panel\", \"children\": []\}\}, \{\"box\": \{\"at\": [{left}, 110], \"width\": 40, \"height\": 40, \"tone\": \"accent\", \"children\": []\}\}, \{\"text\": \{\"value\": \"кадр {step}\"\}\}]\}\}"
+    }
+
+    skill painted_at(canvas, palette, step) {
+        @runtime = jtml_ops.mount(canvas, atoms_ops.fitted(read_ops.sheet_page(scene_jtml(step)), no, palette))
+        out atoms_ops.ui_draw(canvas, runtime, palette)
+    }
+
+    skill mismatched(a, b) {
+        @left = address.from(a.memory)
+        @right = address.from(b.memory)
+        @count = 0
+        drum (WIDE * TALL) {
+            @one = num.from(mem.load32(left, usize.from(beat * 4))) % 16777216
+            @other = num.from(mem.load32(right, usize.from(beat * 4))) % 16777216
+            ((one == other) == no) {
+                count = count + 1
+            }
+        }
+        out count
+    }
+
+    skill shown_canvas(canvas, at) {
+        @blitter = group.get(canvas.accel, 0)
+        @node = blitter.gpu
+        @view = 0
+        drum (node.buffers) {
+            @each = group.get(node.buffers, beat)
+            (each.at == at) {
+                view = each.view
+            }
+        }
+        out graphics.Screen {
+            width = WIDE,
+            height = TALL,
+            stride = WIDE,
+            format = graphics.FORMAT_BGR,
+            frame = at,
+            memory = view,
+            accel = [],
+            vsync = no
+        }
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = Shown {}
+    @talk_ops = Talk {}
+    (str.bytes(talk_ops.socket_path()) == 0) {
+        out io.show("пропущено: нет Wayland (WAYLAND_DISPLAY не задан)")
+    }
+    @window_ops = Window {}
+    @opened = window_ops.window_opened("Saltic — окно видеокартой", WIDE, TALL)
+    exam.equal("окно открыто", group.count(opened), 2)
+    @who = window_ops.name
+    ((who == "видеокарта Intel") == no) {
+        out io.show("пропущено: кадр показывает {who} (причина — строкой выше)")
+    }
+    @canvas = group.get(opened, 0)
+    @link = group.get(opened, 1)
+    exam.equal("у холста окна — рука блиттера", group.count(canvas.accel), 1)
+    @cpu = trial.memory_canvas()
+    @themes_ops = Themes {}
+    @palette = themes_ops.theme_named("soft", canvas)
+    @screen_ops = Screen {}
+    @packet = bytes.new(8192)
+    @hold = bytes.new(4096)
+    @joined = bytes.new(12288)
+    @drawn_apart = 0
+    @shown_apart = 0
+    @showing = window_ops.showing_ops
+    drum (FRAMES) {
+        @step = beat
+        trial.painted_at(canvas, palette, step)
+        trial.painted_at(cpu, palette, step)
+        drawn_apart = drawn_apart + trial.mismatched(canvas, cpu)
+        @target = group.get(showing.shows, showing.turn)
+        window_ops.window_shown(canvas, link)
+        shown_apart = shown_apart + trial.mismatched(trial.shown_canvas(canvas, target), cpu)
+        screen_ops.pump(link, packet, hold, joined)
+        time.sleep(FRAME_MS)
+    }
+    exam.equal("{FRAMES} кадров на холсте видеокарты — точка в точку как процессором", drawn_apart, 0)
+    exam.equal("{FRAMES} показанных буферов — точка в точку как процессорный кадр", shown_apart, 0)
+    exam.equal("неотпущенный буфер ни разу не показан", showing.stuck, 0)
+    exam.denies("композитор не отказал окну", link.way_failed)
+    @reason = link.way_error
+    exam.equal("причины отказа нет", reason, "")
+    out exam.done()
+}
