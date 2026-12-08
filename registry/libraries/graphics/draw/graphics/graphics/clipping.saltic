@@ -1,0 +1,81 @@
+-- graphics/clipping — обрезка прямой x = limit или y = limit, одна на всех (ребёнок graphics,
+-- 08.12.2026: закон арности показал двойника — многоугольник у intel_gpu Sketch и отрезок у
+-- линии Attacus резали одной формулой каждый у себя). Точка — [x, y, …]: числа после x, y
+-- (цвет, глубина) на срезе делятся в той же доле. Деление целое, от первой точки отрезка.
+--
+-- Clipping — within_edge(point, edge, limit, keep_below) -> yes, если точка по нужную сторону
+--     прямой: edge 0 — x, 1 — y; keep_below — оставить ≤ limit, иначе ≥ limit;
+--     intersection(a, b, edge, limit) -> точка отрезка a–b на прямой;
+--     clip(points, edge, limit, keep_below) -> многоугольник по одну сторону прямой
+--     (Сазерленд — Ходжман);
+--     segment_clip(cut, edge, limit, keep_below) -> отрезок cut [x0, y0, x1, y1, цел0, цел1] по
+--     одну сторону прямой: срезанный конец — на прямой, его цел — 0; [] — весь за прямой
+
+use core.group
+
+Clipping = Box {
+    skill within_edge(point, edge, limit, keep_below) {
+        @value = group.get(point, edge)
+        (keep_below == yes) {
+            out (value <= limit)
+        }
+        out (value >= limit)
+    }
+
+    skill intersection(a, b, edge, limit) {
+        @other = 1 - edge
+        @av = group.get(a, edge)
+        @bv = group.get(b, edge)
+        @ao = group.get(a, other)
+        @bo = group.get(b, other)
+        @cut = ao + (bo - ao) * (limit - av) / (bv - av)
+        @made = [cut, limit]
+        (edge == 0) {
+            made = [limit, cut]
+        }
+        drum (group.count(a) - 2) {
+            @from = group.get(a, beat + 2)
+            made = group.add(made, from + (group.get(b, beat + 2) - from) * (limit - av) / (bv - av))
+        }
+        out made
+    }
+
+    skill clip(points, edge, limit, keep_below) {
+        @kept = []
+        @count = group.count(points)
+        drum (count) {
+            @a = group.get(points, beat)
+            @b = group.get(points, (beat + 1) % count)
+            @a_in = within_edge(a, edge, limit, keep_below)
+            @b_in = within_edge(b, edge, limit, keep_below)
+            (a_in == yes) {
+                kept = group.add(kept, a)
+            }
+            ((a_in == b_in) == no) {
+                kept = group.add(kept, intersection(a, b, edge, limit))
+            }
+        }
+        out kept
+    }
+
+    skill segment_clip(cut, edge, limit, keep_below) {
+        (group.count(cut) == 0) {
+            out []
+        }
+        @from = [group.get(cut, 0), group.get(cut, 1)]
+        @to = [group.get(cut, 2), group.get(cut, 3)]
+        @from_in = within_edge(from, edge, limit, keep_below)
+        @to_in = within_edge(to, edge, limit, keep_below)
+        ((from_in == no) ○ (to_in == no)) {
+            out []
+        }
+        ((from_in == yes) ○ (to_in == yes)) {
+            out cut
+        }
+        @point = intersection(from, to, edge, limit)
+        (from_in == no) {
+            out [group.get(point, 0), group.get(point, 1), group.get(cut, 2), group.get(cut, 3), 0, group.get(cut, 5)]
+        }
+        out [group.get(cut, 0), group.get(cut, 1), group.get(point, 0), group.get(point, 1), group.get(cut, 4), 0]
+    }
+}

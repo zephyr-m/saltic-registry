@@ -1,0 +1,201 @@
+-- intel_gpu/gen12/framing/viewer — вид кадра матрицей (A, 08.12.2026): кадр держит мир, а масштаб
+-- и сдвиг даёт шейдер вершин SIMD8 из push-констант — x' = s·x + dx, y' = s·y + dy; вершины в
+-- буфере не трогаются, новая отправка с другим видом — те же вершины. Перевод в окно (SF) не
+-- годится: RECTLIST требует «Viewport Mapping DISABLED» (том 9 «3D Primitive Topology»), и
+-- шейдер отдаёт уже экранные точки, W = 1. Образец шейдера и команд — gen12/drawing/turn
+-- (проверен на карте): вход — r0, r1 ручки URB, r2 — константы, с r3 — VUE из VF по vec4
+-- (SOA: компонента — свой GRF), выход — посылки URB SIMD8 Dword Write по два vec4 (заголовок —
+-- копия r1), последняя — EOT. Толщины — в мире, сглаживание — в точках экрана: у фигур rounder
+-- inv' = inv·(K0 + K1·base) (заливка, рамка, полоса — base ½: inv·s; тень — base 1: inv, её
+-- размытие — толщина мира), у многоугольников hull уравнения краёв (атрибуты 1…3) ·s; буквы и
+-- картинки — как есть (linear до перекладки на свой кегль у вызывающего).
+-- Слой куска: экран (тождество, константы SCREEN_AT) или мир (вид, WORLD_AT).
+--
+-- Константы вида — 8 float: s, dx, dy, K0 = 2s − 1, K1 = 2(1 − s), 1/s, нули. Запас рамки hull —
+-- точка экрана: у вершины атрибут 5 [±1, ±1] (наружу) — место + он, атрибут 0 (мир) + он / s
+-- Viewer — layer_set(frame, world) -> none — следующие куски: yes — мир, no — экран;
+--     frame_emptied(frame) -> none — кадр пуст без отправки (вершины, области, куски)
+-- view_constants(view) -> 8 слов: view — [s·65536, dx, dy] (целые; тождество — IDENTITY)
+-- view_kernel(class) -> слова шейдера вершин класса SKETCHED (3 vec4: заголовок, место, цвет),
+--     PLAIN (8 vec4: картинки, буквы), ROUNDED (rounder), HULLED (hull)
+-- view_geometry(kernel_at, class) -> 3DSTATE_VS (ядро с kernel_at, чтение и выход VUE класса)
+-- view_stages(constants_at) -> место под push-константы VS, CONSTANT_VS и выключенные HS…STREAMOUT
+-- view_pointer(constants_at) -> 3DSTATE_CONSTANT_VS — константы с constants_at (от Dynamic State Base)
+-- Внутри: component(xe, class, vector, channel, dst) -> шаги одной компоненты выхода
+
+use core.group
+use registry.machines.gpu.intel_xe.intel_xe
+use registry.machines.gpu.intel_xe.intel_xe.registers
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+use registry.machines.gpu.intel_xe.intel_xe.send
+use registry.machines.gpu.intel_xe.intel_xe.order
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.pipeline
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.draw
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.turn
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.framing.rounder
+
+SKETCHED = 0
+PLAIN = 1
+ROUNDED = 2
+HULLED = 3
+IDENTITY = [65536, 0, 0]
+UNIT = 65536
+HANDLES = 1
+CONSTANTS = 2
+FIRST_IN = 3
+OUT = 40
+TEMP = 100
+PLACE = 1
+WORLD_PLACE = 2
+MARGIN = 7
+LOOK = 4
+BASE = 1
+INV = 2
+EDGES_FIRST = 3
+EDGES_LAST = 5
+SCALE_BYTE = 0
+SHIFT_BYTE = 4
+K0_BYTE = 12
+K1_BYTE = 16
+INVERSE_BYTE = 20
+GRF_START = 2097152
+READ_UNIT = 2048
+VS_ON = 264241159
+OUTPUT_OFFSET = 2097152
+OUTPUT_UNIT = 65536
+PUSH_ALLOC_VS = 2031222784
+PUSH_SIZE = 2
+CONSTANT_VS = 2014642185
+CONSTANT_ROWS = 1
+WORDS_SPLIT = 4294967296
+
+Viewer = Box {
+    draw_ops = Draw {},
+    turn_ops = Turn {},
+    rounder_ops = Rounder {},
+    pipeline_ops = Pipeline {},
+    order_ops = Order {}
+
+    skill layer_set(frame, world) {
+        (frame.live == no) {
+            out error.FrameReleased
+        }
+        frame.layer = 0
+        (world == yes) {
+            frame.layer = 1
+        }
+        out none
+    }
+
+    skill frame_emptied(frame) {
+        (frame.live == no) {
+            out error.FrameReleased
+        }
+        frame.count = 0
+        frame.shape_count = 0
+        frame.regions = 1
+        frame.region = 0
+        frame.segments = []
+        out none
+    }
+
+    skill view_constants(view) {
+        @scale = group.get(view, 0)
+        @made = [turn_ops.sixteenths(scale), draw_ops.integral(group.get(view, 1)), draw_ops.integral(group.get(view, 2))]
+        out group.concat(made, [turn_ops.sixteenths(2 * scale - UNIT), turn_ops.sixteenths(2 * (UNIT - scale)), rounder_ops.float_of(UNIT, scale), 0, 0])
+    }
+
+    skill component(xe, class, vector, channel, dst) {
+        @none_wait = order_ops.distance_wait(0)
+        @source = xe.vector_place(FIRST_IN + vector * 4 + channel, registers.F)
+        @scale = xe.scalar(CONSTANTS, SCALE_BYTE, registers.F)
+        @margin = xe.vector_place(FIRST_IN + MARGIN * 4 + channel, registers.F)
+        @hulled = ((class == HULLED) ○ (channel < 2))
+        ((vector == PLACE) ○ (channel < 2)) {
+            @shift = xe.scalar(CONSTANTS, SHIFT_BYTE + channel * 4, registers.F)
+            @steps = [xe.operation(instruction.MOV, dst, [shift], none_wait), xe.operation(instruction.MAD, dst, [dst, source, scale], order_ops.distance_wait(1))]
+            (hulled == yes) {
+                steps = group.add(steps, xe.operation(instruction.ADD, dst, [dst, margin], order_ops.distance_wait(1)))
+            }
+            out steps
+        }
+        ((hulled == yes) ○ (vector == WORLD_PLACE)) {
+            out [xe.operation(instruction.MAD, dst, [source, margin, xe.scalar(CONSTANTS, INVERSE_BYTE, registers.F)], none_wait)]
+        }
+        (((class == ROUNDED) ○ (vector == LOOK)) ○ (channel == INV)) {
+            @factor = xe.vector_place(TEMP, registers.F)
+            @base = xe.vector_place(FIRST_IN + LOOK * 4 + BASE, registers.F)
+            @steps = [xe.operation(instruction.MOV, factor, [xe.scalar(CONSTANTS, K0_BYTE, registers.F)], none_wait)]
+            steps = group.add(steps, xe.operation(instruction.MAD, factor, [factor, base, xe.scalar(CONSTANTS, K1_BYTE, registers.F)], order_ops.distance_wait(1)))
+            out group.add(steps, xe.operation(instruction.MUL, dst, [source, factor], order_ops.distance_wait(1)))
+        }
+        (((class == HULLED) ○ (vector >= EDGES_FIRST)) ○ (vector <= EDGES_LAST)) {
+            out [xe.operation(instruction.MUL, dst, [source, scale], none_wait)]
+        }
+        out [xe.operation(instruction.MOV, dst, [source], none_wait)]
+    }
+
+    skill view_kernel(class) {
+        @xe = intel_xe.Assembler {}
+        @vectors = 8
+        (class == SKETCHED) {
+            vectors = 3
+        }
+        @messages = (vectors + 1) / 2
+        @steps = []
+        drum (messages) {
+            @message = beat
+            @header = OUT + message * 9
+            steps = group.add(steps, xe.operation(instruction.MOV, xe.vector_place(header, registers.UD), [xe.vector_place(HANDLES, registers.UD)], order_ops.distance_wait(0)))
+            @first = message * 2
+            @count = vectors - first
+            (count > 2) {
+                count = 2
+            }
+            drum (count * 4) {
+                @vector = first + beat / 4
+                @channel = beat % 4
+                steps = group.concat(steps, component(xe, class, vector, channel, xe.vector_place(header + 1 + beat, registers.F)))
+            }
+            @last = (message == messages - 1)
+            @note = send.Note {
+                sfid = send.SFID_URB,
+                function = send.URB_WRITE + first * send.URB_OWORD,
+                mlen = 1 + count * 4,
+                header = yes,
+                payload = header,
+                ending = last
+            }
+            pick {
+                (last == yes) {
+                    steps = group.add(steps, xe.mail(note, order_ops.distance_wait(1)))
+                }
+                {
+                    steps = group.add(steps, xe.mail(note, order_ops.dual_wait(1, message)))
+                }
+            }
+        }
+        out xe.assembled(steps)
+    }
+
+    skill view_geometry(kernel_at, class) {
+        @units = 4
+        (class == SKETCHED) {
+            units = 2
+        }
+        out [pipeline.VS, kernel_at, 0, 0, 0, 0, GRF_START + units * READ_UNIT, VS_ON, OUTPUT_OFFSET + (units - 1) * OUTPUT_UNIT]
+    }
+
+    skill view_pointer(constants_at) {
+        out [CONSTANT_VS, CONSTANT_ROWS, 0, constants_at % WORDS_SPLIT, constants_at / WORDS_SPLIT, 0, 0, 0, 0, 0, 0]
+    }
+
+    skill view_stages(constants_at) {
+        @made = group.concat([PUSH_ALLOC_VS, PUSH_SIZE], view_pointer(constants_at))
+        made = group.concat(made, pipeline_ops.hollow(pipeline.HS, 8))
+        made = group.concat(made, pipeline_ops.hollow(pipeline.TE, 4))
+        made = group.concat(made, pipeline_ops.hollow(pipeline.DS, 10))
+        made = group.concat(made, pipeline_ops.hollow(pipeline.GS, 9))
+        out group.concat(made, pipeline_ops.hollow(pipeline.STREAMOUT, 4))
+    }
+}

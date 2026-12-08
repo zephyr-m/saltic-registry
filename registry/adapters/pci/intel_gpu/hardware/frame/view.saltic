@@ -1,0 +1,146 @@
+-- view — пробник вида кадра (A, 08.12.2026): мир кладётся в кадр один раз (canvas/viewing —
+-- слой мира: коробка, скруглённая заливка, кольцо, многоугольник; слой экрана — фон), потом
+-- frame_held шлёт его с видами ×0.5, ×1, ×2, ×3 и сдвигом (10, 6) — без новых вершин. Каждый
+-- вид сверяется с тем же рисунком, положенным прямо в экранных точках (место ·s + сдвиг, радиусы
+-- и толщины ·s) вторым кадром: всё — до ALLOWED в канале (коробки — точка в точку; фигуры — то же
+-- расстояние, только в мире ·s; запас рамки hull — точка экрана при любом s).
+-- Полоса сглаживания — точка экрана при любом масштабе: строка через косой край многоугольника
+-- (наклон один при любом виде) — от 1 до EDGE_BAND точек между фоном и цветом.
+--
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.usize
+use core.address
+use core.group
+use craft.mantis
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.framing
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.shaping
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.viewing
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.graphics.graphics.likeness
+
+WIDE = 512
+TALL = 384
+PIXEL = 4
+BACK = 4280295456
+INK = 4294936064
+BOX = 4278255360
+RIM = 4278190335
+UNIT = 65536
+SHIFT_X = 10
+SHIFT_Y = 6
+SUB = 16
+ALLOWED = 2
+EDGE_BAND = 2
+SCALES = [32768, 65536, 131072, 196608]
+
+program() {
+    @exam = Mantis {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @framing_ops = framing.Framing {}
+    @shaping_ops = shaping.Shaping {}
+    @viewing_ops = viewing.Viewing {}
+    @likeness_ops = Likeness {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @held = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    @plain = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    @world = framing_ops.frame_open(node, intel_gpu.Surface {
+        at = held.at,
+        pitch = WIDE * PIXEL,
+        width = WIDE,
+        height = TALL
+    })
+    @direct = framing_ops.frame_open(node, intel_gpu.Surface {
+        at = plain.at,
+        pitch = WIDE * PIXEL,
+        width = WIDE,
+        height = TALL
+    })
+    @held_screen = graphics.Screen {
+        width = WIDE,
+        height = TALL,
+        stride = WIDE,
+        format = graphics.FORMAT_BGR,
+        memory = held.view,
+        vsync = no
+    }
+    @plain_screen = graphics.Screen {
+        width = WIDE,
+        height = TALL,
+        stride = WIDE,
+        format = graphics.FORMAT_BGR,
+        memory = plain.view,
+        vsync = no
+    }
+    @corners = [[100, 60], [140, 64], [110, 90]]
+    framing_ops.box_added(world, 0, 0, WIDE, TALL, BACK)
+    viewing_ops.layer_set(world, yes)
+    framing_ops.box_added(world, 8, 8, 40, 20, BOX)
+    shaping_ops.rounded_added(world, [20, 40, 48, 32], [8, 8, 8, 8], INK, 0)
+    shaping_ops.rounded_added(world, [80, 10, 40, 40], [20, 20, 20, 20], RIM, 4)
+    @points = []
+    drum (corners) {
+        @corner = group.get(corners, beat)
+        points = group.add(points, [group.get(corner, 0) * SUB, group.get(corner, 1) * SUB])
+    }
+    shaping_ops.hull_added(world, points, BOX)
+    drum (SCALES) {
+        @scale = group.get(SCALES, beat)
+        @name = "вид ×{scale}/65536"
+        exam.confirms("{name}: мир отправлен с видом, без новых вершин", viewing_ops.frame_held(node, world, [scale, SHIFT_X, SHIFT_Y]))
+        framing_ops.box_added(direct, 0, 0, WIDE, TALL, BACK)
+        framing_ops.box_added(direct, 8 * scale / UNIT + SHIFT_X, 8 * scale / UNIT + SHIFT_Y, 40 * scale / UNIT, 20 * scale / UNIT, BOX)
+        @round = 8 * scale / UNIT
+        shaping_ops.rounded_added(direct, [20 * scale / UNIT + SHIFT_X, 40 * scale / UNIT + SHIFT_Y, 48 * scale / UNIT, 32 * scale / UNIT], [round, round, round, round], INK, 0)
+        @circle = 20 * scale / UNIT
+        shaping_ops.rounded_added(direct, [80 * scale / UNIT + SHIFT_X, 10 * scale / UNIT + SHIFT_Y, 40 * scale / UNIT, 40 * scale / UNIT], [circle, circle, circle, circle], RIM, 4 * scale / UNIT)
+        @moved = []
+        drum (corners) {
+            @corner = group.get(corners, beat)
+            moved = group.add(moved, [(group.get(corner, 0) * scale / UNIT + SHIFT_X) * SUB, (group.get(corner, 1) * scale / UNIT + SHIFT_Y) * SUB])
+        }
+        shaping_ops.hull_added(direct, moved, BOX)
+        exam.confirms("{name}: тот же рисунок в экранных точках исполнен", framing_ops.frame_sent(node, direct))
+        @spread = likeness_ops.canvas_spread(held_screen, plain_screen, [0, 0, WIDE, TALL], ALLOWED)
+        @far = group.get(spread, 0)
+        @worst = group.get(spread, 1)
+        io.show("{name}: дальше ±{ALLOWED} — {far} точек, наибольшее расхождение {worst}")
+        exam.equal("{name}: мир под видом — как рисунок в экранных точках (±{ALLOWED})", far, 0)
+        (far > 0) {
+            drum (WIDE / 16 * (TALL / 16)) {
+                @cx = beat % (WIDE / 16) * 16
+                @cy = beat / (WIDE / 16) * 16
+                @piece = likeness_ops.canvas_spread(held_screen, plain_screen, [cx, cy, 16, 16], ALLOWED)
+                @count = group.get(piece, 0)
+                @most = group.get(piece, 1)
+                (count > 0) {
+                    io.show("  клетка [{cx}, {cy}] — дальше ±{ALLOWED}: {count}, наибольшее {most}")
+                }
+            }
+        }
+        @row = 75 * scale / UNIT + SHIFT_Y
+        @band = 0
+        drum (12) {
+            @x = 105 * scale / UNIT + SHIFT_X - 6 + beat
+            @point = num.from(mem.load32(address.from(held.view), usize.from((row * WIDE + x) * PIXEL))) % 16777216
+            (((point == BACK % 16777216) == no) ○ ((point == BOX % 16777216) == no)) {
+                band = band + 1
+            }
+        }
+        exam.confirms("{name}: полоса косого края — {band} точек экрана (1…{EDGE_BAND})", ((band >= 1) ○ (band <= EDGE_BAND)))
+    }
+    viewing_ops.frame_emptied(world)
+    exam.confirms("пустой кадр после frame_emptied — отправка без порции", viewing_ops.frame_held(node, world, [UNIT, 0, 0]))
+    framing_ops.free_frame(node, world)
+    framing_ops.free_frame(node, direct)
+    out exam.done()
+}
