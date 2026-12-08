@@ -1,32 +1,123 @@
 -- intel_gpu/uefi/shading — рисование 3D без ОС: ребёнок платформы (общий вход
--- пишет use intel_gpu.shading; под Linux — linux/shading). Gen12 здесь не поднят:
--- все навыки — NotSupported. Треугольники Gen9 без ОС — как раньше: painter
--- общего входа и gen9/render.triangles.
+-- пишет use intel_gpu.shading; под Linux — linux/shading). Поколение — по карте
+-- (gpu.generation из cards): без ОС поднят только Gen9 (Gen12 отказывает ещё в
+-- chip.gpu_open — Gen12WithoutKernel). Кисть Gen9 — batches.Painter (буферы порции,
+-- полоски и вершин в окне GGTT; Sketch пишет в memory, считает count и dropped),
+-- треугольники — gen9/render (triangles, blended). Шейдера вершин у пути Gen9 нет —
+-- mesh, spun, free_mesh честно отказывают NoVertexShader. Буферы кисти — страницы
+-- прошивки на всё включение: free_brush ничего не отдаёт.
 --
--- Shading — brush, mesh, stroked, spun, free_brush, free_mesh -> NotSupported
+-- Shading — brush(gpu) -> batches.Painter; stroked(gpu, brush, target, blending) ->
+--     yes — треугольники кисти в target (intel_gpu.Surface), с blending — по альфе вершин
+--     (gen9/render.blended), иначе gen9/render.triangles; free_brush(gpu, brush) — none
+-- mesh / spun / free_mesh -> NoVertexShader
+-- sticker(gpu, mask, width, height, ink) -> intel_gpu.Sticker — буква BGRA в лист
+--     sheet (SHEET_PAGES страниц «один в один», строки по ROW_ALIGN байт): цвет —
+--     чернила, альфа — альфа чернил × маска / 255 (у шейдера gen9/overlay умножения на
+--     чернила нет — они вшиты); больше листа — StickerTooLarge
+-- overlaid(gpu, brush, target, sticker, x, y) -> yes — gen9/render.draw_over кистью
+-- card_ready(gpu) -> none для Gen9; UnknownCard
+
+use core.mem
+use core.u32
+use core.usize
+use core.bytes
+use core.address
+use registry.adapters.uefi_x86_64.firmware.firmware
+use registry.adapters.uefi_x86_64.firmware.firmware.uefi
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.uefi.ggtt
+use registry.adapters.pci.intel_gpu.intel_gpu.uefi.batches
+use registry.adapters.pci.intel_gpu.intel_gpu.gen9.render
+use registry.adapters.pci.intel_gpu.intel_gpu.cards
+
+SHEET_PAGES = 256
+SHEET_BYTES = 1048576
+ROW_ALIGN = 64
+PIXEL = 4
 
 Shading = Box {
+    batches_ops = Batches {},
+    render_ops = Render {},
+    uefi_ops = Uefi {},
+    firmware_ops = Firmware {},
+    ggtt_ops = Ggtt {},
+    sheet = 0,
+    used = SHEET_BYTES
+
+    skill card_ready(gpu) {
+        (gpu.generation == cards.GEN9) {
+            out none
+        }
+        out error.UnknownCard
+    }
+
     skill brush(gpu) {
-        out error.NotSupported
+        card_ready(gpu)
+        out batches_ops.painter(gpu, gpu.base)
     }
 
     skill mesh(gpu, corners, pixels) {
-        out error.NotSupported
+        out error.NoVertexShader
     }
 
     skill stroked(gpu, brush, target, blending) {
-        out error.NotSupported
+        card_ready(gpu)
+        (blending == yes) {
+            out render_ops.blended(brush, target)
+        }
+        out render_ops.triangles(brush, target)
     }
 
     skill spun(gpu, mesh, target, matrix) {
-        out error.NotSupported
+        out error.NoVertexShader
     }
 
     skill free_brush(gpu, brush) {
-        out error.NotSupported
+        out none
     }
 
     skill free_mesh(gpu, mesh) {
-        out error.NotSupported
+        out error.NoVertexShader
+    }
+
+    skill sticker(gpu, mask, width, height, ink) {
+        card_ready(gpu)
+        @pitch = (width * PIXEL + ROW_ALIGN - 1) / ROW_ALIGN * ROW_ALIGN
+        @size = pitch * height
+        (size > SHEET_BYTES) {
+            out error.StickerTooLarge
+        }
+        (used + size > SHEET_BYTES) {
+            sheet = uefi_ops.pages_in_window(gpu.base, SHEET_PAGES)
+            ggtt_ops.map_identity(gpu, sheet, SHEET_PAGES)
+            used = 0
+        }
+        @start = used
+        @memory = firmware_ops.guest(sheet, gpu.base)
+        @alpha = ink / 16777216
+        @color = ink % 16777216
+        drum (height) {
+            @row = beat
+            drum (width) {
+                @level = bytes.get(mask, row * width + beat)
+                mem.store32(address.from(memory), usize.from(start + row * pitch + beat * PIXEL), u32.from(alpha * level / 255 * 16777216 + color))
+            }
+        }
+        used = used + size
+        out intel_gpu.Sticker {
+            surface = intel_gpu.Surface {
+                at = sheet + start,
+                pitch = pitch,
+                width = width,
+                height = height
+            },
+            ink = ink
+        }
+    }
+
+    skill overlaid(gpu, brush, target, sticker, x, y) {
+        card_ready(gpu)
+        out render_ops.draw_over(brush, target, sticker.surface, x, y, sticker.surface.width, sticker.surface.height)
     }
 }

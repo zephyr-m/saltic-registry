@@ -1,0 +1,215 @@
+-- hardware/render/text — проверка железа (не страж: прогон — just hardware): буквы
+-- видеокартой (шаг 6г). Строка TEXT шрифтом Inter (fonts.REGULAR) кеглем SIZE:
+-- маски букв — из кэша uiengine/draw/typeface (face_glyph, scale.Glyph.mask); каждая
+-- кладётся в память карты один раз (Painting.sticker; кэш по букве — чернила и
+-- кегль одни) и ложится поверх фона по альфе (Painting.overlaid). Эталон —
+-- процессор: тот же typeface.face_paint в зеркало с тем же фоном.
+-- Допуск ±1 по r, g, b: точный канал v = (ink·a + фон·(255 − a)) / 255; процессор
+-- берёт целую часть (graphics.gfx_mix), видеокарта смешивает во float и округляет в
+-- UNORM8 к ближайшему — расходятся не больше чем на 1. Альфа не сравнивается: окно
+-- XRGB, а gfx_mix её не пишет. Кадр показывает окно Wayland через gpu_frame (dma-buf,
+-- без копии), окно держится HOLD_MS. Нет видеокарты Intel или Wayland — честный пропуск.
+--
+-- Letters { painting_ops, typeface_ops, keys, stickers } — кэш букв в памяти карты;
+--     placed(gpu, face, code) -> intel_gpu.Sticker — один раз на букву;
+--     drawn(gpu, brush, target, face) -> сколько букв легло (пробел — тоже);
+--     differing(view, mirror) -> [вне допуска, не точно (±1), не фон]
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.usize
+use core.u32
+use core.address
+use core.bytes
+use core.group
+use core.str
+use core.descriptor
+use core.time
+use io.file
+use craft.mantis
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.painting
+use registry.adapters.pci.intel_gpu.hardware.render.reference
+use registry.libraries.graphics.write.fonts.fonts
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.uiengine.draw.typeface
+use registry.adapters.linux.wayland.wayland.screen
+use registry.adapters.linux.wayland.wayland.message
+use registry.adapters.linux.wayland.wayland.talk
+use registry.adapters.linux.wayland.wayland.gpu_frame
+use registry.libraries.data.encode.wire.wire
+
+TEXT = "Saltic: буквы GPU"
+SIZE = 24
+INK = 4294496256
+BACK = 4280295456
+WIDE = 320
+TALL = 48
+LEFT = 10
+TOP = 8
+PIXEL = 4
+SHOWN = 8
+HOLD_MS = 3000
+
+Letters = Box {
+    painting_ops = painting.Painting {},
+    typeface_ops = typeface.Typefaces {},
+    keys = [],
+    stickers = []
+
+    skill placed(gpu, face, code) {
+        drum (keys) {
+            (group.get(keys, beat) == code) {
+                out group.get(stickers, beat)
+            }
+        }
+        @glyph = typeface_ops.face_glyph(face, code, SIZE)
+        @made = painting_ops.sticker(gpu, glyph.mask, glyph.width, glyph.height, INK)
+        keys = group.add(keys, code)
+        stickers = group.add(stickers, made)
+        out made
+    }
+
+    skill drawn(gpu, brush, target, face) {
+        @pen = LEFT
+        @base_line = TOP + typeface_ops.face_rise(face, SIZE)
+        @count = 0
+        @signs = str.letters(TEXT)
+        drum (signs) {
+            @code = str.code_of(group.get(signs, beat))
+            @glyph = typeface_ops.face_glyph(face, code, SIZE)
+            (painting_ops.overlaid(gpu, brush, target, placed(gpu, face, code), pen + glyph.left, base_line - glyph.top) == yes) {
+                count = count + 1
+            }
+            pen = pen + glyph.advance
+        }
+        out count
+    }
+
+    skill differing(view, mirror) {
+        @wrong = 0
+        @inexact = 0
+        @inked = 0
+        @probe = Reference {}
+        drum (WIDE * TALL) {
+            @at = usize.from(beat * PIXEL)
+            @got = num.from(mem.load32(address.from(view), at))
+            @want = num.from(mem.load32(address.from(mirror), at))
+            @worst = 0
+            drum (3) {
+                @gap = probe.level(got, beat) - probe.level(want, beat)
+                (gap < 0) {
+                    gap = 0 - gap
+                }
+                (gap > worst) {
+                    worst = gap
+                }
+            }
+            (worst == 1) {
+                inexact = inexact + 1
+            }
+            (worst > 1) {
+                wrong = wrong + 1
+                (wrong <= SHOWN) {
+                    @wx = beat % WIDE
+                    @wy = beat / WIDE
+                    io.show("  вне допуска: точка {wx}, {wy} — видеокарта {got}, процессор {want}")
+                }
+            }
+            ((got % 16777216 == BACK % 16777216) == no) {
+                inked = inked + 1
+            }
+        }
+        out [wrong, inexact, inked]
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @letters = Letters {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @faces = typeface.Typefaces {}
+    @paint_ops = painting.Painting {}
+    @face = faces.from_bytes(file.read_bytes(fonts.REGULAR))
+    @canvas = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    @mirror = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    drum (WIDE * TALL) {
+        mem.store32(address.from(canvas.view), usize.from(beat * PIXEL), u32.from(BACK))
+        mem.store32(address.from(mirror.view), usize.from(beat * PIXEL), u32.from(BACK))
+    }
+    @target = intel_gpu.Surface {
+        at = canvas.at,
+        pitch = WIDE * PIXEL,
+        width = WIDE,
+        height = TALL
+    }
+    @brush = paint_ops.brush(node)
+    @signs = group.count(str.letters(TEXT))
+    exam.equal("все буквы строки легли видеокартой за срок", letters.drawn(node, brush, target, face), signs)
+    @kept = group.count(letters.keys)
+    exam.confirms("в память карты — по разу на разную букву ({kept} из {signs})", (kept < signs))
+    @copy = graphics.Screen {
+        width = WIDE,
+        height = TALL,
+        stride = WIDE,
+        format = graphics.FORMAT_BGR,
+        memory = mirror.view,
+        vsync = no
+    }
+    faces.face_paint(copy, face, LEFT, TOP, TEXT, typeface.Brush {
+        size = SIZE,
+        ink = INK,
+        fade = INK
+    })
+    @result = letters.differing(canvas.view, mirror.view)
+    @inexact = group.get(result, 1)
+    @inked = group.get(result, 2)
+    exam.equal("точек вне допуска ±1 против процессорного typeface", group.get(result, 0), 0)
+    exam.confirms("буквы видны: точек не цвета фона больше сотни ({inked})", (inked > 100))
+    io.show("сверено {WIDE}×{TALL}, не точно (±1) {inexact}, не фон {inked}")
+    @talk_ops = Talk {}
+    (str.bytes(talk_ops.socket_path()) == 0) {
+        io.show("пропущено окно: нет Wayland (WAYLAND_DISPLAY не задан)")
+        out exam.done()
+    }
+    @screen_ops = Screen {}
+    @opened = screen_ops.wayland_sized("Saltic — буквы видеокартой", WIDE, TALL)
+    exam.equal("окно Wayland открыто", group.count(opened), 2)
+    @link = group.get(opened, 1)
+    @frame = gpu_frame.GpuFrame {
+        link = link,
+        width = WIDE,
+        height = TALL
+    }
+    frame.show_gpu_frame(canvas)
+    @message_ops = Message {}
+    @number_ops = Wire {}
+    link.way_synced = no
+    @sync = message_ops.request(screen.DISPLAY, 0, 12)
+    number_ops.put_little(sync, 8, screen.CALLBACK, 4)
+    descriptor.write(link.way_fd, sync, bytes.count(sync))
+    @packet = bytes.new(8192)
+    @hold = bytes.new(4096)
+    @joined = bytes.new(12288)
+    screen_ops.roundtrip(link, packet, hold, joined, yes)
+    exam.confirms("композитор принял кадр со строкой: ответ на sync пришёл", link.way_synced)
+    exam.denies("композитор не отказал (way_failed)", link.way_failed)
+    @began = time.now()
+    always {
+        (time.now() - began > HOLD_MS) {
+            leave
+        }
+        screen_ops.pump(link, packet, hold, joined)
+        time.sleep(20)
+    }
+    exam.denies("окно прожило {HOLD_MS} мс без отказа", link.way_failed)
+    out exam.done()
+}

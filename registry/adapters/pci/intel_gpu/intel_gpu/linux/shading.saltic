@@ -12,17 +12,39 @@
 --     spun(gpu, mesh, target, matrix) -> yes — вершины mesh через матрицу (gen12/drawing/turn);
 --     free_brush(gpu, brush) / free_mesh(gpu, mesh) — освободить; повторно —
 --     BrushReleased / MeshReleased
+-- sticker(gpu, mask, width, height, ink) -> intel_gpu.Sticker — маска R8 в лист карты
+--     (буфер GEM на SHEET_BYTES — хозяин узел, здесь номера sheet_at и sheet_view;
+--     строки по ROW_ALIGN байт; полон — новый лист:
+--     у узла не больше 63 буферов, по букве на буфер не хватит); больше листа —
+--     StickerTooLarge; overlaid(gpu, brush, target, sticker, x, y) -> yes — буква с
+--     угла x, y поверх по альфе (gen12/drawing/texture.printed; brush не нужен)
 -- card_ready(gpu) -> none, если поколение карты рисуется здесь; NotSupported; UnknownCard
 
+use core.mem
+use core.u8
+use core.usize
+use core.bytes
+use core.address
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.linux.drm
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.smooth
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.blend
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.turn
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.texture
 use registry.adapters.pci.intel_gpu.intel_gpu.cards
+
+SHEET_BYTES = 1048576
+ROW_ALIGN = 64
 
 Shading = Box {
     smooth_ops = Smooth {},
     blend_ops = Blend {},
-    turn_ops = Turn {}
+    turn_ops = Turn {},
+    texture_ops = Texture {},
+    drm_ops = Drm {},
+    sheet_at = 0,
+    sheet_view = 0,
+    used = SHEET_BYTES
 
     skill card_ready(gpu) {
         (gpu.generation == cards.GEN12) {
@@ -47,7 +69,7 @@ Shading = Box {
     skill stroked(gpu, brush, target, blending) {
         card_ready(gpu)
         (blending == yes) {
-            out blend_ops.overlaid(gpu, brush, target)
+            out blend_ops.layered(gpu, brush, target)
         }
         out smooth_ops.shaded(gpu, brush, target)
     }
@@ -63,5 +85,42 @@ Shading = Box {
 
     skill free_mesh(gpu, mesh) {
         out turn_ops.release(gpu, mesh)
+    }
+
+    skill sticker(gpu, mask, width, height, ink) {
+        card_ready(gpu)
+        @pitch = (width + ROW_ALIGN - 1) / ROW_ALIGN * ROW_ALIGN
+        @size = pitch * height
+        (size > SHEET_BYTES) {
+            out error.StickerTooLarge
+        }
+        (used + size > SHEET_BYTES) {
+            @sheet = drm_ops.gem_buffer(gpu, SHEET_BYTES)
+            sheet_at = sheet.at
+            sheet_view = sheet.view
+            used = 0
+        }
+        @start = used
+        drum (height) {
+            @row = beat
+            drum (width) {
+                mem.store8(address.from(sheet_view), usize.from(start + row * pitch + beat), u8.from(bytes.get(mask, row * width + beat)))
+            }
+        }
+        used = used + size
+        out intel_gpu.Sticker {
+            surface = intel_gpu.Surface {
+                at = sheet_at + start,
+                pitch = pitch,
+                width = width,
+                height = height
+            },
+            ink = ink
+        }
+    }
+
+    skill overlaid(gpu, brush, target, sticker, x, y) {
+        card_ready(gpu)
+        out texture_ops.printed(gpu, target, sticker.surface, x, y, sticker.ink)
     }
 }
