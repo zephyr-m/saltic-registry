@@ -1,0 +1,144 @@
+-- intel_gpu/gen12/framing/adder — что кладётся в кадр сверх коробок (8г–8з): место под
+-- вершины даёт framer.vertex_room (кусок своего вида в текущей области; места нет — −1 и
+-- dropped + 1), вершины пишут rounder (фигуры, круги) и hull (многоугольники), коробки «поверх»
+-- и без смешения — здесь же, в буфер Sketch (вид BOX; вид PANE — смешение по альфе
+-- цвета: сетка точек shapes.dots_from, полупрозрачные плашки).
+--
+-- Adder — figure_added(frame, place, radii, color, look) -> none — скруглённый прямоугольник
+--     (rounder.figure_written); disc_added(frame, place, color, look) -> none — круг, вписанный
+--     в place по центру (rounder.circle_written, дуга — rounder.arc_look); hull_added(frame,
+--     points, color) -> none — выпуклый многоугольник (hull.hull_written, углы в 1/16 точки);
+--     box_added(frame, x, y, width, height, color) -> none — коробка без смешения (вершины Sketch,
+--     цвет — байтами R, G, B, A); pane_added(…) — то же поверх по альфе color;
+--     image_placed(frame, memory, stride, width, height) -> [x, y, w, h] в атласе кадра — растр
+--     кэша (точки u32 с memory, шаг строки stride точек) положен один раз; AtlasFull;
+--     image_added(frame, spot, place) -> none — растр spot атласа в place цели (paster; растяжение — linear);
+--     mask_placed(frame, mask, width, height) -> место в атласе — маска буквы или значка (scale.Glyph.mask,
+--     байт на точку; серая — lcd нет: по каналам смешение одной альфой не выразить); glyph_added(frame,
+--     spot, place, look) -> none — маска spot с угла place [x, y] цветом строки look [x0, wide, ink, fade]
+--     FrameReleased (у всех). Внутри: box_written(frame, kind, place, color) — коробка вида kind
+
+use core.mem
+use core.group
+use core.bytes
+use core.usize
+use core.u32
+use core.address
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.sketch
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.framing.framer
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.framing.rounder
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.framing.hull
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.framing.paster
+
+FIGURE_VERTICES = 12
+HULL_VERTICES = 3
+BOX_VERTICES = 3
+HALF_WORD = 65536
+PIXEL = 4
+ALPHA = 16777216
+
+Adder = Box {
+    framer_ops = Framer {},
+    rounder_ops = Rounder {},
+    hull_ops = Hull {},
+    paster_ops = Paster {}
+
+    skill figure_added(frame, place, radii, color, look) {
+        @at = framer_ops.vertex_room(frame, framer.SHAPE, FIGURE_VERTICES)
+        (at < 0) {
+            out none
+        }
+        out framer_ops.vertices_taken(frame, framer.SHAPE, rounder_ops.figure_written(frame.shapes.view, at, place, radii, color, look))
+    }
+
+    skill disc_added(frame, place, color, look) {
+        @at = framer_ops.vertex_room(frame, framer.SHAPE, FIGURE_VERTICES)
+        (at < 0) {
+            out none
+        }
+        out framer_ops.vertices_taken(frame, framer.SHAPE, rounder_ops.circle_written(frame.shapes.view, at, place, color, look))
+    }
+
+    skill hull_added(frame, points, color) {
+        @at = framer_ops.vertex_room(frame, framer.HULL, HULL_VERTICES)
+        (at < 0) {
+            out none
+        }
+        out framer_ops.vertices_taken(frame, framer.HULL, hull_ops.hull_written(frame.shapes.view, at, points, color))
+    }
+
+    skill image_placed(frame, memory, stride, width, height) {
+        @spot = framer_ops.atlas_room(frame, width, height)
+        @left = group.get(spot, 0)
+        @top = group.get(spot, 1)
+        drum (height) {
+            @row = beat
+            @into = ((top + row) * framer.ATLAS_SIDE + left) * PIXEL
+            drum (width) {
+                mem.store32(address.from(frame.atlas.view), usize.from(into + beat * PIXEL), mem.load32(address.from(memory), usize.from((row * stride + beat) * PIXEL)))
+            }
+        }
+        out spot
+    }
+
+    skill mask_placed(frame, mask, width, height) {
+        @spot = framer_ops.atlas_room(frame, width, height)
+        @left = group.get(spot, 0)
+        @top = group.get(spot, 1)
+        drum (height) {
+            @row = beat
+            @into = ((top + row) * framer.ATLAS_SIDE + left) * PIXEL
+            drum (width) {
+                mem.store32(address.from(frame.atlas.view), usize.from(into + beat * PIXEL), u32.from(bytes.get(mask, row * width + beat) * ALPHA))
+            }
+        }
+        out spot
+    }
+
+    skill glyph_added(frame, spot, place, look) {
+        @at = framer_ops.vertex_room(frame, framer.GLYPH, BOX_VERTICES)
+        (at < 0) {
+            out none
+        }
+        out framer_ops.vertices_taken(frame, framer.GLYPH, paster_ops.glyph_written(frame.shapes.view, at, spot, place, look, framer.ATLAS_SIDE))
+    }
+
+    skill image_added(frame, spot, place) {
+        @at = framer_ops.vertex_room(frame, framer.PASTE, BOX_VERTICES)
+        (at < 0) {
+            out none
+        }
+        out framer_ops.vertices_taken(frame, framer.PASTE, paster_ops.image_written(frame.shapes.view, at, spot, place, framer.ATLAS_SIDE))
+    }
+
+    skill box_added(frame, x, y, width, height, color) {
+        out box_written(frame, framer.BOX, [x, y, width, height], color)
+    }
+
+    skill pane_added(frame, x, y, width, height, color) {
+        out box_written(frame, framer.PANE, [x, y, width, height], color)
+    }
+
+    skill box_written(frame, kind, place, color) {
+        @at = framer_ops.vertex_room(frame, kind, BOX_VERTICES)
+        (at < 0) {
+            out none
+        }
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        @width = group.get(place, 2)
+        @height = group.get(place, 3)
+        @red = color / 65536 % 256
+        @blue = color % 256
+        @rgba = color - red * 65536 - blue + blue * 65536 + red
+        @view = address.from(frame.vertices.view)
+        @points = [[x + width, y + height], [x, y + height], [x, y]]
+        drum (points) {
+            @point = group.get(points, beat)
+            @spot = at + beat * sketch.VERTEX_BYTES
+            mem.store32(view, usize.from(spot), u32.from((group.get(point, 0) + HALF_WORD) % HALF_WORD + (group.get(point, 1) + HALF_WORD) % HALF_WORD * HALF_WORD))
+            mem.store32(view, usize.from(spot + 4), u32.from(rgba))
+        }
+        out framer_ops.vertices_taken(frame, kind, BOX_VERTICES)
+    }
+}

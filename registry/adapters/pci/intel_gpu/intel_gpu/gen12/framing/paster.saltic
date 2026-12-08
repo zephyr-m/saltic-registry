@@ -1,0 +1,190 @@
+-- intel_gpu/gen12/framing/paster — картинка RGBA кадра (шаг 8ж): растр в формате кэша Attacus
+-- (graphics.canvas_copy с прозрачностью: точка — B8G8R8A8, цвет уже умножен на долю,
+-- старший байт — прозрачность: 0 — непрозрачная, 255 — пустая) лежит в атласе кадра один
+-- раз (framer.atlas_room, поверхность B8G8R8A8_UNORM 0C0h, привязка 1) и ложится прямоугольником
+-- RECTLIST с u, v (атрибут 1, линейно; том 9 «PS Thread Payload»: u — r6 a1/a2/a0 .0/.1/.3,
+-- v — .4/.5/.7). Шейдер точек: u, v по барицентрикам, sample (SIMD8, сэмплер 0 — LINEAR, том
+-- 2d SAMPLER_STATE Mag/Min 1h), тексель как есть — в цель (sendc); смешивает цель: цвет =
+-- src·ONE + dst·SRC_ALPHA (том 2b 3D_Color_Buffer_Blend_Factor: ONE 01h, SRC_ALPHA 03h) —
+-- ровно перенос canvas_copy: цвет + под ним × прозрачность. При 1:1 u, v — центры текселей,
+-- линейный фильтр отдаёт тексель точно; при растяжении u, v края — центры крайних текселей
+-- (на полтекселя внутрь: соседи в атласе не подмешиваются), между ними — смесь четырёх.
+--
+-- Буквы и значки (8з): маска покрытия лежит в атласе в альфе (B, G, R — 0), цвет — атрибут 2
+-- линейно (переливание ink → fade по строке, как typeface.tint: у края X — t = (X − ½ − x0) / wide),
+-- шейдер glyph: цвет по барицентрикам, альфа — маска; смешение «поверх» (SRC_ALPHA, INV_SRC_ALPHA).
+--
+-- Paster — paste_kernel() / glyph_kernel() -> слова шейдеров; image_written(view, at, spot, place, side) ->
+--     вершин записано (3): spot — [x, y, w, h] в атласе стороны side, place — [x, y, w, h]
+--     на цели; вершина — формат фигур (pipeline.shaped, 88 байт): x, y | u, v, 0, 0 | нули;
+--     glyph_written(view, at, spot, place, look, side) -> 3 — маска spot 1:1 с угла place [x, y],
+--     look — [x0, wide, ink, fade] строки (как у typeface)
+
+use core.mem
+use core.group
+use core.usize
+use core.u32
+use core.address
+use registry.machines.gpu.intel_xe.intel_xe
+use registry.machines.gpu.intel_xe.intel_xe.registers
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+use registry.machines.gpu.intel_xe.intel_xe.send
+use registry.machines.gpu.intel_xe.intel_xe.order
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.framing.rounder
+
+UV = 6
+BARY_ONE = 2
+BARY_TWO = 3
+COORDS = 10
+TEXEL = 20
+ATLAS_BTI = 1
+SAMPLED = 1
+FLOATS = 22
+TINT = 8
+OUTPUT = 112
+ONE = 1065353216
+
+Paster = Box {
+    order_ops = Order {},
+    rounder_ops = Rounder {}
+
+    skill paste_kernel() {
+        @xe = intel_xe.Assembler {}
+        @f = registers.F
+        @steps = []
+        drum (2) {
+            @half = beat * 16
+            @coord = xe.vector(COORDS + beat, f)
+            steps = group.add(steps, xe.alu(instruction.MAD, coord, [xe.scalar(UV, half + 12, f), xe.vector(BARY_ONE, f), xe.scalar(UV, half, f)], order_ops.after(beat)))
+            steps = group.add(steps, xe.alu(instruction.MAD, coord, [coord, xe.vector(BARY_TWO, f), xe.scalar(UV, half + 4, f)], order_ops.after(1)))
+        }
+        @fetch = send.Note {
+            sfid = send.SFID_SAMPLER,
+            function = send.SAMPLE_SIMD8 + ATLAS_BTI,
+            mlen = 2,
+            rlen = 4,
+            payload = COORDS,
+            dst = TEXEL
+        }
+        steps = group.add(steps, xe.mail(fetch, order_ops.paired(1, SAMPLED)))
+        @write = send.Note {
+            sfid = send.SFID_RENDER,
+            function = send.TARGET_WRITE + send.TARGET_SIMD8 + send.LAST_TARGET,
+            mlen = 4,
+            payload = TEXEL,
+            ending = yes,
+            conditional = yes
+        }
+        out xe.assemble(group.add(steps, xe.mail(write, order_ops.written(SAMPLED))))
+    }
+
+    skill glyph_kernel() {
+        @xe = intel_xe.Assembler {}
+        @f = registers.F
+        @steps = []
+        drum (2) {
+            @half = beat * 16
+            @coord = xe.vector(COORDS + beat, f)
+            steps = group.add(steps, xe.alu(instruction.MAD, coord, [xe.scalar(UV, half + 12, f), xe.vector(BARY_ONE, f), xe.scalar(UV, half, f)], order_ops.after(beat)))
+            steps = group.add(steps, xe.alu(instruction.MAD, coord, [coord, xe.vector(BARY_TWO, f), xe.scalar(UV, half + 4, f)], order_ops.after(1)))
+        }
+        @fetch = send.Note {
+            sfid = send.SFID_SAMPLER,
+            function = send.SAMPLE_SIMD8 + ATLAS_BTI,
+            mlen = 2,
+            rlen = 4,
+            payload = COORDS,
+            dst = TEXEL
+        }
+        steps = group.add(steps, xe.mail(fetch, order_ops.paired(1, SAMPLED)))
+        drum (3) {
+            @reg = TINT + beat / 2
+            @half = beat % 2 * 16
+            @shade = xe.vector(OUTPUT + beat, f)
+            steps = group.add(steps, xe.alu(instruction.MAD, shade, [xe.scalar(reg, half + 12, f), xe.vector(BARY_ONE, f), xe.scalar(reg, half, f)], order_ops.after(1)))
+            steps = group.add(steps, xe.alu(instruction.MAD, shade, [shade, xe.vector(BARY_TWO, f), xe.scalar(reg, half + 4, f)], order_ops.after(1)))
+        }
+        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(OUTPUT + 3, f), [xe.vector(TEXEL + 3, f)], order_ops.written(SAMPLED)))
+        @write = send.Note {
+            sfid = send.SFID_RENDER,
+            function = send.TARGET_WRITE + send.TARGET_SIMD8 + send.LAST_TARGET,
+            mlen = 4,
+            payload = OUTPUT,
+            ending = yes,
+            conditional = yes
+        }
+        out xe.assemble(group.add(steps, xe.mail(write, order_ops.after(1))))
+    }
+
+    skill glyph_written(view, at, spot, place, look, side) {
+        @ax = group.get(spot, 0)
+        @ay = group.get(spot, 1)
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        @w = group.get(spot, 2)
+        @h = group.get(spot, 3)
+        @x0 = group.get(look, 0)
+        @wide = group.get(look, 1)
+        (wide < 1) {
+            wide = 1
+        }
+        @ink = group.get(look, 2)
+        @fade = group.get(look, 3)
+        @corners = [[x + w, y + h, ax + w, ay + h], [x, y + h, ax, ay + h], [x, y, ax, ay]]
+        drum (corners) {
+            @corner = group.get(corners, beat)
+            @base = at + beat * FLOATS * 4
+            @edge = 2 * group.get(corner, 0) - 1 - 2 * x0
+            @words = [rounder_ops.float_of(group.get(corner, 0), 1), rounder_ops.float_of(group.get(corner, 1), 1), rounder_ops.float_of(group.get(corner, 2), side), rounder_ops.float_of(group.get(corner, 3), side), 0, 0]
+            @shift = 65536
+            drum (3) {
+                @first = ink / shift % 256
+                @last = fade / shift % 256
+                words = group.add(words, rounder_ops.float_of(first * 2 * wide + (last - first) * edge, 2 * wide * 255))
+                shift = shift / 256
+            }
+            words = group.add(words, ONE)
+            drum (FLOATS) {
+                @word = 0
+                (beat < group.count(words)) {
+                    word = group.get(words, beat)
+                }
+                mem.store32(address.from(view), usize.from(base + beat * 4), u32.from(word))
+            }
+        }
+        out 3
+    }
+
+    skill image_written(view, at, spot, place, side) {
+        @ax = group.get(spot, 0)
+        @ay = group.get(spot, 1)
+        @aw = group.get(spot, 2)
+        @ah = group.get(spot, 3)
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        @w = group.get(place, 2)
+        @h = group.get(place, 3)
+        @inset_x = 0
+        ((w == aw) == no) {
+            inset_x = 1
+        }
+        @inset_y = 0
+        ((h == ah) == no) {
+            inset_y = 1
+        }
+        @corners = [[x + w, y + h, 2 * (ax + aw) - inset_x, 2 * (ay + ah) - inset_y], [x, y + h, 2 * ax + inset_x, 2 * (ay + ah) - inset_y], [x, y, 2 * ax + inset_x, 2 * ay + inset_y]]
+        drum (corners) {
+            @corner = group.get(corners, beat)
+            @base = at + beat * FLOATS * 4
+            @words = [rounder_ops.float_of(group.get(corner, 0), 1), rounder_ops.float_of(group.get(corner, 1), 1), rounder_ops.float_of(group.get(corner, 2), 2 * side), rounder_ops.float_of(group.get(corner, 3), 2 * side)]
+            drum (FLOATS) {
+                @word = 0
+                (beat < 4) {
+                    word = group.get(words, beat)
+                }
+                mem.store32(address.from(view), usize.from(base + beat * 4), u32.from(word))
+            }
+        }
+        out 3
+    }
+}

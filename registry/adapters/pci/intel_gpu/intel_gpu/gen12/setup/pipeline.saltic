@@ -9,16 +9,17 @@
 -- трафарет — пустые поверхности, отбраковки нет (CULLMODE_NONE — у нуля
 -- CULLMODE_BOTH, он выбросил бы всё), один отсчёт на точку.
 --
--- urb() -> слова 3DSTATE_URB_VS/HS/DS/GS: VS — с 32 КБ, 64 записи по 128 байт;
---     остальным записей нет
+-- urb() -> 3DSTATE_URB_VS/HS/DS/GS: VS — с 32 КБ, 64 записи по 128 байт; остальным записей нет
 -- stages_off() -> слова 3DSTATE_VS, HS, TE, DS, GS, STREAMOUT с нулями (выключены)
 -- vertices(at, count) -> VERTEX_BUFFERS (с адреса at, шаг 12: x, y, z float),
 --     VERTEX_ELEMENTS (заголовок VUE — нули; место — x, y, z, w = 1.0), VF_TOPOLOGY RECTLIST
--- sketched(at, count) -> то же для вершин Sketch (шаг 8: x, y int16 → R16G16_SSCALED,
---     цвет RGBA8 → R8G8B8A8_UNORM — атрибут 0 в VUE после места), TRILIST
--- raster(attributes) -> CLIP, SF, RASTER, SBE, SBE_SWIZ, WM, WM_DEPTH_STENCIL,
---     MULTISAMPLE, SAMPLE_MASK: из VUE строка после заголовка; attributes (0 или 1) —
---     атрибут 0 целиком (.xyzw) и барицентрики «perspective pixel» в вход шейдера
+-- sketched(at, count, topology) -> то же для вершин Sketch (шаг 8: x, y int16 → R16G16_SSCALED,
+--     цвет RGBA8 → R8G8B8A8_UNORM — атрибут 0 в VUE после места), TRILIST или RECTLIST
+-- shaped(at, count) -> то же для фигур кадра (шаг 88: x, y и пять float4 — атрибуты 0…5, 0 — x, y), RECTLIST
+-- raster(attributes, constant, scissor) -> CLIP, SF, RASTER, SBE, SBE_SWIZ, WM, WM_DEPTH_STENCIL,
+--     MULTISAMPLE, SAMPLE_MASK: из VUE после заголовка attributes атрибутов (0…16) .xyzw, по 2 на строку
+--     чтения, и барицентрики в вход шейдера; constant — маска Constant Interpolation (SBE_BODY DW2);
+--     scissor — Scissor Rectangle Enable (RASTER_BODY DW0 бит 1; SCISSOR_POINTERS — указатель, 0Fh)
 -- depth_off() -> DEPTH_BUFFER и STENCIL_BUFFER — SURFTYPE_NULL, HIER_DEPTH_BUFFER — нет
 -- pixel(kernel_at, attributes, blending) -> PS (SIMD8, ядро с kernel_at от Instruction Base, одна
 --     запись привязок; данные setup с r2 или, с атрибутом, с r4 — после r2, r3
@@ -27,9 +28,8 @@
 -- offsets(blend, colors, viewport, table) -> указатели BLEND_STATE, COLOR_CALC_STATE,
 --     CC_VIEWPORT (от Dynamic State Base) и таблицы привязок PS (от Surface State Base)
 -- rectangle(width, height) -> 3DSTATE_DRAWING_RECTANGLE на всю цель
--- launch(count) -> 3DPRIMITIVE: count вершин подряд, один экземпляр
--- Внутри: hollow(header, count) -> заголовок и count нулей; заголовки команд —
---     константы по именам команд
+-- launch(first, count) -> 3DPRIMITIVE: count вершин подряд с вершины first, один экземпляр
+-- Внутри: hollow(header, count) -> заголовок и count нулей; заголовки — константы по командам
 
 use core.group
 
@@ -83,13 +83,21 @@ SKETCH_PLACE = 49676288
 SKETCH_XY01 = 287506432
 SKETCH_COLOR = 46596100
 COLOR_XYZW = 286326784
+SHAPE_ELEMENTS = 2013855759
+SHAPE_PITCH = 88
+FLOAT_PLACE = 42270720
+FLOAT_FOUR = 33554432
+SHAPE_FIRST_FOUR = 8
 ONE_ATTRIBUTE = 4194304
 ATTRIBUTE_XYZW = 3
 PIXEL_BARYCENTRIC = 2048
 ATTRIBUTES_ON = 256
 BARYCENTRIC_GRFS = 131072
 CULL_NONE = 65536
+SCISSOR_ON = 2
+SCISSOR_POINTERS = 2014248960
 VUE_ROW_AFTER_HEADER = 805308448
+READ_ROW = 2048
 SURFACE_NULL = 3758096384
 DEPTH_NULL = 3774873600
 ONE_TABLE_ENTRY = 262144
@@ -130,19 +138,46 @@ Pipeline = Box {
         out group.concat(made, [VF_TOPOLOGY, RECTLIST])
     }
 
-    skill sketched(at, count) {
+    skill sketched(at, count, topology) {
         @made = [VERTEX_BUFFERS, BUFFER_ZERO + SKETCH_PITCH, at % 4294967296, at / 4294967296, count * SKETCH_PITCH]
         made = group.concat(made, [SKETCH_ELEMENTS, HEADER_ELEMENT, HEADER_ZEROS, SKETCH_PLACE, SKETCH_XY01, SKETCH_COLOR, COLOR_XYZW])
-        out group.concat(made, [VF_TOPOLOGY, TRILIST])
+        out group.concat(made, [VF_TOPOLOGY, topology])
     }
 
-    skill raster(attributes) {
+    skill shaped(at, count) {
+        @made = [VERTEX_BUFFERS, BUFFER_ZERO + SHAPE_PITCH, at % 4294967296, at / 4294967296, count * SHAPE_PITCH]
+        made = group.concat(made, [SHAPE_ELEMENTS, HEADER_ELEMENT, HEADER_ZEROS, FLOAT_PLACE, SKETCH_XY01, FLOAT_PLACE, SKETCH_XY01])
+        drum (5) {
+            made = group.concat(made, [FLOAT_FOUR + SHAPE_FIRST_FOUR + beat * 16, COLOR_XYZW])
+        }
+        out group.concat(made, [VF_TOPOLOGY, RECTLIST])
+    }
+
+    skill raster(attributes, constant, scissor) {
         @made = hollow(CLIP, 3)
         made = group.concat(made, hollow(SF, 3))
-        made = group.concat(made, [RASTER, CULL_NONE, 0, 0, 0])
-        made = group.concat(made, [SBE, VUE_ROW_AFTER_HEADER + attributes * ONE_ATTRIBUTE, 0, 0, attributes * ATTRIBUTE_XYZW, 0])
+        @cutting = 0
+        (scissor == yes) {
+            cutting = SCISSOR_ON
+        }
+        made = group.concat(made, [RASTER, CULL_NONE + cutting, 0, 0, 0])
+        @any = 0
+        (attributes > 0) {
+            any = 1
+        }
+        @rows = (attributes + 1) / 2
+        (rows < 1) {
+            rows = 1
+        }
+        @formats = 0
+        @shift = 1
+        drum (attributes) {
+            formats = formats + ATTRIBUTE_XYZW * shift
+            shift = shift * 4
+        }
+        made = group.concat(made, [SBE, VUE_ROW_AFTER_HEADER + (rows - 1) * READ_ROW + attributes * ONE_ATTRIBUTE, 0, constant, formats, 0])
         made = group.concat(made, hollow(SBE_SWIZ, 10))
-        made = group.concat(made, [WM, attributes * PIXEL_BARYCENTRIC])
+        made = group.concat(made, [WM, any * PIXEL_BARYCENTRIC])
         made = group.concat(made, hollow(WM_DEPTH_STENCIL, 3))
         made = group.concat(made, hollow(MULTISAMPLE, 1))
         out group.concat(made, [SAMPLE_MASK, ONE_SAMPLE])
@@ -159,9 +194,13 @@ Pipeline = Box {
         (blending == yes) {
             writes = writes + BLENDING_OVER
         }
-        @setup = SETUP_GRF + attributes * BARYCENTRIC_GRFS
+        @any = 0
+        (attributes > 0) {
+            any = 1
+        }
+        @setup = SETUP_GRF + any * BARYCENTRIC_GRFS
         @made = [PS, kernel_at, 0, ONE_TABLE_ENTRY, 0, 0, PS_SIMD8, setup, 0, 0, 0, 0]
-        out group.concat(made, [PS_EXTRA, SHADER_VALID + attributes * ATTRIBUTES_ON, PS_BLEND, writes])
+        out group.concat(made, [PS_EXTRA, SHADER_VALID + any * ATTRIBUTES_ON, PS_BLEND, writes])
     }
 
     skill offsets(blend, colors, viewport, table) {
@@ -173,7 +212,7 @@ Pipeline = Box {
         out [DRAWING_RECTANGLE, 0, (height - 1) * ROW + width - 1, 0]
     }
 
-    skill launch(count) {
-        out [PRIMITIVE, 0, count, 0, 1, 0, 0]
+    skill launch(first, count) {
+        out [PRIMITIVE, 0, count, first, 1, 0, 0]
     }
 }

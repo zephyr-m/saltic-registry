@@ -1,0 +1,58 @@
+-- intel_gpu/gen12/setup/batching — каркас порции 3D Gen12, один на все рисунки (draw.issue,
+-- texture.sampled_run, turn.projected, framing/framer.frame_sent): PIPE_CONTROL с
+-- invalidate, PIPELINE_SELECT(3D), STATE_BASE_ADDRESS (все базы — буфер состояния at), снова
+-- PIPE_CONTROL, URB, стадии вершин (geometry), растр (raster), DEPTH/STENCIL пустые,
+-- шейдер точек (pixel), указатели состояния (pointers), DRAWING_RECTANGLE на всю цель,
+-- 3DPRIMITIVE на count вершин, PIPE_CONTROL — слить кэш цели (PRM Tiger Lake, том 2a).
+-- Чем рисунки разнятся — то в Portion словами готовых навыков gen12/setup/pipeline.
+--
+-- Portion { at, invalidate, geometry, raster, pixel, pointers, width, height, count, draws } —
+--     порция: at — адрес буфера состояния; invalidate — биты первого PIPE_CONTROL
+--     (commands.CS_STALL + commands.INVALIDATE, у текстуры и бит кэша текстуры); geometry —
+--     слова стадий вершин и входа VF; raster, pixel, pointers — слова растра, шейдера
+--     точек и указателей; width, height — цель; count — вершин одной 3DPRIMITIVE; draws —
+--     если не пусто, слова вместо неё (несколько 3DPRIMITIVE, перед каждой — своё состояние)
+-- Batching — portion_words(portion) -> слова всей порции (без MI_BATCH_BUFFER_END — его
+--     ставит drm.gem_submit)
+
+use core.group
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.commands
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.pipeline
+
+Portion = Box {
+    at = 0,
+    invalidate = 0,
+    geometry = [],
+    raster = [],
+    pixel = [],
+    pointers = [],
+    width = 0,
+    height = 0,
+    count = 0,
+    draws = []
+}
+
+Batching = Box {
+    commands_ops = Commands {},
+    pipeline_ops = Pipeline {}
+
+    skill portion_words(portion) {
+        @refresh = commands_ops.pipe_control(no, portion.invalidate)
+        @words = group.concat(refresh, commands_ops.pipeline_select(commands.PIPELINE_3D))
+        words = group.concat(words, commands_ops.state_base_address(portion.at))
+        words = group.concat(words, refresh)
+        words = group.concat(words, pipeline_ops.urb())
+        words = group.concat(words, portion.geometry)
+        words = group.concat(words, portion.raster)
+        words = group.concat(words, pipeline_ops.depth_off())
+        words = group.concat(words, portion.pixel)
+        words = group.concat(words, portion.pointers)
+        words = group.concat(words, pipeline_ops.rectangle(portion.width, portion.height))
+        @drawn = portion.draws
+        (group.count(drawn) == 0) {
+            drawn = pipeline_ops.launch(0, portion.count)
+        }
+        words = group.concat(words, drawn)
+        out group.concat(words, commands_ops.pipe_control(no, commands.CS_STALL + commands.TARGET_FLUSH + commands.DC_FLUSH))
+    }
+}

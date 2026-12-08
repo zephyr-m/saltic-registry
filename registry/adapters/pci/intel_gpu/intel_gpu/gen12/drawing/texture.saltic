@@ -20,10 +20,12 @@
 --     yes — маска один к одному с угла x, y поверх цели по альфе
 -- Внутри: sampler_kernel(ink, blending) — общий ход двух шейдеров (blending — r, g, b
 --     чернил как есть, маска — в альфу); uv_corners(x, y, width, height) -> 15 слов вершин; uv_front(at) /
---     sampled_pixel(blending) — слова входа VF и 3DSTATE_PS; laid(node, target, mask,
+--     sampled_pixel(kernel_at, writes) — слова входа VF и 3DSTATE_PS (writes — слово PS_BLEND); laid(node, target, mask,
 --     x, y, width, height, kernel) -> буфер состояния с ядром, вершинами,
 --     поверхностями, привязками и сэмплером; sampled_run(node, place, target,
 --     blending) -> yes — порция по буферу place
+-- sampling_steps(xe) -> шаги до текселя (u, v и sample: r20…r23, жетон 1); written_kernel(xe,
+--     steps, waits) -> ядро: шаги и sendc цвета r112…r115 (свой счёт между ними — пробник 8а)
 -- Раскладка сверх drawing/draw: поверхность маски — 1088, привязки [цель, маска] —
 --     1152, SAMPLER_STATE — 1216
 
@@ -36,6 +38,7 @@ use registry.machines.gpu.intel_xe.intel_xe.order
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.commands
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.state
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.pipeline
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.batching
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.draw
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.blend
 
@@ -58,12 +61,13 @@ TEXEL = 20
 COLOR_REGISTER = 112
 TOKEN = 1
 ONE_ATTRIBUTE = 1
+NEAREST = 0
 
 Texture = Box {
     draw_ops = Draw {},
     state_ops = State {},
     pipeline_ops = Pipeline {},
-    commands_ops = Commands {},
+    batching_ops = Batching {},
     order_ops = Order {},
     blend_ops = Blend {}
 
@@ -77,22 +81,7 @@ Texture = Box {
 
     skill sampler_kernel(ink, blending) {
         @xe = intel_xe.Assembler {}
-        @steps = []
-        drum (2) {
-            @half = beat * 16
-            @coord = xe.vector(COORDS + beat, registers.F)
-            steps = group.add(steps, xe.alu(instruction.MAD, coord, [xe.scalar(SETUP, half + 12, registers.F), xe.vector(BARY_ONE, registers.F), xe.scalar(SETUP, half, registers.F)], order_ops.after(0)))
-            steps = group.add(steps, xe.alu(instruction.MAD, coord, [coord, xe.vector(BARY_TWO, registers.F), xe.scalar(SETUP, half + 4, registers.F)], order_ops.after(1)))
-        }
-        @fetch = send.Note {
-            sfid = send.SFID_SAMPLER,
-            function = send.SAMPLE_SIMD8 + MASK_BTI,
-            mlen = 2,
-            rlen = 4,
-            payload = COORDS,
-            dst = TEXEL
-        }
-        steps = group.add(steps, xe.mail(fetch, order_ops.paired(1, TOKEN)))
+        @steps = sampling_steps(xe)
         @levels = [ink / 65536 % 256, ink / 256 % 256, ink % 256, ink / 16777216 % 256]
         @reader = 0
         (blending == yes) {
@@ -114,6 +103,29 @@ Texture = Box {
                 }
             }
         }
+        out written_kernel(xe, steps, order_ops.after(1))
+    }
+
+    skill sampling_steps(xe) {
+        @steps = []
+        drum (2) {
+            @half = beat * 16
+            @coord = xe.vector(COORDS + beat, registers.F)
+            steps = group.add(steps, xe.alu(instruction.MAD, coord, [xe.scalar(SETUP, half + 12, registers.F), xe.vector(BARY_ONE, registers.F), xe.scalar(SETUP, half, registers.F)], order_ops.after(0)))
+            steps = group.add(steps, xe.alu(instruction.MAD, coord, [coord, xe.vector(BARY_TWO, registers.F), xe.scalar(SETUP, half + 4, registers.F)], order_ops.after(1)))
+        }
+        @fetch = send.Note {
+            sfid = send.SFID_SAMPLER,
+            function = send.SAMPLE_SIMD8 + MASK_BTI,
+            mlen = 2,
+            rlen = 4,
+            payload = COORDS,
+            dst = TEXEL
+        }
+        out group.add(steps, xe.mail(fetch, order_ops.paired(1, TOKEN)))
+    }
+
+    skill written_kernel(xe, steps, waits) {
         @write = send.Note {
             sfid = send.SFID_RENDER,
             function = send.TARGET_WRITE + send.TARGET_SIMD8 + send.LAST_TARGET,
@@ -122,8 +134,7 @@ Texture = Box {
             ending = yes,
             conditional = yes
         }
-        steps = group.add(steps, xe.mail(write, order_ops.after(1)))
-        out xe.assemble(steps)
+        out xe.assemble(group.add(steps, xe.mail(write, waits)))
     }
 
     skill uv_corners(x, y, width, height) {
@@ -143,21 +154,17 @@ Texture = Box {
         out group.concat(made, [pipeline.VF_TOPOLOGY, pipeline.RECTLIST])
     }
 
-    skill sampled_pixel(blending) {
-        @writes = pipeline.WRITES_TARGET
-        (blending == yes) {
-            writes = writes + pipeline.BLENDING_OVER
-        }
-        @made = [pipeline.PS, draw.KERNEL_AT, 0, SAMPLERS_ONE + TWO_ENTRIES, 0, 0, pipeline.PS_SIMD8, SETUP_AFTER_BARY, 0, 0, 0, 0]
+    skill sampled_pixel(kernel_at, writes) {
+        @made = [pipeline.PS, kernel_at, 0, SAMPLERS_ONE + TWO_ENTRIES, 0, 0, pipeline.PS_SIMD8, SETUP_AFTER_BARY, 0, 0, 0, 0]
         out group.concat(made, [pipeline.PS_EXTRA, pipeline.SHADER_VALID + pipeline.ATTRIBUTES_ON, pipeline.PS_BLEND, writes])
     }
 
     skill laid(node, target, mask, x, y, width, height, kernel) {
-        @place = draw_ops.staged(node, target, kernel)
+        @place = draw_ops.staged(node, target, kernel, draw.STATE_BYTES)
         draw_ops.lay_words(place, draw.VERTICES_AT, uv_corners(x, y, width, height))
         draw_ops.lay_words(place, MASK_AT, state_ops.mask_paper(mask.at, mask.width, mask.height, mask.pitch))
         draw_ops.lay_words(place, draw.TABLE_AT, [draw.SURFACE_AT, MASK_AT])
-        draw_ops.lay_words(place, SAMPLER_AT, state_ops.sampler())
+        draw_ops.lay_words(place, SAMPLER_AT, state_ops.sampler(NEAREST))
         out place
     }
 
@@ -173,21 +180,21 @@ Texture = Box {
     }
 
     skill sampled_run(node, place, target, blending) {
-        @refresh = commands_ops.pipe_control(no, commands.CS_STALL + commands.INVALIDATE + TEXTURE_INVALIDATE)
-        @words = group.concat(refresh, commands_ops.pipeline_select(commands.PIPELINE_3D))
-        words = group.concat(words, commands_ops.state_base_address(place.at))
-        words = group.concat(words, refresh)
-        words = group.concat(words, pipeline_ops.urb())
-        words = group.concat(words, pipeline_ops.stages_off())
-        words = group.concat(words, uv_front(place.at + draw.VERTICES_AT))
-        words = group.concat(words, pipeline_ops.raster(ONE_ATTRIBUTE))
-        words = group.concat(words, pipeline_ops.depth_off())
-        words = group.concat(words, sampled_pixel(blending))
-        words = group.concat(words, pipeline_ops.offsets(draw.BLEND_AT, draw.COLORS_AT, draw.VIEWPORT_AT, draw.TABLE_AT))
-        words = group.concat(words, [SAMPLER_POINTERS, SAMPLER_AT])
-        words = group.concat(words, pipeline_ops.rectangle(target.width, target.height))
-        words = group.concat(words, pipeline_ops.launch(VERTICES))
-        words = group.concat(words, commands_ops.pipe_control(no, commands.CS_STALL + commands.TARGET_FLUSH + commands.DC_FLUSH))
-        out draw_ops.submitted(node, place, words)
+        @writes = pipeline.WRITES_TARGET
+        (blending == yes) {
+            writes = writes + pipeline.BLENDING_OVER
+        }
+        @portion = batching.Portion {
+            at = place.at,
+            invalidate = commands.CS_STALL + commands.INVALIDATE + TEXTURE_INVALIDATE,
+            geometry = group.concat(pipeline_ops.stages_off(), uv_front(place.at + draw.VERTICES_AT)),
+            raster = pipeline_ops.raster(ONE_ATTRIBUTE, 0, no),
+            pixel = sampled_pixel(draw.KERNEL_AT, writes),
+            pointers = group.concat(pipeline_ops.offsets(draw.BLEND_AT, draw.COLORS_AT, draw.VIEWPORT_AT, draw.TABLE_AT), [SAMPLER_POINTERS, SAMPLER_AT]),
+            width = target.width,
+            height = target.height,
+            count = VERTICES
+        }
+        out draw_ops.submitted(node, place, batching_ops.portion_words(portion))
     }
 }

@@ -10,21 +10,21 @@
 -- памяти — тот же u32 0xAARRGGBB, что у процессора. Порция: PIPE_CONTROL,
 -- PIPELINE_SELECT(3D), STATE_BASE_ADDRESS (все базы — буфер состояния), снова
 -- PIPE_CONTROL, состояние конвейера (gen12/setup/pipeline), 3DPRIMITIVE, PIPE_CONTROL
--- (слить кэш цели) — submitted(node, place, words) -> yes: на кольцо RENDER
--- (node.engine), ожидание, буфер состояния place (свой на вызов) освобождается.
+-- (слить кэш цели; каркас — gen12/setup/batching) — ring_run(node, words) -> yes: на кольцо RENDER и ожидание;
+-- submitted(node, place, words) — то же и буфер состояния place (свой на вызов) освобождается.
 --
 -- Draw — paint_kernel(color) -> слова шейдера точек: залить цветом color (0xAARRGGBB)
 -- paint(node, surface, x, y, width, height, color) -> yes, если порция исполнена
 --     за срок gem_wait: прямоугольник поверхности surface (intel_gpu.Surface) с
 --     угла x, y залит цветом color
--- staged(node, surface, kernel) -> новый буфер состояния: ядро (слова kernel),
+-- staged(node, surface, kernel, size) -> новый буфер состояния на size байт: ядро (слова kernel),
 --     CC_VIEWPORT, поверхность, таблица привязок (общее с gen12/drawing/smooth)
 -- issue(node, place, surface, front, attributes, blending, count) -> yes, если исполнено:
 --     порция с буфером состояния place, входом вершин front (слова VF —
 --     pipeline.vertices / sketched), attributes атрибутов на точку (0 или 1 —
 --     цвет), blending — смешивать с целью (BLEND_STATE в place кладёт gen12/drawing/blend), count вершин
 -- Внутри: unit(level) -> биты float level / 255; integral(n) -> биты float целого n;
---     bits_of(number) -> u32 из float32; spanned(x, y, width, height) -> 9 слов
+--     bits_of(number) -> u32 из float32; corners_of(x, y, width, height) -> 9 слов
 --     вершин; lay_words(place, at, words) / lay_bytes(place, at, laid) — в буфер
 -- Раскладка буфера состояния (байт от начала, он же все базы): ядро — 0,
 --     вершины — 256, BLEND_STATE — 512, COLOR_CALC_STATE — 640, CC_VIEWPORT —
@@ -49,6 +49,7 @@ use registry.machines.gpu.intel_xe.intel_xe.order
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.commands
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.state
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.pipeline
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.batching
 use registry.adapters.pci.intel_gpu.intel_gpu.linux.drm
 
 STATE_BYTES = 4096
@@ -64,7 +65,7 @@ COLOR_REGISTER = 112
 LEVELS = 255
 
 Draw = Box {
-    commands_ops = Commands {},
+    batching_ops = Batching {},
     state_ops = State {},
     pipeline_ops = Pipeline {},
     drm_ops = Drm {},
@@ -107,7 +108,7 @@ Draw = Box {
         out xe.assemble(steps)
     }
 
-    skill spanned(x, y, width, height) {
+    skill corners_of(x, y, width, height) {
         @left = integral(x)
         @top = integral(y)
         @right = integral(x + width)
@@ -127,9 +128,9 @@ Draw = Box {
         }
     }
 
-    skill staged(node, surface, kernel) {
+    skill staged(node, surface, kernel, size) {
         @xe = intel_xe.Assembler {}
-        @place = drm_ops.gem_buffer(node, STATE_BYTES)
+        @place = drm_ops.gem_buffer(node, size)
         lay_bytes(place, KERNEL_AT, xe.kernel_bytes(kernel))
         lay_words(place, VIEWPORT_AT, state_ops.viewport())
         lay_words(place, SURFACE_AT, state_ops.paper(surface.at, surface.width, surface.height, surface.pitch))
@@ -138,35 +139,36 @@ Draw = Box {
     }
 
     skill paint(node, surface, x, y, width, height, color) {
-        @place = staged(node, surface, paint_kernel(color))
-        lay_words(place, VERTICES_AT, spanned(x, y, width, height))
+        @place = staged(node, surface, paint_kernel(color), STATE_BYTES)
+        lay_words(place, VERTICES_AT, corners_of(x, y, width, height))
         out issue(node, place, surface, pipeline_ops.vertices(place.at + VERTICES_AT, VERTICES), 0, no, VERTICES)
     }
 
     skill issue(node, place, surface, front, attributes, blending, count) {
-        @refresh = commands_ops.pipe_control(no, commands.CS_STALL + commands.INVALIDATE)
-        @words = group.concat(refresh, commands_ops.pipeline_select(commands.PIPELINE_3D))
-        words = group.concat(words, commands_ops.state_base_address(place.at))
-        words = group.concat(words, refresh)
-        words = group.concat(words, pipeline_ops.urb())
-        words = group.concat(words, pipeline_ops.stages_off())
-        words = group.concat(words, front)
-        words = group.concat(words, pipeline_ops.raster(attributes))
-        words = group.concat(words, pipeline_ops.depth_off())
-        words = group.concat(words, pipeline_ops.pixel(KERNEL_AT, attributes, blending))
-        words = group.concat(words, pipeline_ops.offsets(BLEND_AT, COLORS_AT, VIEWPORT_AT, TABLE_AT))
-        words = group.concat(words, pipeline_ops.rectangle(surface.width, surface.height))
-        words = group.concat(words, pipeline_ops.launch(count))
-        words = group.concat(words, commands_ops.pipe_control(no, commands.CS_STALL + commands.TARGET_FLUSH + commands.DC_FLUSH))
-        out submitted(node, place, words)
+        @portion = batching.Portion {
+            at = place.at,
+            invalidate = commands.CS_STALL + commands.INVALIDATE,
+            geometry = group.concat(pipeline_ops.stages_off(), front),
+            raster = pipeline_ops.raster(attributes, 0, no),
+            pixel = pipeline_ops.pixel(KERNEL_AT, attributes, blending),
+            pointers = pipeline_ops.offsets(BLEND_AT, COLORS_AT, VIEWPORT_AT, TABLE_AT),
+            width = surface.width,
+            height = surface.height,
+            count = count
+        }
+        out submitted(node, place, batching_ops.portion_words(portion))
     }
 
-    skill submitted(node, place, words) {
+    skill ring_run(node, words) {
         @was = node.engine
         node.engine = drm.EXEC_RENDER
         drm_ops.gem_submit(node, words)
         node.engine = was
-        @done = drm_ops.gem_wait(node)
+        out drm_ops.gem_wait(node)
+    }
+
+    skill submitted(node, place, words) {
+        @done = ring_run(node, words)
         drm_ops.gem_free(node, place)
         out done
     }

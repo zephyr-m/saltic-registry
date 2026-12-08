@@ -1,0 +1,138 @@
+-- hardware/frame/circles — проверка железа (не страж: прогон — just hardware): круг, кольцо и
+-- дуга кадра (шаг 8д, лицо Shaping.circle_added; кадр — Framing).
+-- Эталон — процессор uiengine/draw/shapes.shape_circle на том же фоне: круг вписан в место по
+-- центру, покрытие у shapes — ½ − d с шагом 1/16 точки (у видеокарты то же без шага — до 16),
+-- дуга у обоих без сглаживания по одним краям (shapes.sine: таблица через 6°, ×1024) и одной
+-- проверке «по ту сторону края»: до 180° — оба края, больше — любой. Заливка и кольцо вместе у
+-- shapes — два смешивания со своим шагом 1/16 каждое — до 32. Сравнение r, g, b:
+-- наибольшее расхождение и сколько точек дуги разошлись совсем (одна сторона края против
+-- другой). Нет видеокарты Intel — честный пропуск.
+--
+-- Trial — spread(view, mirror, allowed) -> [точек дальше allowed, наибольшее расхождение];
+--     bounds(shapes_ops, start, sweep) -> края дуги [fx, fy, lx, ly] (×1024) или [] — круг целиком
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.u32
+use core.usize
+use core.address
+use core.group
+use craft.mantis
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.framing
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.shaping
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.uiengine.draw.shapes
+
+WIDE = 128
+TALL = 96
+PIXEL = 4
+BACK = 4280295456
+INK = 4294936064
+QUANTUM = 16
+
+Trial = Box {
+    skill spread(view, mirror, allowed) {
+        @far = 0
+        @worst = 0
+        drum (WIDE * TALL) {
+            @at = usize.from(beat * PIXEL)
+            @got = num.from(mem.load32(address.from(view), at))
+            @want = num.from(mem.load32(address.from(mirror), at))
+            @step = 1
+            @most = 0
+            drum (3) {
+                @gap = got / step % 256 - want / step % 256
+                (gap < 0) {
+                    gap = 0 - gap
+                }
+                (gap > most) {
+                    most = gap
+                }
+                step = step * 256
+            }
+            (most > allowed) {
+                far = far + 1
+            }
+            (most > worst) {
+                worst = most
+            }
+        }
+        out [far, worst]
+    }
+
+    skill bounds(shapes_ops, start, sweep) {
+        (sweep >= 360) {
+            out []
+        }
+        out [shapes_ops.sine(start + 90), shapes_ops.sine(start), shapes_ops.sine(start + sweep + 90), shapes_ops.sine(start + sweep)]
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = Trial {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @framing_ops = framing.Framing {}
+    @shaping_ops = shaping.Shaping {}
+    @shapes_ops = Shapes {}
+    @graphics_ops = graphics.Graphics {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @canvas = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    @mirror = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    @target = intel_gpu.Surface {
+        at = canvas.at,
+        pitch = WIDE * PIXEL,
+        width = WIDE,
+        height = TALL
+    }
+    @copy = graphics.Screen {
+        width = WIDE,
+        height = TALL,
+        stride = WIDE,
+        format = graphics.FORMAT_BGR,
+        memory = mirror.view,
+        vsync = no
+    }
+    @frame = framing_ops.frame_open(node, target)
+    @cases = [["круг", [30, 18, 60, 60], [0, 0, 360], INK, -1], ["кольцо", [30, 18, 60, 60], [3, 0, 360], -1, INK], ["дуга 90°", [30, 18, 60, 60], [3, -90, 90], -1, INK], ["сектор 250°", [30, 18, 60, 60], [0, 30, 250], INK, -1], ["нечётное место 45×50, дуга 120°", [31, 21, 45, 50], [4, 200, 120], INK, INK]]
+    drum (cases) {
+        @each = group.get(cases, beat)
+        @name = group.get(each, 0)
+        @place = group.get(each, 1)
+        @line = group.get(each, 2)
+        @fill = group.get(each, 3)
+        @edge = group.get(each, 4)
+        drum (WIDE * TALL) {
+            mem.store32(address.from(canvas.view), usize.from(beat * PIXEL), u32.from(BACK))
+        }
+        graphics_ops.gfx_cpu_fill(copy, 0, 0, WIDE, TALL, BACK)
+        @arc = trial.bounds(shapes_ops, group.get(line, 1), group.get(line, 2))
+        (fill >= 0) {
+            shaping_ops.circle_added(frame, place, 0, fill, arc)
+        }
+        ((edge >= 0) ○ (group.get(line, 0) > 0)) {
+            shaping_ops.circle_added(frame, place, group.get(line, 0), edge, arc)
+        }
+        shapes_ops.shape_circle(copy, place, line, fill, edge)
+        exam.confirms("{name}: кадр исполнен за срок", framing_ops.frame_sent(node, frame))
+        @allowed = QUANTUM
+        ((fill >= 0) ○ (edge >= 0)) {
+            allowed = 2 * QUANTUM
+        }
+        @result = trial.spread(canvas.view, mirror.view, allowed)
+        @far = group.get(result, 0)
+        @worst = group.get(result, 1)
+        io.show("{name}: точек дальше {allowed} — {far}, наибольшее расхождение — {worst}")
+        exam.equal("{name}: точек дальше шага покрытия shapes ({allowed})", far, 0)
+    }
+    framing_ops.free_frame(node, frame)
+    out exam.done()
+}

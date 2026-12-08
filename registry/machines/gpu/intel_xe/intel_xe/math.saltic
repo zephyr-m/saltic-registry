@@ -1,27 +1,39 @@
--- math — счёт ядра EU Gen12: MOV, ADD, MUL, MAD и MATH над местами registers
+-- math — счёт ядра EU Gen12: MOV, SEL, ADD, MUL, MAD и MATH над местами registers
 -- (PRM Tiger Lake, том 2d «EU_INSTRUCTION_BASIC_ONE_SRC» — mov, «…TWO_SRC» —
--- add, mul, «…THREE_SRC» — mad, «EU_INSTRUCTION_MATH»; том 2b «MathFC»,
--- «TernaryDataType», «TernaryVertStride»). Непосредственное число — только у
+-- sel, add, mul, «…THREE_SRC» — mad, «EU_INSTRUCTION_MATH»; том 2b «MathFC»,
+-- «FlagModifier», «SrcMod» (01b abs, 10b negate), «TernaryDataType», «TernaryVertStride»). Непосредственное число — только у
 -- последнего источника (у mov — у единственного); mad — только float из регистров.
+-- Модификаторы (8а, 08.12.2026): Saturate — бит 34, CondCtrl — 95:92 (место
+-- назначения: saturated, condition); у источников Negate / Abs — src0 45 / 44, src1
+-- 121 / 120; у mad src0 45 / 44, src1 87 / 86, src2 85 / 84.
 --
 -- Math { channels, unmasked } — сколько каналов у следующих команд (8 — SIMD8) и
 --     без ли маски каналов
 -- alu(opcode, dst, sources, waits) -> слова команды: один источник — mov, два —
---     add / mul, три — mad (dst = src0 + src1 × src2); ImmediateFirst, NoTernaryImmediate
+--     sel / add / mul, три — mad (dst = src0 + src1 × src2); ImmediateFirst,
+--     NoTernaryImmediate, ModifiedImmediate — «−» или |·| у непосредственного числа
 -- vector_rule(dst, place) -> none; VectorStride — у вектора :v / :uv шаг места
 --     назначения ровно слово, у :vf — двойное слово, начало по 16 байт (том 9,
 --     «Immediate»: «destination must be 128-bit aligned with destination
 --     horizontal stride equivalent to a word for … (v)»); mov :v прямо в :ud
 --     даёт не те числа — проверено на карте в 5б
--- math(function, dst, sources, waits) -> слова MATH (function — INV: 1 / src0)
+-- math(function, dst, sources, waits) -> слова MATH (function — INV: 1 / src0, SQRT: √src0,
+--     RSQ: 1 / √src0); ConditionOnMath — у MATH поле 95:92 занято функцией
 -- Внутри: dst_fields, source_fields — поля мест одно- и двухисточниковых
---     команд; ternary_fields — поля mad; INV — код функции
+--     команд; ternary_fields — поля mad; modified(words, place, negate, absolute) —
+--     модификаторы источника на битах negate и absolute; dst_rules(words, dst) —
+--     Saturate и CondCtrl; INV, LOG, EXP, SQRT, RSQ — коды функций (том 2b «MathFC»: INV, LOG, EXP, SQT, RSQT;
+--     LOG — log2, том 9 «Division by Zero Exception»; основание EXP в PRM не названо — проверено на карте, 8г)
 
 use core.group
 use registry.machines.gpu.intel_xe.intel_xe.registers
 use registry.machines.gpu.intel_xe.intel_xe.instruction
 
 INV = 1
+LOG = 2
+EXP = 3
+SQRT = 4
+RSQ = 5
 TERNARY_F = 2
 
 Math = Box {
@@ -36,8 +48,30 @@ Math = Box {
         out instruction_ops.field(made, 39, 36, dst.type)
     }
 
-    skill source_fields(words, place, second) {
+    skill dst_rules(words, dst) {
         @made = words
+        (dst.saturated == yes) {
+            made = instruction_ops.field(made, 34, 34, 1)
+        }
+        out instruction_ops.field(made, 95, 92, dst.condition)
+    }
+
+    skill modified(words, place, negate, absolute) {
+        @made = words
+        (place.negative == yes) {
+            made = instruction_ops.field(made, negate, negate, 1)
+        }
+        (place.absolute == yes) {
+            made = instruction_ops.field(made, absolute, absolute, 1)
+        }
+        out made
+    }
+
+    skill source_fields(words, place, second) {
+        @made = modified(words, place, 45, 44)
+        (second == yes) {
+            made = modified(words, place, 121, 120)
+        }
         (place.given == yes) {
             (second == yes) {
                 made = instruction_ops.field(made, 47, 47, 1)
@@ -69,7 +103,10 @@ Math = Box {
         @first = group.get(sources, 0)
         @second = group.get(sources, 1)
         @third = group.get(sources, 2)
-        @made = instruction_ops.field(words, 63, 50, registers_ops.direct(dst))
+        @made = modified(words, first, 45, 44)
+        made = modified(made, second, 87, 86)
+        made = modified(made, third, 85, 84)
+        made = instruction_ops.field(made, 63, 50, registers_ops.direct(dst))
         made = instruction_ops.field(made, 39, 36, 8 + TERNARY_F)
         made = instruction_ops.field(made, 79, 66, registers_ops.direct(first))
         made = instruction_ops.field(made, 65, 64, registers_ops.stride_code(first.horizontal))
@@ -128,10 +165,13 @@ Math = Box {
             @each = group.get(sources, beat)
             (each.given == yes) {
                 vector_rule(dst, each)
+                ((each.negative == yes) ○○ (each.absolute == yes)) {
+                    out error.ModifiedImmediate
+                }
             }
         }
         @made = instruction_ops.header(instruction_ops.blank(), opcode, waits)
-        made = instruction_ops.controls(made, channels, unmasked)
+        made = dst_rules(instruction_ops.controls(made, channels, unmasked), dst)
         (count == 3) {
             drum (sources) {
                 @each = group.get(sources, beat)
@@ -154,6 +194,9 @@ Math = Box {
     }
 
     skill math(function, dst, sources, waits) {
+        (dst.condition > 0) {
+            out error.ConditionOnMath
+        }
         @made = alu(instruction.MATH, dst, sources, waits)
         out instruction_ops.field(made, 95, 92, function)
     }

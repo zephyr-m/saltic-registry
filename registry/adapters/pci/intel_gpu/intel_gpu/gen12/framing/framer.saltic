@@ -1,0 +1,394 @@
+-- intel_gpu/gen12/framing/framer — кадр одной порцией конвейером 3D Gen12 под Linux (8б–8г,
+-- Attacus на видеокарте): буфер состояния (8 КБ: ядро коробок — 0, ядро фигур — SHAPE_KERNEL_AT,
+-- BLEND_STATE без смешения и «поверх», CC_VIEWPORT, поверхность, привязки, SCISSOR_RECT) и
+-- буферы вершин — раз на кадр (ядро многоугольников — HULL_KERNEL_AT). Коробки — вершины Sketch (x, y int16 и цвет байтами R, G, B, A),
+-- по три на RECTLIST (draw.corners_of); цвет — атрибут с постоянной интерполяцией (SBE DW2,
+-- том 9 «Interpolation Modes»: a0 — провоцирующая вершина, a1 = a2 = 0), шейдер берёт a0 (том 9
+-- «PS Thread Payload»: r4.3, r4.7, r5.3, r5.7) — цвет точный. Фигуры — gen12/framing/rounder,
+-- многоугольники — gen12/framing/hull.
+-- Кадр — куски [вид, область, первая вершина]; перед куском другого вида — его состояние (VF,
+-- растр, PS, указатель BLEND — всё конвейерное), перед каждым — указатель SCISSOR_RECT (8в,
+-- 3DSTATE_SCISSOR_STATE_POINTERS, том 2a) и своя 3DPRIMITIVE; одна отправка, одно ожидание.
+--
+-- Frame { target, state, vertices, shapes, count, shape_count, dropped, live, regions,
+--     region, segments } — кадр: state, vertices, shapes — номера буферов GEM (копии: хозяин —
+--     узел); count, shape_count — вершин коробок и фигур; dropped — не влезших; regions —
+--     областей заложено, region — текущая; segments — [[вид, область, первая вершина], …]
+-- Framer — flat_kernel() -> шейдер коробок; frame_open(node, target) -> Frame
+-- (коробки и прочее кладёт gen12/framing/adder — Adder.box_added и др.)
+-- vertex_room(frame, kind, count) -> байт в буфере вида kind под count вершин (кусок открыт)
+--     или −1 — места нет (dropped + 1); vertices_taken(frame, kind, count) — записаны;
+--     виды: BOX, PANE (коробка «поверх» по альфе) — буфер Sketch; SHAPE (rounder), HULL
+--     (hull), PASTE (картинка), GLYPH (буква, значок — paster) — буфер фигур
+-- region_set(frame, x, y, width, height) -> none — дальше режет эта область (в краях цели);
+--     RegionsExhausted — сверх REGIONS; region_whole(frame) -> none — снова вся цель
+-- frame_sent(node, frame) -> yes, если порция исполнена за срок; после кадр пуст, область —
+--     вся цель; пустой — yes без порции; free_frame(node, frame) -> none; FrameReleased
+-- Внутри: segment_for(frame, kind) — кусок вида kind в текущей области; kind_state(frame,
+--     kind) -> слова состояния вида; draws_of(frame) -> слова кусков (конец куска — начало
+--     следующего куска того же буфера)
+
+use core.group
+use registry.machines.gpu.intel_xe.intel_xe
+use registry.machines.gpu.intel_xe.intel_xe.registers
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+use registry.machines.gpu.intel_xe.intel_xe.send
+use registry.machines.gpu.intel_xe.intel_xe.order
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.sketch
+use registry.adapters.pci.intel_gpu.intel_gpu.linux.drm
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.commands
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.state
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.pipeline
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.batching
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.draw
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.blend
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.framing.rounder
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.framing.hull
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.framing.paster
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.texture
+
+BOXES = 8192
+FIGURES = 2048
+CORNERS = 3
+SETUP = 4
+COLOR_REGISTER = 112
+CHANNELS = 4
+ONE_ATTRIBUTE = 1
+CONSTANT_FIRST = 1
+SHAPE_ATTRIBUTES = 6
+SHAPE_CONSTANT = 62
+REGIONS = 64
+SCISSOR_AT = 2048
+SCISSOR_STEP = 32
+SHAPE_BLEND_AT = 576
+SHAPE_KERNEL_AT = 4096
+FRAME_STATE_BYTES = 8192
+BOX = 0
+PANE = 1
+SHAPE = 2
+HULL = 3
+PASTE = 4
+GLYPH = 5
+GLYPH_KERNEL_AT = 7168
+GLYPH_CONSTANT = 56
+HULL_KERNEL_AT = 6144
+PASTE_KERNEL_AT = 6656
+PASTE_BLEND_AT = 768
+PASTE_ENTRY = 2220892928
+PASTE_WRITES = 1628980864
+PASTE_CONSTANT = 60
+FRAME_SAMPLER_AT = 1216
+ATLAS_SURFACE_AT = 1088
+ATLAS_SIDE = 1024
+LINEAR = 1
+
+Frame = Box {
+    target = intel_gpu.Surface {},
+    state = drm.GemBuffer {},
+    vertices = drm.GemBuffer {},
+    shapes = drm.GemBuffer {},
+    atlas = drm.GemBuffer {},
+    atlas_x = 0,
+    atlas_y = 0,
+    shelf = 0,
+    count = 0,
+    shape_count = 0,
+    dropped = 0,
+    live = yes,
+    regions = 1,
+    region = 0,
+    segments = []
+}
+
+Framer = Box {
+    state_ops = State {},
+    draw_ops = Draw {},
+    pipeline_ops = Pipeline {},
+    batching_ops = Batching {},
+    blend_ops = Blend {},
+    rounder_ops = Rounder {},
+    hull_ops = Hull {},
+    paster_ops = Paster {},
+    texture_ops = Texture {},
+    drm_ops = Drm {},
+    order_ops = Order {}
+
+    skill flat_kernel() {
+        @xe = intel_xe.Assembler {}
+        @steps = []
+        drum (CHANNELS) {
+            @start = xe.scalar(SETUP + beat / 2, beat % 2 * 16 + 12, registers.F)
+            steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(COLOR_REGISTER + beat, registers.F), [start], order_ops.after(0)))
+        }
+        @write = send.Note {
+            sfid = send.SFID_RENDER,
+            function = send.TARGET_WRITE + send.TARGET_SIMD8 + send.LAST_TARGET,
+            mlen = 4,
+            payload = COLOR_REGISTER,
+            ending = yes,
+            conditional = yes
+        }
+        out xe.assemble(group.add(steps, xe.mail(write, order_ops.after(1))))
+    }
+
+    skill frame_open(node, target) {
+        @xe = intel_xe.Assembler {}
+        @place = draw_ops.staged(node, target, flat_kernel(), FRAME_STATE_BYTES)
+        draw_ops.lay_words(place, SCISSOR_AT, state_ops.scissor_rect(0, 0, target.width, target.height))
+        draw_ops.lay_words(place, SHAPE_BLEND_AT, blend_ops.over_state())
+        draw_ops.lay_bytes(place, SHAPE_KERNEL_AT, xe.kernel_bytes(rounder_ops.shape_kernel()))
+        draw_ops.lay_bytes(place, HULL_KERNEL_AT, xe.kernel_bytes(hull_ops.hull_kernel()))
+        draw_ops.lay_bytes(place, PASTE_KERNEL_AT, xe.kernel_bytes(paster_ops.paste_kernel()))
+        draw_ops.lay_bytes(place, GLYPH_KERNEL_AT, xe.kernel_bytes(paster_ops.glyph_kernel()))
+        draw_ops.lay_words(place, PASTE_BLEND_AT, [blend.INDEPENDENT_ALPHA, PASTE_ENTRY, 0])
+        draw_ops.lay_words(place, FRAME_SAMPLER_AT, state_ops.sampler(LINEAR))
+        @sheet = drm_ops.gem_buffer(node, ATLAS_SIDE * ATLAS_SIDE * 4)
+        draw_ops.lay_words(place, ATLAS_SURFACE_AT, state_ops.paper(sheet.at, ATLAS_SIDE, ATLAS_SIDE, ATLAS_SIDE * 4))
+        draw_ops.lay_words(place, draw.TABLE_AT, [draw.SURFACE_AT, ATLAS_SURFACE_AT])
+        @points = drm_ops.gem_buffer(node, BOXES * CORNERS * sketch.VERTEX_BYTES)
+        @figures = drm_ops.gem_buffer(node, FIGURES * 4 * CORNERS * rounder.VERTEX_BYTES)
+        out Frame {
+            target = target,
+            state = drm.GemBuffer {
+                handle = place.handle,
+                at = place.at,
+                view = place.view,
+                bytes = place.bytes,
+                shared = place.shared
+            },
+            vertices = drm.GemBuffer {
+                handle = points.handle,
+                at = points.at,
+                view = points.view,
+                bytes = points.bytes,
+                shared = points.shared
+            },
+            shapes = drm.GemBuffer {
+                handle = figures.handle,
+                at = figures.at,
+                view = figures.view,
+                bytes = figures.bytes,
+                shared = figures.shared
+            },
+            atlas = drm.GemBuffer {
+                handle = sheet.handle,
+                at = sheet.at,
+                view = sheet.view,
+                bytes = sheet.bytes,
+                shared = sheet.shared
+            }
+        }
+    }
+
+    skill segment_for(frame, kind) {
+        @first = frame.count
+        (kind >= SHAPE) {
+            first = frame.shape_count
+        }
+        @last = group.count(frame.segments) - 1
+        (last >= 0) {
+            @open = group.get(frame.segments, last)
+            ((group.get(open, 0) == kind) ○ (group.get(open, 1) == frame.region)) {
+                out none
+            }
+        }
+        frame.segments = group.add(frame.segments, [kind, frame.region, first])
+        out none
+    }
+
+    skill region_set(frame, x, y, width, height) {
+        (frame.live == no) {
+            out error.FrameReleased
+        }
+        (frame.regions >= REGIONS) {
+            out error.RegionsExhausted
+        }
+        @left = x
+        @top = y
+        @right = x + width
+        @bottom = y + height
+        (left < 0) {
+            left = 0
+        }
+        (top < 0) {
+            top = 0
+        }
+        (right > frame.target.width) {
+            right = frame.target.width
+        }
+        (bottom > frame.target.height) {
+            bottom = frame.target.height
+        }
+        draw_ops.lay_words(frame.state, SCISSOR_AT + frame.regions * SCISSOR_STEP, state_ops.scissor_rect(left, top, right - left, bottom - top))
+        frame.region = frame.regions
+        frame.regions = frame.regions + 1
+        out none
+    }
+
+    skill region_whole(frame) {
+        (frame.live == no) {
+            out error.FrameReleased
+        }
+        frame.region = 0
+        out none
+    }
+
+    skill kind_state(frame, kind) {
+        (kind == PASTE) {
+            @made = pipeline_ops.shaped(frame.shapes.at, frame.shape_count)
+            made = group.concat(made, pipeline_ops.raster(SHAPE_ATTRIBUTES, PASTE_CONSTANT, yes))
+            made = group.concat(made, texture_ops.sampled_pixel(PASTE_KERNEL_AT, PASTE_WRITES))
+            out group.concat(made, [pipeline.BLEND_POINTERS, PASTE_BLEND_AT + pipeline.CHANGED, texture.SAMPLER_POINTERS, FRAME_SAMPLER_AT])
+        }
+        (kind == GLYPH) {
+            @made = pipeline_ops.shaped(frame.shapes.at, frame.shape_count)
+            made = group.concat(made, pipeline_ops.raster(SHAPE_ATTRIBUTES, GLYPH_CONSTANT, yes))
+            made = group.concat(made, texture_ops.sampled_pixel(GLYPH_KERNEL_AT, pipeline.WRITES_TARGET + pipeline.BLENDING_OVER))
+            out group.concat(made, [pipeline.BLEND_POINTERS, SHAPE_BLEND_AT + pipeline.CHANGED, texture.SAMPLER_POINTERS, FRAME_SAMPLER_AT])
+        }
+        (kind >= SHAPE) {
+            @kernel = SHAPE_KERNEL_AT
+            (kind == HULL) {
+                kernel = HULL_KERNEL_AT
+            }
+            @made = pipeline_ops.shaped(frame.shapes.at, frame.shape_count)
+            made = group.concat(made, pipeline_ops.raster(SHAPE_ATTRIBUTES, SHAPE_CONSTANT, yes))
+            made = group.concat(made, pipeline_ops.pixel(kernel, SHAPE_ATTRIBUTES, yes))
+            out group.concat(made, [pipeline.BLEND_POINTERS, SHAPE_BLEND_AT + pipeline.CHANGED])
+        }
+        @over = (kind == PANE)
+        @blend_at = draw.BLEND_AT
+        (over == yes) {
+            blend_at = SHAPE_BLEND_AT
+        }
+        @made = pipeline_ops.sketched(frame.vertices.at, frame.count, pipeline.RECTLIST)
+        made = group.concat(made, pipeline_ops.raster(ONE_ATTRIBUTE, CONSTANT_FIRST, yes))
+        made = group.concat(made, pipeline_ops.pixel(draw.KERNEL_AT, ONE_ATTRIBUTE, over))
+        out group.concat(made, [pipeline.BLEND_POINTERS, blend_at + pipeline.CHANGED])
+    }
+
+    skill draws_of(frame) {
+        @made = []
+        @shown = -1
+        @segments = frame.segments
+        @total = group.count(segments)
+        drum (segments) {
+            @segment = group.get(segments, beat)
+            @kind = group.get(segment, 0)
+            @first = group.get(segment, 2)
+            @after = frame.count
+            @figured = (kind >= SHAPE)
+            (figured == yes) {
+                after = frame.shape_count
+            }
+            @next = beat + 1
+            always {
+                (next >= total) {
+                    leave
+                }
+                @other = group.get(group.get(segments, next), 0)
+                ((other >= SHAPE) == figured) {
+                    after = group.get(group.get(segments, next), 2)
+                    leave
+                }
+                next = next + 1
+            }
+            (after > first) {
+                ((kind == shown) == no) {
+                    made = group.concat(made, kind_state(frame, kind))
+                    shown = kind
+                }
+                made = group.concat(made, [pipeline.SCISSOR_POINTERS, SCISSOR_AT + group.get(segment, 1) * SCISSOR_STEP])
+                made = group.concat(made, pipeline_ops.launch(first, after - first))
+            }
+        }
+        out made
+    }
+
+    skill vertex_room(frame, kind, count) {
+        (frame.live == no) {
+            out error.FrameReleased
+        }
+        (kind >= SHAPE) {
+            (frame.shape_count + count > FIGURES * 4 * CORNERS) {
+                frame.dropped = frame.dropped + 1
+                out -1
+            }
+            segment_for(frame, kind)
+            out frame.shape_count * rounder.VERTEX_BYTES
+        }
+        (frame.count + count > BOXES * CORNERS) {
+            frame.dropped = frame.dropped + 1
+            out -1
+        }
+        segment_for(frame, kind)
+        out frame.count * sketch.VERTEX_BYTES
+    }
+
+    skill vertices_taken(frame, kind, count) {
+        (kind >= SHAPE) {
+            frame.shape_count = frame.shape_count + count
+            out none
+        }
+        frame.count = frame.count + count
+        out none
+    }
+
+    skill frame_sent(node, frame) {
+        (frame.live == no) {
+            out error.FrameReleased
+        }
+        (frame.count + frame.shape_count == 0) {
+            out yes
+        }
+        @portion = batching.Portion {
+            at = frame.state.at,
+            invalidate = commands.CS_STALL + commands.INVALIDATE + texture.TEXTURE_INVALIDATE,
+            geometry = pipeline_ops.stages_off(),
+            pointers = pipeline_ops.offsets(draw.BLEND_AT, draw.COLORS_AT, draw.VIEWPORT_AT, draw.TABLE_AT),
+            width = frame.target.width,
+            height = frame.target.height,
+            draws = draws_of(frame)
+        }
+        @done = draw_ops.ring_run(node, batching_ops.portion_words(portion))
+        frame.count = 0
+        frame.shape_count = 0
+        frame.regions = 1
+        frame.region = 0
+        frame.segments = []
+        out done
+    }
+
+    skill atlas_room(frame, width, height) {
+        (frame.live == no) {
+            out error.FrameReleased
+        }
+        (frame.atlas_x + width > ATLAS_SIDE) {
+            frame.atlas_y = frame.atlas_y + frame.shelf
+            frame.atlas_x = 0
+            frame.shelf = 0
+        }
+        ((frame.atlas_y + height > ATLAS_SIDE) ○○ (width > ATLAS_SIDE)) {
+            out error.AtlasFull
+        }
+        @spot = [frame.atlas_x, frame.atlas_y, width, height]
+        frame.atlas_x = frame.atlas_x + width + 1
+        (height + 1 > frame.shelf) {
+            frame.shelf = height + 1
+        }
+        out spot
+    }
+
+    skill free_frame(node, frame) {
+        (frame.live == no) {
+            out error.FrameReleased
+        }
+        drm_ops.gem_free(node, frame.state)
+        drm_ops.gem_free(node, frame.vertices)
+        drm_ops.gem_free(node, frame.shapes)
+        drm_ops.gem_free(node, frame.atlas)
+        frame.live = no
+        out none
+    }
+}

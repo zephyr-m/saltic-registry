@@ -1,0 +1,149 @@
+-- hardware/math/arithmetic — проверка железа (не страж: прогон — just hardware): новые
+-- команды машины intel_xe на карте (шаг 8а) — math.sqrt, sel.l (min), sel.ge (max),
+-- «−», |·| и насыщение. Маска R8 64 × 64: точка i — m = i % 256 (каждое значение 16
+-- раз); шейдер точек (gen12/drawing/texture: sampling_steps, свой счёт, written_kernel)
+-- берёт t = m / 255 и пишет в цель BGRA: r = √t, g = min(t, ½), b = sat(|¾ − t| · 2),
+-- a = max(t, ¼). math — общая функция Extended Math (том 9: ответы общих функций
+-- приходят вне порядка; RegDist — только по конвейерам float, int, long, «IGA Grammar»):
+-- ставит жетон 2 (SBID.set), sendc ждёт его через sync.nop (SBID.dst). Эталон — процессор в целых, к ближнему (graphics/rounding):
+-- r = √(255·m), g = min(2m, 255) / 2, b = min(|765 − 4m|, 510) / 2, a = max(4m, 255) / 4.
+-- Допуск ±1 (reference.tallied): видеокарта считает во float и переводит в UNORM8 сама,
+-- а у g, b, a бывают ровно половинки. Нет видеокарты Intel — честный пропуск.
+--
+-- Trial — rooted(x) -> √x к ближнему целому; expected(m) -> точка эталона 0xAARRGGBB;
+--     arithmetic_kernel() -> слова шейдера точек
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.u8
+use core.u32
+use core.usize
+use core.address
+use core.group
+use craft.mantis
+use registry.machines.gpu.intel_xe.intel_xe
+use registry.machines.gpu.intel_xe.intel_xe.registers
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+use registry.machines.gpu.intel_xe.intel_xe.math
+use registry.machines.gpu.intel_xe.intel_xe.order
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.texture
+use registry.adapters.pci.intel_gpu.hardware.render.reference
+use registry.libraries.graphics.draw.graphics.graphics.rounding
+
+HALF = 1056964608
+QUARTER = 1048576000
+THREE_QUARTERS = 1061158912
+TWO = 1073741824
+TEXEL = 20
+COLOR = 112
+SAMPLED = 1
+ROOTED = 2
+
+Trial = Box {
+    rounding_ops = Rounding {}
+
+    skill rooted(x) {
+        @floor = 0
+        drum (256) {
+            (beat * beat <= x) {
+                floor = beat
+            }
+        }
+        (x - floor * floor > floor) {
+            out floor + 1
+        }
+        out floor
+    }
+
+    skill expected(m) {
+        @red = rooted(255 * m)
+        @green = rounding_ops.divided(2 * m, 2)
+        (2 * m > 255) {
+            green = rounding_ops.divided(255, 2)
+        }
+        @gap = 765 - 4 * m
+        (gap < 0) {
+            gap = 0 - gap
+        }
+        (gap > 510) {
+            gap = 510
+        }
+        @blue = rounding_ops.divided(gap, 2)
+        @alpha = rounding_ops.divided(4 * m, 4)
+        (4 * m < 255) {
+            alpha = rounding_ops.divided(255, 4)
+        }
+        out alpha * 16777216 + red * 65536 + green * 256 + blue
+    }
+
+    skill arithmetic_kernel() {
+        @xe = intel_xe.Assembler {}
+        @order_ops = Order {}
+        @texture_ops = Texture {}
+        @steps = texture_ops.sampling_steps(xe)
+        @source = xe.vector(TEXEL, registers.F)
+        @least = xe.vector(COLOR + 1, registers.F)
+        least.condition = instruction.LESS
+        steps = group.add(steps, xe.alu(instruction.SEL, least, [source, xe.constant(HALF, registers.F)], order_ops.written(SAMPLED)))
+        @most = xe.vector(COLOR + 3, registers.F)
+        most.condition = instruction.GREATER_EQUAL
+        steps = group.add(steps, xe.alu(instruction.SEL, most, [source, xe.constant(QUARTER, registers.F)], order_ops.after(0)))
+        @flipped = xe.vector(TEXEL, registers.F)
+        flipped.negative = yes
+        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(COLOR + 2, registers.F), [flipped, xe.constant(THREE_QUARTERS, registers.F)], order_ops.after(0)))
+        @clamped = xe.vector(COLOR + 2, registers.F)
+        clamped.saturated = yes
+        @size = xe.vector(COLOR + 2, registers.F)
+        size.absolute = yes
+        steps = group.add(steps, xe.alu(instruction.MUL, clamped, [size, xe.constant(TWO, registers.F)], order_ops.after(1)))
+        steps = group.add(steps, xe.math(math.SQRT, xe.vector(COLOR, registers.F), [source], order_ops.token(ROOTED)))
+        steps = group.add(steps, xe.sync_op(order.SYNC_NOP, order_ops.written(ROOTED)))
+        out texture_ops.written_kernel(xe, steps, order_ops.after(1))
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = Trial {}
+    @probe = Reference {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @texture_ops = Texture {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @canvas = gpu_ops.buffer(node, reference.POINTS * 4)
+    @mirror = gpu_ops.buffer(node, reference.POINTS * 4)
+    @pattern = gpu_ops.buffer(node, reference.POINTS)
+    drum (reference.POINTS) {
+        mem.store8(address.from(pattern.view), usize.from(beat), u8.from(beat % 256))
+        mem.store32(address.from(canvas.view), usize.from(beat * 4), u32.from(reference.BACKGROUND))
+        mem.store32(address.from(mirror.view), usize.from(beat * 4), u32.from(trial.expected(beat % 256)))
+    }
+    @target = intel_gpu.Surface {
+        at = canvas.at,
+        pitch = reference.WIDE * 4,
+        width = reference.WIDE,
+        height = reference.TALL
+    }
+    @mask = intel_gpu.Surface {
+        at = pattern.at,
+        pitch = reference.WIDE,
+        width = reference.WIDE,
+        height = reference.TALL
+    }
+    @place = texture_ops.laid(node, target, mask, 0, 0, reference.WIDE, reference.TALL, trial.arithmetic_kernel())
+    exam.confirms("шейдер √, min, max, «−», |·|, насыщение исполнен за срок", texture_ops.sampled_run(node, place, target, no))
+    @result = probe.tallied(canvas.view, mirror.view)
+    @inexact = group.get(result, 3)
+    exam.equal("точек вне допуска ±1 против процессора", group.get(result, 1), 0)
+    exam.equal("сверены все 4096 точек", group.get(result, 0), reference.POINTS)
+    exam.equal("m = 0: √0 = 0, min 0, |¾|·2 → 1 (насыщение), max ¼ → 64", num.from(mem.load32(address.from(canvas.view), usize.from(0))), 1073742079)
+    io.show("сверено 4096, не точно (±1) {inexact}")
+    out exam.done()
+}

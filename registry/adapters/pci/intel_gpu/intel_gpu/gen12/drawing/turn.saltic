@@ -40,6 +40,7 @@ use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.commands
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.draw
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.smooth
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.pipeline
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.batching
 use registry.adapters.pci.intel_gpu.intel_gpu.linux.drm
 
 SF_CLIP_AT = 1280
@@ -74,7 +75,7 @@ Mesh = Box {
 }
 
 Turn = Box {
-    commands_ops = Commands {},
+    batching_ops = Batching {},
     draw_ops = Draw {},
     smooth_ops = Smooth {},
     pipeline_ops = Pipeline {},
@@ -192,7 +193,7 @@ Turn = Box {
             out error.MeshReleased
         }
         @xe = intel_xe.Assembler {}
-        @place = draw_ops.staged(node, surface, smooth_ops.smooth_kernel())
+        @place = draw_ops.staged(node, surface, smooth_ops.smooth_kernel(), draw.STATE_BYTES)
         draw_ops.lay_bytes(place, VS_AT, xe.kernel_bytes(vertex_kernel()))
         draw_ops.lay_words(place, SF_CLIP_AT, clip_viewport(surface.width, surface.height))
         @entries = []
@@ -200,20 +201,17 @@ Turn = Box {
             entries = group.add(entries, sixteenths(group.get(matrix, beat)))
         }
         draw_ops.lay_words(place, CONSTANTS_AT, entries)
-        @refresh = commands_ops.pipe_control(no, commands.CS_STALL + commands.INVALIDATE)
-        @words = group.concat(refresh, commands_ops.pipeline_select(commands.PIPELINE_3D))
-        words = group.concat(words, commands_ops.state_base_address(place.at))
-        words = group.concat(words, refresh)
-        words = group.concat(words, pipeline_ops.urb())
-        words = group.concat(words, geometry(mesh, VS_AT, CONSTANTS_AT))
-        words = group.concat(words, clipped_raster())
-        words = group.concat(words, pipeline_ops.depth_off())
-        words = group.concat(words, pipeline_ops.pixel(draw.KERNEL_AT, ONE_ATTRIBUTE, no))
-        words = group.concat(words, pipeline_ops.offsets(draw.BLEND_AT, draw.COLORS_AT, draw.VIEWPORT_AT, draw.TABLE_AT))
-        words = group.concat(words, [SF_CLIP_POINTERS, SF_CLIP_AT])
-        words = group.concat(words, pipeline_ops.rectangle(surface.width, surface.height))
-        words = group.concat(words, pipeline_ops.launch(mesh.count))
-        words = group.concat(words, commands_ops.pipe_control(no, commands.CS_STALL + commands.TARGET_FLUSH + commands.DC_FLUSH))
-        out draw_ops.submitted(node, place, words)
+        @portion = batching.Portion {
+            at = place.at,
+            invalidate = commands.CS_STALL + commands.INVALIDATE,
+            geometry = geometry(mesh, VS_AT, CONSTANTS_AT),
+            raster = clipped_raster(),
+            pixel = pipeline_ops.pixel(draw.KERNEL_AT, ONE_ATTRIBUTE, no),
+            pointers = group.concat(pipeline_ops.offsets(draw.BLEND_AT, draw.COLORS_AT, draw.VIEWPORT_AT, draw.TABLE_AT), [SF_CLIP_POINTERS, SF_CLIP_AT]),
+            width = surface.width,
+            height = surface.height,
+            count = mesh.count
+        }
+        out draw_ops.submitted(node, place, batching_ops.portion_words(portion))
     }
 }

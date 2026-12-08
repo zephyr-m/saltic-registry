@@ -1,0 +1,152 @@
+-- hardware/frame/letters — проверка железа (не страж: прогон — just hardware): буквы кадра через
+-- атлас (шаг 8з, gen12/framing/paster через Framing.mask_placed / glyph_added — вместо sticker на
+-- букву). Строка Inter кеглем SIZE с переливанием ink → fade:
+-- маски букв — из кэша typeface (face_glyph), каждая буква кладётся в атлас один раз (кэш по
+-- коду — здесь, у вызывающего), место буквы — как у face_paint (перо, left, top, базовая линия).
+-- Эталон — typeface.face_paint на том же фоне. Цвет у видеокарты — линейно по вершинам (край
+-- X — t = (X − ½ − x0) / wide), у процессора — t целым (× 255) и gfx_mix к ближнему, потом
+-- смешение по маске к ближнему — допуск ±2. Сравнение r, g, b. Нет видеокарты Intel — пропуск.
+--
+-- Trial { keys, spots } — кэш букв в атласе; spread(view, mirror, allowed) -> [точек дальше
+--     allowed, наибольшее расхождение по каналу]
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.u32
+use core.usize
+use core.address
+use core.group
+use core.str
+use io.file
+use craft.mantis
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.framing
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.shaping
+use registry.libraries.graphics.write.fonts.fonts
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.uiengine.draw.typeface
+
+TEXT = "Saltic: буквы атласом"
+SIZE = 20
+WIDE = 280
+TALL = 40
+PIXEL = 4
+BACK = 4280295456
+INK = 4294936064
+FADE = 4280262655
+LEFT = 6
+TOP = 6
+ALLOWED = 2
+
+Trial = Box {
+    keys = [],
+    spots = []
+
+    skill spread(view, mirror, allowed) {
+        @far = 0
+        @worst = 0
+        drum (WIDE * TALL) {
+            @at = usize.from(beat * PIXEL)
+            @got = num.from(mem.load32(address.from(view), at))
+            @want = num.from(mem.load32(address.from(mirror), at))
+            @step = 1
+            @most = 0
+            drum (3) {
+                @gap = got / step % 256 - want / step % 256
+                (gap < 0) {
+                    gap = 0 - gap
+                }
+                (gap > most) {
+                    most = gap
+                }
+                step = step * 256
+            }
+            (most > allowed) {
+                far = far + 1
+            }
+            (most > worst) {
+                worst = most
+            }
+        }
+        out [far, worst]
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = Trial {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @framing_ops = framing.Framing {}
+    @shaping_ops = shaping.Shaping {}
+    @faces = typeface.Typefaces {}
+    @graphics_ops = graphics.Graphics {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @face = faces.from_bytes(file.read_bytes(fonts.REGULAR))
+    @canvas = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    @mirror = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    drum (WIDE * TALL) {
+        mem.store32(address.from(canvas.view), usize.from(beat * PIXEL), u32.from(BACK))
+    }
+    @target = intel_gpu.Surface {
+        at = canvas.at,
+        pitch = WIDE * PIXEL,
+        width = WIDE,
+        height = TALL
+    }
+    @copy = graphics.Screen {
+        width = WIDE,
+        height = TALL,
+        stride = WIDE,
+        format = graphics.FORMAT_BGR,
+        memory = mirror.view,
+        vsync = no
+    }
+    graphics_ops.gfx_cpu_fill(copy, 0, 0, WIDE, TALL, BACK)
+    @frame = framing_ops.frame_open(node, target)
+    @line = faces.face_measure(face, TEXT, SIZE, 0)
+    @look = [LEFT, line, INK, FADE]
+    @pen = LEFT
+    @base_line = TOP + faces.face_rise(face, SIZE)
+    @signs = str.letters(TEXT)
+    drum (signs) {
+        @code = str.code_of(group.get(signs, beat))
+        @glyph = faces.face_glyph(face, code, SIZE)
+        @spot = []
+        drum (trial.keys) {
+            (group.get(trial.keys, beat) == code) {
+                spot = group.get(trial.spots, beat)
+            }
+        }
+        ((group.count(spot) == 0) ○ (glyph.width * glyph.height > 0)) {
+            spot = framing_ops.mask_placed(frame, glyph.mask, glyph.width, glyph.height)
+            trial.keys = group.add(trial.keys, code)
+            trial.spots = group.add(trial.spots, spot)
+        }
+        (group.count(spot) == 4) {
+            framing_ops.glyph_added(frame, spot, [pen + glyph.left, base_line - glyph.top], look)
+        }
+        pen = pen + glyph.advance
+    }
+    faces.face_paint(copy, face, LEFT, TOP, TEXT, typeface.Brush {
+        size = SIZE,
+        ink = INK,
+        fade = FADE
+    })
+    exam.confirms("буквы: кадр исполнен за срок", framing_ops.frame_sent(node, frame))
+    @kept = group.count(trial.keys)
+    @total = group.count(signs)
+    exam.confirms("в атлас — по разу на разную букву ({kept} из {total})", (kept < total))
+    @result = trial.spread(canvas.view, mirror.view, ALLOWED)
+    @worst = group.get(result, 1)
+    io.show("буквы: наибольшее расхождение {worst}")
+    exam.equal("буквы: точек дальше ±{ALLOWED} от typeface.face_paint", group.get(result, 0), 0)
+    framing_ops.free_frame(node, frame)
+    out exam.done()
+}

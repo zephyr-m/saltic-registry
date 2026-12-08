@@ -1,0 +1,133 @@
+-- hardware/frame/boxes — проверка железа (не страж: прогон — just hardware): кадр одной
+-- порцией (шаг 8б, intel_gpu/framing). 1000 прямоугольников со случайными углами,
+-- размерами и цветами (свой счётчик ZX81: s · 75 + 74 mod 65537, одинаковый от прогона к прогону, края частью за
+-- кадром) копятся в Frame и уходят одной порцией; эталон — процессор, те же прямоугольники
+-- по порядку graphics.gfx_cpu_fill в зеркало. Цвет — атрибут вершины с постоянной
+-- интерполяцией, поэтому сверка точная: 0 расхождений по всем точкам. Второй кадр в те
+-- же буферы — ещё 1000 других. Время — одной порции с ожиданием и процессора.
+-- Нет видеокарты Intel — честный пропуск.
+--
+-- Trial { seed } — rolled(limit) -> число 0…limit − 1; boxes(count) -> [[x, y, w, h, цвет], …];
+--     differing(view, mirror) -> сколько точек не совпало
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.u32
+use core.usize
+use core.address
+use core.group
+use core.time
+use craft.mantis
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.framing
+use registry.libraries.graphics.draw.graphics.graphics
+
+WIDE = 256
+TALL = 192
+PIXEL = 4
+BOXES = 1000
+BACK = 4280295456
+SHOWN = 6
+
+Trial = Box {
+    seed = 12345
+
+    skill rolled(limit) {
+        seed = (seed * 75 + 74) % 65537
+        out seed % limit
+    }
+
+    skill boxes(count) {
+        @made = []
+        drum (count) {
+            @x = rolled(WIDE + 40) - 20
+            @y = rolled(TALL + 40) - 20
+            @color = rolled(65536) * 65536 + rolled(65536)
+            made = group.add(made, [x, y, rolled(60) + 1, rolled(40) + 1, color])
+        }
+        out made
+    }
+
+    skill differing(view, mirror) {
+        @wrong = 0
+        drum (WIDE * TALL) {
+            @at = usize.from(beat * PIXEL)
+            @got = num.from(mem.load32(address.from(view), at))
+            @want = num.from(mem.load32(address.from(mirror), at))
+            ((got == want) == no) {
+                wrong = wrong + 1
+                (wrong <= SHOWN) {
+                    @wx = beat % WIDE
+                    @wy = beat / WIDE
+                    io.show("  не совпало: точка {wx}, {wy} — видеокарта {got}, процессор {want}")
+                }
+            }
+        }
+        out wrong
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = Trial {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @framing_ops = framing.Framing {}
+    @graphics_ops = graphics.Graphics {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @canvas = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    @mirror = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    @target = intel_gpu.Surface {
+        at = canvas.at,
+        pitch = WIDE * PIXEL,
+        width = WIDE,
+        height = TALL
+    }
+    @copy = graphics.Screen {
+        width = WIDE,
+        height = TALL,
+        stride = WIDE,
+        format = graphics.FORMAT_BGR,
+        memory = mirror.view,
+        vsync = no
+    }
+    @frame = framing_ops.frame_open(node, target)
+    drum (2) {
+        @round = beat + 1
+        graphics_ops.gfx_cpu_fill(copy, 0, 0, WIDE, TALL, BACK)
+        drum (WIDE * TALL) {
+            mem.store32(address.from(canvas.view), usize.from(beat * PIXEL), u32.from(BACK))
+        }
+        @list = trial.boxes(BOXES)
+        @began = time.now()
+        drum (list) {
+            @each = group.get(list, beat)
+            framing_ops.box_added(frame, group.get(each, 0), group.get(each, 1), group.get(each, 2), group.get(each, 3), group.get(each, 4))
+        }
+        @gathered = time.now()
+        exam.confirms("кадр {round}: 1000 прямоугольников одной порцией исполнены за срок", framing_ops.frame_sent(node, frame))
+        @sent = time.now()
+        drum (list) {
+            @each = group.get(list, beat)
+            graphics_ops.gfx_cpu_fill(copy, group.get(each, 0), group.get(each, 1), group.get(each, 2), group.get(each, 3), group.get(each, 4))
+        }
+        @painted = time.now()
+        exam.equal("кадр {round}: точек, не совпавших с gfx_cpu_fill", trial.differing(canvas.view, mirror.view), 0)
+        exam.equal("кадр {round}: после отправки кадр пуст", frame.count, 0)
+        @collect = gathered - began
+        @gpu = sent - gathered
+        @cpu = painted - sent
+        io.show("кадр {round}: набор вершин {collect} мс, порция с ожиданием {gpu} мс, процессор {cpu} мс")
+    }
+    exam.equal("ни один прямоугольник не отброшен", frame.dropped, 0)
+    framing_ops.free_frame(node, frame)
+    @again = framing_ops.free_frame(node, frame) rescue |err| { err }
+    exam.confirms("повторное освобождение — FrameReleased", (again == error.FrameReleased))
+    out exam.done()
+}

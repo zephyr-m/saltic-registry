@@ -1,0 +1,176 @@
+-- pen/processor — рисовальщик Attacus процессором (ребёнок pen, кусок 9, 08.12.2026): примитивы
+-- Pen — тонкая обёртка над тем, что рисовало и раньше (shapes, typeface, lines, rasters);
+-- значок рисует сам (переехал из atoms/controls.draw_icon: controls рисует через Pen, и
+-- обратная ссылка дала бы круг модулей). Поведение то же точка в точку. Холст — graphics.Screen.
+--
+-- Processor — paved(screen, place, color) — прямоугольник (graphics.gfx_fill);
+--     plaque(screen, place, finish) — вид box по pen.Finish, в прежнем порядке: тень, заливка
+--     (shape / partly) и сетка точек, свет sheen, внутренняя тень, рамка edge, рамка rim,
+--     вид по старому tone (border 0 и больше 1 — заливка, 1 — рамка в точку);
+--     orb(screen, place, arc, fill, edge) — круг (shapes.shape_circle, arc — [border, start, sweep]);
+--     hull(screen, points, color) — выпуклый многоугольник в 1/16 точки (atoms/lines.line_convex);
+--     lettered(screen, face, x, y, text, brush) -> x после строки (typeface.face_paint);
+--     emblem(screen, palette, node, place) — значок Lucide box посреди padding цветом ink (тон);
+--     pasted(screen, store, index, at) — растр кэша store (draw/rasters.raster_laid);
+--     confined(screen, place) -> холст-окно place внутри screen (тот же буфер, адрес сдвинут);
+--     speckled(screen, place, color, center, whole) — сетка точек (shapes.dots_from)
+
+use core.group
+use core.bytes
+use core.num
+use core.mem
+use core.u32
+use core.usize
+use core.address
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.write.icons.icons
+use registry.libraries.graphics.draw.uiengine.draw.shapes
+use registry.libraries.graphics.draw.uiengine.draw.typeface
+use registry.libraries.graphics.draw.uiengine.draw.atoms.lines
+use registry.libraries.graphics.draw.uiengine.draw.atoms.tones
+
+Processor = Box {
+    graphics_ops = Graphics {},
+    shapes_ops = Shapes {},
+    typeface_ops = typeface.Typefaces {},
+    lines_ops = Lines {},
+    tones_ops = Tones {},
+    icons_ops = icons.IconSet {}
+
+    skill paved(screen, place, color) {
+        out graphics_ops.gfx_fill(screen, group.get(place, 0), group.get(place, 1), group.get(place, 2), group.get(place, 3), color)
+    }
+
+    skill plaque(screen, place, finish) {
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        @width = group.get(place, 2)
+        @height = group.get(place, 3)
+        (finish.shadow > 0) {
+            shapes_ops.shape_soft_shadow(screen, x, y, width, height, finish.radius, finish.shadow, finish.shadow_color)
+        }
+        (finish.fill >= 0) {
+            (finish.corners == "all") {
+                shapes_ops.shape(screen, x, y, width, height, finish.radius, finish.fill)
+            }
+            ((finish.corners == "all") == no) {
+                shapes_ops.partly(screen, place, finish.radius, finish.fill, finish.corners)
+            }
+            (group.count(finish.dots) == 3) {
+                speckled(screen, place, group.get(finish.dots, 0), group.get(finish.dots, 1), group.get(finish.dots, 2))
+            }
+        }
+        (finish.sheen >= 0) {
+            shapes_ops.sheen(screen, place, finish.radius, finish.sheen)
+        }
+        (finish.inset > 0) {
+            shapes_ops.inner_shadow(screen, x, y, width, finish.radius, finish.inset, finish.inset_color)
+        }
+        (finish.edge >= 0) {
+            shapes_ops.shape_ring(screen, x, y, width, height, finish.radius, finish.thick, finish.edge)
+        }
+        (finish.rim >= 0) {
+            shapes_ops.shape_ring(screen, x, y, width, height, finish.radius, 1, finish.rim)
+        }
+        (finish.tone >= 0) {
+            pick {
+                (finish.border == 1) {
+                    shapes_ops.shape_frame(screen, x, y, width, height, finish.tone)
+                }
+                {
+                    graphics_ops.gfx_fill(screen, x, y, width, height, finish.tone)
+                }
+            }
+        }
+        out none
+    }
+
+    skill orb(screen, place, arc, fill, edge) {
+        out shapes_ops.shape_circle(screen, place, arc, fill, edge)
+    }
+
+    skill hull(screen, points, color) {
+        out lines_ops.line_convex(screen, points, color)
+    }
+
+    skill lettered(screen, face, x, y, text, brush) {
+        out typeface_ops.face_paint(screen, face, x, y, text, brush)
+    }
+
+    skill emblem(screen, palette, node, place) {
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        @width = group.get(place, 2)
+        @height = group.get(place, 3)
+        @sides = node.sides
+        (group.count(sides) == 0) {
+            sides = [node.padding, node.padding, node.padding, node.padding]
+        }
+        @inner_width = width - group.get(sides, 1) - group.get(sides, 3)
+        @inner_height = height - group.get(sides, 0) - group.get(sides, 2)
+        @size = inner_width
+        (inner_height < size) {
+            size = inner_height
+        }
+        (size < 1) {
+            out none
+        }
+        @made = icons_ops.stencil(palette.icons, node.icon, size)
+        @ink = tones_ops.tone_color(palette, node.ink, palette.ink)
+        @left = x + group.get(sides, 3) + (inner_width - size) / 2 + made.left
+        @top = y + group.get(sides, 0) + (inner_height - size) / 2 - made.top
+        drum (made.height) {
+            @row = top + beat
+            @line = beat * made.width
+            @inside = (row >= 0)
+            (row >= screen.height) {
+                inside = no
+            }
+            (inside == yes) {
+                drum (made.width) {
+                    @column = left + beat
+                    @alpha = bytes.get(made.mask, line + beat)
+                    @lit = (alpha > 0)
+                    (column < 0) {
+                        lit = no
+                    }
+                    (column >= screen.width) {
+                        lit = no
+                    }
+                    (lit == yes) {
+                        @at = usize.from((row * screen.stride + column) * graphics.PIXEL_BYTES)
+                        @value = ink
+                        (alpha < 255) {
+                            value = graphics_ops.gfx_mix(num.from(mem.load32(address.from(screen.memory), at)), ink, alpha)
+                        }
+                        mem.store32(address.from(screen.memory), at, u32.from(value))
+                    }
+                }
+            }
+        }
+        out none
+    }
+
+    skill pasted(screen, store, index, at) {
+        out store.raster_laid(screen, index, at)
+    }
+
+    skill confined(screen, place) {
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        out graphics.Screen {
+            width = group.get(place, 2),
+            height = group.get(place, 3),
+            stride = screen.stride,
+            format = screen.format,
+            frame = screen.frame,
+            memory = screen.memory + (y * screen.stride + x) * graphics.PIXEL_BYTES,
+            accel = [],
+            vsync = screen.vsync
+        }
+    }
+
+    skill speckled(screen, place, color, center, whole) {
+        out shapes_ops.dots_from(screen, place, color, center, whole)
+    }
+}

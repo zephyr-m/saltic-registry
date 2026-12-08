@@ -1,0 +1,186 @@
+-- hardware/frame/figures — проверка железа (не страж: прогон — just hardware): фигуры кадра по
+-- расстоянию до края (шаг 8г, лицо Shaping: rounded_added, shadow_added, gradient_added; кадр — Framing). Каждый вид — свой кадр на
+-- фоне BACK, эталон — процессор uiengine/draw/shapes на том же фоне: заливка (shape), рамка
+-- (shape_ring), мягкая тень (shape_soft_shadow: слои альфы SHADOW_ALPHA / blur, сдвиг вниз
+-- blur / 3), полоса сверху (inner_shadow — сверяются столбцы без скруглений, как рисует shapes)
+-- и четыре разных радиуса (0, 4, 12, 24: каждая четверть — против shape с радиусом своего угла).
+-- Сравнение — r, g, b (окно XRGB; gfx_mix альфу не пишет): точек вне ±1 и наибольшее
+-- расхождение. Допуски — по виду, с обоснованием: заливку shapes считает строками — край
+-- угла по центру строки, а видеокарта — расстоянием от центра точки (покрытие ½ − d); у почти
+-- плоских дуг строка «перекрывает» (shapes сам пишет об этом у рамки) — до 96 и растёт с
+-- радиусом (4 → 45, 12 → 59, 24 → 81), внутри — точно; рамку у углов shapes считает площадью —
+-- до 16; тень у shapes — слои целой альфы, у видеокарты те же слои непрерывно — до 4;
+-- полоса — точно. Нет видеокарты Intel — честный пропуск.
+--
+-- Trial — spread(view, mirror, place) -> [точек вне ±1, наибольшее расхождение по каналу]
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.u32
+use core.usize
+use core.address
+use core.group
+use craft.mantis
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.framing
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.shaping
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.uiengine.draw.shapes
+
+WIDE = 256
+TALL = 192
+PIXEL = 4
+BACK = 4280295456
+INK = 4294936064
+SHADE = 4278190080
+BAND = 1006632960
+SHADOW = 1174405120
+EDGE_WORST = 96
+RING_WORST = 16
+SHADOW_WORST = 4
+
+Trial = Box {
+    skill spread(view, mirror, place) {
+        @far = 0
+        @worst = 0
+        @x0 = group.get(place, 0)
+        @y0 = group.get(place, 1)
+        drum (group.get(place, 3)) {
+            @row = y0 + beat
+            drum (group.get(place, 2)) {
+                @at = usize.from(((row * WIDE) + x0 + beat) * PIXEL)
+                @got = num.from(mem.load32(address.from(view), at))
+                @want = num.from(mem.load32(address.from(mirror), at))
+                @step = 1
+                @most = 0
+                drum (3) {
+                    @gap = got / step % 256 - want / step % 256
+                    (gap < 0) {
+                        gap = 0 - gap
+                    }
+                    (gap > most) {
+                        most = gap
+                    }
+                    step = step * 256
+                }
+                (most > 1) {
+                    far = far + 1
+                }
+                (most > worst) {
+                    worst = most
+                }
+            }
+        }
+        out [far, worst]
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = Trial {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @framing_ops = framing.Framing {}
+    @shaping_ops = shaping.Shaping {}
+    @shapes_ops = Shapes {}
+    @graphics_ops = graphics.Graphics {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @canvas = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    @mirror = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    @target = intel_gpu.Surface {
+        at = canvas.at,
+        pitch = WIDE * PIXEL,
+        width = WIDE,
+        height = TALL
+    }
+    @copy = graphics.Screen {
+        width = WIDE,
+        height = TALL,
+        stride = WIDE,
+        format = graphics.FORMAT_BGR,
+        memory = mirror.view,
+        vsync = no
+    }
+    @frame = framing_ops.frame_open(node, target)
+    @cases = [["заливка", EDGE_WORST], ["рамка", RING_WORST], ["тень", SHADOW_WORST], ["полоса", 1]]
+    drum (cases) {
+        @kind = beat
+        @name = group.get(group.get(cases, kind), 0)
+        @allowed = group.get(group.get(cases, kind), 1)
+        drum (WIDE * TALL) {
+            mem.store32(address.from(canvas.view), usize.from(beat * PIXEL), u32.from(BACK))
+        }
+        graphics_ops.gfx_cpu_fill(copy, 0, 0, WIDE, TALL, BACK)
+        @checked = [0, 0, WIDE, TALL]
+        pick {
+            (kind == 0) {
+                shaping_ops.rounded_added(frame, [20, 20, 90, 60], [12, 12, 12, 12], INK, 0)
+                shapes_ops.shape(copy, 20, 20, 90, 60, 12, INK)
+                shaping_ops.rounded_added(frame, [130, 30, 41, 37], [7, 7, 7, 7], INK, 0)
+                shapes_ops.shape(copy, 130, 30, 41, 37, 7, INK)
+            }
+            (kind == 1) {
+                shaping_ops.rounded_added(frame, [20, 20, 90, 60], [12, 12, 12, 12], INK, 2)
+                shapes_ops.shape_ring(copy, 20, 20, 90, 60, 12, 2, INK)
+            }
+            (kind == 2) {
+                shaping_ops.shadow_added(frame, [40, 40, 90, 60], [12, 12, 12, 12], 12, SHADOW)
+                shapes_ops.shape_soft_shadow(copy, 40, 40, 90, 60, 12, 12, SHADE)
+            }
+            {
+                shaping_ops.gradient_added(frame, [20, 20, 90, 60], [12, 12, 12, 12], BAND, 10)
+                shapes_ops.inner_shadow(copy, 20, 20, 90, 12, 10, SHADE)
+                checked = [32, 20, 66, 10]
+            }
+        }
+        exam.confirms("{name}: кадр исполнен за срок", framing_ops.frame_sent(node, frame))
+        @result = trial.spread(canvas.view, mirror.view, checked)
+        @far = group.get(result, 0)
+        @worst = group.get(result, 1)
+        io.show("{name}: точек вне ±1 — {far}, наибольшее расхождение — {worst}")
+        exam.confirms("{name}: расхождение с shapes не больше {allowed}", (worst <= allowed))
+        (kind == 0) {
+            exam.equal("заливка: внутри фигуры (без краёв и углов) — расхождение 0", group.get(trial.spread(canvas.view, mirror.view, [34, 22, 62, 56]), 1), 0)
+        }
+    }
+    @radii = [0, 4, 12, 24]
+    @quarters = [[20, 20, 45, 30], [65, 20, 45, 30], [65, 50, 45, 30], [20, 50, 45, 30]]
+    drum (WIDE * TALL) {
+        mem.store32(address.from(canvas.view), usize.from(beat * PIXEL), u32.from(BACK))
+    }
+    shaping_ops.rounded_added(frame, [20, 20, 90, 60], radii, INK, 0)
+    exam.confirms("четыре радиуса: кадр исполнен за срок", framing_ops.frame_sent(node, frame))
+    drum (radii) {
+        @corner = group.get(radii, beat)
+        graphics_ops.gfx_cpu_fill(copy, 0, 0, WIDE, TALL, BACK)
+        shapes_ops.shape(copy, 20, 20, 90, 60, corner, INK)
+        @result = trial.spread(canvas.view, mirror.view, group.get(quarters, beat))
+        @worst = group.get(result, 1)
+        io.show("четыре радиуса: угол {beat} (r = {corner}) — наибольшее расхождение {worst}")
+        exam.confirms("четыре радиуса: угол r = {corner} против shape — не больше {EDGE_WORST}", (worst <= EDGE_WORST))
+    }
+    drum (WIDE * TALL) {
+        mem.store32(address.from(canvas.view), usize.from(beat * PIXEL), u32.from(BACK))
+    }
+    graphics_ops.gfx_cpu_fill(copy, 0, 0, WIDE, TALL, BACK)
+    framing_ops.box_added(frame, 10, 10, 120, 80, SHADE + 3355443)
+    graphics_ops.gfx_cpu_fill(copy, 10, 10, 120, 80, SHADE + 3355443)
+    shaping_ops.rounded_added(frame, [20, 20, 90, 60], [12, 12, 12, 12], INK, 0)
+    shapes_ops.shape(copy, 20, 20, 90, 60, 12, INK)
+    framing_ops.box_added(frame, 60, 40, 30, 20, SHADE + 255)
+    graphics_ops.gfx_cpu_fill(copy, 60, 40, 30, 20, SHADE + 255)
+    exam.confirms("смесь: коробка, фигура, коробка — одной порцией за срок", framing_ops.frame_sent(node, frame))
+    @mixed = trial.spread(canvas.view, mirror.view, [0, 0, WIDE, TALL])
+    @mixed_worst = group.get(mixed, 1)
+    io.show("смесь: наибольшее расхождение {mixed_worst}")
+    exam.confirms("смесь: порядок сохранён — расхождение только у краёв фигуры", (mixed_worst <= EDGE_WORST))
+    exam.equal("смесь: верхняя коробка поверх фигуры — точно", group.get(trial.spread(canvas.view, mirror.view, [60, 40, 30, 20]), 1), 0)
+    framing_ops.free_frame(node, frame)
+    out exam.done()
+}

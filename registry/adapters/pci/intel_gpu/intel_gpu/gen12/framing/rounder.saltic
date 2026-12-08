@@ -1,0 +1,375 @@
+-- intel_gpu/gen12/framing/rounder — фигуры кадра по расстоянию до края (8г, 8д): скруглённый
+-- прямоугольник — четыре четверти RECTLIST со своим радиусом угла (ветвлений нет); круг — k = 0,
+-- r — половина меньшей стороны. Шейдер точек один: p — место точки (атрибут 0, линейно),
+-- q = |p − c| − k, d = |max(q, 0)| + min(max(qx, qy), 0) − r; покрытие c = sat(base − d·inv) −
+-- sat(base − (d + ring)·inv) (заливка: ring огромное; рамка: толщина; тень: base 1, inv 1/blur);
+-- дуга (как shapes.arc, без сглаживания): s1 = f × (p − c), s2 = (p − c) × l (f, l — края по
+-- таблице синусов вызывающего, ×1/1024), m = sat(4096·s + 1); до 180° — min, больше — max
+-- (выбор по знаку f × l), нет краёв — m = 1; полоса сверху g = sat(1 − (py − top)·invd);
+-- альфа = A·c·m·g + 1 − 2^(B·c·m·log2 om) — второе у тени (слои shapes альфы a, om = 1 − a;
+-- у прочих B = 0, om = 1; у тени A = 0). LOG — log2, EXP у карты — 2^x (том 2b «MathFC»
+-- основание не называет; на карте EXP(−1) = 0,5). Атрибуты 1…5 — постоянные (SBE DW2), том 9
+-- «PS Thread Payload»: атрибут k — r(4 + 2k), x a1/a2/a0 — .0/.1/.3, y — .4/.5/.7, z, w — в
+-- следующем. math (SQT, LOG, EXP) — без порядка: @1 и жетон (DualInfo) и sync.nop перед чтением.
+--
+-- Вершина — 22 float (pipeline.shaped, шаг 88): x, y | cx, cy, kx, ky | r, base, inv, ring |
+--     R, G, B, A (0…1) | top, invd, B, om | fx, fy, lx, ly
+-- Rounder — float_of(a, b) -> биты float32 a / b к ближнему (b > 0); shape_kernel() -> слова
+--     шейдера; figure_written(view, at, place, radii, color, look) / circle_written(view, at,
+--     place, color, look) -> вершин записано (12): place [x, y, w, h], radii [tl, tr, br, bl];
+--     look — [base, inv, ring, top, invd, B, om, grow, fx, fy, lx, ly] битами float, кроме grow
+-- fill_look(ring) / shadow_look(blur, alpha) / band_look(top, depth) -> look заливки (ring 0)
+--     или рамки, тени (alpha — слоя) и полосы сверху; arc_look(look, bounds) -> look с дугой:
+--     bounds [fx, fy, lx, ly] ×1024 (как sine у shapes), [] — без дуги
+-- Внутри: arc_steps(xe) — маска дуги; corner_written(view, at, spot, tail) — три вершины
+--     четверти spot [лево, верх, право, низ] с tail (20 слов); tail_end(color, look) — 12 слов
+
+use core.mem
+use core.group
+use core.usize
+use core.u32
+use core.address
+use registry.machines.gpu.intel_xe.intel_xe
+use registry.machines.gpu.intel_xe.intel_xe.registers
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+use registry.machines.gpu.intel_xe.intel_xe.math
+use registry.machines.gpu.intel_xe.intel_xe.send
+use registry.machines.gpu.intel_xe.intel_xe.order
+
+VERTEX_BYTES = 88
+QUARTERS = 4
+CORNERS = 3
+POSITION = 4
+CENTER = 6
+SPAN = 7
+ROUND = 8
+WIDTH = 9
+COLOR = 10
+TINT = 11
+BAND = 12
+GLOW = 13
+ARC = 14
+ARC_END = 15
+BARY_ONE = 2
+BARY_TWO = 3
+PX = 20
+PY = 21
+QX = 22
+QY = 23
+MX = 24
+MY = 25
+SQUARES = 26
+LENGTH = 27
+INNER = 28
+DISTANCE = 29
+FIRST = 30
+SECOND = 31
+GRADE = 32
+LINEAR = 33
+POWER = 34
+LAYERS = 35
+DX = 36
+DY = 37
+ARC_FIRST = 38
+ARC_LAST = 39
+MASK_LOW = 40
+MASK_HIGH = 41
+TURN = 42
+OUTPUT = 112
+ROOTED = 2
+RAISED = 3
+LOGGED = 4
+FAR = 1000000
+SCALE = 1166016512
+TURN_SCALE = 3414163456
+ARC_UNIT = 1024
+ZERO = 0
+ONE = 1065353216
+MANTISSA = 8388608
+DOUBLE_MANTISSA = 16777216
+SIGN = 2147483648
+BIAS = 150
+
+Rounder = Box {
+    order_ops = Order {}
+
+    skill float_of(a, b) {
+        (a == 0) {
+            out 0
+        }
+        @sign = 0
+        @top = a
+        (top < 0) {
+            sign = SIGN
+            top = 0 - top
+        }
+        @bottom = b
+        @shift = 0
+        always {
+            (top >= bottom * MANTISSA) {
+                leave
+            }
+            top = top * 2
+            shift = shift + 1
+        }
+        always {
+            (top < bottom * DOUBLE_MANTISSA) {
+                leave
+            }
+            bottom = bottom * 2
+            shift = shift - 1
+        }
+        @mantissa = (top + bottom / 2) / bottom
+        (mantissa >= DOUBLE_MANTISSA) {
+            mantissa = mantissa / 2
+            shift = shift - 1
+        }
+        out sign + (BIAS - shift) * MANTISSA + mantissa - MANTISSA
+    }
+
+    skill shape_kernel() {
+        @xe = intel_xe.Assembler {}
+        @f = registers.F
+        @steps = []
+        steps = group.add(steps, xe.alu(instruction.MAD, xe.vector(PX, f), [xe.scalar(POSITION, 12, f), xe.vector(BARY_ONE, f), xe.scalar(POSITION, 0, f)], order_ops.after(0)))
+        steps = group.add(steps, xe.alu(instruction.MAD, xe.vector(PX, f), [xe.vector(PX, f), xe.vector(BARY_TWO, f), xe.scalar(POSITION, 4, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MAD, xe.vector(PY, f), [xe.scalar(POSITION, 28, f), xe.vector(BARY_ONE, f), xe.scalar(POSITION, 16, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MAD, xe.vector(PY, f), [xe.vector(PY, f), xe.vector(BARY_TWO, f), xe.scalar(POSITION, 20, f)], order_ops.after(1)))
+        @cx = xe.scalar(CENTER, 12, f)
+        cx.negative = yes
+        @cy = xe.scalar(CENTER, 28, f)
+        cy.negative = yes
+        @kx = xe.scalar(SPAN, 12, f)
+        kx.negative = yes
+        @ky = xe.scalar(SPAN, 28, f)
+        ky.negative = yes
+        @dx = xe.vector(DX, f)
+        dx.absolute = yes
+        @dy = xe.vector(DY, f)
+        dy.absolute = yes
+        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(DX, f), [xe.vector(PX, f), cx], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(QX, f), [dx, kx], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(DY, f), [xe.vector(PY, f), cy], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(QY, f), [dy, ky], order_ops.after(1)))
+        @wider = xe.vector(MX, f)
+        wider.condition = instruction.GREATER_EQUAL
+        steps = group.add(steps, xe.alu(instruction.SEL, wider, [xe.vector(QX, f), xe.constant(ZERO, f)], order_ops.after(1)))
+        @taller = xe.vector(MY, f)
+        taller.condition = instruction.GREATER_EQUAL
+        steps = group.add(steps, xe.alu(instruction.SEL, taller, [xe.vector(QY, f), xe.constant(ZERO, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MUL, xe.vector(SQUARES, f), [xe.vector(MX, f), xe.vector(MX, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MAD, xe.vector(SQUARES, f), [xe.vector(SQUARES, f), xe.vector(MY, f), xe.vector(MY, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.math(math.SQRT, xe.vector(LENGTH, f), [xe.vector(SQUARES, f)], order_ops.paired(1, ROOTED)))
+        @larger = xe.vector(INNER, f)
+        larger.condition = instruction.GREATER_EQUAL
+        steps = group.add(steps, xe.alu(instruction.SEL, larger, [xe.vector(QX, f), xe.vector(QY, f)], order_ops.after(1)))
+        @smaller = xe.vector(INNER, f)
+        smaller.condition = instruction.LESS
+        steps = group.add(steps, xe.alu(instruction.SEL, smaller, [xe.vector(INNER, f), xe.constant(ZERO, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.sync_op(order.SYNC_NOP, order_ops.written(ROOTED)))
+        @radius = xe.scalar(ROUND, 12, f)
+        radius.negative = yes
+        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(DISTANCE, f), [xe.vector(LENGTH, f), xe.vector(INNER, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(DISTANCE, f), [xe.vector(DISTANCE, f), radius], order_ops.after(1)))
+        @inverse = xe.scalar(WIDTH, 12, f)
+        inverse.negative = yes
+        @outer = xe.vector(FIRST, f)
+        outer.saturated = yes
+        steps = group.add(steps, xe.alu(instruction.MAD, outer, [xe.scalar(ROUND, 28, f), xe.vector(DISTANCE, f), inverse], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(SECOND, f), [xe.vector(DISTANCE, f), xe.scalar(WIDTH, 28, f)], order_ops.after(1)))
+        @inside = xe.vector(SECOND, f)
+        inside.saturated = yes
+        steps = group.add(steps, xe.alu(instruction.MAD, inside, [xe.scalar(ROUND, 28, f), xe.vector(SECOND, f), inverse], order_ops.after(1)))
+        @taken = xe.vector(SECOND, f)
+        taken.negative = yes
+        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(FIRST, f), [xe.vector(FIRST, f), taken], order_ops.after(1)))
+        steps = group.concat(steps, arc_steps(xe))
+        @top = xe.scalar(BAND, 12, f)
+        top.negative = yes
+        @fade = xe.scalar(BAND, 28, f)
+        fade.negative = yes
+        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(GRADE, f), [xe.vector(PY, f), top], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MUL, xe.vector(GRADE, f), [xe.vector(GRADE, f), fade], order_ops.after(1)))
+        @graded = xe.vector(GRADE, f)
+        graded.saturated = yes
+        steps = group.add(steps, xe.alu(instruction.ADD, graded, [xe.vector(GRADE, f), xe.constant(ONE, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MUL, xe.vector(LINEAR, f), [xe.vector(FIRST, f), xe.vector(GRADE, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MUL, xe.vector(LINEAR, f), [xe.vector(LINEAR, f), xe.scalar(TINT, 28, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.math(math.LOG, xe.vector(LAYERS, f), [xe.scalar(GLOW, 28, f)], order_ops.token(LOGGED)))
+        steps = group.add(steps, xe.alu(instruction.MUL, xe.vector(POWER, f), [xe.vector(FIRST, f), xe.scalar(GLOW, 12, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.sync_op(order.SYNC_NOP, order_ops.written(LOGGED)))
+        steps = group.add(steps, xe.alu(instruction.MUL, xe.vector(POWER, f), [xe.vector(POWER, f), xe.vector(LAYERS, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.math(math.EXP, xe.vector(POWER, f), [xe.vector(POWER, f)], order_ops.paired(1, RAISED)))
+        steps = group.add(steps, xe.sync_op(order.SYNC_NOP, order_ops.written(RAISED)))
+        @raised = xe.vector(POWER, f)
+        raised.negative = yes
+        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(POWER, f), [raised, xe.constant(ONE, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(OUTPUT + 3, f), [xe.vector(LINEAR, f), xe.vector(POWER, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(OUTPUT, f), [xe.scalar(COLOR, 12, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(OUTPUT + 1, f), [xe.scalar(COLOR, 28, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(OUTPUT + 2, f), [xe.scalar(TINT, 12, f)], order_ops.after(1)))
+        @write = send.Note {
+            sfid = send.SFID_RENDER,
+            function = send.TARGET_WRITE + send.TARGET_SIMD8 + send.LAST_TARGET,
+            mlen = 4,
+            payload = OUTPUT,
+            ending = yes,
+            conditional = yes
+        }
+        out xe.assemble(group.add(steps, xe.mail(write, order_ops.after(1))))
+    }
+
+    skill arc_steps(xe) {
+        @f = registers.F
+        @steps = []
+        @rows = [[ARC_FIRST, DY, DX, ARC, 12, ARC, 28], [ARC_LAST, DX, DY, ARC_END, 28, ARC_END, 12]]
+        drum (rows) {
+            @row = group.get(rows, beat)
+            @made = group.get(row, 0)
+            @along = xe.scalar(group.get(row, 5), group.get(row, 6), f)
+            steps = group.add(steps, xe.alu(instruction.MUL, xe.vector(made, f), [xe.vector(group.get(row, 2), f), along], order_ops.after(1)))
+            @taken = xe.vector(made, f)
+            taken.negative = yes
+            steps = group.add(steps, xe.alu(instruction.MAD, xe.vector(made, f), [taken, xe.vector(group.get(row, 1), f), xe.scalar(group.get(row, 3), group.get(row, 4), f)], order_ops.after(1)))
+            steps = group.add(steps, xe.alu(instruction.MUL, xe.vector(made, f), [xe.vector(made, f), xe.constant(SCALE, f)], order_ops.after(1)))
+            @kept = xe.vector(made, f)
+            kept.saturated = yes
+            steps = group.add(steps, xe.alu(instruction.ADD, kept, [xe.vector(made, f), xe.constant(ONE, f)], order_ops.after(1)))
+        }
+        @low = xe.vector(MASK_LOW, f)
+        low.condition = instruction.LESS
+        steps = group.add(steps, xe.alu(instruction.SEL, low, [xe.vector(ARC_FIRST, f), xe.vector(ARC_LAST, f)], order_ops.after(1)))
+        @high = xe.vector(MASK_HIGH, f)
+        high.condition = instruction.GREATER_EQUAL
+        steps = group.add(steps, xe.alu(instruction.SEL, high, [xe.vector(ARC_FIRST, f), xe.vector(ARC_LAST, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MUL, xe.vector(TURN, f), [xe.scalar(ARC, 28, f), xe.scalar(ARC_END, 12, f)], order_ops.after(1)))
+        @turned = xe.vector(TURN, f)
+        turned.negative = yes
+        steps = group.add(steps, xe.alu(instruction.MAD, xe.vector(TURN, f), [turned, xe.scalar(ARC, 12, f), xe.scalar(ARC_END, 28, f)], order_ops.after(1)))
+        @wide = xe.vector(TURN, f)
+        wide.saturated = yes
+        steps = group.add(steps, xe.alu(instruction.MUL, wide, [xe.vector(TURN, f), xe.constant(TURN_SCALE, f)], order_ops.after(1)))
+        @lowest = xe.vector(MASK_LOW, f)
+        lowest.negative = yes
+        steps = group.add(steps, xe.alu(instruction.ADD, xe.vector(MASK_HIGH, f), [xe.vector(MASK_HIGH, f), lowest], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MAD, xe.vector(MASK_LOW, f), [xe.vector(MASK_LOW, f), xe.vector(TURN, f), xe.vector(MASK_HIGH, f)], order_ops.after(1)))
+        out group.add(steps, xe.alu(instruction.MUL, xe.vector(FIRST, f), [xe.vector(FIRST, f), xe.vector(MASK_LOW, f)], order_ops.after(1)))
+    }
+
+    skill corner_written(view, at, spot, tail) {
+        @left = group.get(spot, 0)
+        @upper = group.get(spot, 1)
+        @right = group.get(spot, 2)
+        @lower = group.get(spot, 3)
+        @points = [[right, lower], [left, lower], [left, upper]]
+        drum (points) {
+            @point = group.get(points, beat)
+            @base = at + beat * VERTEX_BYTES
+            mem.store32(address.from(view), usize.from(base), u32.from(float_of(group.get(point, 0), 1)))
+            mem.store32(address.from(view), usize.from(base + 4), u32.from(float_of(group.get(point, 1), 1)))
+            @row = beat
+            drum (tail) {
+                mem.store32(address.from(view), usize.from(at + row * VERTEX_BYTES + 8 + beat * 4), u32.from(group.get(tail, beat)))
+            }
+        }
+        out none
+    }
+
+    skill figure_written(view, at, place, radii, color, look) {
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        @w = group.get(place, 2)
+        @h = group.get(place, 3)
+        @grow = group.get(look, 7)
+        @limit = w
+        (h < limit) {
+            limit = h
+        }
+        @middle_x = x + w / 2
+        @middle_y = y + h / 2
+        @spots = [[x - grow, y - grow, middle_x, middle_y], [middle_x, y - grow, x + w + grow, middle_y], [middle_x, middle_y, x + w + grow, y + h + grow], [x - grow, middle_y, middle_x, y + h + grow]]
+        @rest = tail_end(color, look)
+        drum (QUARTERS) {
+            @r = group.get(radii, beat)
+            (r * 2 > limit) {
+                r = limit / 2
+            }
+            (r < 0) {
+                r = 0
+            }
+            @tail = [float_of(2 * x + w, 2), float_of(2 * y + h, 2), float_of(w - 2 * r, 2), float_of(h - 2 * r, 2), float_of(r, 1), group.get(look, 0), group.get(look, 1), group.get(look, 2)]
+            corner_written(view, at + beat * CORNERS * VERTEX_BYTES, group.get(spots, beat), group.concat(tail, rest))
+        }
+        out QUARTERS * CORNERS
+    }
+
+    skill tail_end(color, look) {
+        @alpha = float_of(color / 16777216 % 256, 255)
+        ((group.get(look, 5) == 0) == no) {
+            alpha = 0
+        }
+        @made = [float_of(color / 65536 % 256, 255), float_of(color / 256 % 256, 255), float_of(color % 256, 255), alpha]
+        made = group.concat(made, [group.get(look, 3), group.get(look, 4), group.get(look, 5), group.get(look, 6)])
+        out group.concat(made, [group.get(look, 8), group.get(look, 9), group.get(look, 10), group.get(look, 11)])
+    }
+
+    skill circle_written(view, at, place, color, look) {
+        @x = group.get(place, 0)
+        @y = group.get(place, 1)
+        @w = group.get(place, 2)
+        @h = group.get(place, 3)
+        @size = w
+        (h < size) {
+            size = h
+        }
+        @grow = group.get(look, 7) + 1
+        @middle_x = x + w / 2
+        @middle_y = y + h / 2
+        @left = middle_x - size / 2 - grow
+        @upper = middle_y - size / 2 - grow
+        @right = middle_x + size / 2 + grow
+        @lower = middle_y + size / 2 + grow
+        @spots = [[left, upper, middle_x, middle_y], [middle_x, upper, right, middle_y], [middle_x, middle_y, right, lower], [left, middle_y, middle_x, lower]]
+        @tail = [float_of(2 * x + w, 2), float_of(2 * y + h, 2), 0, 0, float_of(size, 2), group.get(look, 0), group.get(look, 1), group.get(look, 2)]
+        tail = group.concat(tail, tail_end(color, look))
+        drum (QUARTERS) {
+            corner_written(view, at + beat * CORNERS * VERTEX_BYTES, group.get(spots, beat), tail)
+        }
+        out QUARTERS * CORNERS
+    }
+
+    skill arc_look(look, bounds) {
+        (group.count(bounds) < 4) {
+            out look
+        }
+        @made = group.slice(look, 0, 8)
+        drum (4) {
+            made = group.add(made, float_of(group.get(bounds, beat), ARC_UNIT))
+        }
+        out made
+    }
+
+    skill fill_look(ring) {
+        @edge = float_of(FAR, 1)
+        (ring > 0) {
+            edge = float_of(ring, 1)
+        }
+        out [float_of(1, 2), ONE, edge, float_of(0 - FAR, 1), 0, 0, ONE, 0, 0, 0, 0, 0]
+    }
+
+    skill shadow_look(blur, alpha) {
+        @soft = blur
+        (soft < 1) {
+            soft = 1
+        }
+        out [ONE, float_of(1, soft), float_of(FAR, 1), float_of(0 - FAR, 1), 0, float_of(soft, 1), float_of(255 - alpha, 255), soft, 0, 0, 0, 0]
+    }
+
+    skill band_look(top, depth) {
+        @deep = depth
+        (deep < 1) {
+            deep = 1
+        }
+        out [float_of(1, 2), ONE, float_of(FAR, 1), float_of(2 * top + 1, 2), float_of(1, deep), 0, ONE, 0, 0, 0, 0, 0]
+    }
+}

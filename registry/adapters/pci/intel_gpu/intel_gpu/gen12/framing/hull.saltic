@@ -1,0 +1,148 @@
+-- intel_gpu/gen12/framing/hull — выпуклый многоугольник кадра (шаг 8е: тело линии и наконечник
+-- стрелки, как uiengine atoms/lines.line_convex): до четырёх краёв, у каждого — уравнение
+-- s = a·x + b·y + c — расстояние центра точки до края внутрь, в точках (a = −ey / len,
+-- b = ex / len, c = (ey·x0 − ex·y0) / (len·SUB) по тем же числам, что у процессора: углы в
+-- 1/SUB точки, len — целый корень). Покрытие = sat(min(s0…s3) + ½) — как «доля по расстоянию
+-- до каждого края» у line_convex (там — с шагом 1/16). Многоугольник рисуется одним RECTLIST
+-- по рамке углов с запасом в точку (вне — покрытие 0). Вершина — тот же формат 88 байт, что у
+-- фигур (pipeline.shaped): атрибут 1 — [a0, b0, c0, a1], 2 — [b1, c1, a2, b2], 3 — [c2, a3, b3,
+-- c3], 4 — цвет R, G, B, A (0…1), 5 — нули; атрибуты 1…5 — постоянные (том 9 «PS Thread
+-- Payload»: атрибут k — r(4 + 2k), a0 x — .3, y — .7).
+--
+-- Hull — hull_kernel() -> слова шейдера точек; hull_written(view, at, points, color) -> вершин
+--     записано (3; 0 — площадь 0): points [[x, y], …] в 1/SUB точки по кругу, 3 или 4 угла;
+--     TooManyCorners — больше четырёх
+-- SUB — доля точки у углов
+
+use core.mem
+use core.num
+use core.group
+use core.usize
+use core.u32
+use core.address
+use registry.machines.gpu.intel_xe.intel_xe
+use registry.machines.gpu.intel_xe.intel_xe.registers
+use registry.machines.gpu.intel_xe.intel_xe.instruction
+use registry.machines.gpu.intel_xe.intel_xe.send
+use registry.machines.gpu.intel_xe.intel_xe.order
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.framing.rounder
+
+SUB = 16
+EDGES = 4
+POSITION = 4
+FIRST_EDGES = 6
+COLOR = 12
+TINT = 13
+BARY_ONE = 2
+BARY_TWO = 3
+PX = 20
+PY = 21
+SIDE = 22
+LEAST = 26
+OUTPUT = 112
+HALF = 1056964608
+
+Hull = Box {
+    order_ops = Order {},
+    rounder_ops = Rounder {}
+
+    skill hull_kernel() {
+        @xe = intel_xe.Assembler {}
+        @f = registers.F
+        @steps = []
+        steps = group.add(steps, xe.alu(instruction.MAD, xe.vector(PX, f), [xe.scalar(POSITION, 12, f), xe.vector(BARY_ONE, f), xe.scalar(POSITION, 0, f)], order_ops.after(0)))
+        steps = group.add(steps, xe.alu(instruction.MAD, xe.vector(PX, f), [xe.vector(PX, f), xe.vector(BARY_TWO, f), xe.scalar(POSITION, 4, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MAD, xe.vector(PY, f), [xe.scalar(POSITION, 28, f), xe.vector(BARY_ONE, f), xe.scalar(POSITION, 16, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MAD, xe.vector(PY, f), [xe.vector(PY, f), xe.vector(BARY_TWO, f), xe.scalar(POSITION, 20, f)], order_ops.after(1)))
+        drum (EDGES) {
+            @slot = beat * 3
+            @a = xe.scalar(FIRST_EDGES + slot / 2, slot % 2 * 16 + 12, f)
+            @b = xe.scalar(FIRST_EDGES + (slot + 1) / 2, (slot + 1) % 2 * 16 + 12, f)
+            @c = xe.scalar(FIRST_EDGES + (slot + 2) / 2, (slot + 2) % 2 * 16 + 12, f)
+            steps = group.add(steps, xe.alu(instruction.MAD, xe.vector(SIDE + beat, f), [c, xe.vector(PX, f), a], order_ops.after(1)))
+            steps = group.add(steps, xe.alu(instruction.MAD, xe.vector(SIDE + beat, f), [xe.vector(SIDE + beat, f), xe.vector(PY, f), b], order_ops.after(1)))
+        }
+        @least = xe.vector(LEAST, f)
+        least.condition = instruction.LESS
+        steps = group.add(steps, xe.alu(instruction.SEL, least, [xe.vector(SIDE, f), xe.vector(SIDE + 1, f)], order_ops.after(1)))
+        drum (2) {
+            @lower = xe.vector(LEAST, f)
+            lower.condition = instruction.LESS
+            steps = group.add(steps, xe.alu(instruction.SEL, lower, [xe.vector(LEAST, f), xe.vector(SIDE + 2 + beat, f)], order_ops.after(1)))
+        }
+        @covered = xe.vector(LEAST, f)
+        covered.saturated = yes
+        steps = group.add(steps, xe.alu(instruction.ADD, covered, [xe.vector(LEAST, f), xe.constant(HALF, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MUL, xe.vector(OUTPUT + 3, f), [xe.vector(LEAST, f), xe.scalar(TINT, 28, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(OUTPUT, f), [xe.scalar(COLOR, 12, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(OUTPUT + 1, f), [xe.scalar(COLOR, 28, f)], order_ops.after(1)))
+        steps = group.add(steps, xe.alu(instruction.MOV, xe.vector(OUTPUT + 2, f), [xe.scalar(TINT, 12, f)], order_ops.after(1)))
+        @write = send.Note {
+            sfid = send.SFID_RENDER,
+            function = send.TARGET_WRITE + send.TARGET_SIMD8 + send.LAST_TARGET,
+            mlen = 4,
+            payload = OUTPUT,
+            ending = yes,
+            conditional = yes
+        }
+        out xe.assemble(group.add(steps, xe.mail(write, order_ops.after(1))))
+    }
+
+    skill hull_written(view, at, points, color) {
+        @count = group.count(points)
+        (count > EDGES) {
+            out error.TooManyCorners
+        }
+        @area = 0
+        drum (count) {
+            @p = group.get(points, beat)
+            @q = group.get(points, (beat + 1) % count)
+            area = area + group.get(p, 0) * group.get(q, 1) - group.get(p, 1) * group.get(q, 0)
+        }
+        (area == 0) {
+            out 0
+        }
+        @sign = 1
+        (area < 0) {
+            sign = -1
+        }
+        @sides = []
+        @left = group.get(group.get(points, 0), 0)
+        @right = left
+        @top = group.get(group.get(points, 0), 1)
+        @bottom = top
+        drum (count) {
+            @p = group.get(points, beat)
+            @q = group.get(points, (beat + 1) % count)
+            @ex = (group.get(q, 0) - group.get(p, 0)) * sign
+            @ey = (group.get(q, 1) - group.get(p, 1)) * sign
+            @length = num.root(ex * ex + ey * ey)
+            (length > 0) {
+                sides = group.concat(sides, [rounder_ops.float_of(0 - ey, length), rounder_ops.float_of(ex, length), rounder_ops.float_of(ey * group.get(p, 0) - ex * group.get(p, 1), length * SUB)])
+            }
+            (group.get(p, 0) < left) {
+                left = group.get(p, 0)
+            }
+            (group.get(p, 0) > right) {
+                right = group.get(p, 0)
+            }
+            (group.get(p, 1) < top) {
+                top = group.get(p, 1)
+            }
+            (group.get(p, 1) > bottom) {
+                bottom = group.get(p, 1)
+            }
+        }
+        @last = group.slice(sides, group.count(sides) - 3, group.count(sides))
+        always {
+            (group.count(sides) >= EDGES * 3) {
+                leave
+            }
+            sides = group.concat(sides, last)
+        }
+        @tail = group.concat(sides, [rounder_ops.float_of(color / 65536 % 256, 255), rounder_ops.float_of(color / 256 % 256, 255), rounder_ops.float_of(color % 256, 255), rounder_ops.float_of(color / 16777216 % 256, 255), 0, 0, 0, 0])
+        @spot = [(left + 65536 * SUB) / SUB - 65536 - 1, (top + 65536 * SUB) / SUB - 65536 - 1, (right + 65536 * SUB) / SUB - 65536 + 2, (bottom + 65536 * SUB) / SUB - 65536 + 2]
+        rounder_ops.corner_written(view, at, spot, tail)
+        out 3
+    }
+}

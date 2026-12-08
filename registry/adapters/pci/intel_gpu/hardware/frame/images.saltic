@@ -1,0 +1,136 @@
+-- hardware/frame/images — проверка железа (не страж: прогон — just hardware): картинка RGBA кадра
+-- (шаг 8ж, gen12/framing/paster через Framing.image_placed / image_added).
+-- Растр 40 × 30 в формате кэша Attacus (цвет уже умножен на долю, старший байт —
+-- прозрачность) с переливом цвета и прозрачности кладётся в атлас кадра один раз и переносится
+-- на цель дважды (два места); эталон — graphics.canvas_copy с прозрачностью (цвет + под ним ×
+-- прозрачность / 255, к ближнему) — допуск ±1 (видеокарта смешивает во float). Растяжение:
+-- непрозрачная точка 1 × 1 растянута на 20 × 20 (linear по одной точке — тот же цвет) — точно.
+-- Нет видеокарты Intel — честный пропуск.
+--
+-- Trial — spread(view, mirror) -> [точек вне ±1, наибольшее расхождение по каналу]
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.u32
+use core.usize
+use core.address
+use core.group
+use craft.mantis
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.framing
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.shaping
+use registry.libraries.graphics.draw.graphics.graphics
+
+WIDE = 160
+TALL = 120
+PIXEL = 4
+BACK = 4280295456
+SIDE_X = 40
+SIDE_Y = 30
+SOLID = 26559
+
+Trial = Box {
+    skill spread(view, mirror) {
+        @far = 0
+        @worst = 0
+        drum (WIDE * TALL) {
+            @at = usize.from(beat * PIXEL)
+            @got = num.from(mem.load32(address.from(view), at))
+            @want = num.from(mem.load32(address.from(mirror), at))
+            @step = 1
+            @most = 0
+            drum (3) {
+                @gap = got / step % 256 - want / step % 256
+                (gap < 0) {
+                    gap = 0 - gap
+                }
+                (gap > most) {
+                    most = gap
+                }
+                step = step * 256
+            }
+            (most > 1) {
+                far = far + 1
+            }
+            (most > worst) {
+                worst = most
+            }
+        }
+        out [far, worst]
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = Trial {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @framing_ops = framing.Framing {}
+    @shaping_ops = shaping.Shaping {}
+    @graphics_ops = graphics.Graphics {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @canvas = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    @mirror = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    @source = gpu_ops.buffer(node, SIDE_X * SIDE_Y * PIXEL)
+    @dot = gpu_ops.buffer(node, PIXEL)
+    drum (SIDE_X * SIDE_Y) {
+        @x = beat % SIDE_X
+        @y = beat / SIDE_X
+        @clear = (x * 255 / (SIDE_X - 1) + y * 3) % 256
+        @keep = 255 - clear
+        @red = 255 * keep / 255
+        @green = (y * 8) * keep / 255
+        @blue = (x * 6) * keep / 255
+        mem.store32(address.from(source.view), usize.from(beat * PIXEL), u32.from(clear * 16777216 + red * 65536 + green * 256 + blue))
+    }
+    mem.store32(address.from(dot.view), usize.from(0), u32.from(SOLID))
+    @target = intel_gpu.Surface {
+        at = canvas.at,
+        pitch = WIDE * PIXEL,
+        width = WIDE,
+        height = TALL
+    }
+    @copy = graphics.Screen {
+        width = WIDE,
+        height = TALL,
+        stride = WIDE,
+        format = graphics.FORMAT_BGR,
+        memory = mirror.view,
+        vsync = no
+    }
+    @from = graphics.Screen {
+        width = SIDE_X,
+        height = SIDE_Y,
+        stride = SIDE_X,
+        format = graphics.FORMAT_BGR,
+        memory = source.view,
+        vsync = no
+    }
+    drum (WIDE * TALL) {
+        mem.store32(address.from(canvas.view), usize.from(beat * PIXEL), u32.from(BACK))
+    }
+    graphics_ops.gfx_cpu_fill(copy, 0, 0, WIDE, TALL, BACK)
+    @frame = framing_ops.frame_open(node, target)
+    @spot = framing_ops.image_placed(frame, source.view, SIDE_X, SIDE_X, SIDE_Y)
+    @pixel = framing_ops.image_placed(frame, dot.view, 1, 1, 1)
+    exam.equal("растр в атласе с угла 0, 0, точка — после него с запасом в точку", [spot, pixel], [[0, 0, SIDE_X, SIDE_Y], [SIDE_X + 1, 0, 1, 1]])
+    framing_ops.image_added(frame, spot, [10, 10, SIDE_X, SIDE_Y])
+    graphics_ops.canvas_copy(from, copy, [0, 0, SIDE_X, SIDE_Y], [10, 10], yes)
+    framing_ops.image_added(frame, spot, [70, 50, SIDE_X, SIDE_Y])
+    graphics_ops.canvas_copy(from, copy, [0, 0, SIDE_X, SIDE_Y], [70, 50], yes)
+    framing_ops.image_added(frame, pixel, [100, 60, 20, 20])
+    graphics_ops.gfx_cpu_fill(copy, 100, 60, 20, 20, SOLID)
+    exam.confirms("картинки: кадр исполнен за срок", framing_ops.frame_sent(node, frame))
+    @result = trial.spread(canvas.view, mirror.view)
+    @worst = group.get(result, 1)
+    io.show("картинки: наибольшее расхождение {worst}")
+    exam.equal("картинки: точек вне ±1 против canvas_copy (и точки, растянутой на 20 × 20)", group.get(result, 0), 0)
+    framing_ops.free_frame(node, frame)
+    out exam.done()
+}

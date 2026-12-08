@@ -25,6 +25,10 @@ use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.state
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.setup.pipeline
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.blend
 use registry.adapters.pci.intel_gpu.intel_gpu.gen12.drawing.texture
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.framing.framer
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.framing.rounder
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.framing.paster
+use registry.adapters.pci.intel_gpu.intel_gpu.gen12.framing.hull
 
 INK = 3225460991
 
@@ -116,6 +120,29 @@ program() {
     @mem = State {}
     @over = Blend {}
     @tex = Texture {}
+    @framer_ops = Framer {}
+    @rounder_ops = Rounder {}
+    @paster_ops = Paster {}
+    @glyph_words = paster_ops.glyph_kernel()
+    exam.equal("шейдер буквы (8з): 4 mad u, v, send сэмплеру (жетон), 6 mad цвета по вершинам, mov альфы — ждёт запись жетона (.dst), sendc — 13 команд; mov 61h", [group.count(glyph_words), group.get(glyph_words, 44) % 128, group.get(glyph_words, 44) / 256 % 256], [52, 97, 33])
+    @hull_ops = Hull {}
+    @hull_words = hull_ops.hull_kernel()
+    @hull_codes = []
+    drum (3) {
+        @at = (12 + beat) * 4
+        hull_codes = group.add(hull_codes, [group.get(hull_words, at) % 128, group.get(hull_words, at + 2) / 268435456])
+    }
+    exam.equal("шейдер многоугольника (8е): 4 mad места, 8 mad краёв, затем три sel 62h с CondCtrl lt 0101b — min четырёх расстояний, add.sat, mul, 3 mov, sendc — 21 команда", [group.count(hull_words), hull_codes], [84, [[98, 5], [98, 5], [98, 5]]])
+    exam.equal("float32 к ближнему (rounder.float_of): ½ = 3F000000h, 65 = 42820000h, −1 000 000 = C9742400h, 1/255 = 3B808081h", trial.hex([rounder_ops.float_of(1, 2), rounder_ops.float_of(65, 1), rounder_ops.float_of(0 - 1000000, 1), rounder_ops.float_of(1, 255)]), trial.hex([1056964608, 1115815936, 3379831808, 998277249]))
+    @figure_vf = pipe.shaped(8192, 12)
+    exam.equal("2a/2d VF фигур: VERTEX_BUFFERS шаг 88 (Pitch 11:0), VERTEX_ELEMENTS длина 15 (8 элементов), x, y — R32G32_FLOAT 085h со смещения 0 (место и атрибут 0), пять R32G32B32A32_FLOAT 000h со смещений 8, 24, 40, 56, 72; RECTLIST 0Fh", trial.hex(figure_vf), trial.hex([trial.head(3, 0, 8, 3), trial.pack([[1, 14], [88, 0]]), 8192, 0, 1056, trial.head(3, 0, 9, 15), trial.bits_at(1, 25), trial.pack([[2, 28], [2, 24], [2, 20], [2, 16]]), trial.pack([[1, 25], [133, 16]]), trial.pack([[1, 28], [1, 24], [2, 20], [3, 16]]), trial.pack([[1, 25], [133, 16]]), trial.pack([[1, 28], [1, 24], [2, 20], [3, 16]]), trial.pack([[1, 25], [8, 0]]), trial.pack([[1, 28], [1, 24], [1, 20], [1, 16]]), trial.pack([[1, 25], [24, 0]]), trial.pack([[1, 28], [1, 24], [1, 20], [1, 16]]), trial.pack([[1, 25], [40, 0]]), trial.pack([[1, 28], [1, 24], [1, 20], [1, 16]]), trial.pack([[1, 25], [56, 0]]), trial.pack([[1, 28], [1, 24], [1, 20], [1, 16]]), trial.pack([[1, 25], [72, 0]]), trial.pack([[1, 28], [1, 24], [1, 20], [1, 16]]), trial.head(3, 0, 75, 0), 15]))
+    @figure_sbe = pipe.raster(6, 62, yes)
+    exam.equal("2d SBE фигур: Force 29/28, Number of SF Output Attributes 27:22 = 6, Read Length 15:11 = 3, Offset 10:5 = 1; DW3 Constant Interpolation = 3Eh (атрибуты 1…5); DW4 форматы .xyzw × 6 = FFFh", [group.get(figure_sbe, 14), group.get(figure_sbe, 16), group.get(figure_sbe, 17)], [trial.pack([[1, 29], [1, 28], [6, 22], [3, 11], [1, 5]]), 62, 4095])
+    @steady = pipe.raster(1, 1, no)
+    exam.equal("2d SBE_BODY DW2 Constant Interpolation Enable (Enable[32]): атрибут 0 — бит 0; остальное как у raster(1, 0) — кадр Framing, 8б", [group.get(steady, 16), trial.part(steady, 0, 16), trial.part(steady, 17, group.count(steady))], [1, trial.part(pipe.raster(1, 0, no), 0, 16), trial.part(pipe.raster(1, 0, no), 17, group.count(steady))])
+    exam.equal("2a VF_TOPOLOGY кадра: RECTLIST 0Fh (2b 3D_Prim_Topo_Type)", group.get(pipe.sketched(8192, 3, pipeline.RECTLIST), 13), 15)
+    @flat_words = framer_ops.flat_kernel()
+    exam.equal("шейдер кадра: 4 mov 61h a0 атрибута 0 (r4.3, r4.7, r5.3, r5.7 — том 9 PS Thread Payload) и sendc — 20 слов", [group.count(flat_words), group.get(flat_words, 0) % 128, group.get(flat_words, 4) % 128, group.get(flat_words, 8) % 128, group.get(flat_words, 12) % 128], [20, 97, 97, 97, 97])
     exam.equal("2a PIPE_CONTROL с.1120: DW0 3,3,2,0 длина 4; DW1 CS Stall 20, Instruction Cache 11, State Cache 2", trial.hex(cmd.pipe_control(no, trial.pack([[1, 20], [1, 11], [1, 2]]))), trial.hex([trial.head(3, 2, 0, 4), trial.pack([[1, 20], [1, 11], [1, 2]]), 0, 0, 0, 0]))
     exam.equal("2a PIPE_CONTROL с.1120: DW0 HDC Pipeline Flush 9; DW1 CS Stall 20, Render Target Cache 12, DC Flush 5", trial.hex(cmd.pipe_control(yes, trial.pack([[1, 20], [1, 12], [1, 5]]))), trial.hex([trial.head(3, 2, 0, 4) + trial.bits_at(1, 9), trial.pack([[1, 20], [1, 12], [1, 5]]), 0, 0, 0, 0]))
     exam.equal("2a PIPELINE_SELECT с.1131: Sub 1, Op 1, 04h; Mask 15:8 = 3, Pipeline Selection 1:0 = 2 (GPGPU)", trial.hex(cmd.pipeline_select(2)), trial.hex([trial.pack([[3, 29], [1, 27], [1, 24], [4, 16], [3, 8], [2, 0]])]))
@@ -136,15 +163,19 @@ program() {
     @header = [trial.bits_at(1, 25), trial.pack([[2, 28], [2, 24], [2, 20], [2, 16]])]
     @place = [trial.pack([[1, 25], [246, 16]]), trial.pack([[1, 28], [1, 24], [2, 20], [3, 16]])]
     @color = [trial.pack([[1, 25], [199, 16], [4, 0]]), trial.pack([[1, 28], [1, 24], [1, 20], [1, 16]])]
-    exam.equal("2a/2d/2b VF: те же поля, формат R16G16_SSCALED 0F6h, R8G8B8A8_UNORM 0C7h со смещением 4, TRILIST 04h, VERTEX_ELEMENTS длина 5", trial.hex(pipe.sketched(8192, 5)), trial.hex(trial.chain([[trial.head(3, 0, 8, 3), trial.pack([[1, 14], [8, 0]]), 8192, 0, 40, trial.head(3, 0, 9, 5)], header, place, color, [trial.head(3, 0, 75, 0), 4]])))
-    exam.equal("2a/2d CLIP 12h, SF 13h, RASTER 50h (Cull Mode 17:16 = 1), SBE 1Fh (Force 29/28, Attrs 27:22, Read Length 15:11, Offset 10:5, Attr 0 Format 1:0), SBE_SWIZ 51h, WM 14h (Barycentric 16:11), WM_DEPTH_STENCIL 4Eh, MULTISAMPLE 0Dh, SAMPLE_MASK 18h: без атрибутов", trial.hex(pipe.raster(0)), trial.hex(trial.rastered(0)))
-    exam.equal("2d SBE Attrs = 1 и Attr 0 = 3 (.xyzw, 2b Attribute_Component_Format), WM Barycentric бит 0 (Perspective Pixel) = бит 11", trial.hex(pipe.raster(1)), trial.hex(trial.rastered(1)))
+    exam.equal("2a/2d/2b VF: те же поля, формат R16G16_SSCALED 0F6h, R8G8B8A8_UNORM 0C7h со смещением 4, TRILIST 04h, VERTEX_ELEMENTS длина 5", trial.hex(pipe.sketched(8192, 5, pipeline.TRILIST)), trial.hex(trial.chain([[trial.head(3, 0, 8, 3), trial.pack([[1, 14], [8, 0]]), 8192, 0, 40, trial.head(3, 0, 9, 5)], header, place, color, [trial.head(3, 0, 75, 0), 4]])))
+    exam.equal("2a/2d CLIP 12h, SF 13h, RASTER 50h (Cull Mode 17:16 = 1), SBE 1Fh (Force 29/28, Attrs 27:22, Read Length 15:11, Offset 10:5, Attr 0 Format 1:0), SBE_SWIZ 51h, WM 14h (Barycentric 16:11), WM_DEPTH_STENCIL 4Eh, MULTISAMPLE 0Dh, SAMPLE_MASK 18h: без атрибутов", trial.hex(pipe.raster(0, 0, no)), trial.hex(trial.rastered(0)))
+    exam.equal("2d SBE Attrs = 1 и Attr 0 = 3 (.xyzw, 2b Attribute_Component_Format), WM Barycentric бит 0 (Perspective Pixel) = бит 11", trial.hex(pipe.raster(1, 0, no)), trial.hex(trial.rastered(1)))
     exam.equal("2a DEPTH_BUFFER 05h (длина 6; DW1 Surface Type 31:29 = 7 NULL, Format 26:24 = 1 D32_FLOAT), HIER_DEPTH_BUFFER 07h (3), STENCIL_BUFFER 06h (6; Surface Type 31:29 = 7)", trial.hex(pipe.depth_off()), trial.hex(trial.chain([[trial.head(3, 0, 5, 6), trial.pack([[7, 29], [1, 24]]), 0, 0, 0, 0, 0, 0], trial.quiet(trial.head(3, 0, 7, 3), 4), [trial.head(3, 0, 6, 6), trial.pack([[7, 29]]), 0, 0, 0, 0, 0, 0]])))
     exam.equal("2a/2d PS 20h с.68 (длина 10; DW3 Binding Table Entry Count 25:18, DW6 Max Fused Threads 31:23 + 8 Pixel Dispatch 0, DW7 GRF Start 22:16), PS_EXTRA 4Fh (Valid 31, Attribute 8), PS_BLEND 4Dh (Has RT 30): без атрибутов", trial.hex(pipe.pixel(256, 0, no)), trial.hex(trial.painted(0, no)))
     exam.equal("2d PS_BLEND_BODY: Color Blend 29, Src Alpha 28:24 = ONE 01h, Dst Alpha 23:19 и Dst 13:9 = INV_SRC_ALPHA 13h, Src 18:14 = SRC_ALPHA 03h (2b), Independent Alpha 7; setup с r4", trial.hex(pipe.pixel(256, 1, yes)), trial.hex(trial.painted(1, yes)))
     exam.equal("2a BLEND_STATE_POINTERS 24h и CC_STATE_POINTERS 0Eh (31:6 + Valid 0), VIEWPORT_STATE_POINTERS_CC 23h (31:5), BINDING_TABLE_POINTERS_PS 2Ah (15:5)", trial.hex(pipe.offsets(512, 640, 704, 1152)), trial.hex([trial.head(3, 0, 36, 0), trial.pack([[8, 6], [1, 0]]), trial.head(3, 0, 14, 0), trial.pack([[10, 6], [1, 0]]), trial.head(3, 0, 35, 0), trial.pack([[22, 5]]), trial.head(3, 0, 42, 0), trial.pack([[36, 5]])]))
     exam.equal("2a 3DSTATE_DRAWING_RECTANGLE с.51: Sub 3, Op 1 (NONPIPELINED), 00h, длина 2; DW2 Y Max 31:16, X Max 15:0", trial.hex(pipe.rectangle(1280, 720)), trial.hex([trial.head(3, 1, 0, 2), 0, trial.pack([[719, 16], [1279, 0]]), 0]))
-    exam.equal("2a 3DPRIMITIVE с.1: Op 3, 00h, длина 5; DW1 Access Type 8 = 0; DW2 Vertex Count, DW4 Instance Count = 1", trial.hex(pipe.launch(3)), trial.hex([trial.head(3, 3, 0, 5), trial.bits_at(0, 8), 3, 0, 1, 0, 0]))
+    exam.equal("2a 3DPRIMITIVE с.1: Op 3, 00h, длина 5; DW1 Access Type 8 = 0; DW2 Vertex Count, DW4 Instance Count = 1", trial.hex(pipe.launch(0, 3)), trial.hex([trial.head(3, 3, 0, 5), trial.bits_at(0, 8), 3, 0, 1, 0, 0]))
+    exam.equal("2a 3DPRIMITIVE: DW3 Start Vertex Location — кусок кадра с вершины 30 (8в)", trial.hex(pipe.launch(30, 6)), trial.hex([trial.head(3, 3, 0, 5), 0, 6, 30, 1, 0, 0]))
+    exam.equal("2a 3DSTATE_SCISSOR_STATE_POINTERS с.111: 3DSTATE_PIPELINED 0h, подкод 0Fh, длина 0", trial.hex([pipeline.SCISSOR_POINTERS]), trial.hex([trial.head(3, 0, 15, 0)]))
+    exam.equal("2d RASTER_BODY DW0 бит 1 Scissor Rectangle Enable — в слове после заголовка RASTER", group.get(pipe.raster(1, 1, yes), 9) - group.get(pipe.raster(1, 1, no), 9), 2)
+    exam.equal("2d SCISSOR_RECT с.869: DW0 Y Min 31:16, X Min 15:0; DW1 Y Max, X Max включительно; пустая — min > max", [trial.hex(mem.scissor_rect(10, 20, 30, 40)), trial.hex(mem.scissor_rect(5, 5, 0, 7))], [trial.hex([trial.pack([[20, 16], [10, 0]]), trial.pack([[59, 16], [39, 0]])]), trial.hex([trial.pack([[1, 16], [1, 0]]), 0])])
     exam.equal("2d INTERFACE_DESCRIPTOR_DATA с.647: DW0 Kernel Start 31:6; DW6 Number of Threads 9:0", trial.hex(mem.interface_descriptor(16384, 8)), trial.hex([trial.pack([[256, 6]]), 0, 0, 0, 0, 0, trial.pack([[8, 0]]), 0]))
     @crooked = mem.interface_descriptor(16400, 8) rescue |err| { err }
     exam.confirms("2d INTERFACE_DESCRIPTOR_DATA: Kernel Start 5:0 Reserved — адрес не на 64 байта, отказ NotAligned", (crooked == error.NotAligned))
@@ -156,11 +187,13 @@ program() {
     exam.equal("2d BLEND_STATE с.203: DW0 Independent Alpha 30; BLEND_STATE_ENTRY с.199: Enable 31, Src 30:26 = 03h, Dst 25:21 = 13h, Func 20:18, Src Alpha 17:13 = 01h, Dst Alpha 12:8 = 13h, Alpha Func 7:5", trial.hex(over.over_state()), trial.hex([trial.pack([[1, 30]]), trial.pack([[1, 31], [3, 26], [19, 21], [0, 18], [1, 13], [19, 8], [0, 5]]), 0]))
     @mask_paper = mem.mask_paper(4294975488, 16, 8, 16)
     exam.equal("2d RENDER_SURFACE_STATE маски: Format 26:18 = 140h R8_UNORM (2b); DW2 Height 29:16 = 7, Width 13:0 = 15; DW3 Pitch 17:0 = 15; DW7 SCS R 27:25 = 4 (RED), G 24:22 = 0 и B 21:19 = 0 (ZERO), A 18:16 = 1 (ONE)", trial.hex(mask_paper), trial.hex([trial.pack([[1, 29], [320, 18], [1, 16], [3, 14], [0, 12]]), trial.bits_at(1, 31), trial.pack([[7, 16], [15, 0]]), trial.pack([[15, 0]]), 0, 0, 0, trial.pack([[4, 25], [0, 22], [0, 19], [1, 16]]), 8192, 1, 0, 0, 0, 0, 0, 0]))
-    exam.equal("2d SAMPLER_STATE с.850: DW0 Mip Mode 21:20 = 0 NONE, Mag 19:17 = 0 и Min 16:14 = 0 NEAREST; DW3 TCX 8:6, TCY 5:3, TCZ 2:0 = 2 CLAMP (2b Texture Coordinate Mode)", trial.hex(mem.sampler()), trial.hex([trial.pack([[0, 20], [0, 17], [0, 14]]), 0, 0, trial.pack([[2, 6], [2, 3], [2, 0]])]))
+    exam.equal("2d SAMPLER_STATE с.850: DW0 Mip Mode 21:20 = 0 NONE, Mag 19:17 = 0 и Min 16:14 = 0 NEAREST; DW3 TCX 8:6, TCY 5:3, TCZ 2:0 = 2 CLAMP (2b Texture Coordinate Mode)", trial.hex(mem.sampler(0)), trial.hex([trial.pack([[0, 20], [0, 17], [0, 14]]), 0, 0, trial.pack([[2, 6], [2, 3], [2, 0]])]))
+    exam.equal("2d SAMPLER_STATE с.850 LINEAR (8ж): Mag 19:17 = 1, Min 16:14 = 1 (Bilinearly filter)", trial.hex(mem.sampler(1)), trial.hex([trial.pack([[1, 17], [1, 14]]), 0, 0, trial.pack([[2, 6], [2, 3], [2, 0]])]))
+    exam.equal("2d/2b перенос растра кадра (8ж): BLEND_STATE_ENTRY Enable 31, Src 30:26 = ONE 01h, Dst 25:21 = SRC_ALPHA 03h, Src Alpha 17:13 = ONE, Dst Alpha 12:8 = SRC_ALPHA; PS_BLEND_BODY: Has RT 30, Color Blend 29, Src Alpha 28:24 = ONE, Dst Alpha 23:19 = SRC_ALPHA, Src 18:14 = ONE, Dst 13:9 = SRC_ALPHA, Independent 7", trial.hex([framer.PASTE_ENTRY, framer.PASTE_WRITES]), trial.hex([trial.pack([[1, 31], [1, 26], [3, 21], [1, 13], [3, 8]]), trial.pack([[1, 30], [1, 29], [1, 24], [3, 19], [1, 14], [3, 9], [1, 7]])]))
     exam.equal("2a 3DSTATE_SAMPLER_STATE_POINTERS_PS 2Fh, длина 0", trial.hex([texture.SAMPLER_POINTERS]), trial.hex([trial.head(3, 0, 47, 0)]))
     exam.equal("2a/2d VF текстуры: шаг 20 (x, y, z, u, v), VERTEX_ELEMENTS длина 5: заголовок, место R32G32B32_FLOAT 40h (SRC ×3, 1.0), u, v — R32G32_FLOAT 085h со смещением 12 (SRC, SRC, 0, 1.0), RECTLIST 0Fh", trial.hex(tex.uv_front(8192)), trial.hex(trial.chain([[trial.head(3, 0, 8, 3), trial.pack([[1, 14], [20, 0]]), 8192, 0, 60, trial.head(3, 0, 9, 5), trial.bits_at(1, 25), trial.pack([[2, 28], [2, 24], [2, 20], [2, 16]]), trial.pack([[1, 25], [64, 16]]), trial.pack([[1, 28], [1, 24], [1, 20], [3, 16]]), trial.pack([[1, 25], [133, 16], [12, 0]]), trial.pack([[1, 28], [1, 24], [2, 20], [3, 16]])], [trial.head(3, 0, 75, 0), 15]])))
-    exam.equal("2a/2d PS с сэмплером: DW3 Sampler Count 29:27 = 1 (1–4), Binding Table Entry Count 25:18 = 2; setup с r4; PS_EXTRA Valid 31 + Attribute 8", trial.hex(tex.sampled_pixel(no)), trial.hex([trial.head(3, 0, 32, 10), 0, 0, trial.pack([[1, 27], [2, 18]]), 0, 0, trial.pack([[31, 23], [1, 0]]), trial.pack([[4, 16]]), 0, 0, 0, 0, trial.head(3, 0, 79, 0), trial.pack([[1, 31], [1, 8]]), trial.head(3, 0, 77, 0), trial.bits_at(1, 30)]))
-    exam.equal("2a/2d PS с сэмплером «поверх» (буква, 6г): PS_BLEND_BODY как у смешения — Has RT 30, Color Blend 29, Src Alpha ONE 28:24, Dst Alpha INV_SRC_ALPHA 23:19, Src SRC_ALPHA 18:14, Dst INV_SRC_ALPHA 13:9, Independent Alpha 7", trial.hex(tex.sampled_pixel(yes)), trial.hex([trial.head(3, 0, 32, 10), 0, 0, trial.pack([[1, 27], [2, 18]]), 0, 0, trial.pack([[31, 23], [1, 0]]), trial.pack([[4, 16]]), 0, 0, 0, 0, trial.head(3, 0, 79, 0), trial.pack([[1, 31], [1, 8]]), trial.head(3, 0, 77, 0), trial.pack([[1, 30], [1, 29], [1, 24], [19, 19], [3, 14], [19, 9], [1, 7]])]))
+    exam.equal("2a/2d PS с сэмплером: DW3 Sampler Count 29:27 = 1 (1–4), Binding Table Entry Count 25:18 = 2; setup с r4; PS_EXTRA Valid 31 + Attribute 8", trial.hex(tex.sampled_pixel(0, pipeline.WRITES_TARGET)), trial.hex([trial.head(3, 0, 32, 10), 0, 0, trial.pack([[1, 27], [2, 18]]), 0, 0, trial.pack([[31, 23], [1, 0]]), trial.pack([[4, 16]]), 0, 0, 0, 0, trial.head(3, 0, 79, 0), trial.pack([[1, 31], [1, 8]]), trial.head(3, 0, 77, 0), trial.bits_at(1, 30)]))
+    exam.equal("2a/2d PS с сэмплером «поверх» (буква, 6г): PS_BLEND_BODY как у смешения — Has RT 30, Color Blend 29, Src Alpha ONE 28:24, Dst Alpha INV_SRC_ALPHA 23:19, Src SRC_ALPHA 18:14, Dst INV_SRC_ALPHA 13:9, Independent Alpha 7", trial.hex(tex.sampled_pixel(0, pipeline.WRITES_TARGET + pipeline.BLENDING_OVER)), trial.hex([trial.head(3, 0, 32, 10), 0, 0, trial.pack([[1, 27], [2, 18]]), 0, 0, trial.pack([[31, 23], [1, 0]]), trial.pack([[4, 16]]), 0, 0, 0, 0, trial.head(3, 0, 79, 0), trial.pack([[1, 31], [1, 8]]), trial.head(3, 0, 77, 0), trial.pack([[1, 30], [1, 29], [1, 24], [19, 19], [3, 14], [19, 9], [1, 7]])]))
     @tinted = tex.mask_kernel(INK)
     @lettered = tex.over_kernel(INK)
     exam.equal("шейдер буквы — 10 инструкций по 4 слова, как у маски: 4 mad, send сэмплеру, 4 канала, sendc", [group.count(tinted), group.count(lettered)], [40, 40])

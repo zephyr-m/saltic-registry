@@ -1,0 +1,176 @@
+-- hardware/frame/regions — проверка железа (не страж: прогон — just hardware): обрезка
+-- внутри кадра (шаг 8в, Framing.region_set / region_whole). 1000 прямоугольников; каждые
+-- 16 — новая область (случайный прямоугольник, частью за краем цели), каждая четвёртая смена —
+-- снова вся цель: 63 куска со своим SCISSOR_RECT в одной порции. Эталон — процессор:
+-- gfx_cpu_fill пересечения прямоугольника с областью; сверка точная. Останавливает ли смена
+-- области конвейер — по времени: те же 1000 прямоугольников одним куском и 63 кусками, по REPEAT порций.
+-- Сверх 64 областей на кадр — RegionsExhausted. Нет видеокарты Intel — честный пропуск.
+--
+-- Trial { seed } — rolled(limit) -> число 0…limit − 1; differing(view, mirror) -> не совпало;
+--     cut(box, area) -> пересечение [x, y, w, h] (пустое — w или h ≤ 0)
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.u32
+use core.usize
+use core.address
+use core.group
+use core.time
+use craft.mantis
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.framing
+use registry.libraries.graphics.draw.graphics.graphics
+
+WIDE = 256
+TALL = 192
+PIXEL = 4
+BOXES = 1000
+EVERY = 16
+REPEAT = 50
+BACK = 4280295456
+SHOWN = 6
+
+Trial = Box {
+    seed = 777
+
+    skill rolled(limit) {
+        seed = (seed * 75 + 74) % 65537
+        out seed % limit
+    }
+
+    skill cut(box, area) {
+        @left = group.get(box, 0)
+        @top = group.get(box, 1)
+        @right = left + group.get(box, 2)
+        @bottom = top + group.get(box, 3)
+        (group.get(area, 0) > left) {
+            left = group.get(area, 0)
+        }
+        (group.get(area, 1) > top) {
+            top = group.get(area, 1)
+        }
+        (group.get(area, 0) + group.get(area, 2) < right) {
+            right = group.get(area, 0) + group.get(area, 2)
+        }
+        (group.get(area, 1) + group.get(area, 3) < bottom) {
+            bottom = group.get(area, 1) + group.get(area, 3)
+        }
+        out [left, top, right - left, bottom - top]
+    }
+
+    skill differing(view, mirror) {
+        @wrong = 0
+        drum (WIDE * TALL) {
+            @at = usize.from(beat * PIXEL)
+            @got = num.from(mem.load32(address.from(view), at))
+            @want = num.from(mem.load32(address.from(mirror), at))
+            ((got == want) == no) {
+                wrong = wrong + 1
+                (wrong <= SHOWN) {
+                    @wx = beat % WIDE
+                    @wy = beat / WIDE
+                    io.show("  не совпало: точка {wx}, {wy} — видеокарта {got}, процессор {want}")
+                }
+            }
+        }
+        out wrong
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = Trial {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @framing_ops = framing.Framing {}
+    @graphics_ops = graphics.Graphics {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @canvas = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    @mirror = gpu_ops.buffer(node, WIDE * TALL * PIXEL)
+    @target = intel_gpu.Surface {
+        at = canvas.at,
+        pitch = WIDE * PIXEL,
+        width = WIDE,
+        height = TALL
+    }
+    @copy = graphics.Screen {
+        width = WIDE,
+        height = TALL,
+        stride = WIDE,
+        format = graphics.FORMAT_BGR,
+        memory = mirror.view,
+        vsync = no
+    }
+    @whole = [0, 0, WIDE, TALL]
+    @boxes = []
+    @areas = []
+    @area = whole
+    drum (BOXES) {
+        (beat % EVERY == 0) {
+            area = [trial.rolled(WIDE + 40) - 20, trial.rolled(TALL + 40) - 20, trial.rolled(160) + 1, trial.rolled(120) + 1]
+            (beat / EVERY % 4 == 3) {
+                area = whole
+            }
+        }
+        boxes = group.add(boxes, [trial.rolled(WIDE + 40) - 20, trial.rolled(TALL + 40) - 20, trial.rolled(60) + 1, trial.rolled(40) + 1, trial.rolled(65536) * 65536 + trial.rolled(65536)])
+        areas = group.add(areas, area)
+    }
+    @frame = framing_ops.frame_open(node, target)
+    drum (2) {
+        @cutting = (beat == 1)
+        drum (WIDE * TALL) {
+            mem.store32(address.from(canvas.view), usize.from(beat * PIXEL), u32.from(BACK))
+        }
+        graphics_ops.gfx_cpu_fill(copy, 0, 0, WIDE, TALL, BACK)
+        drum (boxes) {
+            @each = group.get(boxes, beat)
+            @shown = each
+            (cutting == yes) {
+                shown = trial.cut(each, group.get(areas, beat))
+            }
+            ((group.get(shown, 2) > 0) ○ (group.get(shown, 3) > 0)) {
+                graphics_ops.gfx_cpu_fill(copy, group.get(shown, 0), group.get(shown, 1), group.get(shown, 2), group.get(shown, 3), group.get(each, 4))
+            }
+        }
+        @spent = 0
+        @sent = 0
+        drum (REPEAT) {
+            drum (boxes) {
+                @each = group.get(boxes, beat)
+                ((cutting == yes) ○ (beat % EVERY == 0)) {
+                    @place = group.get(areas, beat)
+                    pick {
+                        (group.get(place, 2) == WIDE) {
+                            framing_ops.region_whole(frame)
+                        }
+                        {
+                            framing_ops.region_set(frame, group.get(place, 0), group.get(place, 1), group.get(place, 2), group.get(place, 3))
+                        }
+                    }
+                }
+                framing_ops.box_added(frame, group.get(each, 0), group.get(each, 1), group.get(each, 2), group.get(each, 3), group.get(each, 4))
+            }
+            @began = time.now()
+            (framing_ops.frame_sent(node, frame) == yes) {
+                sent = sent + 1
+            }
+            spent = spent + time.now() - began
+        }
+        exam.equal("кадр (обрезка {cutting}): все {REPEAT} порций исполнены за срок", sent, REPEAT)
+        exam.equal("кадр (обрезка {cutting}): точек, не совпавших с процессором", trial.differing(canvas.view, mirror.view), 0)
+        io.show("кадр (обрезка {cutting}): {REPEAT} порций с ожиданием — {spent} мс всего")
+    }
+    drum (64) {
+        framing_ops.region_set(frame, 0, 0, 8, 8) rescue |err| { err }
+    }
+    @over = framing_ops.region_set(frame, 0, 0, 8, 8) rescue |err| { err }
+    exam.confirms("сверх 64 областей на кадр — RegionsExhausted", (over == error.RegionsExhausted))
+    framing_ops.free_frame(node, frame)
+    out exam.done()
+}

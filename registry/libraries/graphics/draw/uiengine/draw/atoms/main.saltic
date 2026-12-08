@@ -3,16 +3,15 @@
 -- палитры экрана (atoms/tones). Как рисуется каждый атом (тона, кегли, вид box, окно
 -- прокрутки, язык вида с lit) — README пакета, раздел «Рисовальщик».
 -- Текст: основной — TTF (typed = yes, решение автора 08.12.2026); ветка без TTF — ТОЛЬКО АВАРИЙНАЯ (шрифт без файла).
--- Дети: tones — цвет тона; controls — поле, ползунок, значок; bitmap — мерка Spleen.
--- Общие с соседями: fit — мерка TTF, shapes — сглаженные фигуры и тени, lines — линия LINE.
---
+-- Дети: tones — цвет тона; controls — поле, ползунок; bitmap — мерка Spleen; lines — атом LINE.
+-- Общие с соседями: fit — мерка TTF; рисует всё Pen (draw/pen, palette.pen).
 -- Palette { ground, line, ink, quiet, accent, up, down, info, panel, select,
 --     keyword, string, number, comment, name, imports, value, gutter, raise,
 --     rim, lit, side, … } — цвета экрана; rim — рамка панели, lit — язык вида
 --     включён, side — боковое меню; typed / regular / bold / mono — шрифты TTF,
 --     iconed / icons — значки; glow_x, glow_y — центр света сетки (−1 — на своём
 --     месте); shift — [x, y, ширина, высота] всего экрана, пока draw/regions рисует
---     кусок на холсте-окне ([] — весь экран). Темы — uiengine/themes: themes.named
+--     кусок на холсте-окне ([] — весь экран); pen — рисовальщик. Темы — themes.named
 -- with_fonts(palette, base) -> Palette со шрифтами TTF с диска Acer; ошибки
 --     чтения шрифта — как есть (вызывающий решает, рисовать ли Spleen)
 -- with_faces(palette, regular, bold, mono) -> Palette с готовыми Typeface
@@ -28,7 +27,7 @@
 -- ui_draw(screen, runtime, palette) — всё дерево runtime.root на screen по фону
 --     ground; ui_paint — то же без заливки фона (поверх своего рисунка программы)
 -- ui_draw_node(screen, runtime, palette, node, place) — узел и его дети; узел целиком
---     за краем холста — пропуск; LINE — draw/lines (сама обрезает по краю), без tone — line
+--     за краем холста — пропуск; LINE — atoms/lines (сама обрезает по краю), без tone — line
 -- Внутри: windowed — дети окна прокрутки на холсте-окне
 
 use core.str
@@ -40,7 +39,6 @@ use core.u32
 use core.usize
 use core.address
 use registry.libraries.graphics.write.icons.icons
-use registry.libraries.graphics.draw.graphics.graphics
 use registry.libraries.graphics.write.lettering.lettering
 use registry.libraries.graphics.draw.uiengine.draw.typeface
 use registry.libraries.graphics.draw.uiengine.draw.shapes
@@ -51,9 +49,10 @@ use registry.libraries.graphics.draw.uiengine.jtml.slider
 use registry.libraries.graphics.draw.uiengine.draw.atoms.controls
 use registry.libraries.graphics.draw.uiengine.draw.fit
 use registry.libraries.graphics.draw.uiengine.draw.atoms.tones
-use registry.libraries.graphics.draw.uiengine.draw.lines
+use registry.libraries.graphics.draw.uiengine.draw.atoms.lines
 use registry.libraries.graphics.draw.uiengine.draw.atoms.bitmap
 use registry.libraries.graphics.draw.uiengine.draw.rasters
+use registry.libraries.graphics.draw.uiengine.draw.pen
 
 REGULAR = "INTER.TTF"
 BOLD = "INTERB.TTF"
@@ -99,15 +98,14 @@ Palette = Box {
     glow_x = -1,
     glow_y = -1,
     shift = [],
-    rasters = Rasters {}
+    rasters = Rasters {},
+    pen = Pen {}
 }
 
 Atoms = Box {
     lettering_ops = Lettering {},
-    shapes_ops = Shapes {},
     typeface_ops = typeface.Typefaces {},
     jtml_ops = Jtml {},
-    graphics_ops = Graphics {},
     icons_ops = icons.IconSet {},
     atom_ops = Atom {},
     controls_ops = Controls {},
@@ -191,6 +189,7 @@ Atoms = Box {
     }
 
     skill ui_cached(screen, runtime, palette, node, place) {
+        @drawer = palette.pen
         @width = group.get(place, 2)
         @height = group.get(place, 3)
         @store = palette.rasters
@@ -207,8 +206,8 @@ Atoms = Box {
             }
             @black = store.raster_view(index)
             @white = store.raster_spare(index)
-            graphics_ops.gfx_fill(black, 0, 0, black.width, black.height, 0)
-            graphics_ops.gfx_fill(white, 0, 0, white.width, white.height, 16777215)
+            drawer.paved(black, [0, 0, black.width, black.height], 0)
+            drawer.paved(white, [0, 0, white.width, white.height], 16777215)
             @was = palette.shift
             palette.shift = []
             node.cache = no
@@ -218,7 +217,7 @@ Atoms = Box {
             palette.shift = was
             store.raster_sealed(index)
         }
-        store.raster_laid(screen, index, [group.get(place, 0) - pad, group.get(place, 1) - pad])
+        drawer.pasted(screen, store, index, [group.get(place, 0) - pad, group.get(place, 1) - pad])
         out yes
     }
 
@@ -227,20 +226,28 @@ Atoms = Box {
     }
 
     skill ui_draw(screen, runtime, palette) {
-        graphics_ops.gfx_fill(screen, 0, 0, screen.width, screen.height, palette.ground)
+        @drawer = palette.pen
+        drawer.frame_begun(screen)
+        @whole = [0, 0, screen.width, screen.height]
+        drawer.paved(screen, whole, palette.ground)
         (palette.lit == yes) {
-            shapes_ops.shape_dots(screen, [0, 0, screen.width, screen.height], palette.rim, glow(palette))
+            drawer.speckled(screen, whole, palette.rim, glow(palette), whole)
         }
-        out ui_paint(screen, runtime, palette)
+        ui_draw_node(screen, runtime, palette, runtime.root, [0, 0, runtime.width, runtime.height])
+        out drawer.frame_done(screen)
     }
 
     skill ui_paint(screen, runtime, palette) {
-        out ui_draw_node(screen, runtime, palette, runtime.root, [0, 0, runtime.width, runtime.height])
+        @drawer = palette.pen
+        drawer.frame_begun(screen)
+        ui_draw_node(screen, runtime, palette, runtime.root, [0, 0, runtime.width, runtime.height])
+        out drawer.frame_done(screen)
     }
 
     skill ui_draw_node(screen, runtime, palette, node, place) {
+        @drawer = palette.pen
         (node.kind == atom.Kind.LINE) {
-            out lines_ops.line_paint(screen, lines_ops.line_ends(node, place), node.border, node.head, tones_ops.tone_color(palette, node.tone, palette.line))
+            out lines_ops.line_paint(screen, drawer, lines_ops.line_ends(node, place), node.border, node.head, tones_ops.tone_color(palette, node.tone, palette.line))
         }
         @x = group.get(place, 0)
         @y = group.get(place, 1)
@@ -290,7 +297,7 @@ Atoms = Box {
                     (str.bytes(node.fade) > 0) {
                         fade = tones_ops.tone_color(palette, node.fade, ink)
                     }
-                    typeface_ops.face_paint(screen, typed, start, y + (height - typeface_ops.line_height(typed, size)) / 2, shown_line, typeface.Brush {
+                    drawer.lettered(screen, typed, start, y + (height - typeface_ops.line_height(typed, size)) / 2, shown_line, typeface.Brush {
                         size = size,
                         ink = ink,
                         fade = fade,
@@ -329,7 +336,7 @@ Atoms = Box {
                 out controls_ops.ui_draw_slider(screen, runtime, palette, node.id)
             }
             (node.kind == atom.Kind.CIRCLE) {
-                shapes_ops.shape_circle(screen, [x, y, width, height], [node.border, node.start, node.sweep], tones_ops.tone_color(palette, node.fill, -1), tones_ops.tone_color(palette, node.edge, -1))
+                drawer.orb(screen, [x, y, width, height], [node.border, node.start, node.sweep], tones_ops.tone_color(palette, node.fill, -1), tones_ops.tone_color(palette, node.edge, -1))
                 @placements = jtml_ops.children_layout(node, x, y, width, height)
                 drum (placements) {
                     @placed = group.get(placements, beat)
@@ -342,63 +349,55 @@ Atoms = Box {
                 ((palette.lit == yes) ○ (node.fill == "panel") ○ (node.radius > 0)) {
                     lit = yes
                 }
-                (node.shadow > 0) {
-                    shapes_ops.shape_soft_shadow(screen, x, y, width, height, node.radius, node.shadow, palette.shadow)
+                @finish = pen.Finish {
+                    radius = node.radius,
+                    corners = node.corners,
+                    shadow = node.shadow,
+                    shadow_color = palette.shadow,
+                    inset = node.inset,
+                    inset_color = palette.shadow,
+                    border = node.border
                 }
                 (str.bytes(node.fill) > 0) {
-                    @color = tones_ops.tone_color(palette, node.fill, palette.panel)
-                    (node.corners == "all") {
-                        shapes_ops.shape(screen, x, y, width, height, node.radius, color)
-                    }
-                    ((node.corners == "all") == no) {
-                        shapes_ops.partly(screen, [x, y, width, height], node.radius, color, node.corners)
-                    }
+                    finish.fill = tones_ops.tone_color(palette, node.fill, palette.panel)
                     ((palette.lit == yes) ○ (node.fill == "ground")) {
                         (group.count(palette.shift) == 4) {
-                            shapes_ops.dots_from(screen, [x, y, width, height], palette.rim, glow(palette), palette.shift)
+                            finish.dots = [palette.rim, glow(palette), palette.shift]
                         }
                         (group.count(palette.shift) == 0) {
-                            shapes_ops.shape_dots(screen, [x, y, width, height], palette.rim, glow(palette))
+                            finish.dots = [palette.rim, glow(palette), [0, 0, screen.width, screen.height]]
                         }
                     }
                 }
                 (lit == yes) {
-                    shapes_ops.sheen(screen, [x, y, width, height], node.radius, palette.ink)
-                }
-                (node.inset > 0) {
-                    shapes_ops.inner_shadow(screen, x, y, width, node.radius, node.inset, palette.shadow)
+                    finish.sheen = palette.ink
                 }
                 (str.bytes(node.edge) > 0) {
-                    @thick = node.border
-                    (thick == 0) {
-                        thick = 1
+                    (node.border > 0) {
+                        finish.thick = node.border
                     }
-                    @edge = tones_ops.tone_color(palette, node.edge, palette.line)
+                    finish.edge = tones_ops.tone_color(palette, node.edge, palette.line)
                     ((lit == yes) ○ (node.edge == "line")) {
-                        edge = palette.rim
+                        finish.edge = palette.rim
                     }
-                    shapes_ops.shape_ring(screen, x, y, width, height, node.radius, thick, edge)
                 }
                 ((lit == yes) ○ (str.bytes(node.edge) == 0)) {
-                    shapes_ops.shape_ring(screen, x, y, width, height, node.radius, 1, palette.rim)
+                    finish.rim = palette.rim
                 }
                 (str.bytes(node.fill) + str.bytes(node.edge) == 0) {
-                    pick {
-                        (node.border == 0) {
-                            (str.bytes(node.tone) > 0) {
-                                graphics_ops.gfx_fill(screen, x, y, width, height, tones_ops.tone_color(palette, node.tone, palette.line))
-                            }
-                        }
-                        (node.border == 1) {
-                            shapes_ops.shape_frame(screen, x, y, width, height, tones_ops.tone_color(palette, node.tone, palette.line))
-                        }
+                    ((node.border == 0) ○ (str.bytes(node.tone) > 0)) {
+                        finish.tone = tones_ops.tone_color(palette, node.tone, palette.line)
+                    }
+                    (node.border == 1) {
+                        finish.tone = tones_ops.tone_color(palette, node.tone, palette.line)
                     }
                     (node.border > 1) {
-                        graphics_ops.gfx_fill(screen, x, y, width, height, tones_ops.tone_color(palette, node.tone, palette.ink))
+                        finish.tone = tones_ops.tone_color(palette, node.tone, palette.ink)
                     }
                 }
+                drawer.plaque(screen, [x, y, width, height], finish)
                 ((str.bytes(node.icon) > 0) ○ (palette.iconed == yes)) {
-                    controls_ops.draw_icon(screen, palette, node, place)
+                    drawer.emblem(screen, palette, node, place)
                 }
                 @placements = jtml_ops.children_layout(node, x, y, width, height)
                 ((node.scroll == "") == no) {
@@ -414,6 +413,7 @@ Atoms = Box {
     }
 
     skill windowed(screen, runtime, palette, placements, place) {
+        @drawer = palette.pen
         @left = group.get(place, 0)
         @top = group.get(place, 1)
         @right = left + group.get(place, 2)
@@ -433,16 +433,7 @@ Atoms = Box {
         ((right <= left) ○○ (bottom <= top)) {
             out none
         }
-        @view = graphics.Screen {
-            width = right - left,
-            height = bottom - top,
-            stride = screen.stride,
-            format = screen.format,
-            frame = screen.frame,
-            memory = screen.memory + (top * screen.stride + left) * graphics.PIXEL_BYTES,
-            accel = [],
-            vsync = screen.vsync
-        }
+        @view = drawer.confined(screen, [left, top, right - left, bottom - top])
         @was = palette.shift
         palette.shift = [left, top, screen.width, screen.height]
         (group.count(was) == 4) {
