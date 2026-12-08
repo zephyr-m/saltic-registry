@@ -11,7 +11,7 @@
 --     включён, side — боковое меню; typed / regular / bold / mono — шрифты TTF,
 --     iconed / icons — значки; glow_x, glow_y — центр света сетки (−1 — на своём
 --     месте); shift — [x, y, ширина, высота] всего экрана, пока draw/regions рисует
---     кусок на холсте-окне ([] — весь экран); pen — рисовальщик. Темы — themes.named
+--     кусок на холсте-окне ([] — весь экран); pen — рисовальщик; view — вид мира [s·65536, dx, dy]. Темы — themes.named
 -- with_fonts(palette, base) -> Palette со шрифтами TTF с диска Acer; ошибки
 --     чтения шрифта — как есть (вызывающий решает, рисовать ли Spleen)
 -- with_faces(palette, regular, bold, mono) -> Palette с готовыми шрифтами (typeface.Fount)
@@ -23,9 +23,8 @@
 --     высота] пятна света (радиус grid.TORCH и шаг сетки) или [] — для draw/regions при движении мыши
 -- ui_cached(screen, runtime, palette, node, place) -> yes, если box с cache лёг из растра
 --     (draw/rasters, кэш — palette.rasters); no — рисовать как обычно
--- tone_color(palette, tone, fallback) -> пиксель (tones)
--- ui_draw(screen, runtime, palette) — всё дерево runtime.root на screen по фону
---     ground; ui_paint — то же без заливки фона (поверх своего рисунка программы)
+-- ui_draw(screen, runtime, palette) -> yes — всё дерево по фону ground; ui_paint — без фона (поверх);
+--     ui_viewed(screen, palette) -> yes — тот же кадр с видом мира palette.view, no — перерисуй
 -- ui_draw_node(screen, runtime, palette, node, place) — узел и его дети; узел целиком
 --     за краем холста — пропуск; LINE — atoms/lines (сама обрезает по краю), без tone — line
 -- Внутри: windowed — дети окна прокрутки на холсте-окне
@@ -52,6 +51,7 @@ use registry.libraries.graphics.draw.uiengine.draw.atoms.lines
 use registry.libraries.graphics.draw.uiengine.draw.atoms.bitmap
 use registry.libraries.graphics.draw.uiengine.draw.rasters
 use registry.libraries.graphics.draw.uiengine.draw.pen
+use registry.libraries.graphics.draw.graphics.graphics.clipping
 
 REGULAR = "INTER.TTF"
 BOLD = "INTERB.TTF"
@@ -98,7 +98,8 @@ Palette = Box {
     glow_y = -1,
     shift = [],
     rasters = Rasters {},
-    pen = Pen {}
+    pen = Pen {},
+    view = [65536, 0, 0]
 }
 
 Atoms = Box {
@@ -110,6 +111,7 @@ Atoms = Box {
     fit_ops = Fit {},
     tones_ops = Tones {},
     lines_ops = Lines {},
+    clipping_ops = Clipping {},
     bitmap_ops = Bitmap {}
 
     skill with_fonts(palette, base) {
@@ -219,27 +221,28 @@ Atoms = Box {
         out yes
     }
 
-    skill tone_color(palette, tone, fallback) {
-        out tones_ops.tone_color(palette, tone, fallback)
-    }
-
     skill ui_draw(screen, runtime, palette) {
         @drawer = palette.pen
-        drawer.frame_begun(screen)
+        drawer.frame_begun(screen, yes)
         @whole = [0, 0, screen.width, screen.height]
         drawer.paved(screen, whole, palette.ground)
         (palette.lit == yes) {
             drawer.speckled(screen, whole, palette.rim, glow(palette), whole)
         }
         ui_draw_node(screen, runtime, palette, runtime.root, [0, 0, runtime.width, runtime.height])
-        out drawer.frame_done(screen)
+        out drawer.frame_done(screen, palette.view)
     }
 
     skill ui_paint(screen, runtime, palette) {
         @drawer = palette.pen
-        drawer.frame_begun(screen)
+        drawer.frame_begun(screen, no)
         ui_draw_node(screen, runtime, palette, runtime.root, [0, 0, runtime.width, runtime.height])
-        out drawer.frame_done(screen)
+        out drawer.frame_done(screen, palette.view)
+    }
+
+    skill ui_viewed(screen, palette) {
+        @drawer = palette.pen
+        out drawer.frame_done(screen, palette.view)
     }
 
     skill ui_draw_node(screen, runtime, palette, node, place) {
@@ -338,7 +341,13 @@ Atoms = Box {
                 @placements = jtml_ops.children_layout(node, x, y, width, height)
                 drum (placements) {
                     @placed = group.get(placements, beat)
+                    (placed.node.world == yes) {
+                        drawer.world_set(screen, yes)
+                    }
                     ui_draw_node(screen, runtime, palette, placed.node, [placed.x, placed.y, placed.width, placed.height])
+                    (placed.node.world == yes) {
+                        drawer.world_set(screen, no)
+                    }
                 }
                 out none
             }
@@ -403,7 +412,13 @@ Atoms = Box {
                 }
                 drum (placements) {
                     @placed = group.get(placements, beat)
+                    (placed.node.world == yes) {
+                        drawer.world_set(screen, yes)
+                    }
                     ui_draw_node(screen, runtime, palette, placed.node, [placed.x, placed.y, placed.width, placed.height])
+                    (placed.node.world == yes) {
+                        drawer.world_set(screen, no)
+                    }
                 }
             }
         }
@@ -431,7 +446,7 @@ Atoms = Box {
         ((right <= left) ○○ (bottom <= top)) {
             out none
         }
-        @view = drawer.confined(screen, [left, top, right - left, bottom - top])
+        @view = clipping_ops.canvas_window(screen, [left, top, right - left, bottom - top])
         @was = palette.shift
         palette.shift = [left, top, screen.width, screen.height]
         (group.count(was) == 4) {
@@ -439,7 +454,13 @@ Atoms = Box {
         }
         drum (placements) {
             @placed = group.get(placements, beat)
+            (placed.node.world == yes) {
+                drawer.world_set(view, yes)
+            }
             ui_draw_node(view, runtime, palette, placed.node, [placed.x - left, placed.y - top, placed.width, placed.height])
+            (placed.node.world == yes) {
+                drawer.world_set(view, no)
+            }
         }
         palette.shift = was
         out none

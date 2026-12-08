@@ -1,0 +1,169 @@
+-- world — пробник мира Attacus (B, 08.12.2026): страница с кусками в слое мира (atom.world —
+-- коробки с тенью, скруглением и рамкой, круг) поверх экрана (фон, сетка темы soft, строка
+-- текста) рисуется на буфере видеокарты один раз, потом 60 кадров тяги и зума — только вид
+-- (palette.view) и atoms.ui_viewed: пересборок JTML нет. Сверка — с процессорным кадром той же
+-- страницы, где места и размеры кусков уже ·s + сдвиг (процессор вида не держит — перерисовка):
+-- тяга (s = 1) — кадры 10, 20, 30; зум — s = 1,5 и 2. Допуски кусков 4–8 (hardware/frame): нигде
+-- не дальше FAR, дальше EDGE — не больше EDGE_SHARE точек на 1000. Процессорный холст на тот же
+-- ui_viewed отвечает no — честная перерисовка.
+--
+-- WorldTrial { read_ops, jtml_ops, atoms_ops, builds } — builds — сколько раз страница собрана
+--     (mount + ui_draw); canvas_cpu() -> холст в memfd; drawn(screen, palette, page) — собрать и
+--     нарисовать, куски-мир — первые PIECES детей корня; page(scale, dx, dy) -> текст JTML: места и
+--     размеры кусков ·scale / 65536 + сдвиг
+-- program() -> none; TestsFailed
+
+use io
+use core.group
+use core.descriptor
+use craft.mantis
+use registry.libraries.graphics.draw.graphics.graphics
+use registry.libraries.graphics.draw.graphics.graphics.likeness
+use registry.libraries.graphics.draw.uiengine.jtml
+use registry.libraries.graphics.draw.uiengine.jtml.read
+use registry.libraries.graphics.draw.uiengine.draw.atoms
+use registry.libraries.graphics.draw.uiengine.themes
+use registry.adapters.pci.intel_gpu.intel_gpu
+use registry.adapters.pci.intel_gpu.intel_gpu.hand
+
+WIDE = 640
+TALL = 400
+UNIT = 65536
+PIECES = 3
+FRAMES = 60
+HALF = 30
+PAN_X = 3
+PAN_Y = 2
+FAR = 96
+EDGE = 32
+EDGE_SHARE = 10
+
+WorldTrial = Box {
+    read_ops = Read {},
+    jtml_ops = Jtml {},
+    atoms_ops = Atoms {},
+    builds = 0
+
+    skill canvas_cpu() {
+        @fd = descriptor.memory("pen-world-cpu")
+        descriptor.resize(fd, WIDE * TALL * graphics.PIXEL_BYTES)
+        out graphics.Screen {
+            width = WIDE,
+            height = TALL,
+            stride = WIDE,
+            format = graphics.FORMAT_BGR,
+            frame = 0,
+            memory = descriptor.map(fd, WIDE * TALL * graphics.PIXEL_BYTES, 0),
+            accel = [],
+            vsync = no
+        }
+    }
+
+    skill drawn(screen, palette, page) {
+        builds = builds + 1
+        @runtime = jtml_ops.mount(screen, atoms_ops.fitted(read_ops.sheet_page(page), no, palette))
+        @root = runtime.root
+        drum (PIECES) {
+            @piece = group.get(root.children, beat)
+            piece.world = yes
+        }
+        out atoms_ops.ui_draw(screen, runtime, palette)
+    }
+
+    skill page(scale, dx, dy) {
+        @ax = 40 * scale / UNIT + dx
+        @ay = 40 * scale / UNIT + dy
+        @aw = 160 * scale / UNIT
+        @ah = 96 * scale / UNIT
+        @ar = 12 * scale / UNIT
+        @shade = 8 * scale / UNIT
+        @bx = 240 * scale / UNIT + dx
+        @by = 60 * scale / UNIT + dy
+        @bw = 120 * scale / UNIT
+        @bh = 80 * scale / UNIT
+        @br = 8 * scale / UNIT
+        @cx = 400 * scale / UNIT + dx
+        @cy = 40 * scale / UNIT + dy
+        @size = 80 * scale / UNIT
+        @first = "\{\"box\": \{\"at\": [{ax}, {ay}], \"width\": {aw}, \"height\": {ah}, \"radius\": {ar}, \"shadow\": {shade}, \"fill\": \"panel\", \"children\": []\}\}"
+        @second = "\{\"box\": \{\"at\": [{bx}, {by}], \"width\": {bw}, \"height\": {bh}, \"radius\": {br}, \"fill\": \"well\", \"edge\": \"line\", \"children\": []\}\}"
+        @third = "\{\"circle\": \{\"at\": [{cx}, {cy}], \"size\": {size}, \"fill\": \"accent\", \"children\": []\}\}"
+        @label = "\{\"text\": \{\"at\": [20, 360], \"value\": \"экран: не под видом\"\}\}"
+        out "\{\"box\": \{\"gap\": 0, \"children\": [{first}, {second}, {third}, {label}]\}\}"
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = WorldTrial {}
+    @themes_ops = Themes {}
+    @atoms_ops = Atoms {}
+    @likeness_ops = Likeness {}
+    @gpu_ops = intel_gpu.IntelGpu {}
+    @node = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoIntelGpu) {
+            out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
+        }
+        out err
+    }
+    @buffer = gpu_ops.buffer(node, WIDE * TALL * graphics.PIXEL_BYTES)
+    @gpu_canvas = graphics.Screen {
+        width = WIDE,
+        height = TALL,
+        stride = WIDE,
+        format = graphics.FORMAT_BGR,
+        frame = buffer.at,
+        memory = buffer.view,
+        accel = [Hand {
+            gpu = node
+        }],
+        vsync = no
+    }
+    @cpu_canvas = trial.canvas_cpu()
+    @gpu_palette = themes_ops.theme_named("soft", gpu_canvas)
+    @cpu_palette = themes_ops.theme_named("soft", cpu_canvas)
+    @whole = [0, 0, WIDE, TALL]
+    @limit = WIDE * TALL * EDGE_SHARE / 1000
+    trial.drawn(gpu_canvas, gpu_palette, trial.page(UNIT, 0, 0))
+    trial.drawn(cpu_canvas, cpu_palette, trial.page(UNIT, 0, 0))
+    @spread = likeness_ops.canvas_spread(gpu_canvas, cpu_canvas, whole, FAR)
+    exam.equal("первый кадр: дальше {FAR} от процессора", group.get(spread, 0), 0)
+    @refused = 0
+    @scale = UNIT
+    @dx = 0
+    @dy = 0
+    drum (FRAMES) {
+        @frame = beat + 1
+        pick {
+            (frame <= HALF) {
+                dx = frame * PAN_X
+                dy = frame * PAN_Y
+            }
+            {
+                scale = UNIT + (frame - HALF) * UNIT / HALF
+            }
+        }
+        gpu_palette.view = [scale, dx, dy]
+        (atoms_ops.ui_viewed(gpu_canvas, gpu_palette) == no) {
+            refused = refused + 1
+            trial.drawn(gpu_canvas, gpu_palette, trial.page(scale, dx, dy))
+        }
+        (((frame == 10) ○○ (frame == 20)) ○○ (((frame == 30) ○○ (frame == 45)) ○○ (frame == 60))) {
+            trial.drawn(cpu_canvas, cpu_palette, trial.page(scale, dx, dy))
+            @far = group.get(likeness_ops.canvas_spread(gpu_canvas, cpu_canvas, whole, FAR), 0)
+            @edge = likeness_ops.canvas_spread(gpu_canvas, cpu_canvas, whole, EDGE)
+            @beyond = group.get(edge, 0)
+            @worst = group.get(edge, 1)
+            io.show("кадр {frame} (вид ×{scale}/65536, сдвиг {dx}, {dy}): дальше {EDGE} — {beyond}, наибольшее {worst}")
+            exam.equal("кадр {frame}: дальше {FAR} от процессорного кадра с тем же видом", far, 0)
+            exam.confirms("кадр {frame}: дальше {EDGE} — не больше {EDGE_SHARE} на 1000 ({beyond} из {limit})", (beyond <= limit))
+        }
+    }
+    @drawer = gpu_palette.pen
+    @declines = drawer.declines
+    exam.equal("видеокарта не отказала ни одному кадру", declines, 0)
+    exam.equal("{FRAMES} кадров тяги и зума: пересборок JTML на видеокарте (ui_viewed -> no)", refused, 0)
+    cpu_palette.view = [UNIT, PAN_X, PAN_Y]
+    exam.denies("процессорный холст тот же кадр с видом не показывает — перерисовка", atoms_ops.ui_viewed(cpu_canvas, cpu_palette))
+    out exam.done()
+}

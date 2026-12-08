@@ -3,20 +3,23 @@
 -- (pen/video). Кадр целиком рисует один из них: выбор — в frame_begun по холсту (рука
 -- видеокарты в screen.accel — спросить видеокарту, иначе процессор); отказ видеокарты —
 -- в frame_begun: счёт, причина и одна строка на экран при новой причине; кадр — процессору. В кадре
--- видеокарты примитив идёт видеокарте, только если холст — её (video.owns: память цели кадра);
--- холсты кэша растров и прочая память хоста — процессору; confined — всегда процессор (холст-окно).
+-- видеокарты примитив идёт видеокарте, только если холст — её (easel_owns: память цели кадра);
+-- холсты кэша растров и прочая память хоста — процессору. Мир (08.12.2026): видеокарта держит кадр,
+-- слой мира (world_set) — под видом [s·65536, dx, dy]; процессор вид не держит — перерисовка.
 -- Pen живёт в палитре (atoms.Palette.pen): программы его не видят.
 --
 -- Finish { radius, corners, shadow, shadow_color, fill, dots, sheen, inset, inset_color,
 --     edge, thick, rim, tone, border } — вид box для plaque; цвет −1 — не рисовать; dots —
 --     [] или [цвет, центр света, whole] сетки точек на заливке (shapes.dots_from); thick —
 --     толщина рамки edge; tone и border — вид по старому tone (fill и edge пусты)
--- Pen { name, cause, declines } — кто рисует нынешний кадр; последняя причина отказа видеокарты
---     и сколько кадров она отказала
---     frame_begun(screen) — начать кадр на холсте screen (отказ видеокарты — кадр процессору);
---     frame_done(screen) — кончить
+-- Pen { name, cause, declines, drawing, world } — кто рисует кадр; последняя причина отказа видеокарты
+--     и сколько кадров она отказала; drawing — кадр начат и не кончен; world — слой мира сейчас
+--     frame_begun(screen, whole) — начать кадр (whole — весь экран, no — кусок: свет, ui_paint);
+--     frame_done(screen, view) -> yes — кадр на экране с видом мира view; без нового рисунка — тот же
+--     кадр снова с новым видом (видеокарта, если держит целый кадр), иначе no — нужна перерисовка;
+--     world_set(screen, on) — следующие примитивы в слое мира (on) или экрана
 --     примитивы — как у pen/processor: paved, plaque, orb, hull, lettered, bitmapped (Spleen),
---     emblem, pasted, confined, speckled (места — [x, y, ширина, высота])
+--     emblem, pasted, speckled (места — [x, y, ширина, высота]; окно холста — graphics clipping)
 
 use io
 use core.group
@@ -45,12 +48,16 @@ Pen = Box {
     video_ops = Video {},
     name = "процессор",
     cause = "",
-    declines = 0
+    declines = 0,
+    drawing = no,
+    world = no
 
-    skill frame_begun(screen) {
+    skill frame_begun(screen, whole) {
         name = "процессор"
+        drawing = yes
+        world = no
         (group.count(screen.accel) > 0) {
-            @why = video_ops.frame_begun(screen)
+            @why = video_ops.frame_begun(screen, whole)
             (why == "") {
                 name = video_ops.name
                 out none
@@ -64,76 +71,85 @@ Pen = Box {
         out none
     }
 
-    skill frame_done(screen) {
+    skill frame_done(screen, view) {
+        @drawn = drawing
+        drawing = no
         (name == video_ops.name) {
             name = "процессор"
-            video_ops.frame_done(screen)
+            out video_ops.frame_done(screen, view)
         }
+        (drawn == yes) {
+            out yes
+        }
+        (group.count(screen.accel) > 0) {
+            out video_ops.frame_done(screen, view)
+        }
+        out no
+    }
+
+    skill world_set(screen, on) {
+        world = on
         out none
     }
 
     skill paved(screen, place, color) {
-        (video_ops.owns(screen) == yes) {
+        (video_ops.owns(screen, world) == yes) {
             out video_ops.paved(screen, place, color)
         }
         out processor_ops.paved(screen, place, color)
     }
 
     skill plaque(screen, place, finish) {
-        (video_ops.owns(screen) == yes) {
+        (video_ops.owns(screen, world) == yes) {
             out video_ops.plaque(screen, place, finish)
         }
         out processor_ops.plaque(screen, place, finish)
     }
 
     skill orb(screen, place, arc, fill, edge) {
-        (video_ops.owns(screen) == yes) {
+        (video_ops.owns(screen, world) == yes) {
             out video_ops.orb(screen, place, arc, fill, edge)
         }
         out processor_ops.orb(screen, place, arc, fill, edge)
     }
 
     skill hull(screen, points, color) {
-        (video_ops.owns(screen) == yes) {
+        (video_ops.owns(screen, world) == yes) {
             out video_ops.hull(screen, points, color)
         }
         out processor_ops.hull(screen, points, color)
     }
 
     skill lettered(screen, face, x, y, text, brush) {
-        (video_ops.owns(screen) == yes) {
+        (video_ops.owns(screen, world) == yes) {
             out video_ops.lettered(screen, face, x, y, text, brush)
         }
         out processor_ops.lettered(screen, face, x, y, text, brush)
     }
 
     skill bitmapped(screen, face, x, y, line, ink) {
-        (video_ops.owns(screen) == yes) {
+        (video_ops.owns(screen, world) == yes) {
             out video_ops.bitmapped(screen, face, x, y, line, ink)
         }
         out processor_ops.bitmapped(screen, face, x, y, line, ink)
     }
 
     skill emblem(screen, palette, node, place) {
-        (video_ops.owns(screen) == yes) {
+        (video_ops.owns(screen, world) == yes) {
             out video_ops.emblem(screen, palette, node, place)
         }
         out processor_ops.emblem(screen, palette, node, place)
     }
 
     skill pasted(screen, store, index, at) {
-        (video_ops.owns(screen) == yes) {
+        (video_ops.owns(screen, world) == yes) {
             out video_ops.pasted(screen, store, index, at)
         }
         out processor_ops.pasted(screen, store, index, at)
     }
 
-    skill confined(screen, place) {
-        out processor_ops.confined(screen, place)
-    }
-
     skill speckled(screen, place, color, center, whole) {
-        (video_ops.owns(screen) == yes) {
+        (video_ops.owns(screen, world) == yes) {
             out video_ops.speckled(screen, place, color, center, whole)
         }
         out processor_ops.speckled(screen, place, color, center, whole)

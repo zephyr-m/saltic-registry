@@ -1,17 +1,20 @@
 -- pen/easel — подручное рисовальщика видеокартой (ребёнок pen, 08.12.2026): кадр видеокарты на
 -- холст (intel_gpu canvas/framing: Frame на адрес буфера цели — screen.frame; у окна их может
 -- быть несколько), какой холст — его (память в пределах цели кадра; холсты кэша растров и прочие —
--- нет: их рисует процессор), область по холсту-окну confined (сдвиг от начала цели и
+-- нет: их рисует процессор), область по холсту-окну (graphics clipping; сдвиг от начала цели и
 -- region_set, корень — region_whole) и места в атласе кадра — у каждого кадра свои: маски букв и
 -- значков, растры кэша. Атлас полон — atlas_cleared, места забыты, кладём заново.
 --
 -- Easel { framing_ops, frames, targets, keys, spots, current, active, base, stride, wide, high,
---     area } — frames и targets — кадры и адреса их целей; keys, spots — места атласа по кадрам
+--     area, wholes, layer } — frames и targets — кадры и адреса их целей; keys, spots — места атласа по кадрам
 --     (группы групп, по номеру кадра); current — нынешний кадр; base, stride, wide, high — память
---     и размеры цели нынешнего кадра; area — ключ области, что задана кадру
--- easel_opened(screen) -> "" — кадр рисует видеокарта, иначе причина отказа (руки нет, кадр не
---     открылся — текст ошибки драйвера)
--- easel_sent(screen) -> yes, если кадр исполнен; easel_owns(screen) -> yes — холст этого кадра
+--     и размеры цели нынешнего кадра; area — ключ области, что задана кадру; wholes — кадр целый
+-- easel_opened(screen, whole) -> "" — кадр рисует видеокарта (прежний пуст, слой — экран), иначе
+--     причина отказа (руки нет, кадр не открылся — текст ошибки драйвера)
+-- easel_sent(screen, view) -> yes, если кадр исполнен с видом мира view (canvas/viewing.frame_held —
+--     кадр остаётся); без начатого — удержанный целый кадр цели снова, иначе no
+-- easel_owns(screen, world) -> yes — холст этого кадра; слой следующих рисунков — мир (world) или
+--     экран (canvas/viewing.layer_set, когда сменился; layer — нынешний)
 -- easel_shift(screen) -> [dx, dy] — где холст начинается в цели; область кадра — по холсту
 -- easel_frame() -> нынешний Frame
 -- mask_spot(key, mask, width, height) -> место маски в атласе ([] — пустая); растр точки u32 —
@@ -24,6 +27,7 @@ use core.group
 use registry.libraries.graphics.draw.graphics.graphics
 use registry.adapters.pci.intel_gpu.intel_gpu
 use registry.adapters.pci.intel_gpu.intel_gpu.canvas.framing
+use registry.adapters.pci.intel_gpu.intel_gpu.canvas.viewing
 
 Easel = Box {
     framing_ops = framing.Framing {},
@@ -37,9 +41,12 @@ Easel = Box {
     stride = 0,
     wide = 0,
     high = 0,
-    area = ""
+    area = "",
+    wholes = [],
+    layer = no,
+    viewing_ops = viewing.Viewing {}
 
-    skill easel_opened(screen) {
+    skill easel_opened(screen, whole) {
         active = no
         (group.count(screen.accel) == 0) {
             out "у холста нет руки видеокарты"
@@ -65,9 +72,14 @@ Easel = Box {
             targets = group.add(targets, screen.frame)
             keys = group.add(keys, [])
             spots = group.add(spots, [])
+            wholes = group.add(wholes, no)
             found = group.count(frames) - 1
         }
         current = found
+        wholes = group.replaced(wholes, current, whole)
+        viewing_ops.frame_emptied(easel_frame())
+        viewing_ops.layer_set(easel_frame(), no)
+        layer = no
         base = screen.memory
         stride = screen.stride
         wide = screen.width
@@ -77,21 +89,33 @@ Easel = Box {
         out ""
     }
 
-    skill easel_sent(screen) {
-        (active == no) {
-            out no
-        }
-        active = no
+    skill easel_sent(screen, view) {
         @hand = group.get(screen.accel, 0)
-        out framing_ops.frame_sent(hand.gpu, easel_frame())
+        (active == yes) {
+            active = no
+            out viewing_ops.frame_held(hand.gpu, easel_frame(), view)
+        }
+        drum (targets) {
+            ((group.get(targets, beat) == screen.frame) ○ (group.get(wholes, beat) == yes)) {
+                out viewing_ops.frame_held(hand.gpu, group.get(frames, beat), view)
+            }
+        }
+        out no
     }
 
-    skill easel_owns(screen) {
+    skill easel_owns(screen, world) {
         (active == no) {
             out no
         }
         @offset = screen.memory - base
-        out ((offset >= 0) ○ (offset < stride * high * graphics.PIXEL_BYTES))
+        ((offset < 0) ○○ (offset >= stride * high * graphics.PIXEL_BYTES)) {
+            out no
+        }
+        ((world == layer) == no) {
+            layer = world
+            viewing_ops.layer_set(easel_frame(), world)
+        }
+        out yes
     }
 
     skill easel_frame() {
