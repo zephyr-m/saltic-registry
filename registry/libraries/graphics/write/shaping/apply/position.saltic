@@ -1,17 +1,21 @@
 -- position — сдвиги GPOS в одной позиции (OpenType 1.9.1, GPOS; поведение — как у
 -- HarfBuzz, OT/Layout/GPOS): 1 одна буква, 2 пара (кернинг), 3 курсив, 4 метка к базе,
 -- 5 метка к лигатуре, 6 метка к метке. Метка получает сдвиг якорь базы минус якорь
--- метки и ссылку на базу (attach, attach_kind = 1) — шаги между ними вычитает finish.
+-- метки и ссылку на базу (attach — сдвиг до родителя со знаком, attach_kind = 1;
+-- курсив — 2) — шаги между ними вычитает finish.
 -- Контекст (7, 8) — context. После сдвига run.cursor — откуда продолжать.
 --
 -- Position { face, matcher } — хозяин:
 --     positioned_at(run, lookup, part, at) -> yes, если подтаблица part сработала у буквы at
 --     moved(item, value) — прибавить [x, y, шаг x, шаг y]
 --     paired(run, lookup, part, at, index) -> yes — тип 2
---     cursive_joined(run, lookup, part, at, index) -> yes — тип 3
+--     cursive_joined(run, lookup, part, at, index) -> yes — тип 3: буква at — вход, назад
+--     — выход; ребёнок с флагом RightToLeft — предыдущая, иначе эта (как HarfBuzz)
+--     reversed_chain(run, at, parent, depth) — старая цепочка курсива ребёнка разворачивается
 --     mark_attached(run, lookup, part, at, index) -> yes — типы 4–6
 --     base_of(run, lookup, part, at) -> место базы для типов 4–6 или -1
 
+use core.num
 use core.group
 use adapter.fonts
 use apply.matching
@@ -64,25 +68,45 @@ Position = Box {
         out yes
     }
 
+    skill reversed_chain(run, at, parent, depth) {
+        @item = group.get(run.items, at)
+        @chain = item.attach
+        @stop = (chain == 0) ○○ ((item.attach_kind == 2) == no) ○○ (depth > 64)
+        (stop == yes) {
+            out none
+        }
+        item.attach = 0
+        @next = at + chain
+        ((next < 0) ○○ (next >= group.count(run.items)) ○○ (next == parent)) {
+            out none
+        }
+        reversed_chain(run, next, parent, depth + 1)
+        @other = group.get(run.items, next)
+        other.y_offset = 0 - item.y_offset
+        other.attach = 0 - chain
+        other.attach_kind = 2
+        out none
+    }
+
     skill cursive_joined(run, lookup, part, at, index) {
-        @exit = group.get(group.get(part.items, index), 1)
-        (group.count(exit) == 0) {
-            out no
-        }
-        @next = matcher.next_index(run, at, lookup)
-        (next < 0) {
-            out no
-        }
-        @second = group.get(run.items, next)
-        @other = face.covered(part.coverage, second.glyph)
-        (other < 0) {
-            out no
-        }
-        @entry = group.get(group.get(part.items, other), 0)
+        @entry = group.get(group.get(part.items, index), 0)
         (group.count(entry) == 0) {
             out no
         }
-        @first = group.get(run.items, at)
+        @back = matcher.prev_index(run, at, lookup)
+        (back < 0) {
+            out no
+        }
+        @first = group.get(run.items, back)
+        @other = face.covered(part.coverage, first.glyph)
+        (other < 0) {
+            out no
+        }
+        @exit = group.get(group.get(part.items, other), 1)
+        (group.count(exit) == 0) {
+            out no
+        }
+        @second = group.get(run.items, at)
         @exit_x = group.get(exit, 0)
         @entry_x = group.get(entry, 0)
         (run.rtl == no) {
@@ -97,11 +121,20 @@ Position = Box {
             first.x_offset = first.x_offset - shift
             second.x_advance = entry_x + second.x_offset
         }
-        @rise = group.get(exit, 1) - group.get(entry, 1)
-        second.attach = next - at
-        second.attach_kind = 2
-        second.y_offset = rise
-        run.cursor = next
+        @child = back
+        @parent = at
+        @rise = group.get(entry, 1) - group.get(exit, 1)
+        (num.bit(lookup.flag, 0) == no) {
+            child = at
+            parent = back
+            rise = 0 - rise
+        }
+        reversed_chain(run, child, parent, 0)
+        @attached = group.get(run.items, child)
+        attached.attach = parent - child
+        attached.attach_kind = 2
+        attached.y_offset = rise
+        run.cursor = at + 1
         out yes
     }
 
@@ -172,7 +205,7 @@ Position = Box {
         }
         mark.x_offset = group.get(base_anchor, 0) - group.get(mark_anchor, 0)
         mark.y_offset = group.get(base_anchor, 1) - group.get(mark_anchor, 1)
-        mark.attach = at - back
+        mark.attach = back - at
         mark.attach_kind = 1
         run.cursor = at + 1
         out yes

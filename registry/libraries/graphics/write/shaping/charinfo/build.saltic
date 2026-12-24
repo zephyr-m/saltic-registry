@@ -1,20 +1,23 @@
 -- build — делает charinfo/generated/table.saltic из базы символов Юникода (UCD):
 -- extracted/DerivedGeneralCategory.txt, Scripts.txt (письменности длинными именами,
 -- коды ISO 15924 — из PropertyValueAliases.txt), DerivedCoreProperties.txt
--- (Default_Ignorable_Code_Point), emoji/emoji-data.txt (Extended_Pictographic).
+-- (Default_Ignorable_Code_Point), emoji/emoji-data.txt (Extended_Pictographic),
+-- ArabicShaping.txt (тип соединения и группы ALAPH, DALATH RISH — столбцы HarfBuzz).
 -- Запуск — из папки пакета, вручную, когда выходит новая версия Юникода:
 --     saltic charinfo/build.saltic build; ./build <папка UCD> charinfo/generated/table.saltic
 -- Таблица — данные Юникода, не код: руками её не правят, только этим сборщиком.
 --
 -- program(folder, output) — прочитать UCD из folder, записать output
--- Builder { categories, scripts, flags, kinds, codes, database } — хозяин: буферы по
---     байту на точку (номер категории, номер письменности, биты); kinds, codes —
+-- Builder { categories, scripts, flags, joinings, kinds, codes, database } — хозяин: буферы по
+--     байту на точку (номер категории, письменности, биты, соединение); kinds, codes —
 --     имена категорий и коды письменностей по номерам
 --     file_entries(path) -> строки файла (adapter/ucd)
 --     numbered(names, name) -> [имена, номер] — номер имени, новое — в конец
 --     filled(buffer, path, names, aliases) -> имена после разноски файла
 --     marked(path, property, bit) — бит у точек свойства
 --     aliases_of(path) -> [[длинное имя, код]] письменностей; rows() -> строки таблицы
+--     joined(path) — соединение из ArabicShaping: 0 U, 1 L, 2 R, 3 D и C, 4 ALAPH,
+--     5 DALATH RISH, 6 T; нет в файле — 7 (X: T у Mn, Me, Cf, иначе U)
 -- TOP — 0x10FFFF; IGNORABLE / PICTOGRAPHIC — биты (как у charinfo)
 
 use io
@@ -33,6 +36,7 @@ Builder = Box {
     categories = bytes.new(0),
     scripts = bytes.new(0),
     flags = bytes.new(0),
+    joinings = bytes.new(0),
     kinds = ["Cn"],
     codes = ["Zzzz"],
     database = ucd.Database {}
@@ -89,6 +93,40 @@ Builder = Box {
         out none
     }
 
+    skill joined(path) {
+        @found = file_entries(path)
+        drum (found) {
+            @entry = group.get(found, beat)
+            @fields = str.split(group.get(entry, 2), ";")
+            @type = str.trimmed(group.get(fields, 1))
+            @joining_group = str.trimmed(group.get(fields, 2))
+            @index = 0
+            (type == "L") {
+                index = 1
+            }
+            (type == "R") {
+                index = 2
+            }
+            ((type == "D") ○○ (type == "C")) {
+                index = 3
+            }
+            (type == "T") {
+                index = 6
+            }
+            (joining_group == "ALAPH") {
+                index = 4
+            }
+            (joining_group == "DALATH RISH") {
+                index = 5
+            }
+            @first = group.get(entry, 0)
+            drum (group.get(entry, 1) - first + 1) {
+                bytes.set(joinings, first + beat, index)
+            }
+        }
+        out none
+    }
+
     skill aliases_of(path) {
         @written = file.read(path)
         @lines = str.lines(written)
@@ -113,27 +151,31 @@ Builder = Box {
         @last_kind = -1
         @last_script = -1
         @last_flags = -1
+        @last_joining = -1
         drum (TOP + 2) {
             @code = beat
             @kind = -1
             @script = -1
             @marks = -1
+            @joining = -1
             (code <= TOP) {
                 kind = bytes.get(categories, code)
                 script = bytes.get(scripts, code)
                 marks = bytes.get(flags, code)
+                joining = bytes.get(joinings, code)
             }
-            @same = (kind == last_kind) ○ (script == last_script) ○ (marks == last_flags)
+            @same = (kind == last_kind) ○ (script == last_script) ○ (marks == last_flags) ○ (joining == last_joining)
             ((same == no) ○ (code > 0)) {
                 @category = group.get(kinds, last_kind)
                 @iso = group.get(codes, last_script)
                 @last = code - 1
-                made = group.add(made, "    [{start}, {last}, \"{category}\", \"{iso}\", {last_flags}]")
+                made = group.add(made, "    [{start}, {last}, \"{category}\", \"{iso}\", {last_flags}, {last_joining}]")
                 start = code
             }
             last_kind = kind
             last_script = script
             last_flags = marks
+            last_joining = joining
         }
         out made
     }
@@ -143,7 +185,8 @@ program(folder, output) {
     @builder = Builder {
         categories = bytes.new(TOP + 1),
         scripts = bytes.new(TOP + 1),
-        flags = bytes.new(TOP + 1)
+        flags = bytes.new(TOP + 1),
+        joinings = bytes.new(TOP + 1)
     }
     @general = "{folder}/extracted/DerivedGeneralCategory.txt"
     builder.kinds = builder.filled(builder.categories, general, builder.kinds, [])
@@ -151,12 +194,16 @@ program(folder, output) {
     builder.codes = builder.filled(builder.scripts, "{folder}/Scripts.txt", builder.codes, aliases)
     builder.marked("{folder}/DerivedCoreProperties.txt", "Default_Ignorable_Code_Point", IGNORABLE)
     builder.marked("{folder}/emoji/emoji-data.txt", "Extended_Pictographic", PICTOGRAPHIC)
+    drum (TOP + 1) {
+        bytes.set(builder.joinings, beat, 7)
+    }
+    builder.joined("{folder}/ArabicShaping.txt")
     @made = builder.rows()
     @reader = ucd.Database {}
     @edition = reader.version(file.read(general))
     @body = str.join(made, ",\n")
     @count = group.count(made)
-    @head = "-- charinfo/generated/table — СГЕНЕРИРОВАНО charinfo/build.saltic из базы символов\n-- Юникода {edition} (DerivedGeneralCategory, Scripts, PropertyValueAliases,\n-- DerivedCoreProperties, emoji-data); руками не править.\n-- VERSION — версия Юникода; RANGES — [первая, последняя, общая категория, письменность\n-- ISO 15924, биты: 1 — Default_Ignorable_Code_Point, 2 — Extended_Pictographic] по\n-- возрастанию, без дыр от 0 до 10FFFF.\n\nVERSION = \"{edition}\"\n\nRANGES = [\n"
+    @head = "-- charinfo/generated/table — СГЕНЕРИРОВАНО charinfo/build.saltic из базы символов\n-- Юникода {edition} (DerivedGeneralCategory, Scripts, PropertyValueAliases,\n-- DerivedCoreProperties, emoji-data, ArabicShaping); руками не править.\n-- VERSION — версия Юникода; RANGES — [первая, последняя, общая категория, письменность\n-- ISO 15924, биты: 1 — Default_Ignorable_Code_Point, 2 — Extended_Pictographic,\n-- соединение (0 U, 1 L, 2 R, 3 D, 4 ALAPH, 5 DALATH RISH, 6 T, 7 X)] по возрастанию,\n-- без дыр от 0 до 10FFFF.\n\nVERSION = \"{edition}\"\n\nRANGES = [\n"
     file.write(output, "{head}{body}\n]\n")
     io.show("build: Юникод {edition}, {count} отрезков → {output}")
     out none

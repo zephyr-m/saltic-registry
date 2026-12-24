@@ -5,20 +5,21 @@
 -- по плану, ширины и GPOS, шаг 0 у меток GDEF, сдвиги присоединённых, default
 -- ignorables — невидимой буквой пробела без шага (или убрать), справа налево —
 -- обратный порядок. Таблицы раскладки читает fonts (решение автора 25.12.2026, ZEP-320).
--- Нет пока: нормализации (разложение и сборка букв), шейперов письменностей
--- (арабский, индийские, USE), таблицы kern без GPOS, вертикали.
+-- Шейперы: простой и арабский (arabic — соединение букв, ступени особенностей). Нет
+-- пока: нормализации (разложение и сборка букв), шейперов письменностей
+-- (индийские, USE и другие), таблицы kern без GPOS, вертикали.
 --
 -- Prepared { font, gsub, gpos, defs, names } — шрифт и его таблицы раскладки
 -- Shaped { items, names } — буквы в порядке показа (glyphrun.Item) и имена букв шрифта
--- Shaping { face, unicode_ops, mirror, engine, planner, finisher } — хозяин:
+-- Shaping { face, unicode_ops, mirror, engine, planner, finisher, joiner } — хозяин:
 --     prepared(font) -> Prepared — шрифт с разобранными GSUB, GPOS, GDEF и именами (один
 --     раз на шрифт); shaped(ready, codes, setup) -> Shaped; ready — Prepared, setup —
 --     glyphrun.Setup
 --     guessed(items, setup) -> [письменность ISO, «ltr» или «rtl»]
 --     itemized(font, codes) -> буфер: свойства, кластеры
 --     hidden(run, font, remove) — default ignorables: шаг 0, буква пробела или убрать
--- Дети: glyphrun (данные), plan, apply (lookup), charinfo (свойства букв); adapter — fonts,
---     ucd, bidi
+-- Дети: glyphrun (данные), plan, apply (lookup), charinfo (свойства букв), arabic;
+--     adapter — fonts, ucd, bidi
 
 use core.num
 use core.group
@@ -29,6 +30,7 @@ use apply.finish
 use charinfo
 use adapter.fonts
 use adapter.bidi
+use arabic
 
 Prepared = Box {
     font = none,
@@ -49,7 +51,8 @@ Shaping = Box {
     mirror = bidi.Mirror {},
     engine = Apply {},
     planner = Plan {},
-    finisher = Finish {}
+    finisher = Finish {},
+    joiner = Arabic {}
 
     skill itemized(font, codes) {
         @made = []
@@ -153,8 +156,23 @@ Shaping = Box {
         @gpos = ready.gpos
         @defs = ready.defs
         @tag = unicode_ops.opentype_tag(script)
-        @wanted = planner.wanted(group.get(guess, 1), setup.features)
-        @substitutions = planner.lookups(gsub, tag, setup.language, wanted)
+        @scripted = "DFLT"
+        @rclt = no
+        drum (gsub.scripts) {
+            @entry = group.get(gsub.scripts, beat)
+            (group.get(entry, 0) == tag) {
+                scripted = tag
+            }
+        }
+        drum (gsub.features) {
+            @entry = group.get(gsub.features, beat)
+            (group.get(entry, 0) == "rclt") {
+                rclt = yes
+            }
+        }
+        @shaper = joiner.shaper_of(script, scripted, group.get(guess, 1))
+        @wanted = planner.wanted(group.get(guess, 1), setup.features, shaper, script, rclt)
+        @substitutions = planner.lookups(gsub, tag, setup.language, wanted, yes)
         @mirrored = yes
         drum (gsub.features) {
             (group.get(group.get(gsub.features, beat), 0) == "rtlm") {
@@ -185,13 +203,16 @@ Shaping = Box {
             rtl = rtl,
             operations = 8192 + group.count(items) * 64
         }
+        (shaper == "arabic") {
+            joiner.joined(run.items)
+        }
         engine.substitute_all(run, substitutions)
         drum (run.items) {
             @item = group.get(run.items, beat)
             item.x_advance = face.advance(font, item.glyph)
         }
         run.lookups = gpos.lookups
-        @positions = planner.lookups(gpos, tag, setup.language, wanted)
+        @positions = planner.lookups(gpos, tag, setup.language, wanted, no)
         engine.position_all(run, positions)
         @adjust = (gpos.present == no) ○ (rtl == no)
         finisher.zeroed(run, adjust)
