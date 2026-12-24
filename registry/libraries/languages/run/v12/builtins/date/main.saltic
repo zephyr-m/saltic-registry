@@ -5,33 +5,50 @@
 -- объект, отдающий строку, у нас станет NaN — честное расхождение). Время — calendar,
 -- записи — text, разбор — parsing. Местное время — UTC.
 --
--- DateFrame { name, receiver, args, at, constructing } — кадр: ждём ответа машины
--- Dates { kinds, problem, frames, kind_out, value_out, methods }
+-- toJSON у чужого объекта (§15.9.5.44): ToPrimitive(Number) (просьба "primitive"), число не конечное —
+-- null, иначе зовёт его toISOString (phase "primitive", потом "iso"). this у прочих
+-- методов прототипа проверяется до превращения аргументов. Date.prototype — обычный
+-- объект (как с ES2015).
+--
+-- DateFrame { name, receiver, args, at, constructing, phase } — кадр: ждём ответа машины
+-- Dates { kinds, problem, frames, weaving, js, kind_out, value_out, callee_out,
+--     receiver_out, args_out, methods }
 --     date_named(name) -> yes, если родная функция Date
 --     date_called(room, name, receiver, args, constructing, shape) -> итог или NeedsCall
 --     date_resumed(room, got, shape) -> итог или NeedsCall; frame_dropped()
---     date_wrapped(room, t, shape) -> номер объекта Date (для Date.prototype)
--- Внутри: pending_at(room, name, args, from) -> номер аргумента-объекта или -1
+-- Внутри: pending_at(room, name, args, from) -> номер аргумента-объекта или -1;
+--     json_next(room, got) — шаг toJSON у чужого объекта (геттер toISOString — phase
+--     "getter"); iso_called(room, iso) — позвать toISOString
 
 use core.str
 use core.group
 use matter.datum
+use matter.strand
+use matter.numeric
 use builtins.date.methods
+
+TO_JSON = "Date.prototype.toJSON"
 
 DateFrame = Box {
     name = "",
     receiver = datum.Value {},
     args = [],
     at = 0,
-    constructing = no
+    constructing = no,
+    phase = "args"
 }
 
 Dates = Box {
     kinds = datum.Values {},
     problem = "",
     frames = [],
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
     kind_out = "number",
     value_out = datum.Value {},
+    callee_out = datum.Value {},
+    receiver_out = datum.Value {},
+    args_out = [],
     methods = Methods {}
 
     skill date_named(name) {
@@ -39,10 +56,6 @@ Dates = Box {
             out yes
         }
         out str.starts_with(name, "Date.")
-    }
-
-    skill date_wrapped(room, t, shape) {
-        out methods.date_wrapped(room, t, shape)
     }
 
     skill pending_at(room, name, args, from) {
@@ -63,6 +76,30 @@ Dates = Box {
     }
 
     skill date_called(room, name, receiver, args, constructing, shape) {
+        @generic = (name == TO_JSON)
+        (generic == yes) {
+            generic = (receiver.kind == datum.Kind.OBJECT)
+        }
+        (generic == yes) {
+            generic = ((room.class_of(receiver.handle) == "Date") == no)
+        }
+        (generic == yes) {
+            frames = group.add(frames, DateFrame {
+                name = name,
+                receiver = kinds.copied(receiver),
+                phase = "primitive"
+            })
+            kind_out = "primitive"
+            value_out = kinds.copied(receiver)
+            out error.NeedsCall
+        }
+        @method = str.starts_with(name, "Date.prototype.")
+        (((method == yes) ○ ((name == TO_JSON) == no)) == yes) {
+            @checked = methods.time_of(room, receiver, name) rescue |err| {
+                problem = methods.problem
+                out err
+            }
+        }
         @ignored = ((name == "Date") ○ (constructing == no))
         @first = -1
         (ignored == no) {
@@ -93,6 +130,16 @@ Dates = Box {
     skill date_resumed(room, got, shape) {
         @last = group.count(frames) - 1
         @frame = group.get(frames, last)
+        (frame.phase == "iso") {
+            frame_dropped()
+            out kinds.copied(got)
+        }
+        (frame.phase == "primitive") {
+            out json_next(room, got)
+        }
+        (frame.phase == "getter") {
+            out iso_called(room, got)
+        }
         @args = group.replaced(frame.args, frame.at, kinds.copied(got))
         @next = pending_at(room, frame.name, args, frame.at + 1)
         (next >= 0) {
@@ -113,6 +160,60 @@ Dates = Box {
             out err
         }
         out made
+    }
+
+    skill json_next(room, got) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        @holder = frame.receiver
+        @finite = no
+        (got.kind == datum.Kind.NUMBER) {
+            @spread = js.subtracted(got.figure, got.figure)
+            finite = (js.is_nan(spread) == no)
+        }
+        @counted = (got.kind == datum.Kind.NUMBER)
+        (((counted == yes) ○ (finite == no)) == yes) {
+            frame_dropped()
+            out kinds.null_of()
+        }
+        @iso_key = weaving.woven("toISOString")
+        @owner = room.holder_of(holder.handle, iso_key)
+        @accessor = no
+        (owner >= 0) {
+            accessor = room.is_accessor(owner, iso_key)
+        }
+        (accessor == yes) {
+            @getter = room.getter_of(owner, iso_key)
+            (getter >= 0) {
+                frame.phase = "getter"
+                kind_out = "call"
+                callee_out = kinds.handle_of(getter)
+                receiver_out = kinds.copied(holder)
+                args_out = []
+                out error.NeedsCall
+            }
+        }
+        @iso = room.looked(holder.handle, iso_key)
+        out iso_called(room, iso)
+    }
+
+    skill iso_called(room, iso) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        @holder = frame.receiver
+        @callable = (iso.kind == datum.Kind.OBJECT)
+        (callable == yes) {
+            callable = ((room.callable_of(iso.handle) == -1) == no)
+        }
+        (callable == no) {
+            frame_dropped()
+            problem = "Date.prototype.toJSON: toISOString — не функция"
+            out error.TypeError
+        }
+        frame.phase = "iso"
+        kind_out = "call"
+        callee_out = kinds.copied(iso)
+        receiver_out = kinds.copied(holder)
+        args_out = []
+        out error.NeedsCall
     }
 
     skill frame_dropped() {
