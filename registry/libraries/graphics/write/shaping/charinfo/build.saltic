@@ -1,0 +1,163 @@
+-- build — делает charinfo/generated/table.saltic из базы символов Юникода (UCD):
+-- extracted/DerivedGeneralCategory.txt, Scripts.txt (письменности длинными именами,
+-- коды ISO 15924 — из PropertyValueAliases.txt), DerivedCoreProperties.txt
+-- (Default_Ignorable_Code_Point), emoji/emoji-data.txt (Extended_Pictographic).
+-- Запуск — из папки пакета, вручную, когда выходит новая версия Юникода:
+--     saltic charinfo/build.saltic build; ./build <папка UCD> charinfo/generated/table.saltic
+-- Таблица — данные Юникода, не код: руками её не правят, только этим сборщиком.
+--
+-- program(folder, output) — прочитать UCD из folder, записать output
+-- Builder { categories, scripts, flags, kinds, codes, database } — хозяин: буферы по
+--     байту на точку (номер категории, номер письменности, биты); kinds, codes —
+--     имена категорий и коды письменностей по номерам
+--     file_entries(path) -> строки файла (adapter/ucd)
+--     numbered(names, name) -> [имена, номер] — номер имени, новое — в конец
+--     filled(buffer, path, names, aliases) -> имена после разноски файла
+--     marked(path, property, bit) — бит у точек свойства
+--     aliases_of(path) -> [[длинное имя, код]] письменностей; rows() -> строки таблицы
+-- TOP — 0x10FFFF; IGNORABLE / PICTOGRAPHIC — биты (как у charinfo)
+
+use io
+use io.file
+use core.str
+use core.num
+use core.group
+use core.bytes
+use adapter.ucd
+
+TOP = 1114111
+IGNORABLE = 1
+PICTOGRAPHIC = 2
+
+Builder = Box {
+    categories = bytes.new(0),
+    scripts = bytes.new(0),
+    flags = bytes.new(0),
+    kinds = ["Cn"],
+    codes = ["Zzzz"],
+    database = ucd.Database {}
+
+    skill file_entries(path) {
+        @written = file.read(path)
+        out database.entries(written, no)
+    }
+
+    skill numbered(names, name) {
+        drum (names) {
+            (group.get(names, beat) == name) {
+                out [names, beat]
+            }
+        }
+        out [group.add(names, name), group.count(names)]
+    }
+
+    skill filled(buffer, path, names, aliases) {
+        @found = file_entries(path)
+        @made = names
+        drum (found) {
+            @entry = group.get(found, beat)
+            @name = group.get(entry, 2)
+            drum (aliases) {
+                @pair = group.get(aliases, beat)
+                (group.get(pair, 0) == name) {
+                    name = group.get(pair, 1)
+                }
+            }
+            @step = numbered(made, name)
+            made = group.get(step, 0)
+            @index = group.get(step, 1)
+            @first = group.get(entry, 0)
+            drum (group.get(entry, 1) - first + 1) {
+                bytes.set(buffer, first + beat, index)
+            }
+        }
+        out made
+    }
+
+    skill marked(path, property, bit) {
+        @found = file_entries(path)
+        drum (found) {
+            @entry = group.get(found, beat)
+            (group.get(entry, 2) == property) {
+                @first = group.get(entry, 0)
+                drum (group.get(entry, 1) - first + 1) {
+                    @had = bytes.get(flags, first + beat)
+                    bytes.set(flags, first + beat, num.or(had, bit))
+                }
+            }
+        }
+        out none
+    }
+
+    skill aliases_of(path) {
+        @written = file.read(path)
+        @lines = str.lines(written)
+        @made = []
+        drum (lines) {
+            @line = group.get(lines, beat)
+            (str.starts_with(line, "sc ") == yes) {
+                @fields = str.split(line, ";")
+                @code = str.trimmed(group.get(fields, 1))
+                drum (group.count(fields) - 2) {
+                    @long = str.trimmed(group.get(fields, beat + 2))
+                    made = group.add(made, [long, code])
+                }
+            }
+        }
+        out made
+    }
+
+    skill rows() {
+        @made = []
+        @start = 0
+        @last_kind = -1
+        @last_script = -1
+        @last_flags = -1
+        drum (TOP + 2) {
+            @code = beat
+            @kind = -1
+            @script = -1
+            @marks = -1
+            (code <= TOP) {
+                kind = bytes.get(categories, code)
+                script = bytes.get(scripts, code)
+                marks = bytes.get(flags, code)
+            }
+            @same = (kind == last_kind) ○ (script == last_script) ○ (marks == last_flags)
+            ((same == no) ○ (code > 0)) {
+                @category = group.get(kinds, last_kind)
+                @iso = group.get(codes, last_script)
+                @last = code - 1
+                made = group.add(made, "    [{start}, {last}, \"{category}\", \"{iso}\", {last_flags}]")
+                start = code
+            }
+            last_kind = kind
+            last_script = script
+            last_flags = marks
+        }
+        out made
+    }
+}
+
+program(folder, output) {
+    @builder = Builder {
+        categories = bytes.new(TOP + 1),
+        scripts = bytes.new(TOP + 1),
+        flags = bytes.new(TOP + 1)
+    }
+    @general = "{folder}/extracted/DerivedGeneralCategory.txt"
+    builder.kinds = builder.filled(builder.categories, general, builder.kinds, [])
+    @aliases = builder.aliases_of("{folder}/PropertyValueAliases.txt")
+    builder.codes = builder.filled(builder.scripts, "{folder}/Scripts.txt", builder.codes, aliases)
+    builder.marked("{folder}/DerivedCoreProperties.txt", "Default_Ignorable_Code_Point", IGNORABLE)
+    builder.marked("{folder}/emoji/emoji-data.txt", "Extended_Pictographic", PICTOGRAPHIC)
+    @made = builder.rows()
+    @reader = ucd.Database {}
+    @edition = reader.version(file.read(general))
+    @body = str.join(made, ",\n")
+    @count = group.count(made)
+    @head = "-- charinfo/generated/table — СГЕНЕРИРОВАНО charinfo/build.saltic из базы символов\n-- Юникода {edition} (DerivedGeneralCategory, Scripts, PropertyValueAliases,\n-- DerivedCoreProperties, emoji-data); руками не править.\n-- VERSION — версия Юникода; RANGES — [первая, последняя, общая категория, письменность\n-- ISO 15924, биты: 1 — Default_Ignorable_Code_Point, 2 — Extended_Pictographic] по\n-- возрастанию, без дыр от 0 до 10FFFF.\n\nVERSION = \"{edition}\"\n\nRANGES = [\n"
+    file.write(output, "{head}{body}\n]\n")
+    io.show("build: Юникод {edition}, {count} отрезков → {output}")
+    out none
+}

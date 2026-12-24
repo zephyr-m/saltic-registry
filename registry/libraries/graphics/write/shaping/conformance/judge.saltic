@@ -1,0 +1,330 @@
+-- judge — строка судьи HarfBuzz test/shape/data/*/tests/*.tests: «шрифт;опции;U+0041,
+-- U+0042;[имя=кластер@x,y+шаг|…]» (как run-tests.py и hb-shape --unicodes). Опции —
+-- как у hb-shape: --features (hb_feature_from_string: +, -, [начало:конец], =значение),
+-- --direction, --script, --language, --font-size, --no-glyph-names, --no-positions,
+-- --no-clusters, --no-advances, --ned, --remove-default-ignorables; --font-funcs —
+-- любые (ширины одни); прочее — пропуск с причиной. Ожидание «*» — лишь бы не упало.
+--
+-- Options { setup, glyph_names, clusters, positions, advances, reason } — разобранные
+--     опции; reason — почему пропуск («» — гонять)
+-- Judge { shaper, face, cache } — хозяин:
+--     options_of(text) -> Options; asked_features(text) -> группа glyphrun.Feature
+--     codes_of(text) -> коды из «U+0041,U+0042»
+--     prepared_of(path) -> shaping.Prepared (один раз на файл шрифта) или none
+--     serialized(shaped, options, scale, units) -> строка как у hb-shape
+--     scaled(value, scale, units) -> value × scale / units к ближайшему (половина — от нуля)
+--     verdict(line, folder) -> [«pass» / «fail» / «skip», что вышло или причина]
+
+use io.file
+use core.str
+use core.num
+use core.group
+use glyphrun
+use shaping
+use adapter.fonts
+
+Options = Box {
+    setup = none,
+    glyph_names = yes,
+    clusters = yes,
+    positions = yes,
+    advances = yes,
+    reason = ""
+}
+
+Judge = Box {
+    shaper = Shaping {},
+    face = fonts.Typeface {},
+    cache = []
+
+    skill asked_features(text) {
+        @made = []
+        @parts = str.split(text, ",")
+        drum (parts) {
+            @part = str.trimmed(group.get(parts, beat))
+            (str.bytes(part) > 0) {
+                @value = 1
+                (str.starts_with(part, "-") == yes) {
+                    value = 0
+                    part = str.without_prefix(part, "-")
+                }
+                part = str.without_prefix(part, "+")
+                @equal = str.find(part, "=", 0)
+                (equal >= 0) {
+                    value = num.from_text(str.slice(part, equal + 1, str.bytes(part))) rescue |err| {
+                        1
+                    }
+                    part = str.slice(part, 0, equal)
+                }
+                @start = 0
+                @end = -1
+                @open = str.find(part, "[", 0)
+                (open >= 0) {
+                    @inner = str.slice(part, open + 1, str.bytes(part) - 1)
+                    part = str.slice(part, 0, open)
+                    @colon = str.find(inner, ":", 0)
+                    (colon < 0) {
+                        start = num.from_text(inner) rescue |err| {
+                            0
+                        }
+                        end = start + 1
+                    }
+                    (colon >= 0) {
+                        @left = str.slice(inner, 0, colon)
+                        @right = str.slice(inner, colon + 1, str.bytes(inner))
+                        (str.bytes(left) > 0) {
+                            start = num.from_text(left) rescue |err| {
+                                0
+                            }
+                        }
+                        (str.bytes(right) > 0) {
+                            end = num.from_text(right) rescue |err| {
+                                -1
+                            }
+                        }
+                    }
+                }
+                @tag = str.replaced(str.replaced(part, "\"", ""), "'", "")
+                (str.bytes(tag) > 4) {
+                    tag = str.slice(tag, 0, 4)
+                }
+                drum (4 - str.bytes(tag)) {
+                    tag = "{tag} "
+                }
+                made = group.add(made, glyphrun.Feature {
+                    tag = tag,
+                    value = value,
+                    start = start,
+                    end = end
+                })
+            }
+        }
+        out made
+    }
+
+    skill options_of(text) {
+        @setup = glyphrun.Setup {}
+        @made = Options {
+            setup = setup
+        }
+        @words = str.spaced(text)
+        drum (words) {
+            @word = group.get(words, beat)
+            @equal = str.find(word, "=", 0)
+            @name = word
+            @value = ""
+            (equal >= 0) {
+                name = str.slice(word, 0, equal)
+                value = str.slice(word, equal + 1, str.bytes(word))
+            }
+            @known = no
+            (name == "--features") {
+                setup.features = group.concat(setup.features, asked_features(value))
+                known = yes
+            }
+            (name == "--direction") {
+                @lowered = str.lower_latin(value)
+                known = yes
+                (str.starts_with(lowered, "l") == yes) {
+                    setup.direction = "ltr"
+                }
+                (str.starts_with(lowered, "r") == yes) {
+                    setup.direction = "rtl"
+                }
+                ((str.starts_with(lowered, "t") ○○ str.starts_with(lowered, "b")) == yes) {
+                    made.reason = "вертикаль"
+                }
+            }
+            (name == "--script") {
+                @lowered = str.lower_latin(value)
+                known = yes
+                (str.bytes(lowered) == 4) {
+                    setup.script = str.concat(str.upper(str.slice(lowered, 0, 1)), str.slice(lowered, 1, 4))
+                }
+            }
+            (name == "--language") {
+                known = yes
+            }
+            (name == "--font-size") {
+                setup.size = num.from_text(value) rescue |err| {
+                    0
+                }
+                known = yes
+            }
+            ((name == "--font-funcs") ○○ (name == "--single-par")) {
+                known = yes
+            }
+            ((name == "--shaper") ○○ (name == "--shapers")) {
+                known = yes
+                (group.contains(str.split(value, ","), "ot") == no) {
+                    made.reason = "шейпер {value}"
+                }
+            }
+            (name == "--no-glyph-names") {
+                made.glyph_names = no
+                known = yes
+            }
+            (name == "--no-positions") {
+                made.positions = no
+                known = yes
+            }
+            (name == "--no-clusters") {
+                made.clusters = no
+                known = yes
+            }
+            (name == "--no-advances") {
+                made.advances = no
+                known = yes
+            }
+            (name == "--ned") {
+                made.clusters = no
+                made.advances = no
+                known = yes
+            }
+            (name == "--remove-default-ignorables") {
+                setup.remove_ignorables = yes
+                known = yes
+            }
+            ((known == no) ○ (made.reason == "")) {
+                made.reason = "опция {name}"
+            }
+        }
+        out made
+    }
+
+    skill codes_of(text) {
+        @made = []
+        @parts = str.split(text, ",")
+        drum (parts) {
+            @part = str.trimmed(group.get(parts, beat))
+            (str.bytes(part) > 0) {
+                made = group.add(made, num.from_hex(str.without_prefix(part, "U+")))
+            }
+        }
+        out made
+    }
+
+    skill prepared_of(path) {
+        drum (cache) {
+            @entry = group.get(cache, beat)
+            (group.get(entry, 0) == path) {
+                out group.get(entry, 1)
+            }
+        }
+        @ready = none
+        @bytes_read = file.read_bytes(path) rescue |err| {
+            none
+        }
+        ((bytes_read == none) == no) {
+            @font = face.opened(bytes_read) rescue |err| {
+                none
+            }
+            ((font == none) == no) {
+                ready = shaper.prepared(font)
+            }
+        }
+        cache = group.add(cache, [path, ready])
+        out ready
+    }
+
+    skill scaled(value, scale, units) {
+        (scale == units) {
+            out value
+        }
+        @doubled = value * scale * 2
+        (doubled >= 0) {
+            out (doubled + units) / (units * 2)
+        }
+        out 0 - ((units - doubled) / (units * 2))
+    }
+
+    skill serialized(shaped, options, scale, units) {
+        @parts = []
+        @x = 0
+        @y = 0
+        drum (shaped.items) {
+            @item = group.get(shaped.items, beat)
+            @name = "{item.glyph}"
+            (options.glyph_names == yes) {
+                name = "gid{item.glyph}"
+                (item.glyph < group.count(shaped.names)) {
+                    name = group.get(shaped.names, item.glyph)
+                }
+            }
+            @part = name
+            (options.clusters == yes) {
+                part = "{part}={item.cluster}"
+            }
+            (options.positions == yes) {
+                @x_offset = scaled(item.x_offset, scale, units)
+                @y_offset = scaled(item.y_offset, scale, units)
+                @x_advance = scaled(item.x_advance, scale, units)
+                @y_advance = scaled(item.y_advance, scale, units)
+                @dx = x + x_offset
+                @dy = y + y_offset
+                (((dx == 0) ○ (dy == 0)) == no) {
+                    part = "{part}@{dx},{dy}"
+                }
+                (options.advances == yes) {
+                    part = "{part}+{x_advance}"
+                    ((y_advance == 0) == no) {
+                        part = "{part},{y_advance}"
+                    }
+                }
+                (options.advances == no) {
+                    x = x + x_advance
+                    y = y + y_advance
+                }
+            }
+            parts = group.add(parts, part)
+        }
+        @body = str.join(parts, "|")
+        out "[{body}]"
+    }
+
+    skill verdict(line, folder) {
+        @fields = str.split(line, ";")
+        (group.count(fields) < 4) {
+            out ["skip", "строка не из четырёх полей"]
+        }
+        @path = str.trimmed(group.get(fields, 0))
+        (str.starts_with(path, "/") == yes) {
+            out ["skip", "системный шрифт"]
+        }
+        @options = options_of(group.get(fields, 1))
+        ((options.reason == "") == no) {
+            out ["skip", options.reason]
+        }
+        @ready = prepared_of("{folder}/{path}")
+        (ready == none) {
+            out ["skip", "шрифт не открылся (нет cmap 4 и 12)"]
+        }
+        @font = ready.font
+        @expected = str.trimmed(group.get(fields, 3))
+        @nameless = (group.count(ready.names) == 0) ○ (font.outlined == no) ○ (options.glyph_names == yes)
+        ((nameless == yes) ○ ((expected == "*") == no)) {
+            out ["skip", "имена букв CFF"]
+        }
+        @aat = face.has_table(font, "morx") ○○ face.has_table(font, "mort") ○○ face.has_table(font, "kerx") ○○ face.has_table(font, "trak")
+        ((aat ○ (ready.gsub.present == no)) == yes) {
+            out ["skip", "AAT (morx, kerx, trak) — не OpenType"]
+        }
+        @codes = codes_of(group.get(fields, 2))
+        @shaped = shaper.shaped(ready, codes, options.setup) rescue |err| {
+            out ["fail", "ошибка {err}"]
+        }
+        (expected == "*") {
+            out ["pass", ""]
+        }
+        @scale = font.units
+        @setup = options.setup
+        (setup.size > 0) {
+            scale = setup.size
+        }
+        @got = serialized(shaped, options, scale, font.units)
+        (got == expected) {
+            out ["pass", got]
+        }
+        out ["fail", got]
+    }
+}

@@ -1,0 +1,57 @@
+-- shaping — проверка шейпинга без скачанного судьи на шрифтах fonts (Inter, JetBrains
+-- Mono): буквы и кластеры латиницы, кернинг пары AV (GPOS 2) уже ширины A, метка
+-- U+0301 после x (готовой буквы нет) — тот же кластер, шаг 0 и сдвиг к якорю (GPOS 4), особенность
+-- пользователя -kern снимает кернинг, лигатура -> у JetBrains Mono (GSUB 6 и 4) — меньше
+-- букв, чем кодов. Весь судья (тесты HarfBuzz) — conformance/.
+--
+-- program() -> none; TestsFailed
+
+use io.file
+use core.group
+use craft.mantis
+use shaping
+use glyphrun
+use adapter.fonts
+
+program() {
+    @exam = Mantis {}
+    @face = fonts.Typeface {}
+    @shaper = Shaping {}
+    @inter = face.opened(file.read_bytes(fonts.REGULAR))
+    @ready = shaper.prepared(inter)
+    @plain = shaper.shaped(ready, [72, 105], glyphrun.Setup {})
+    @first = group.get(plain.items, 0)
+    @second = group.get(plain.items, 1)
+    exam.equal("shaping: Hi — две буквы", group.count(plain.items), 2)
+    exam.equal("shaping: H — буква cmap", first.glyph, face.glyph_of(inter, 72))
+    exam.equal("shaping: кластеры 0 и 1", [first.cluster, second.cluster], [0, 1])
+    @kerned = shaper.shaped(ready, [65, 86], glyphrun.Setup {})
+    @a = group.get(kerned.items, 0)
+    @width = face.advance(inter, a.glyph)
+    exam.confirms("shaping: AV — шаг A меньше ширины (кернинг)", (a.x_advance < width))
+    @off = shaper.shaped(ready, [65, 86], glyphrun.Setup {
+        features = [glyphrun.Feature {
+            tag = "kern",
+            value = 0
+        }]
+    })
+    @a_off = group.get(off.items, 0)
+    exam.equal("shaping: -kern — шаг A равен ширине", a_off.x_advance, width)
+    @accented = shaper.shaped(ready, [120, 769], glyphrun.Setup {})
+    @base = group.get(accented.items, 0)
+    @mark = group.get(accented.items, group.count(accented.items) - 1)
+    exam.equal("shaping: x и U+0301 — две буквы", group.count(accented.items), 2)
+    exam.equal("shaping: x и U+0301 — один кластер", mark.cluster, base.cluster)
+    exam.equal("shaping: у метки шаг 0", mark.x_advance, 0)
+    exam.confirms("shaping: метка сдвинута к якорю", ((mark.x_offset == 0) == no) ○○ ((mark.y_offset == 0) == no))
+    @mono = face.opened(file.read_bytes(fonts.MONO))
+    @mono_ready = shaper.prepared(mono)
+    @arrow = shaper.shaped(mono_ready, [45, 62], glyphrun.Setup {})
+    @glyphs = []
+    drum (arrow.items) {
+        @item = group.get(arrow.items, beat)
+        glyphs = group.add(glyphs, item.glyph)
+    }
+    exam.confirms("shaping: -> у JetBrains Mono — не те буквы, что без раскладки", ((glyphs == [face.glyph_of(mono, 45), face.glyph_of(mono, 62)]) == no))
+    out exam.done()
+}

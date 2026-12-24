@@ -1,0 +1,205 @@
+-- position — сдвиги GPOS в одной позиции (OpenType 1.9.1, GPOS; поведение — как у
+-- HarfBuzz, OT/Layout/GPOS): 1 одна буква, 2 пара (кернинг), 3 курсив, 4 метка к базе,
+-- 5 метка к лигатуре, 6 метка к метке. Метка получает сдвиг якорь базы минус якорь
+-- метки и ссылку на базу (attach, attach_kind = 1) — шаги между ними вычитает finish.
+-- Контекст (7, 8) — context. После сдвига run.cursor — откуда продолжать.
+--
+-- Position { face, matcher } — хозяин:
+--     positioned_at(run, lookup, part, at) -> yes, если подтаблица part сработала у буквы at
+--     moved(item, value) — прибавить [x, y, шаг x, шаг y]
+--     paired(run, lookup, part, at, index) -> yes — тип 2
+--     cursive_joined(run, lookup, part, at, index) -> yes — тип 3
+--     mark_attached(run, lookup, part, at, index) -> yes — типы 4–6
+--     base_of(run, lookup, part, at) -> место базы для типов 4–6 или -1
+
+use core.group
+use adapter.fonts
+use apply.matching
+
+Position = Box {
+    face = fonts.Typeface {},
+    matcher = Matching {}
+
+    skill moved(item, value) {
+        item.x_offset = item.x_offset + group.get(value, 0)
+        item.y_offset = item.y_offset + group.get(value, 1)
+        item.x_advance = item.x_advance + group.get(value, 2)
+        item.y_advance = item.y_advance + group.get(value, 3)
+        out none
+    }
+
+    skill paired(run, lookup, part, at, index) {
+        @next = matcher.next_index(run, at, lookup)
+        (next < 0) {
+            out no
+        }
+        @first = group.get(run.items, at)
+        @second = group.get(run.items, next)
+        @values = []
+        (part.format == 1) {
+            @set = group.get(part.items, index)
+            drum (set) {
+                @pair = group.get(set, beat)
+                (group.get(pair, 0) == second.glyph) {
+                    values = [group.get(pair, 1), group.get(pair, 2)]
+                }
+            }
+        }
+        (part.format == 2) {
+            @row = group.get(part.items, face.class_in(part.classes, first.glyph))
+            @column = face.class_in(part.second_classes, second.glyph)
+            (column < group.count(row)) {
+                values = group.get(row, column)
+            }
+        }
+        (group.count(values) == 0) {
+            out no
+        }
+        moved(first, group.get(values, 0))
+        moved(second, group.get(values, 1))
+        run.cursor = next
+        (part.delta > 0) {
+            run.cursor = next + 1
+        }
+        out yes
+    }
+
+    skill cursive_joined(run, lookup, part, at, index) {
+        @exit = group.get(group.get(part.items, index), 1)
+        (group.count(exit) == 0) {
+            out no
+        }
+        @next = matcher.next_index(run, at, lookup)
+        (next < 0) {
+            out no
+        }
+        @second = group.get(run.items, next)
+        @other = face.covered(part.coverage, second.glyph)
+        (other < 0) {
+            out no
+        }
+        @entry = group.get(group.get(part.items, other), 0)
+        (group.count(entry) == 0) {
+            out no
+        }
+        @first = group.get(run.items, at)
+        @exit_x = group.get(exit, 0)
+        @entry_x = group.get(entry, 0)
+        (run.rtl == no) {
+            first.x_advance = exit_x + first.x_offset
+            @shift = entry_x + second.x_offset
+            second.x_advance = second.x_advance - shift
+            second.x_offset = second.x_offset - shift
+        }
+        (run.rtl == yes) {
+            @shift = exit_x + first.x_offset
+            first.x_advance = first.x_advance - shift
+            first.x_offset = first.x_offset - shift
+            second.x_advance = entry_x + second.x_offset
+        }
+        @rise = group.get(exit, 1) - group.get(entry, 1)
+        second.attach = next - at
+        second.attach_kind = 2
+        second.y_offset = rise
+        run.cursor = next
+        out yes
+    }
+
+    skill base_of(run, lookup, part, at) {
+        @mark = group.get(run.items, at)
+        @back = at
+        always {
+            back = back - 1
+            (back < 0) {
+                out -1
+            }
+            @item = group.get(run.items, back)
+            @hidden = (part.kind == 6) ○ matcher.skipped(run, item, lookup)
+            @visible = ((item.kind == 3) == no) ○○ (part.kind == 6)
+            ((visible ○ (hidden == no) ○ (item.ignorable == no)) == yes) {
+                out back
+            }
+        }
+    }
+
+    skill mark_attached(run, lookup, part, at, index) {
+        @back = base_of(run, lookup, part, at)
+        (back < 0) {
+            out no
+        }
+        @mark = group.get(run.items, at)
+        @base = group.get(run.items, back)
+        @base_index = face.covered(part.base_coverage, base.glyph)
+        (base_index < 0) {
+            out no
+        }
+        (part.kind == 6) {
+            ((base.kind == 3) == no) {
+                out no
+            }
+            @same = (mark.lig_id == base.lig_id)
+            @fits = same ○ ((mark.lig_id == 0) ○○ (mark.lig_comp == base.lig_comp))
+            @loose = ((mark.lig_id > 0) ○ (mark.lig_comp == 0)) ○○ ((base.lig_id > 0) ○ (base.lig_comp == 0))
+            ((fits ○○ loose) == no) {
+                out no
+            }
+        }
+        @record = group.get(part.marks, index)
+        @kind = group.get(record, 0)
+        @mark_anchor = group.get(record, 1)
+        @anchors = group.get(part.items, base_index)
+        (part.kind == 5) {
+            @parts = group.count(anchors)
+            (parts == 0) {
+                out no
+            }
+            @component = parts - 1
+            @own = (mark.lig_id > 0) ○ (mark.lig_id == base.lig_id) ○ (mark.lig_comp > 0)
+            (own == yes) {
+                component = mark.lig_comp - 1
+                (component >= parts) {
+                    component = parts - 1
+                }
+            }
+            anchors = group.get(anchors, component)
+        }
+        (kind >= group.count(anchors)) {
+            out no
+        }
+        @base_anchor = group.get(anchors, kind)
+        ((group.count(base_anchor) == 0) ○○ (group.count(mark_anchor) == 0)) {
+            out no
+        }
+        mark.x_offset = group.get(base_anchor, 0) - group.get(mark_anchor, 0)
+        mark.y_offset = group.get(base_anchor, 1) - group.get(mark_anchor, 1)
+        mark.attach = at - back
+        mark.attach_kind = 1
+        run.cursor = at + 1
+        out yes
+    }
+
+    skill positioned_at(run, lookup, part, at) {
+        @item = group.get(run.items, at)
+        @index = face.covered(part.coverage, item.glyph)
+        (index < 0) {
+            out no
+        }
+        @kind = part.kind
+        (kind == 1) {
+            @value = group.get(part.items, 0)
+            (part.format == 2) {
+                value = group.get(part.items, index)
+            }
+            moved(item, value)
+            run.cursor = at + 1
+            out yes
+        }
+        (kind == 2) {
+            out paired(run, lookup, part, at, index)
+        }
+        (kind == 3) {
+            out cursive_joined(run, lookup, part, at, index)
+        }
+        out mark_attached(run, lookup, part, at, index)
+    }
+}

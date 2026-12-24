@@ -1,0 +1,137 @@
+-- matching — какие буквы lookup видит и как сличает последовательности (как
+-- skippy_iter и match_input / match_backtrack / match_lookahead у HarfBuzz,
+-- hb-ot-layout-gsubgpos.hh). Флаг lookup (OpenType 1.9.1, LookupFlag): 2 — без баз,
+-- 4 — без лигатур, 8 — без меток, 16 — только метки набора mark_set, старший байт —
+-- только метки этого класса присоединения. Default ignorables (ZWJ, ZWNJ и подобные)
+-- сличение тоже пропускает, но не первой буквой.
+--
+-- Matching { face } — хозяин:
+--     skipped(run, item, lookup) -> yes, если флаг lookup прячет букву
+--     next_index / prev_index(run, at, lookup) -> место следующей / предыдущей видимой
+--     буквы или -1
+--     fits(run, glyph, mode, value, classes) -> yes, если буква подходит: mode «glyph» —
+--     value — номер буквы, «class» — класс по classes, «coverage» — value — покрытие
+--     input(run, at, lookup, mode, values, classes) -> места входа (с at) или []
+--     backtrack / lookahead(run, at, lookup, mode, values, classes) -> yes, если буквы
+--     до at (назад, ближняя первой) / после at подходят
+
+use core.num
+use core.group
+use adapter.fonts
+
+Matching = Box {
+    face = fonts.Typeface {}
+
+    skill skipped(run, item, lookup) {
+        @flag = lookup.flag
+        @kind = item.kind
+        ((kind == 1) ○ (num.bit(flag, 1) == yes)) {
+            out yes
+        }
+        ((kind == 2) ○ (num.bit(flag, 2) == yes)) {
+            out yes
+        }
+        ((kind == 3) == no) {
+            out no
+        }
+        (num.bit(flag, 3) == yes) {
+            out yes
+        }
+        @sets = run.defs.mark_sets
+        @filtered = (num.bit(flag, 4) == yes) ○ (lookup.mark_set < group.count(sets))
+        (filtered == yes) {
+            @set = group.get(sets, lookup.mark_set)
+            out (face.covered(set, item.glyph) < 0)
+        }
+        @type = num.shift_right(flag, 8)
+        ((type > 0) ○ ((item.attaching == type) == no)) {
+            out yes
+        }
+        out no
+    }
+
+    skill next_index(run, at, lookup) {
+        @size = group.count(run.items)
+        drum (size - at - 1) {
+            @place = at + 1 + beat
+            @item = group.get(run.items, place)
+            @hidden = skipped(run, item, lookup) ○○ item.ignorable
+            (hidden == no) {
+                out place
+            }
+        }
+        out -1
+    }
+
+    skill prev_index(run, at, lookup) {
+        drum (at) {
+            @place = at - 1 - beat
+            @item = group.get(run.items, place)
+            @hidden = skipped(run, item, lookup) ○○ item.ignorable
+            (hidden == no) {
+                out place
+            }
+        }
+        out -1
+    }
+
+    skill fits(run, glyph, mode, value, classes) {
+        (mode == "glyph") {
+            out (glyph == value)
+        }
+        (mode == "class") {
+            out (face.class_in(classes, glyph) == value)
+        }
+        out (face.covered(value, glyph) >= 0)
+    }
+
+    skill input(run, at, lookup, mode, values, classes) {
+        @made = [at]
+        @place = at
+        drum (values) {
+            @next = next_index(run, place, lookup)
+            (next < 0) {
+                out []
+            }
+            @item = group.get(run.items, next)
+            (fits(run, item.glyph, mode, group.get(values, beat), classes) == no) {
+                out []
+            }
+            made = group.add(made, next)
+            place = next
+        }
+        out made
+    }
+
+    skill backtrack(run, at, lookup, mode, values, classes) {
+        @place = at
+        drum (values) {
+            @previous = prev_index(run, place, lookup)
+            (previous < 0) {
+                out no
+            }
+            @item = group.get(run.items, previous)
+            (fits(run, item.glyph, mode, group.get(values, beat), classes) == no) {
+                out no
+            }
+            place = previous
+        }
+        out yes
+    }
+
+    skill lookahead(run, at, lookup, mode, values, classes) {
+        @place = at
+        drum (values) {
+            @next = next_index(run, place, lookup)
+            (next < 0) {
+                out no
+            }
+            @item = group.get(run.items, next)
+            (fits(run, item.glyph, mode, group.get(values, beat), classes) == no) {
+                out no
+            }
+            place = next
+        }
+        out yes
+    }
+}

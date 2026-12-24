@@ -1,0 +1,94 @@
+-- context — правила контекста GSUB 5, 6 и GPOS 7, 8 (OpenType 1.9.1, Sequence Context
+-- и Chained Sequence Context, форматы 1–3; как context_apply_lookup у HarfBuzz):
+-- сличить вход, назад и вперёд, затем выполнить действия — вложенные lookup по
+-- местам входа — это делает apply (acted).
+--
+-- Context { face, matcher } — хозяин:
+--     matched(run, lookup, part, at) -> [места входа, действия] или [] — первое
+--     подходящее правило подтаблицы part у буквы at
+--     rule_tried(run, lookup, part, at, rule, mode, classes) -> [места, действия] или []
+
+use core.group
+use adapter.fonts
+use apply.matching
+
+Context = Box {
+    face = fonts.Typeface {},
+    matcher = Matching {}
+
+    skill rule_tried(run, lookup, part, at, rule, mode, classes) {
+        @chained = (part.kind == 6) ○○ (part.kind == 8)
+        (chained == no) {
+            @places = matcher.input(run, at, lookup, mode, group.get(rule, 0), classes)
+            (group.count(places) == 0) {
+                out []
+            }
+            out [places, group.get(rule, 1)]
+        }
+        @back_classes = part.back_classes
+        @ahead_classes = part.ahead_classes
+        (mode == "glyph") {
+            back_classes = []
+            ahead_classes = []
+        }
+        @places = matcher.input(run, at, lookup, mode, group.get(rule, 1), classes)
+        (group.count(places) == 0) {
+            out []
+        }
+        (matcher.backtrack(run, at, lookup, mode, group.get(rule, 0), back_classes) == no) {
+            out []
+        }
+        @last = group.get(places, group.count(places) - 1)
+        (matcher.lookahead(run, last, lookup, mode, group.get(rule, 2), ahead_classes) == no) {
+            out []
+        }
+        out [places, group.get(rule, 3)]
+    }
+
+    skill matched(run, lookup, part, at) {
+        @item = group.get(run.items, at)
+        @chained = (part.kind == 6) ○○ (part.kind == 8)
+        (part.format == 3) {
+            (face.covered(part.coverage, item.glyph) < 0) {
+                out []
+            }
+            @inputs = group.get(part.items, 0)
+            @rest = group.slice(inputs, 1, group.count(inputs))
+            @places = matcher.input(run, at, lookup, "coverage", rest, [])
+            (group.count(places) == 0) {
+                out []
+            }
+            (chained == yes) {
+                (matcher.backtrack(run, at, lookup, "coverage", part.backtrack, []) == no) {
+                    out []
+                }
+                @last = group.get(places, group.count(places) - 1)
+                (matcher.lookahead(run, last, lookup, "coverage", part.lookahead, []) == no) {
+                    out []
+                }
+            }
+            out [places, group.get(part.items, 1)]
+        }
+        @index = face.covered(part.coverage, item.glyph)
+        (index < 0) {
+            out []
+        }
+        @mode = "glyph"
+        @set_index = index
+        (part.format == 2) {
+            mode = "class"
+            set_index = face.class_in(part.classes, item.glyph)
+        }
+        (set_index >= group.count(part.items)) {
+            out []
+        }
+        @rules = group.get(part.items, set_index)
+        drum (rules) {
+            @found = rule_tried(run, lookup, part, at, group.get(rules, beat), mode, part.classes)
+            (group.count(found) > 0) {
+                out found
+            }
+        }
+        out []
+    }
+}

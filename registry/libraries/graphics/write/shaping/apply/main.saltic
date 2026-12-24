@@ -1,0 +1,183 @@
+-- apply — применение lookup к буферу (как hb_ot_layout_substitute / position и
+-- apply_string у HarfBuzz): каждый lookup плана проходит буфер целиком — слева направо
+-- (GSUB 8 — справа налево); у буквы, где особенность включена и флаг её не прячет,
+-- пробуются подтаблицы по порядку до первой сработавшей. Вложенные lookup контекста —
+-- nested, в одной позиции.
+--
+-- Run { items, defs, lookups, rtl, cursor, ligatures, placing, depth, operations } — буфер
+--     (группа glyphrun.Item), GDEF, lookup таблицы, справа налево ли, откуда продолжать,
+--     счётчик лигатур, GPOS ли, глубина вложенных lookup и запас шагов (как max_ops у
+--     HarfBuzz: зацикленный шрифт не вешает шейпинг); DEPTH — 64 (HB_MAX_NESTING_LEVEL)
+-- Apply { substituting, positioning, contexts, matcher, planner } — хозяин:
+--     substitute_all(run, entries) / position_all(run, entries) — все lookup плана (Plan)
+--     passed(run, entry) — один lookup плана по буферу
+--     tried(run, lookup, at, value) -> yes, если сработала подтаблица у буквы at
+--     nested(run, index, at) — lookup index в позиции at (для контекста)
+--     acted(run, places, actions) -> yes — действия контекста по местам входа (после
+--     замены, менявшей длину, места дальше сдвигаются)
+
+use core.group
+
+DEPTH = 64
+use plan
+use apply.matching
+use apply.substitute
+use apply.position
+use apply.context
+
+Run = Box {
+    items = [],
+    defs = none,
+    lookups = [],
+    rtl = no,
+    cursor = 0,
+    ligatures = 0,
+    placing = no,
+    depth = 0,
+    operations = 0
+}
+
+Apply = Box {
+    substituting = Substitute {},
+    positioning = Position {},
+    contexts = Context {},
+    matcher = Matching {},
+    planner = Plan {}
+
+    skill tried(run, lookup, at, value) {
+        drum (lookup.subtables) {
+            @part = group.get(lookup.subtables, beat)
+            @kind = part.kind
+            @context_kind = (kind == 5) ○○ (kind == 6)
+            (run.placing == yes) {
+                context_kind = (kind == 7) ○○ (kind == 8)
+            }
+            (context_kind == yes) {
+                @found = contexts.matched(run, lookup, part, at)
+                (group.count(found) > 0) {
+                    out acted(run, group.get(found, 0), group.get(found, 1))
+                }
+            }
+            ((context_kind == no) ○ (run.placing == no)) {
+                (substituting.substituted_at(run, lookup, part, at, value) == yes) {
+                    out yes
+                }
+            }
+            ((context_kind == no) ○ (run.placing == yes)) {
+                (positioning.positioned_at(run, lookup, part, at) == yes) {
+                    out yes
+                }
+            }
+        }
+        out no
+    }
+
+    skill nested(run, index, at) {
+        @deep = (run.depth >= DEPTH) ○○ (run.operations <= 0)
+        @outside = (index >= group.count(run.lookups)) ○○ (at >= group.count(run.items))
+        (deep ○○ outside) {
+            out none
+        }
+        @lookup = group.get(run.lookups, index)
+        @item = group.get(run.items, at)
+        (matcher.skipped(run, item, lookup) == yes) {
+            out none
+        }
+        @keep = run.cursor
+        run.depth = run.depth + 1
+        run.operations = run.operations - 1
+        tried(run, lookup, at, 1)
+        run.depth = run.depth - 1
+        run.cursor = keep
+        out none
+    }
+
+    skill passed(run, entry) {
+        @index = group.get(entry, 0)
+        (index >= group.count(run.lookups)) {
+            out none
+        }
+        @lookup = group.get(run.lookups, index)
+        @backward = (lookup.kind == 8) ○ (run.placing == no)
+        @at = 0
+        (backward == yes) {
+            at = group.count(run.items) - 1
+        }
+        always {
+            @inside = (at >= 0) ○ (at < group.count(run.items))
+            ((inside ○ (run.operations > 0)) == no) {
+                leave
+            }
+            @item = group.get(run.items, at)
+            @value = planner.enabled(entry, item.cluster)
+            @moved = no
+            @ready = (value > 0) ○ (matcher.skipped(run, item, lookup) == no)
+            (ready == yes) {
+                run.operations = run.operations - 1
+                run.cursor = at + 1
+                (backward == yes) {
+                    run.cursor = at - 1
+                }
+                moved = tried(run, lookup, at, value)
+            }
+            @next = at + 1
+            (backward == yes) {
+                next = at - 1
+            }
+            (moved == yes) {
+                next = run.cursor
+                @stuck = (next == at) ○ (backward == no)
+                (stuck == yes) {
+                    next = at + 1
+                }
+            }
+            at = next
+        }
+        out none
+    }
+
+    skill acted(run, places, actions) {
+        @spots = places
+        @end = group.get(places, group.count(places) - 1) + 1
+        drum (actions) {
+            @action = group.get(actions, beat)
+            @order = group.get(action, 0)
+            (order < group.count(spots)) {
+                @spot = group.get(spots, order)
+                @before = group.count(run.items)
+                nested(run, group.get(action, 1), spot)
+                @delta = group.count(run.items) - before
+                ((delta == 0) == no) {
+                    @moved = []
+                    drum (spots) {
+                        @place = group.get(spots, beat)
+                        (place > spot) {
+                            place = place + delta
+                        }
+                        moved = group.add(moved, place)
+                    }
+                    spots = moved
+                    end = end + delta
+                }
+            }
+        }
+        run.cursor = end
+        out yes
+    }
+
+    skill substitute_all(run, entries) {
+        run.placing = no
+        drum (entries) {
+            passed(run, group.get(entries, beat))
+        }
+        out none
+    }
+
+    skill position_all(run, entries) {
+        run.placing = yes
+        drum (entries) {
+            passed(run, group.get(entries, beat))
+        }
+        out none
+    }
+}

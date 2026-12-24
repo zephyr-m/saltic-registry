@@ -1,0 +1,193 @@
+-- substitute — замены GSUB в одной позиции (OpenType 1.9.1, GSUB; поведение — как у
+-- HarfBuzz, OT/Layout/GSUB): 1 одна в одну, 2 одна в несколько (пусто — буква уходит),
+-- 3 вариант по значению особенности, 4 лигатура (кластеры частей сливаются в
+-- меньший, метки между частями остаются за лигатурой с её lig_id и номером части),
+-- 8 обратная цепочка. Контекст (5, 6) — context. После замены run.cursor — откуда
+-- продолжать.
+--
+-- Substitute { face, matcher } — хозяин:
+--     substituted_at(run, lookup, part, at, value) -> yes, если подтаблица part сработала у
+--     буквы at; value — значение особенности (для вариантов)
+--     reclassified(run, item) — класс GDEF и присоединения у новой буквы
+--     copied(item, glyph) -> glyphrun.Item — та же буква с другим номером
+--     multiplied / ligated / reversed(run, …) -> yes — типы 2, 4, 8
+--     merged(run, start, end) — кластеры [start, end) в наименьший
+
+use core.group
+use glyphrun
+use adapter.fonts
+use apply.matching
+
+Substitute = Box {
+    face = fonts.Typeface {},
+    matcher = Matching {}
+
+    skill reclassified(run, item) {
+        (run.defs.present == yes) {
+            item.kind = face.class_in(run.defs.classes, item.glyph)
+            item.attaching = face.class_in(run.defs.attachments, item.glyph)
+        }
+        out none
+    }
+
+    skill copied(item, glyph) {
+        out glyphrun.Item {
+            glyph = glyph,
+            code = item.code,
+            cluster = item.cluster,
+            category = item.category,
+            ignorable = item.ignorable,
+            kind = item.kind,
+            attaching = item.attaching,
+            lig_id = item.lig_id,
+            lig_comp = item.lig_comp
+        }
+    }
+
+    skill merged(run, start, end) {
+        @opening = group.get(run.items, start)
+        @lowest = opening.cluster
+        drum (end - start) {
+            @item = group.get(run.items, start + beat)
+            (item.cluster < lowest) {
+                lowest = item.cluster
+            }
+        }
+        drum (end - start) {
+            @item = group.get(run.items, start + beat)
+            item.cluster = lowest
+        }
+        out none
+    }
+
+    skill multiplied(run, at, glyphs) {
+        @item = group.get(run.items, at)
+        @made = []
+        drum (glyphs) {
+            @piece = copied(item, group.get(glyphs, beat))
+            reclassified(run, piece)
+            (group.count(glyphs) > 1) {
+                piece.lig_comp = beat + 1
+            }
+            made = group.add(made, piece)
+        }
+        @head = group.slice(run.items, 0, at)
+        @tail = group.slice(run.items, at + 1, group.count(run.items))
+        run.items = group.concat(group.concat(head, made), tail)
+        run.cursor = at + group.count(glyphs)
+        out yes
+    }
+
+    skill ligated(run, lookup, at, set) {
+        drum (set) {
+            @ligature = group.get(set, beat)
+            @places = matcher.input(run, at, lookup, "glyph", group.get(ligature, 1), [])
+            (group.count(places) > 0) {
+                @last = group.get(places, group.count(places) - 1)
+                merged(run, at, last + 1)
+                @marks_only = yes
+                drum (places) {
+                    @part = group.get(run.items, group.get(places, beat))
+                    ((part.kind == 3) == no) {
+                        marks_only = no
+                    }
+                }
+                @id = 0
+                (marks_only == no) {
+                    run.ligatures = run.ligatures + 1
+                    id = run.ligatures
+                }
+                @first = group.get(run.items, at)
+                first.glyph = group.get(ligature, 0)
+                reclassified(run, first)
+                (run.defs.present == no) {
+                    first.kind = 2
+                    (marks_only == yes) {
+                        first.kind = 3
+                    }
+                }
+                first.lig_id = id
+                first.lig_comp = 0
+                @kept = group.slice(run.items, 0, at + 1)
+                @component = 1
+                drum (last - at) {
+                    @place = at + 1 + beat
+                    @item = group.get(run.items, place)
+                    @taken = group.contains(places, place)
+                    (taken == yes) {
+                        component = component + 1
+                    }
+                    (taken == no) {
+                        ((id > 0) ○ (item.kind == 3)) {
+                            item.lig_id = id
+                            item.lig_comp = component
+                        }
+                        kept = group.add(kept, item)
+                    }
+                }
+                @tail = group.slice(run.items, last + 1, group.count(run.items))
+                run.items = group.concat(kept, tail)
+                run.cursor = at + 1
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill reversed(run, lookup, part, at, index) {
+        (matcher.backtrack(run, at, lookup, "coverage", part.backtrack, []) == no) {
+            out no
+        }
+        (matcher.lookahead(run, at, lookup, "coverage", part.lookahead, []) == no) {
+            out no
+        }
+        @item = group.get(run.items, at)
+        item.glyph = group.get(part.items, index)
+        reclassified(run, item)
+        run.cursor = at - 1
+        out yes
+    }
+
+    skill substituted_at(run, lookup, part, at, value) {
+        @item = group.get(run.items, at)
+        @index = face.covered(part.coverage, item.glyph)
+        (index < 0) {
+            out no
+        }
+        @kind = part.kind
+        (kind == 1) {
+            @glyph = 0
+            (part.format == 1) {
+                glyph = (item.glyph + part.delta + 65536) % 65536
+            }
+            (part.format == 2) {
+                glyph = group.get(part.items, index)
+            }
+            item.glyph = glyph
+            reclassified(run, item)
+            run.cursor = at + 1
+            out yes
+        }
+        (kind == 2) {
+            out multiplied(run, at, group.get(part.items, index))
+        }
+        (kind == 3) {
+            @alternates = group.get(part.items, index)
+            @choice = value - 1
+            ((choice < 0) ○○ (choice >= group.count(alternates))) {
+                out no
+            }
+            item.glyph = group.get(alternates, choice)
+            reclassified(run, item)
+            run.cursor = at + 1
+            out yes
+        }
+        (kind == 4) {
+            out ligated(run, lookup, at, group.get(part.items, index))
+        }
+        (kind == 8) {
+            out reversed(run, lookup, part, at, index)
+        }
+        out no
+    }
+}

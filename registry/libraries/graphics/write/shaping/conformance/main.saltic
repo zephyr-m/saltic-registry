@@ -1,0 +1,110 @@
+-- conformance — прогон судьи HarfBuzz (test/shape/data: in-house, text-rendering-tests,
+-- aots; sparse-клон в ~/.cache/harfbuzz-tests) целиком или по части имени файла. Не
+-- проверка реестра: нужен скачанный набор. Строки «#» — выключенные тесты, «@» —
+-- указания run-tests.py (не нужны: --font-funcs у нас одни). Итог — по папкам и всего:
+-- случаев, прошло, упало, пропущено (причины — счётом); провалы — в FAILED: файл, строка
+-- судьи и что вышло. Собирается из папки пакета, запускается из корня реестра.
+--
+-- program(root, filter) — root — test/shape/data, filter — часть имени файла .tests
+--     («» — все)
+-- Tally { total, passed, failed, skipped, reasons, lines } — хозяин: counted(state,
+--     detail, line, name) — учесть случай; shown(name) — итог на экран
+-- FAILED — файл провалов; FOLDERS — папки набора
+
+use io
+use io.file
+use core.str
+use core.group
+use conformance.judge
+
+FAILED = ".cache/shaping-failed.txt"
+FOLDERS = ["in-house", "text-rendering-tests", "aots"]
+
+Tally = Box {
+    total = 0,
+    passed = 0,
+    failed = 0,
+    skipped = 0,
+    reasons = [],
+    lines = []
+
+    skill counted(state, detail, line, name) {
+        total = total + 1
+        (state == "pass") {
+            passed = passed + 1
+        }
+        (state == "fail") {
+            failed = failed + 1
+            lines = group.add(lines, "{name}: {line}")
+            lines = group.add(lines, "  вышло: {detail}")
+        }
+        (state == "skip") {
+            skipped = skipped + 1
+            @place = -1
+            drum (reasons) {
+                (group.get(group.get(reasons, beat), 0) == detail) {
+                    place = beat
+                }
+            }
+            (place < 0) {
+                reasons = group.add(reasons, [detail, 1])
+            }
+            (place >= 0) {
+                @entry = group.get(reasons, place)
+                reasons = group.replaced(reasons, place, [detail, group.get(entry, 1) + 1])
+            }
+        }
+        out none
+    }
+
+    skill shown(name) {
+        @tried = total - skipped
+        @share = 0
+        (tried > 0) {
+            share = passed * 100 / tried
+        }
+        io.show("{name}: случаев {total}, прошло {passed}, упало {failed}, пропущено {skipped}; из гонявшихся {share}%")
+        drum (reasons) {
+            @entry = group.get(reasons, beat)
+            @why = group.get(entry, 0)
+            @count = group.get(entry, 1)
+            io.show("    пропуск — {why}: {count}")
+        }
+        out none
+    }
+}
+
+program(root, filter) {
+    @judging = Judge {}
+    @all = Tally {}
+    drum (FOLDERS) {
+        @folder = group.get(FOLDERS, beat)
+        @tally = Tally {}
+        @tests = "{root}/{folder}/tests"
+        @names = file.list(tests)
+        drum (names) {
+            @name = group.get(names, beat)
+            @wanted = str.ends_with(name, ".tests") ○ str.contains(name, filter)
+            (wanted == yes) {
+                @written = file.read("{tests}/{name}")
+                @lines = str.lines(written)
+                drum (lines) {
+                    @line = str.trimmed(group.get(lines, beat))
+                    @useful = (str.bytes(line) > 0) ○ (str.starts_with(line, "#") == no) ○ (str.starts_with(line, "@") == no)
+                    (useful == yes) {
+                        @verdict = judging.verdict(line, tests)
+                        @state = group.get(verdict, 0)
+                        @detail = group.get(verdict, 1)
+                        tally.counted(state, detail, line, name)
+                        all.counted(state, detail, line, name)
+                    }
+                }
+            }
+        }
+        tally.shown(folder)
+    }
+    all.shown("всего")
+    file.write(FAILED, str.join(all.lines, "\n"))
+    io.show("провалы — {FAILED}")
+    out none
+}

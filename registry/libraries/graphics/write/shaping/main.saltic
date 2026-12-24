@@ -1,0 +1,213 @@
+-- shaping — шейпинг OpenType: коды Юникода в буквы шрифта с позициями, по устройству
+-- HarfBuzz (hb-ot-shape.cc, простой шейпер): свойства букв и кластеры (метки, ZWJ, эмодзи
+-- после ZWJ, модификаторы, пары флагов — к предыдущему), письменность и направление, зеркала
+-- справа налево (если в шрифте нет rtlm), cmap, классы GDEF (без GDEF — Mn метки), GSUB
+-- по плану, ширины и GPOS, шаг 0 у меток GDEF, сдвиги присоединённых, default
+-- ignorables — невидимой буквой пробела без шага (или убрать), справа налево —
+-- обратный порядок. Таблицы раскладки читает fonts (решение автора 25.12.2026, ZEP-320).
+-- Нет пока: нормализации (разложение и сборка букв), шейперов письменностей
+-- (арабский, индийские, USE), таблицы kern без GPOS, вертикали.
+--
+-- Prepared { font, gsub, gpos, defs, names } — шрифт и его таблицы раскладки
+-- Shaped { items, names } — буквы в порядке показа (glyphrun.Item) и имена букв шрифта
+-- Shaping { face, unicode_ops, mirror, engine, planner, finisher } — хозяин:
+--     prepared(font) -> Prepared — шрифт с разобранными GSUB, GPOS, GDEF и именами (один
+--     раз на шрифт); shaped(ready, codes, setup) -> Shaped; ready — Prepared, setup —
+--     glyphrun.Setup
+--     guessed(items, setup) -> [письменность ISO, «ltr» или «rtl»]
+--     itemized(font, codes) -> буфер: свойства, кластеры
+--     hidden(run, font, remove) — default ignorables: шаг 0, буква пробела или убрать
+-- Дети: glyphrun (данные), plan, apply (lookup), charinfo (свойства букв); adapter — fonts,
+--     ucd, bidi
+
+use core.num
+use core.group
+use glyphrun
+use plan
+use apply
+use apply.finish
+use charinfo
+use adapter.fonts
+use adapter.bidi
+
+Prepared = Box {
+    font = none,
+    gsub = none,
+    gpos = none,
+    defs = none,
+    names = []
+}
+
+Shaped = Box {
+    items = [],
+    names = []
+}
+
+Shaping = Box {
+    face = fonts.Typeface {},
+    unicode_ops = Charinfo {},
+    mirror = bidi.Mirror {},
+    engine = Apply {},
+    planner = Plan {},
+    finisher = Finish {}
+
+    skill itemized(font, codes) {
+        @made = []
+        @continued = []
+        drum (codes) {
+            @code = group.get(codes, beat)
+            @found = unicode_ops.properties(code)
+            @category = group.get(found, 0)
+            @flags = group.get(found, 2)
+            @item = glyphrun.Item {
+                code = code,
+                cluster = beat,
+                category = category,
+                ignorable = (num.and(flags, charinfo.IGNORABLE) > 0)
+            }
+            @joined = unicode_ops.mark(category) ○○ (code == 8205)
+            @modifier = (code >= 127995) ○ (code <= 127999)
+            @tagged = ((code >= 65438) ○ (code <= 65439)) ○○ ((code >= 917536) ○ (code <= 917631))
+            @pictured = no
+            @paired = no
+            (beat > 0) {
+                @before = group.get(codes, beat - 1)
+                @pictographic = (num.and(flags, charinfo.PICTOGRAPHIC) > 0)
+                pictured = (before == 8205) ○ pictographic
+                @regional = (code >= 127462) ○ (code <= 127487)
+                @regional_before = (before >= 127462) ○ (before <= 127487)
+                paired = regional ○ regional_before ○ (group.get(continued, beat - 1) == no)
+            }
+            @continues = (beat > 0) ○ (joined ○○ modifier ○○ tagged ○○ pictured ○○ paired)
+            (continues == yes) {
+                @previous = group.get(made, beat - 1)
+                item.cluster = previous.cluster
+            }
+            continued = group.add(continued, continues)
+            made = group.add(made, item)
+        }
+        out made
+    }
+
+    skill guessed(items, setup) {
+        @script = setup.script
+        (script == "") {
+            drum (items) {
+                @item = group.get(items, beat)
+                @found = unicode_ops.properties(item.code)
+                @own = group.get(found, 1)
+                @real = (((own == "Zyyy") ○○ (own == "Zinh") ○○ (own == "Zzzz")) == no)
+                ((script == "") ○ real) {
+                    script = own
+                }
+            }
+        }
+        @direction = setup.direction
+        (direction == "") {
+            direction = "ltr"
+            (unicode_ops.rtl(script) == yes) {
+                direction = "rtl"
+            }
+        }
+        out [script, direction]
+    }
+
+    skill prepared(font) {
+        out Prepared {
+            font = font,
+            gsub = face.layout(font, "GSUB"),
+            gpos = face.layout(font, "GPOS"),
+            defs = face.definitions(font),
+            names = face.names(font)
+        }
+    }
+
+    skill hidden(run, font, remove) {
+        @space = face.glyph_of(font, 32)
+        @kept = []
+        drum (run.items) {
+            @item = group.get(run.items, beat)
+            (item.ignorable == yes) {
+                item.x_advance = 0
+                item.y_advance = 0
+                item.x_offset = 0
+                item.y_offset = 0
+                item.glyph = space
+            }
+            @gone = item.ignorable ○ (remove ○○ (space == 0))
+            (gone == no) {
+                kept = group.add(kept, item)
+            }
+        }
+        run.items = kept
+        out none
+    }
+
+    skill shaped(ready, codes, setup) {
+        @font = ready.font
+        @items = itemized(font, codes)
+        @guess = guessed(items, setup)
+        @script = group.get(guess, 0)
+        @rtl = (group.get(guess, 1) == "rtl")
+        @gsub = ready.gsub
+        @gpos = ready.gpos
+        @defs = ready.defs
+        @tag = unicode_ops.opentype_tag(script)
+        @wanted = planner.wanted(group.get(guess, 1), setup.features)
+        @substitutions = planner.lookups(gsub, tag, setup.language, wanted)
+        @mirrored = yes
+        drum (gsub.features) {
+            (group.get(group.get(gsub.features, beat), 0) == "rtlm") {
+                mirrored = no
+            }
+        }
+        drum (items) {
+            @item = group.get(items, beat)
+            @code = item.code
+            ((rtl ○ mirrored) == yes) {
+                code = mirror.mirror_of(code)
+            }
+            item.glyph = face.glyph_of(font, code)
+            item.kind = 1
+            (defs.present == yes) {
+                item.kind = face.class_in(defs.classes, item.glyph)
+                item.attaching = face.class_in(defs.attachments, item.glyph)
+            }
+            @synthesized = (defs.present == no) ○ ((item.category == "Mn") ○ (item.ignorable == no))
+            (synthesized == yes) {
+                item.kind = 3
+            }
+        }
+        @run = apply.Run {
+            items = items,
+            defs = defs,
+            lookups = gsub.lookups,
+            rtl = rtl,
+            operations = 8192 + group.count(items) * 64
+        }
+        engine.substitute_all(run, substitutions)
+        drum (run.items) {
+            @item = group.get(run.items, beat)
+            item.x_advance = face.advance(font, item.glyph)
+        }
+        run.lookups = gpos.lookups
+        @positions = planner.lookups(gpos, tag, setup.language, wanted)
+        engine.position_all(run, positions)
+        @adjust = (gpos.present == no) ○ (rtl == no)
+        finisher.zeroed(run, adjust)
+        finisher.offsets(run)
+        hidden(run, font, setup.remove_ignorables)
+        @ordered = run.items
+        (rtl == yes) {
+            @reversed = []
+            drum (run.items) {
+                reversed = group.add(reversed, group.get(run.items, group.count(run.items) - 1 - beat))
+            }
+            ordered = reversed
+        }
+        out Shaped {
+            items = ordered,
+            names = ready.names
+        }
+    }
+}
