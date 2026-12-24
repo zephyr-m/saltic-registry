@@ -1,0 +1,326 @@
+-- methods — Date V12 по ES5.1 §15.9 (ребёнок date): конструктор (без new — строка
+-- текущего времени; new Date() — сейчас; одно значение — строка разбирается, Date —
+-- его время, число — TimeClip; два и больше — год, месяц… как Date.UTC, год 0…99 —
+-- 1900+), Date.parse, Date.UTC, Date.now; get* и getUTC* (местное = UTC),
+-- getTimezoneOffset (0), getYear (Annex B); setTime и set* / setUTC* — одним путём:
+-- SETTERS — с какой части даты и сколько частей берёт метод, недостающие — из
+-- нынешнего времени (у NaN — NaN, у setFullYear — от +0); toString и родня
+-- («Invalid Date» у NaN), toUTCString (и toGMTString), toISOString (NaN — RangeError),
+-- toJSON (у Date — toISOString или null; у чужого объекта — пока Unsupported).
+-- Аргументы приходят уже простыми (объекты превращает date через протокол).
+--
+-- Methods { kinds, weaving, js, problem, ticks, texts, reading }
+--     date_run(room, name, receiver, args, constructing, shape) -> datum.Value
+--     date_wrapped(room, t, shape) -> номер объекта Date с временем t (Number)
+-- Внутри: time_of(room, receiver, name) -> Number; TypeError; whole_of(n) -> целое
+--     или calendar.OUT; number_of(t) -> Number (OUT — NaN); now_time() -> целое;
+--     composed(values) -> время из [год, месяц, число, часы, минуты, секунды, мс];
+--     set_run(room, name, receiver, args); text_run(room, name, receiver)
+-- GETTERS — имя → номер части calendar.parts; SETTERS — [имя, с какой части, сколько]
+
+use core.str
+use core.group
+use core.time
+use matter.datum
+use matter.strand
+use matter.numeric
+use builtins.date.calendar
+use builtins.date.text
+use builtins.date.parsing
+
+GETTERS = [
+    ["FullYear", 0],
+    ["Month", 1],
+    ["Date", 2],
+    ["Hours", 3],
+    ["Minutes", 4],
+    ["Seconds", 5],
+    ["Milliseconds", 6],
+    ["Day", 7]
+]
+SETTERS = [
+    ["Milliseconds", 6, 1],
+    ["Seconds", 5, 2],
+    ["Minutes", 4, 3],
+    ["Hours", 3, 4],
+    ["Date", 2, 1],
+    ["Month", 1, 2],
+    ["FullYear", 0, 3]
+]
+PROTOTYPE = "Date.prototype."
+INVALID = "Invalid Date"
+
+Methods = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    problem = "",
+    ticks = Calendar {},
+    texts = Text {},
+    reading = Parsing {}
+
+    skill date_wrapped(room, t, shape) {
+        @made = room.created(shape)
+        room.class_set(made, "Date")
+        room.slots_put(made, [kinds.figure_of(t)])
+        out made
+    }
+
+    skill time_of(room, receiver, name) {
+        @dated = (receiver.kind == datum.Kind.OBJECT)
+        (dated == yes) {
+            dated = (room.class_of(receiver.handle) == "Date")
+        }
+        (dated == no) {
+            problem = "{name}: this — не Date"
+            out error.TypeError
+        }
+        @slots = room.slots_of(receiver.handle)
+        @kept = group.get(slots, 0)
+        out kept.figure
+    }
+
+    skill whole_of(n) {
+        @spread = js.subtracted(n, n)
+        (js.is_nan(spread) == yes) {
+            out calendar.OUT
+        }
+        out js.integral(n)
+    }
+
+    skill number_of(t) {
+        (t == calendar.OUT) {
+            out js.nan()
+        }
+        out js.small(t)
+    }
+
+    skill now_time() {
+        @day = time.today() rescue |lost| {
+            problem = "Date: у платформы нет часов"
+            out error.Unsupported
+        }
+        @inside = time.now() rescue |lost| {
+            problem = "Date: у платформы нет часов"
+            out error.Unsupported
+        }
+        out day * calendar.DAY + inside
+    }
+
+    skill composed(values) {
+        @wholes = []
+        drum (values) {
+            @value = group.get(values, beat)
+            @whole = whole_of(value)
+            (whole == calendar.OUT) {
+                out calendar.OUT
+            }
+            wholes = group.add(wholes, whole)
+        }
+        @year = group.get(wholes, 0)
+        @month = group.get(wholes, 1)
+        @date = group.get(wholes, 2)
+        @day = ticks.made_day(year, month, date)
+        @hours = group.get(wholes, 3)
+        @minutes = group.get(wholes, 4)
+        @seconds = group.get(wholes, 5)
+        @milliseconds = group.get(wholes, 6)
+        @inside = ticks.made_time(hours, minutes, seconds, milliseconds)
+        @made = ticks.made_date(day, inside)
+        out ticks.clipped(made)
+    }
+
+    skill set_run(room, name, receiver, args) {
+        @current = time_of(room, receiver, name)
+        @short = str.without_prefix(name, PROTOTYPE)
+        (short == "setTime") {
+            @given = kinds.as_number(kinds.argument_at(args, 0))
+            @whole = whole_of(given)
+            @clipped = ticks.clipped(whole)
+            @kept = number_of(clipped)
+            room.slots_put(receiver.handle, [kinds.figure_of(kept)])
+            out kinds.figure_of(kept)
+        }
+        @part = str.without_prefix(short, "set")
+        part = str.without_prefix(part, "UTC")
+        @start = -1
+        @count = 0
+        drum (SETTERS) {
+            @row = group.get(SETTERS, beat)
+            (group.get(row, 0) == part) {
+                start = group.get(row, 1)
+                count = group.get(row, 2)
+            }
+        }
+        (start < 0) {
+            problem = "нет родной функции {name}"
+            out error.Unsupported
+        }
+        @t = whole_of(current)
+        (((t == calendar.OUT) ○ (part == "FullYear")) == yes) {
+            t = 0
+        }
+        (t == calendar.OUT) {
+            out kinds.figure_of(js.nan())
+        }
+        @p = ticks.parts(t)
+        @values = []
+        drum (7) {
+            values = group.add(values, js.small(group.get(p, beat)))
+        }
+        @given_count = group.count(args)
+        drum (count) {
+            (((beat == 0) ○○ (beat < given_count)) == yes) {
+                @arg = kinds.argument_at(args, beat)
+                values = group.replaced(values, start + beat, kinds.as_number(arg))
+            }
+        }
+        @made = composed(values)
+        @kept = number_of(made)
+        room.slots_put(receiver.handle, [kinds.figure_of(kept)])
+        out kinds.figure_of(kept)
+    }
+
+    skill text_run(room, name, receiver) {
+        @current = time_of(room, receiver, name)
+        @short = str.without_prefix(name, PROTOTYPE)
+        @t = whole_of(current)
+        @valid = ((t == calendar.OUT) == no)
+        (short == "toISOString") {
+            (valid == no) {
+                problem = "toISOString: недопустимая дата"
+                out error.RangeError
+            }
+            @iso = texts.iso_text(t)
+            @iso_words = weaving.woven(iso)
+            out kinds.words_of(iso_words)
+        }
+        (short == "toJSON") {
+            (valid == no) {
+                out kinds.null_of()
+            }
+            @json_text = texts.iso_text(t)
+            @json_words = weaving.woven(json_text)
+            out kinds.words_of(json_words)
+        }
+        (valid == no) {
+            out kinds.words_of(weaving.woven(INVALID))
+        }
+        @made = texts.string_text(t)
+        (((short == "toDateString") ○○ (short == "toLocaleDateString")) == yes) {
+            @day_part = texts.date_text(t)
+            made = day_part
+        }
+        (((short == "toTimeString") ○○ (short == "toLocaleTimeString")) == yes) {
+            @clock_part = texts.time_text(t)
+            made = clock_part
+        }
+        (((short == "toUTCString") ○○ (short == "toGMTString")) == yes) {
+            @utc_part = texts.utc_text(t)
+            made = utc_part
+        }
+        out kinds.words_of(weaving.woven(made))
+    }
+
+    skill date_run(room, name, receiver, args, constructing, shape) {
+        (name == "Date") {
+            (constructing == no) {
+                @now = now_time()
+                @now_text = texts.string_text(now)
+                @now_words = weaving.woven(now_text)
+                out kinds.words_of(now_words)
+            }
+            @count = group.count(args)
+            (count == 0) {
+                @now = now_time()
+                out kinds.handle_of(date_wrapped(room, js.small(now), shape))
+            }
+            (count == 1) {
+                @value = kinds.argument_at(args, 0)
+                @t = js.nan()
+                (value.kind == datum.Kind.OBJECT) {
+                    t = time_of(room, value, name)
+                }
+                (value.kind == datum.Kind.STRING) {
+                    @written = weaving.unwoven(value.words)
+                    @read = reading.date_parsed(written)
+                    (group.get(read, 0) == yes) {
+                        t = js.small(group.get(read, 1))
+                    }
+                }
+                @plain = (((value.kind == datum.Kind.OBJECT) ○○ (value.kind == datum.Kind.STRING)) == no)
+                (plain == yes) {
+                    @given = kinds.as_number(value)
+                    @whole = whole_of(given)
+                    @clipped_value = ticks.clipped(whole)
+                    t = number_of(clipped_value)
+                }
+                out kinds.handle_of(date_wrapped(room, t, shape))
+            }
+        }
+        @utc = (name == "Date.UTC")
+        (((name == "Date") ○○ (utc == yes)) == yes) {
+            @values = [js.nan(), js.small(0), js.small(1), js.small(0), js.small(0), js.small(0), js.small(0)]
+            drum (group.count(args)) {
+                (beat < 7) {
+                    @arg = kinds.argument_at(args, beat)
+                    values = group.replaced(values, beat, kinds.as_number(arg))
+                }
+            }
+            @year = whole_of(group.get(values, 0))
+            (((year >= 0) ○ (year <= 99)) == yes) {
+                values = group.replaced(values, 0, js.small(1900 + year))
+            }
+            @made = number_of(composed(values))
+            (utc == yes) {
+                out kinds.figure_of(made)
+            }
+            out kinds.handle_of(date_wrapped(room, made, shape))
+        }
+        (name == "Date.now") {
+            out kinds.figure_of(js.small(now_time()))
+        }
+        (name == "Date.parse") {
+            @source = kinds.as_words(kinds.argument_at(args, 0))
+            @source_text = weaving.unwoven(source)
+            @read = reading.date_parsed(source_text)
+            (group.get(read, 0) == no) {
+                out kinds.figure_of(js.nan())
+            }
+            out kinds.figure_of(js.small(group.get(read, 1)))
+        }
+        @short = str.without_prefix(name, PROTOTYPE)
+        (((short == "valueOf") ○○ (short == "getTime")) == yes) {
+            out kinds.figure_of(time_of(room, receiver, name))
+        }
+        (str.starts_with(short, "set") == yes) {
+            out set_run(room, name, receiver, args)
+        }
+        (str.starts_with(short, "to") == yes) {
+            out text_run(room, name, receiver)
+        }
+        @current = time_of(room, receiver, name)
+        @t = whole_of(current)
+        (t == calendar.OUT) {
+            out kinds.figure_of(js.nan())
+        }
+        (short == "getTimezoneOffset") {
+            out kinds.figure_of(js.small(0))
+        }
+        @p = ticks.parts(t)
+        (short == "getYear") {
+            out kinds.figure_of(js.small(group.get(p, 0) - 1900))
+        }
+        @part = str.without_prefix(short, "get")
+        part = str.without_prefix(part, "UTC")
+        drum (GETTERS) {
+            @row = group.get(GETTERS, beat)
+            (group.get(row, 0) == part) {
+                @index = group.get(row, 1)
+                out kinds.figure_of(js.small(group.get(p, index)))
+            }
+        }
+        problem = "нет родной функции {name}"
+        out error.Unsupported
+    }
+}

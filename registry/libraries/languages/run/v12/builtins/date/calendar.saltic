@@ -1,0 +1,117 @@
+-- calendar — арифметика времени Date V12 (ES5.1 §15.9.1): значение времени —
+-- целые миллисекунды от 1970-01-01 UTC, по модулю не больше LIMIT (8,64·10¹⁵),
+-- иначе NaN (TimeClip). Год, месяц и число дня — core.time.civil / numbered
+-- (григорианский, и до нашей эры — Хиннант), всё прочее — деление вниз.
+-- Местное время — UTC (LocalTZA = 0, без перехода на летнее время): у Saltic нет
+-- базы часовых поясов.
+--
+-- Calendar — без полей; t — целое (уже проверенное значение времени):
+--     day_of(t) / within_day(t) -> день и миллисекунды внутри дня
+--     parts(t) -> [год, месяц 0…11, число, часы, минуты, секунды, мс, день недели]
+--     made_time(h, m, s, ms) / made_day(year, month, date) -> целое или OUT
+--         (OUT — за пределами, что заведомо даст NaN); made_date(day, time)
+--     clipped(t) -> t или OUT (TimeClip); floored_quotient(a, b) / wrapped(a, b) — деление
+--     вниз и остаток со знаком делителя
+-- DAY, HOUR, MINUTE, SECOND — миллисекунд; LIMIT; OUT; YEAR_REACH, MONTH_REACH,
+--     DATE_REACH, TIME_REACH — до каких входов считать: дальше — OUT (61-битные целые не
+--     переполнятся; вход, который сам по себе дал бы > 10¹⁷ мс, считается за краем, даже
+--     если соседний вход его погасил бы — честное ограничение)
+
+use core.time
+use core.group
+
+DAY = 86400000
+HOUR = 3600000
+MINUTE = 60000
+SECOND = 1000
+LIMIT = 8640000000000000
+OUT = 1000000000000000000
+YEAR_REACH = 400000
+MONTH_REACH = 4800000
+DATE_REACH = 1000000000
+TIME_REACH = 100000000000
+
+Calendar = Box {
+    skill floored_quotient(a, b) {
+        @q = a / b
+        @rest = a - q * b
+        @crossed = (((rest == 0) == no) ○ ((a < 0) == (b > 0)))
+        (crossed == yes) {
+            q = q - 1
+        }
+        out q
+    }
+
+    skill wrapped(a, b) {
+        @q = floored_quotient(a, b)
+        out a - q * b
+    }
+
+    skill day_of(t) {
+        out floored_quotient(t, DAY)
+    }
+
+    skill within_day(t) {
+        out wrapped(t, DAY)
+    }
+
+    skill parts(t) {
+        @day = day_of(t)
+        @inside = within_day(t)
+        @civil = time.civil(day)
+        @year = group.get(civil, 0)
+        @month = group.get(civil, 1) - 1
+        @date = group.get(civil, 2)
+        @hours = inside / HOUR
+        @minutes = inside / MINUTE % 60
+        @seconds = inside / SECOND % 60
+        @milliseconds = inside % SECOND
+        @weekday = wrapped(day + 4, 7)
+        out [year, month, date, hours, minutes, seconds, milliseconds, weekday]
+    }
+
+    skill made_time(h, m, s, ms) {
+        @values = [h, m, s, ms]
+        drum (values) {
+            @value = group.get(values, beat)
+            (((value > TIME_REACH) ○○ (value < 0 - TIME_REACH)) == yes) {
+                out OUT
+            }
+        }
+        out h * HOUR + m * MINUTE + s * SECOND + ms
+    }
+
+    skill made_day(year, month, date) {
+        @far_year = ((year > YEAR_REACH) ○○ (year < 0 - YEAR_REACH))
+        @far_month = ((month > MONTH_REACH) ○○ (month < 0 - MONTH_REACH))
+        @far_date = ((date > DATE_REACH) ○○ (date < 0 - DATE_REACH))
+        (((far_year ○○ far_month) ○○ far_date) == yes) {
+            out OUT
+        }
+        @shifted_year = year + floored_quotient(month, 12)
+        @month_in_year = wrapped(month, 12)
+        @first = time.numbered(shifted_year, month_in_year + 1, 1)
+        out first + date - 1
+    }
+
+    skill made_date(day, inside) {
+        (((day == OUT) ○○ (inside == OUT)) == yes) {
+            out OUT
+        }
+        @far_day = ((day > DATE_REACH * 2) ○○ (day < 0 - DATE_REACH * 2))
+        (far_day == yes) {
+            out OUT
+        }
+        out day * DAY + inside
+    }
+
+    skill clipped(t) {
+        (t == OUT) {
+            out OUT
+        }
+        (((t > LIMIT) ○○ (t < 0 - LIMIT)) == yes) {
+            out OUT
+        }
+        out t
+    }
+}

@@ -1,0 +1,122 @@
+-- date — объект Date V12 (ES5.1 §15.9, шаг 10ж): лицо и протокол. Аргументы-объекты
+-- машина превращает по одному за круг («позови и верни»: Date.parse — ToString,
+-- прочие — ToNumber), потом всё считает methods. new Date(d) с одним Date берёт его
+-- время (как ES2015), другой объект — ToNumber (ES5 зовёт ToPrimitive без подсказки:
+-- объект, отдающий строку, у нас станет NaN — честное расхождение). Время — calendar,
+-- записи — text, разбор — parsing. Местное время — UTC.
+--
+-- DateFrame { name, receiver, args, at, constructing } — кадр: ждём ответа машины
+-- Dates { kinds, problem, frames, kind_out, value_out, methods }
+--     date_named(name) -> yes, если родная функция Date
+--     date_called(room, name, receiver, args, constructing, shape) -> итог или NeedsCall
+--     date_resumed(room, got, shape) -> итог или NeedsCall; frame_dropped()
+--     date_wrapped(room, t, shape) -> номер объекта Date (для Date.prototype)
+-- Внутри: pending_at(room, name, args, from) -> номер аргумента-объекта или -1
+
+use core.str
+use core.group
+use matter.datum
+use builtins.date.methods
+
+DateFrame = Box {
+    name = "",
+    receiver = datum.Value {},
+    args = [],
+    at = 0,
+    constructing = no
+}
+
+Dates = Box {
+    kinds = datum.Values {},
+    problem = "",
+    frames = [],
+    kind_out = "number",
+    value_out = datum.Value {},
+    methods = Methods {}
+
+    skill date_named(name) {
+        (name == "Date") {
+            out yes
+        }
+        out str.starts_with(name, "Date.")
+    }
+
+    skill date_wrapped(room, t, shape) {
+        out methods.date_wrapped(room, t, shape)
+    }
+
+    skill pending_at(room, name, args, from) {
+        @count = group.count(args)
+        @single = ((name == "Date") ○ (count == 1))
+        drum (count - from) {
+            @index = from + beat
+            @arg = group.get(args, index)
+            (arg.kind == datum.Kind.OBJECT) {
+                @dated = (room.class_of(arg.handle) == "Date")
+                @kept = ((single == yes) ○ (dated == yes))
+                (kept == no) {
+                    out index
+                }
+            }
+        }
+        out -1
+    }
+
+    skill date_called(room, name, receiver, args, constructing, shape) {
+        @ignored = ((name == "Date") ○ (constructing == no))
+        @first = -1
+        (ignored == no) {
+            first = pending_at(room, name, args, 0)
+        }
+        (first >= 0) {
+            frames = group.add(frames, DateFrame {
+                name = name,
+                receiver = kinds.copied(receiver),
+                args = args,
+                at = first,
+                constructing = constructing
+            })
+            kind_out = "number"
+            (name == "Date.parse") {
+                kind_out = "string"
+            }
+            value_out = kinds.copied(group.get(args, first))
+            out error.NeedsCall
+        }
+        @made = methods.date_run(room, name, receiver, args, constructing, shape) rescue |err| {
+            problem = methods.problem
+            out err
+        }
+        out made
+    }
+
+    skill date_resumed(room, got, shape) {
+        @last = group.count(frames) - 1
+        @frame = group.get(frames, last)
+        @args = group.replaced(frame.args, frame.at, kinds.copied(got))
+        @next = pending_at(room, frame.name, args, frame.at + 1)
+        (next >= 0) {
+            @waiting = DateFrame {
+                name = frame.name,
+                receiver = kinds.copied(frame.receiver),
+                args = args,
+                at = next,
+                constructing = frame.constructing
+            }
+            frames = group.replaced(frames, last, waiting)
+            value_out = kinds.copied(group.get(args, next))
+            out error.NeedsCall
+        }
+        frame_dropped()
+        @made = methods.date_run(room, frame.name, frame.receiver, args, frame.constructing, shape) rescue |err| {
+            problem = methods.problem
+            out err
+        }
+        out made
+    }
+
+    skill frame_dropped() {
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        out none
+    }
+}

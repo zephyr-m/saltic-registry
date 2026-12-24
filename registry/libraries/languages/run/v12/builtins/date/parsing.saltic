@@ -1,0 +1,280 @@
+-- parsing — разбор дат V12 (Date.parse и new Date(строка), ES5.1 §15.9.4.2):
+-- сначала формат ISO §15.9.1.15 — «±YYYYYY» или «YYYY», «-MM», «-DD», «THH:mm»,
+-- «:ss», «.sss» (лишние цифры дроби отбрасываются), «Z» или «±HH:mm»; без
+-- смещения — местное время, а оно у V12 — UTC; неверные части (месяц 13, 25 часов,
+-- 24:00 с минутами, «-000000») — NaN. Иначе — записи toString и toUTCString
+-- («Tue Dec 24 2026 10:00:00 GMT+0000 (…)», «Tue, 24 Dec 2026 10:00:00 GMT»):
+-- месяц словом, число, год, часы, смещение «GMT±hhmm», скобки — комментарий.
+--
+-- Parsing { ticks } — Calendar
+--     date_parsed(source) -> [yes, t] или [no, 0]
+-- Внутри: char_at(source, i) -> знак или "" за краем; digits_at(source, at, count) ->
+--     число или -1; month_named(word) -> 0…11 или -1; iso_parsed / loose_parsed(source);
+--     clock_parts(word) -> [часы, минуты, секунды] или [-1, …]; zone_offset(tail) -> мс
+
+use core.str
+use core.group
+use builtins.date.calendar
+use builtins.date.text
+
+Parsing = Box {
+    ticks = Calendar {}
+
+    skill char_at(source, i) {
+        (((i < 0) ○○ (i >= str.bytes(source))) == yes) {
+            out ""
+        }
+        out str.slice(source, i, i + 1)
+    }
+
+    skill digits_at(source, at, count) {
+        @end = at + count
+        @short = ((count < 1) ○○ (end > str.bytes(source)))
+        (short == yes) {
+            out -1
+        }
+        @value = 0
+        drum (count) {
+            @code = str.byte(source, at + beat)
+            (str.is_digit_code(code) == no) {
+                out -1
+            }
+            value = value * 10 + (code - 48)
+        }
+        out value
+    }
+
+    skill month_named(word) {
+        @asked = str.lower(word)
+        drum (text.MONTHS) {
+            @name = group.get(text.MONTHS, beat)
+            @known = str.lower(name)
+            (asked == known) {
+                out beat
+            }
+        }
+        out -1
+    }
+
+    skill zone_offset(tail) {
+        @hours = digits_at(tail, 1, 2)
+        @minutes = digits_at(tail, 3, 2)
+        @colon = (char_at(tail, 3) == ":")
+        (colon == yes) {
+            minutes = digits_at(tail, 4, 2)
+        }
+        (((hours < 0) ○○ (minutes < 0)) == yes) {
+            out calendar.OUT
+        }
+        @offset = hours * calendar.HOUR + minutes * calendar.MINUTE
+        (char_at(tail, 0) == "+") {
+            out 0 - offset
+        }
+        out offset
+    }
+
+    skill iso_parsed(source) {
+        @size = str.bytes(source)
+        @at = 4
+        @head = char_at(source, 0)
+        @year = digits_at(source, 0, 4)
+        @signed = ((head == "+") ○○ (head == "-"))
+        (signed == yes) {
+            @wide = digits_at(source, 1, 6)
+            year = wide
+            (head == "-") {
+                year = 0 - wide
+            }
+            @minus_zero = ((wide == 0) ○ (head == "-"))
+            (minus_zero == yes) {
+                out [no, 0]
+            }
+            at = 7
+            (wide < 0) {
+                out [no, 0]
+            }
+        }
+        @no_year = ((signed == no) ○ (year < 0))
+        (no_year == yes) {
+            out [no, 0]
+        }
+        @month = 1
+        @day = 1
+        (char_at(source, at) == "-") {
+            month = digits_at(source, at + 1, 2)
+            at = at + 3
+            (char_at(source, at) == "-") {
+                day = digits_at(source, at + 1, 2)
+                at = at + 3
+            }
+        }
+        @month_ok = ((month >= 1) ○ (month <= 12))
+        @day_ok = ((day >= 1) ○ (day <= 31))
+        (((month_ok == yes) ○ (day_ok == yes)) == no) {
+            out [no, 0]
+        }
+        @hours = 0
+        @minutes = 0
+        @seconds = 0
+        @ms = 0
+        (char_at(source, at) == "T") {
+            hours = digits_at(source, at + 1, 2)
+            ((char_at(source, at + 3) == ":") == no) {
+                out [no, 0]
+            }
+            minutes = digits_at(source, at + 4, 2)
+            at = at + 6
+            (char_at(source, at) == ":") {
+                seconds = digits_at(source, at + 1, 2)
+                at = at + 3
+                (char_at(source, at) == ".") {
+                    @fraction_at = at + 1
+                    @taken = 0
+                    drum (size - fraction_at) {
+                        @code = str.byte(source, fraction_at + beat)
+                        (str.is_digit_code(code) == no) {
+                            leave
+                        }
+                        (taken < 3) {
+                            ms = ms * 10 + (code - 48)
+                        }
+                        taken = taken + 1
+                    }
+                    (taken == 0) {
+                        out [no, 0]
+                    }
+                    (taken < 3) {
+                        drum (3 - taken) {
+                            ms = ms * 10
+                        }
+                    }
+                    at = fraction_at + taken
+                }
+            }
+            @negative = (((hours < 0) ○○ (minutes < 0)) ○○ (seconds < 0))
+            @too_big = (((hours > 24) ○○ (minutes > 59)) ○○ (seconds > 59))
+            @late = ((hours == 24) ○ (((minutes > 0) ○○ (seconds > 0)) ○○ (ms > 0)))
+            (((negative ○○ too_big) ○○ late) == yes) {
+                out [no, 0]
+            }
+        }
+        @offset = 0
+        @mark = char_at(source, at)
+        (mark == "Z") {
+            at = at + 1
+        }
+        (((mark == "+") ○○ (mark == "-")) == yes) {
+            @tail = str.slice(source, at, size)
+            offset = zone_offset(tail)
+            (offset == calendar.OUT) {
+                out [no, 0]
+            }
+            at = at + 6
+        }
+        ((at == size) == no) {
+            out [no, 0]
+        }
+        @made_day = ticks.made_day(year, month - 1, day)
+        @made_time = ticks.made_time(hours, minutes, seconds, ms)
+        @made = ticks.made_date(made_day, made_time)
+        (made == calendar.OUT) {
+            out [no, 0]
+        }
+        @clipped = ticks.clipped(made + offset)
+        (clipped == calendar.OUT) {
+            out [no, 0]
+        }
+        out [yes, clipped]
+    }
+
+    skill clock_parts(word) {
+        @pieces = str.split(word, ":")
+        @made = [-1, -1, 0]
+        drum (pieces) {
+            (beat < 3) {
+                @piece = group.get(pieces, beat)
+                @width = str.bytes(piece)
+                @value = digits_at(piece, 0, width)
+                made = group.replaced(made, beat, value)
+            }
+        }
+        out made
+    }
+
+    skill loose_parsed(source) {
+        @no_commas = str.replaced(source, ",", " ")
+        @spaced = str.replaced(no_commas, "(", " (")
+        @pieces = str.split(spaced, " ")
+        @words = group.without(pieces, "")
+        @month = -1
+        @clock = [0, 0, 0]
+        @offset = 0
+        @numbers = []
+        drum (words) {
+            @word = group.get(words, beat)
+            @first = char_at(word, 0)
+            (first == "(") {
+                leave
+            }
+            @width = str.bytes(word)
+            @short_word = word
+            (width > 3) {
+                short_word = str.slice(word, 0, 3)
+            }
+            @named = month_named(short_word)
+            (((named >= 0) ○ (width >= 3)) == yes) {
+                month = named
+            }
+            @timed = str.contains(word, ":")
+            (timed == yes) {
+                clock = clock_parts(word)
+            }
+            @zoned = ((str.starts_with(word, "GMT") == yes) ○○ (str.starts_with(word, "UTC") == yes))
+            (((zoned == yes) ○ (width > 3)) == yes) {
+                @tail = str.slice(word, 3, width)
+                offset = zone_offset(tail)
+            }
+            @signed = ((first == "-") ○ (width > 1))
+            @body = word
+            (signed == yes) {
+                body = str.slice(word, 1, width)
+            }
+            @body_width = str.bytes(body)
+            @number = digits_at(body, 0, body_width)
+            (((number >= 0) ○ (timed == no)) == yes) {
+                (signed == yes) {
+                    number = 0 - number
+                }
+                numbers = group.add(numbers, number)
+            }
+        }
+        @hours = group.get(clock, 0)
+        @broken = ((((month < 0) ○○ (group.count(numbers) < 2)) ○○ (hours < 0)) ○○ (offset == calendar.OUT))
+        (broken == yes) {
+            out [no, 0]
+        }
+        @day = group.get(numbers, 0)
+        @year = group.get(numbers, 1)
+        @minutes = group.get(clock, 1)
+        @seconds = group.get(clock, 2)
+        @made_day = ticks.made_day(year, month, day)
+        @made_time = ticks.made_time(hours, minutes, seconds, 0)
+        @made = ticks.made_date(made_day, made_time)
+        (made == calendar.OUT) {
+            out [no, 0]
+        }
+        @clipped = ticks.clipped(made + offset)
+        (clipped == calendar.OUT) {
+            out [no, 0]
+        }
+        out [yes, clipped]
+    }
+
+    skill date_parsed(source) {
+        @iso = iso_parsed(source)
+        (group.get(iso, 0) == yes) {
+            out iso
+        }
+        out loose_parsed(source)
+    }
+}
