@@ -1,0 +1,217 @@
+-- after — режимы после body и frameset (WHATWG HTML 13.2.6.4.17–13.2.6.4.21): after
+-- body, in frameset, after frameset, after after body, after after frameset.
+-- «Stop parsing» — ничего не делать: конец файла заканчивает разбор сам.
+--
+-- After — у всех (item, parser): токен и State
+--     after_body / in_frameset / after_frameset / after_after_body /
+--     after_after_frameset — шаг режима
+
+use core.group
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.tree.mode
+use registry.libraries.languages.markup.html.tree.insertion
+use registry.libraries.languages.markup.html.tree.elements
+use registry.libraries.languages.markup.html.tree.rules.head
+use registry.libraries.languages.markup.html.tree.rules.body
+
+After = Box {
+    places = Insertion {},
+    stack = Elements {},
+    heads = Head {},
+    bodies = Body {}
+
+    skill after_body(item, parser) {
+        @machine_now = parser.mode
+        @start = (item.kind == token.Kind.START_TAG)
+        @ending = (item.kind == token.Kind.END_TAG)
+        pick {
+            (parser.blank(item) == yes) {
+                bodies.in_body(item, parser)
+            }
+            (item.kind == token.Kind.COMMENT) {
+                places.comment_inserted(parser, item, insertion.Place {
+                    parent = group.get(parser.open, 0)
+                })
+            }
+            (item.kind == token.Kind.PROCESSING_INSTRUCTION) {
+                places.instruction_inserted(parser, item, insertion.Place {
+                    parent = group.get(parser.open, 0)
+                })
+            }
+            (item.kind == token.Kind.DOCTYPE) {
+                parser.erred("DOCTYPE после body")
+            }
+            ((start == yes) ○ (item.name == "html")) {
+                bodies.in_body(item, parser)
+            }
+            ((ending == yes) ○ (item.name == "html")) {
+                (parser.context >= 0) {
+                    parser.erred("/html во фрагменте")
+                    out none
+                }
+                machine_now.entered(Mode.Insertion.AFTER_AFTER_BODY)
+            }
+            (item.kind == token.Kind.END_OF_FILE) {
+                out none
+            }
+            {
+                parser.erred("лишнее после body")
+                machine_now.entered(Mode.Insertion.IN_BODY)
+                parser.again = yes
+            }
+        }
+        out none
+    }
+
+    skill in_frameset(item, parser) {
+        @machine_now = parser.mode
+        @start = (item.kind == token.Kind.START_TAG)
+        @ending = (item.kind == token.Kind.END_TAG)
+        @name = item.name
+        pick {
+            (parser.blank(item) == yes) {
+                places.character_inserted(parser, item.data)
+            }
+            (item.kind == token.Kind.COMMENT) {
+                places.comment_inserted(parser, item, insertion.Place {})
+            }
+            (item.kind == token.Kind.PROCESSING_INSTRUCTION) {
+                places.instruction_inserted(parser, item, insertion.Place {})
+            }
+            (item.kind == token.Kind.DOCTYPE) {
+                parser.erred("DOCTYPE в frameset")
+            }
+            ((start == yes) ○ (name == "html")) {
+                bodies.in_body(item, parser)
+            }
+            ((start == yes) ○ (name == "frameset")) {
+                places.html_inserted(parser, item)
+            }
+            ((ending == yes) ○ (name == "frameset")) {
+                @root = group.get(parser.open, 0)
+                (parser.current() == root) {
+                    parser.erred("/frameset у корня")
+                    out none
+                }
+                parser.popped()
+                @left = (stack.is(parser, parser.current(), "frameset") == no)
+                (((parser.context < 0) ○ (left == yes)) == yes) {
+                    machine_now.entered(Mode.Insertion.AFTER_FRAMESET)
+                }
+            }
+            ((start == yes) ○ (name == "frame")) {
+                places.html_inserted(parser, item)
+                parser.popped()
+            }
+            ((start == yes) ○ (name == "noframes")) {
+                heads.in_head(item, parser)
+            }
+            (item.kind == token.Kind.END_OF_FILE) {
+                ((parser.current() == group.get(parser.open, 0)) == no) {
+                    parser.erred("EOF в frameset")
+                }
+            }
+            {
+                parser.erred("лишнее в frameset")
+            }
+        }
+        out none
+    }
+
+    skill after_frameset(item, parser) {
+        @machine_now = parser.mode
+        @start = (item.kind == token.Kind.START_TAG)
+        @ending = (item.kind == token.Kind.END_TAG)
+        @name = item.name
+        pick {
+            (parser.blank(item) == yes) {
+                places.character_inserted(parser, item.data)
+            }
+            (item.kind == token.Kind.COMMENT) {
+                places.comment_inserted(parser, item, insertion.Place {})
+            }
+            (item.kind == token.Kind.PROCESSING_INSTRUCTION) {
+                places.instruction_inserted(parser, item, insertion.Place {})
+            }
+            (item.kind == token.Kind.DOCTYPE) {
+                parser.erred("DOCTYPE после frameset")
+            }
+            ((start == yes) ○ (name == "html")) {
+                bodies.in_body(item, parser)
+            }
+            ((ending == yes) ○ (name == "html")) {
+                machine_now.entered(Mode.Insertion.AFTER_AFTER_FRAMESET)
+            }
+            ((start == yes) ○ (name == "noframes")) {
+                heads.in_head(item, parser)
+            }
+            (item.kind == token.Kind.END_OF_FILE) {
+                out none
+            }
+            {
+                parser.erred("лишнее после frameset")
+            }
+        }
+        out none
+    }
+
+    skill after_after_body(item, parser) {
+        @machine_now = parser.mode
+        @start = (item.kind == token.Kind.START_TAG)
+        @kept = (((item.kind == token.Kind.DOCTYPE) ○○ (parser.blank(item) == yes)) ○○ ((start == yes) ○ (item.name == "html")))
+        pick {
+            (item.kind == token.Kind.COMMENT) {
+                places.comment_inserted(parser, item, insertion.Place {
+                    parent = 0
+                })
+            }
+            (item.kind == token.Kind.PROCESSING_INSTRUCTION) {
+                places.instruction_inserted(parser, item, insertion.Place {
+                    parent = 0
+                })
+            }
+            (kept == yes) {
+                bodies.in_body(item, parser)
+            }
+            (item.kind == token.Kind.END_OF_FILE) {
+                out none
+            }
+            {
+                parser.erred("лишнее после html")
+                machine_now.entered(Mode.Insertion.IN_BODY)
+                parser.again = yes
+            }
+        }
+        out none
+    }
+
+    skill after_after_frameset(item, parser) {
+        @start = (item.kind == token.Kind.START_TAG)
+        @kept = (((item.kind == token.Kind.DOCTYPE) ○○ (parser.blank(item) == yes)) ○○ ((start == yes) ○ (item.name == "html")))
+        pick {
+            (item.kind == token.Kind.COMMENT) {
+                places.comment_inserted(parser, item, insertion.Place {
+                    parent = 0
+                })
+            }
+            (item.kind == token.Kind.PROCESSING_INSTRUCTION) {
+                places.instruction_inserted(parser, item, insertion.Place {
+                    parent = 0
+                })
+            }
+            (kept == yes) {
+                bodies.in_body(item, parser)
+            }
+            (item.kind == token.Kind.END_OF_FILE) {
+                out none
+            }
+            ((start == yes) ○ (item.name == "noframes")) {
+                heads.in_head(item, parser)
+            }
+            {
+                parser.erred("лишнее после html")
+            }
+        }
+        out none
+    }
+}

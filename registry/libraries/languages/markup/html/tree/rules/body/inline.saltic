@@ -1,0 +1,275 @@
+-- inline — открывающие теги in body внутри строки и замены (WHATWG HTML 13.2.6.4.7):
+-- a, форматирующие (b, big, code, em, font, i, s, small, strike, strong, tt, u, nobr),
+-- applet / marquee / object, пустые (area, br, embed, img, keygen, wbr, input, param,
+-- source, track, hr), image, textarea, xmp / iframe / noembed / noscript, select,
+-- option / optgroup, ruby (rb, rtc, rp, rt), math / svg и «any other start tag»;
+-- здесь же «close a p element». select — по правилам 2025 года (режима in select
+-- больше нет).
+--
+-- Inline — у всех (item, parser): токен и State, кроме p_closed(parser)
+--     started_inline — разбор открывающего тега этой группы
+--     anchored / formatted / nested / voided / written / raw_text / selected / optioned /
+--         ruby / foreign_started — правила групп
+--     p_closed(parser) — close a p element
+-- FORMATTING_STARTS — b big code em font i s small strike strong tt u
+
+use core.str
+use core.group
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.dom.node
+use registry.libraries.languages.markup.html.tree.mode
+use registry.libraries.languages.markup.html.tree.insertion
+use registry.libraries.languages.markup.html.tree.elements
+use registry.libraries.languages.markup.html.tree.formatting
+use registry.libraries.languages.markup.html.tree.rules.head
+use registry.libraries.languages.markup.html.tree.rules.body.adoption
+
+FORMATTING_STARTS = ["b", "big", "code", "em", "font", "i", "s", "small", "strike", "strong", "tt", "u"]
+
+Inline = Box {
+    places = Insertion {},
+    stack = Elements {},
+    marks = Formatting {},
+    heads = Head {},
+    agency = Adoption {}
+
+    skill p_closed(parser) {
+        stack.implied(parser, "p")
+        (stack.is(parser, parser.current(), "p") == no) {
+            parser.erred("p закрыт не у p")
+        }
+        stack.popped_until(parser, ["p"])
+        out none
+    }
+
+    skill anchored(item, parser) {
+        @at = marks.last_named(parser, "a")
+        (at >= 0) {
+            parser.erred("a внутри a")
+            @entry = group.get(parser.formatting, at)
+            @existing = entry.element
+            agency.adopted(item, parser)
+            marks.unlisted(parser, existing)
+            stack.dropped(parser, existing)
+        }
+        marks.reconstructed(parser)
+        @element = places.html_inserted(parser, item)
+        marks.noted(parser, element, item)
+        out none
+    }
+
+    skill formatted(item, parser) {
+        marks.reconstructed(parser)
+        @nobr = ((item.name == "nobr") ○ (stack.in_scope(parser, ["nobr"], "") == yes))
+        (nobr == yes) {
+            parser.erred("nobr внутри nobr")
+            agency.adopted(item, parser)
+            marks.reconstructed(parser)
+        }
+        @element = places.html_inserted(parser, item)
+        marks.noted(parser, element, item)
+        out none
+    }
+
+    skill nested(item, parser) {
+        marks.reconstructed(parser)
+        places.html_inserted(parser, item)
+        marks.marker_added(parser)
+        parser.frameset_ok = no
+        out none
+    }
+
+    skill voided(item, parser) {
+        @name = item.name
+        (name == "hr") {
+            (stack.in_scope(parser, ["p"], "button") == yes) {
+                p_closed(parser)
+            }
+            (stack.in_scope(parser, ["select"], "") == yes) {
+                stack.implied(parser, "")
+                (stack.in_scope(parser, ["option", "optgroup"], "") == yes) {
+                    parser.erred("hr в option")
+                }
+            }
+            places.html_inserted(parser, item)
+            parser.popped()
+            parser.frameset_ok = no
+            out none
+        }
+        (group.contains(["param", "source", "track"], name) == yes) {
+            places.html_inserted(parser, item)
+            parser.popped()
+            out none
+        }
+        (name == "input") {
+            (stack.is(parser, parser.context, "select") == yes) {
+                parser.erred("input в select")
+                out none
+            }
+            (stack.in_scope(parser, ["select"], "") == yes) {
+                parser.erred("input в select")
+                stack.popped_until(parser, ["select"])
+            }
+        }
+        marks.reconstructed(parser)
+        places.html_inserted(parser, item)
+        parser.popped()
+        @kind_value = str.lower(parser.attribute_of(item, "type"))
+        @hidden = ((parser.has_attribute(item, "type") == yes) ○ (kind_value == "hidden"))
+        (((name == "input") ○ (hidden == yes)) == no) {
+            parser.frameset_ok = no
+        }
+        out none
+    }
+
+    skill written(item, parser) {
+        places.html_inserted(parser, item)
+        parser.skip_newline = yes
+        @tokenizer_now = parser.tokenizer
+        @stage = tokenizer_now.stage
+        stage.to_rcdata()
+        @machine_now = parser.mode
+        parser.original = machine_now.state
+        parser.frameset_ok = no
+        machine_now.entered(Mode.Insertion.TEXT)
+        out none
+    }
+
+    skill raw_text(item, parser) {
+        (item.name == "xmp") {
+            (stack.in_scope(parser, ["p"], "button") == yes) {
+                p_closed(parser)
+            }
+            marks.reconstructed(parser)
+            parser.frameset_ok = no
+        }
+        (item.name == "iframe") {
+            parser.frameset_ok = no
+        }
+        heads.generic(item, parser, yes)
+        out none
+    }
+
+    skill selected(item, parser) {
+        (stack.is(parser, parser.context, "select") == yes) {
+            parser.erred("select в select")
+            out none
+        }
+        (stack.in_scope(parser, ["select"], "") == yes) {
+            parser.erred("select в select")
+            stack.popped_until(parser, ["select"])
+            out none
+        }
+        marks.reconstructed(parser)
+        places.html_inserted(parser, item)
+        parser.frameset_ok = no
+        out none
+    }
+
+    skill optioned(item, parser) {
+        @selecting = stack.in_scope(parser, ["select"], "")
+        @current_option = stack.is(parser, parser.current(), "option")
+        pick {
+            ((selecting == yes) ○ (item.name == "option")) {
+                stack.implied(parser, "optgroup")
+                (stack.in_scope(parser, ["option"], "") == yes) {
+                    parser.erred("option в option")
+                }
+            }
+            (selecting == yes) {
+                stack.implied(parser, "")
+                (stack.in_scope(parser, ["option", "optgroup"], "") == yes) {
+                    parser.erred("optgroup в option")
+                }
+            }
+            (current_option == yes) {
+                parser.popped()
+            }
+        }
+        marks.reconstructed(parser)
+        places.html_inserted(parser, item)
+        out none
+    }
+
+    skill ruby(item, parser) {
+        @text_part = group.contains(["rp", "rt"], item.name)
+        (stack.in_scope(parser, ["ruby"], "") == yes) {
+            pick {
+                (text_part == yes) {
+                    stack.implied(parser, "rtc")
+                    (stack.among(parser, parser.current(), ["rtc", "ruby"]) == no) {
+                        parser.erred("rp или rt вне ruby")
+                    }
+                }
+                {
+                    stack.implied(parser, "")
+                    (stack.is(parser, parser.current(), "ruby") == no) {
+                        parser.erred("rb или rtc вне ruby")
+                    }
+                }
+            }
+        }
+        places.html_inserted(parser, item)
+        out none
+    }
+
+    skill foreign_started(item, parser) {
+        marks.reconstructed(parser)
+        @space = node.SVG
+        (item.name == "math") {
+            space = node.MATHML
+        }
+        places.foreign_inserted(parser, item, space)
+        (item.self_closing == yes) {
+            parser.popped()
+        }
+        out none
+    }
+
+    skill started_inline(item, parser) {
+        @name = item.name
+        pick {
+            (name == "a") {
+                anchored(item, parser)
+            }
+            (((group.contains(FORMATTING_STARTS, name) == yes) ○○ (name == "nobr")) == yes) {
+                formatted(item, parser)
+            }
+            (group.contains(["applet", "marquee", "object"], name) == yes) {
+                nested(item, parser)
+            }
+            (group.contains(["area", "br", "embed", "img", "keygen", "wbr", "input", "param", "source", "track", "hr"], name) == yes) {
+                voided(item, parser)
+            }
+            (name == "image") {
+                parser.erred("image вместо img")
+                @renamed = parser.copied(item)
+                renamed.name = "img"
+                started_inline(renamed, parser)
+            }
+            (name == "textarea") {
+                written(item, parser)
+            }
+            (((group.contains(["xmp", "iframe", "noembed"], name) == yes) ○○ ((name == "noscript") ○ (parser.scripting == yes))) == yes) {
+                raw_text(item, parser)
+            }
+            (name == "select") {
+                selected(item, parser)
+            }
+            (group.contains(["option", "optgroup"], name) == yes) {
+                optioned(item, parser)
+            }
+            (group.contains(["rb", "rtc", "rp", "rt"], name) == yes) {
+                ruby(item, parser)
+            }
+            (group.contains(["math", "svg"], name) == yes) {
+                foreign_started(item, parser)
+            }
+            {
+                marks.reconstructed(parser)
+                places.html_inserted(parser, item)
+            }
+        }
+        out none
+    }
+}

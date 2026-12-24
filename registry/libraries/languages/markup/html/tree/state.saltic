@@ -1,0 +1,171 @@
+-- state — состояние построения дерева (WHATWG HTML 13.2.4): документ (Dom), стек
+-- открытых элементов (open — номера, последний — current node), список активных
+-- форматирующих (formatting — Entry, маркер — marker), режим вставки и исходный
+-- режим, стек режимов шаблонов, указатели head и form, флаги frameset-ok,
+-- foster parenting и «parser scripting disabled» (scripting — его обратное), контекст
+-- фрагмента, перенаправление вставок корня фрагмента (redirect_from → redirect_to),
+-- pending text (место и куски), pending table character tokens (table_text),
+-- токенизатор. Флаги повтора: again — «reprocess the token» через диспетчер,
+-- html_rules — «reprocess according to the rules … in HTML content» (мимо чужого
+-- содержимого), skip_newline — «если следующий токен — LF, пропустить его».
+--
+-- State { dom, open, formatting, mode, original, templates, head, form, frameset_ok,
+--     foster, scripting, context, redirect_from, redirect_to, pending, pending_parent,
+--     pending_before, pending_open, table_text, again, html_rules, skip_newline,
+--     tokenizer, errors }
+--     erred(what) — ошибка разбора (коды дерева спецификация не называет — словами)
+--     current() / adjusted() -> номер current node / adjusted current node или -1
+--     pushed(id) — на стек; popped() -> снятый номер
+--     holds(name) -> yes, если на стеке есть HTML-элемент с этим именем
+--     templated() -> yes, если «parsing template contents» (шаблон на стеке или контекст)
+--     attribute_of(item, name) -> значение атрибута токена или "" ; has_attribute
+--     blank(item) / nul(item) -> yes, если токен знаков — пробельный / U+0000
+--     copied(item) -> копия токена (у Box один хозяин: запись списка форматирующих
+--         хранит свою)
+-- Entry { element, token, marker } — запись списка форматирующих
+
+use core.str
+use core.group
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.dom
+use registry.libraries.languages.markup.html.dom.node
+use registry.libraries.languages.markup.html.tokenizer
+use registry.libraries.languages.markup.html.tree.mode
+
+Entry = Box {
+    element = -1,
+    token = Token {},
+    marker = no
+}
+
+State = Box {
+    dom = Dom {},
+    open = [],
+    formatting = [],
+    mode = Mode {},
+    original = Mode.Insertion.INITIAL,
+    templates = [],
+    head = -1,
+    form = -1,
+    frameset_ok = yes,
+    foster = no,
+    scripting = no,
+    context = -1,
+    redirect_from = -1,
+    redirect_to = -1,
+    pending = [],
+    pending_parent = -1,
+    pending_before = -1,
+    pending_open = no,
+    table_text = [],
+    again = no,
+    html_rules = no,
+    skip_newline = no,
+    tokenizer = Tokenizer {},
+    errors = []
+
+    skill erred(what) {
+        errors = group.add(errors, what)
+        out none
+    }
+
+    skill current() {
+        @count = group.count(open)
+        (count == 0) {
+            out -1
+        }
+        out group.get(open, count - 1)
+    }
+
+    skill adjusted() {
+        ((context >= 0) ○ (group.count(open) == 1)) {
+            out context
+        }
+        out current()
+    }
+
+    skill pushed(id) {
+        open = group.add(open, id)
+        out none
+    }
+
+    skill popped() {
+        @top = current()
+        open = group.slice(open, 0, group.count(open) - 1)
+        out top
+    }
+
+    skill holds(name) {
+        drum (open) {
+            @item = dom.at(group.get(open, beat))
+            (((item.name == name) ○ (item.namespace == node.HTML)) == yes) {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill templated() {
+        (holds("template") == yes) {
+            out yes
+        }
+        (context < 0) {
+            out no
+        }
+        @context_node = dom.at(context)
+        out (((context_node.name == "template") ○ (context_node.namespace == node.HTML)) == yes)
+    }
+
+    skill attribute_of(item, name) {
+        drum (item.attributes) {
+            @one = group.get(item.attributes, beat)
+            (one.name == name) {
+                out one.value
+            }
+        }
+        out ""
+    }
+
+    skill has_attribute(item, name) {
+        drum (item.attributes) {
+            @one = group.get(item.attributes, beat)
+            (one.name == name) {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill blank(item) {
+        ((item.kind == token.Kind.CHARACTER) == no) {
+            out no
+        }
+        @first = str.byte(item.data, 0)
+        out (((((first == 9) ○○ (first == 10)) ○○ (first == 12)) ○○ (first == 13)) ○○ (first == 32))
+    }
+
+    skill copied(item) {
+        @kept = []
+        drum (item.attributes) {
+            @one = group.get(item.attributes, beat)
+            kept = group.add(kept, token.Attribute {
+                name = one.name,
+                value = one.value
+            })
+        }
+        out Token {
+            kind = item.kind,
+            name = item.name,
+            attributes = kept,
+            self_closing = item.self_closing,
+            data = item.data
+        }
+    }
+
+    skill nul(item) {
+        ((item.kind == token.Kind.CHARACTER) == no) {
+            out no
+        }
+        out (str.byte(item.data, 0) == 0)
+    }
+}

@@ -1,0 +1,236 @@
+-- elements — стек открытых элементов (WHATWG HTML 13.2.4.2, 13.2.6.3, 13.2.4.1): кто
+-- элемент, особые (special), «has an element in scope» во всех видах (обычный, list
+-- item, button, table), снять со стека до имени, generate implied end tags (с
+-- исключением и thoroughly), clear the stack back to, reset the insertion mode
+-- appropriately. «X element» спецификации — HTML-элемент с этим именем.
+--
+-- Elements — без полей; первым у всех — parser (State):
+--     is(parser, id, name) / among(parser, id, names) -> yes, если id — HTML-элемент с
+--         этим именем / с именем из группы
+--     special(parser, id) -> yes для особых (SPECIAL и MathML, SVG из спецификации)
+--     in_scope(parser, names, kind) -> yes, если HTML-элемент с именем из names в
+--         области kind: "" (обычная), "list", "button", "table"
+--     node_in_scope(parser, id, kind) -> то же для одного элемента
+--     popped_until(parser, names) — снимать, пока не снят HTML-элемент из names
+--     implied(parser, except) — generate implied end tags (except — имя или "")
+--     thoroughly(parser) — generate all implied end tags thoroughly
+--     dropped(parser, id) — «remove an element from the stack» (где бы он ни был)
+--     cleared_back(parser, names) — снимать, пока current node не из names (HTML)
+--     reset(parser) — reset the insertion mode appropriately
+-- Внутри: bounded(parser, id, kind) -> yes, если id ограничивает область kind
+-- SPECIAL, SCOPE, IMPLIED, THOROUGH — списки имён спецификации
+
+use core.group
+use registry.libraries.languages.markup.html.dom.node
+use registry.libraries.languages.markup.html.tree.mode
+
+SPECIAL = ["address", "applet", "area", "article", "aside", "base", "basefont", "bgsound", "blockquote", "body", "br", "button", "caption", "center", "col", "colgroup", "dd", "details", "dir", "div", "dl", "dt", "embed", "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html", "iframe", "img", "input", "keygen", "li", "link", "listing", "main", "marquee", "menu", "meta", "nav", "noembed", "noframes", "noscript", "object", "ol", "p", "param", "plaintext", "pre", "script", "search", "section", "select", "source", "style", "summary", "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "title", "tr", "track", "ul", "wbr", "xmp"]
+SCOPE = ["applet", "caption", "html", "table", "td", "th", "marquee", "object", "select", "template"]
+MATH_SCOPE = ["mi", "mo", "mn", "ms", "mtext", "annotation-xml"]
+SVG_SCOPE = ["foreignObject", "desc", "title"]
+IMPLIED = ["dd", "dt", "li", "optgroup", "option", "p", "rb", "rp", "rt", "rtc"]
+THOROUGH = ["caption", "colgroup", "dd", "dt", "li", "optgroup", "option", "p", "rb", "rp", "rt", "rtc", "tbody", "td", "tfoot", "th", "thead", "tr"]
+
+Elements = Box {
+    skill is(parser, id, name) {
+        (id < 0) {
+            out no
+        }
+        @dom_now = parser.dom
+        @item = dom_now.at(id)
+        @element = (item.kind == node.Kind.ELEMENT)
+        out (((element == yes) ○ (item.namespace == node.HTML)) ○ (item.name == name))
+    }
+
+    skill among(parser, id, names) {
+        (id < 0) {
+            out no
+        }
+        @dom_now = parser.dom
+        @item = dom_now.at(id)
+        @element = (item.kind == node.Kind.ELEMENT)
+        out (((element == yes) ○ (item.namespace == node.HTML)) ○ (group.contains(names, item.name) == yes))
+    }
+
+    skill special(parser, id) {
+        @dom_now = parser.dom
+        @item = dom_now.at(id)
+        pick {
+            (item.namespace == node.HTML) {
+                out group.contains(SPECIAL, item.name)
+            }
+            (item.namespace == node.MATHML) {
+                out group.contains(MATH_SCOPE, item.name)
+            }
+            (item.namespace == node.SVG) {
+                out group.contains(SVG_SCOPE, item.name)
+            }
+        }
+        out no
+    }
+
+    skill bounded(parser, id, kind) {
+        @dom_now = parser.dom
+        @item = dom_now.at(id)
+        (kind == "table") {
+            out among(parser, id, ["html", "table", "template"])
+        }
+        (among(parser, id, SCOPE) == yes) {
+            out yes
+        }
+        ((item.namespace == node.MATHML) ○ (group.contains(MATH_SCOPE, item.name) == yes)) {
+            out yes
+        }
+        ((item.namespace == node.SVG) ○ (group.contains(SVG_SCOPE, item.name) == yes)) {
+            out yes
+        }
+        ((kind == "list") ○ (among(parser, id, ["ol", "ul"]) == yes)) {
+            out yes
+        }
+        out ((kind == "button") ○ (is(parser, id, "button") == yes))
+    }
+
+    skill in_scope(parser, names, kind) {
+        @stack = parser.open
+        @count = group.count(stack)
+        drum (count) {
+            @id = group.get(stack, count - 1 - beat)
+            (among(parser, id, names) == yes) {
+                out yes
+            }
+            (bounded(parser, id, kind) == yes) {
+                out no
+            }
+        }
+        out no
+    }
+
+    skill node_in_scope(parser, target, kind) {
+        @stack = parser.open
+        @count = group.count(stack)
+        drum (count) {
+            @id = group.get(stack, count - 1 - beat)
+            (id == target) {
+                out yes
+            }
+            (bounded(parser, id, kind) == yes) {
+                out no
+            }
+        }
+        out no
+    }
+
+    skill popped_until(parser, names) {
+        drum (group.count(parser.open)) {
+            @top = parser.popped()
+            (among(parser, top, names) == yes) {
+                out none
+            }
+        }
+        out none
+    }
+
+    skill implied(parser, except) {
+        @names = group.without(IMPLIED, except)
+        drum (group.count(parser.open)) {
+            (among(parser, parser.current(), names) == no) {
+                out none
+            }
+            parser.popped()
+        }
+        out none
+    }
+
+    skill thoroughly(parser) {
+        drum (group.count(parser.open)) {
+            (among(parser, parser.current(), THOROUGH) == no) {
+                out none
+            }
+            parser.popped()
+        }
+        out none
+    }
+
+    skill dropped(parser, id) {
+        parser.open = group.without(parser.open, id)
+        out none
+    }
+
+    skill cleared_back(parser, names) {
+        drum (group.count(parser.open)) {
+            (among(parser, parser.current(), names) == yes) {
+                out none
+            }
+            parser.popped()
+        }
+        out none
+    }
+
+    skill reset(parser) {
+        @stack = parser.open
+        @count = group.count(stack)
+        @machine_now = parser.mode
+        drum (count) {
+            @at = count - 1 - beat
+            @id = group.get(stack, at)
+            @last = (at == 0)
+            ((last == yes) ○ (parser.context >= 0)) {
+                id = parser.context
+            }
+            (((among(parser, id, ["td", "th"]) == yes) ○ (last == no)) == yes) {
+                machine_now.entered(Mode.Insertion.IN_CELL)
+                out none
+            }
+            (is(parser, id, "tr") == yes) {
+                machine_now.entered(Mode.Insertion.IN_ROW)
+                out none
+            }
+            (among(parser, id, ["tbody", "thead", "tfoot"]) == yes) {
+                machine_now.entered(Mode.Insertion.IN_TABLE_BODY)
+                out none
+            }
+            (is(parser, id, "caption") == yes) {
+                machine_now.entered(Mode.Insertion.IN_CAPTION)
+                out none
+            }
+            (is(parser, id, "colgroup") == yes) {
+                machine_now.entered(Mode.Insertion.IN_COLUMN_GROUP)
+                out none
+            }
+            (is(parser, id, "table") == yes) {
+                machine_now.entered(Mode.Insertion.IN_TABLE)
+                out none
+            }
+            (is(parser, id, "template") == yes) {
+                @modes = parser.templates
+                machine_now.entered(group.get(modes, group.count(modes) - 1))
+                out none
+            }
+            (((is(parser, id, "head") == yes) ○ (last == no)) == yes) {
+                machine_now.entered(Mode.Insertion.IN_HEAD)
+                out none
+            }
+            (is(parser, id, "body") == yes) {
+                machine_now.entered(Mode.Insertion.IN_BODY)
+                out none
+            }
+            (is(parser, id, "frameset") == yes) {
+                machine_now.entered(Mode.Insertion.IN_FRAMESET)
+                out none
+            }
+            (is(parser, id, "html") == yes) {
+                (parser.head < 0) {
+                    machine_now.entered(Mode.Insertion.BEFORE_HEAD)
+                    out none
+                }
+                machine_now.entered(Mode.Insertion.AFTER_HEAD)
+                out none
+            }
+            (last == yes) {
+                machine_now.entered(Mode.Insertion.IN_BODY)
+                out none
+            }
+        }
+        out none
+    }
+}

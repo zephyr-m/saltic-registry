@@ -1,0 +1,65 @@
+-- template — режим in template (WHATWG HTML 13.2.6.4.16): содержимое шаблона решает,
+-- каким режимом его читать (таблица, колонки, тело таблицы, строка, body), меняя
+-- текущий режим шаблона в стеке templates; конец файла — head.template_eof.
+--
+-- Template — in_template(item, parser) — шаг режима (токен и State)
+-- Внутри: switched(parser, target) — снять текущий режим шаблона, положить target и
+--     перейти в него (с повтором токена)
+
+use core.group
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.tree.mode
+use registry.libraries.languages.markup.html.tree.rules.head
+use registry.libraries.languages.markup.html.tree.rules.body
+
+Template = Box {
+    heads = Head {},
+    bodies = Body {}
+
+    skill switched(parser, target) {
+        @modes = parser.templates
+        @kept = group.slice(modes, 0, group.count(modes) - 1)
+        parser.templates = group.add(kept, target)
+        @machine_now = parser.mode
+        machine_now.entered(target)
+        parser.again = yes
+        out none
+    }
+
+    skill in_template(item, parser) {
+        @start = (item.kind == token.Kind.START_TAG)
+        @ending = (item.kind == token.Kind.END_TAG)
+        @name = item.name
+        @textual = (((item.kind == token.Kind.CHARACTER) ○○ (item.kind == token.Kind.COMMENT)) ○○ ((item.kind == token.Kind.PROCESSING_INSTRUCTION) ○○ (item.kind == token.Kind.DOCTYPE)))
+        pick {
+            (textual == yes) {
+                bodies.in_body(item, parser)
+            }
+            ((((start == yes) ○ (group.contains(head.HEAD_STARTS, name) == yes)) ○○ ((ending == yes) ○ (name == "template"))) == yes) {
+                heads.in_head(item, parser)
+            }
+            ((start == yes) ○ (group.contains(["caption", "colgroup", "tbody", "tfoot", "thead"], name) == yes)) {
+                switched(parser, Mode.Insertion.IN_TABLE)
+            }
+            ((start == yes) ○ (name == "col")) {
+                switched(parser, Mode.Insertion.IN_COLUMN_GROUP)
+            }
+            ((start == yes) ○ (name == "tr")) {
+                switched(parser, Mode.Insertion.IN_TABLE_BODY)
+            }
+            ((start == yes) ○ (group.contains(["td", "th"], name) == yes)) {
+                switched(parser, Mode.Insertion.IN_ROW)
+            }
+            (start == yes) {
+                switched(parser, Mode.Insertion.IN_BODY)
+            }
+            (ending == yes) {
+                parser.erred("закрывающий тег в шаблоне")
+            }
+            {
+                heads.template_eof(item, parser)
+            }
+        }
+        out none
+    }
+}

@@ -1,0 +1,184 @@
+-- adoption — adoption agency algorithm (WHATWG HTML 13.2.6.4.7) и «any other end tag»
+-- режима in body, к которому он отступает. Перенос один в один без санитайзера
+-- (parser sanitizer configuration — null: всё «Keep», перенаправлений нет). Закладка
+-- (bookmark) — место в списке форматирующих, куда встанет новый элемент.
+--
+-- Adoption — у обоих (item, parser): токен и State
+--     adopted — adoption agency algorithm для токена item (его имя — subject)
+--     other_ended — «any other end tag» в in body
+
+use core.group
+use registry.libraries.languages.markup.html.dom.node
+use registry.libraries.languages.markup.html.tree.state
+use registry.libraries.languages.markup.html.tree.insertion
+use registry.libraries.languages.markup.html.tree.elements
+use registry.libraries.languages.markup.html.tree.formatting
+
+Adoption = Box {
+    places = Insertion {},
+    stack = Elements {},
+    marks = Formatting {}
+
+    skill other_ended(item, parser) {
+        @open_now = parser.open
+        @count = group.count(open_now)
+        drum (count) {
+            @id = group.get(open_now, count - 1 - beat)
+            (stack.is(parser, id, item.name) == yes) {
+                stack.implied(parser, item.name)
+                ((id == parser.current()) == no) {
+                    parser.erred("закрыт не текущий элемент")
+                }
+                drum (count) {
+                    @top = parser.popped()
+                    (top == id) {
+                        out none
+                    }
+                }
+                out none
+            }
+            (stack.special(parser, id) == yes) {
+                parser.erred("закрывающий тег без пары")
+                out none
+            }
+        }
+        out none
+    }
+
+    skill adopted(item, parser) {
+        @subject = item.name
+        @dom_now = parser.dom
+        @current = parser.current()
+        (((stack.is(parser, current, subject) == yes) ○ (marks.position(parser, current) < 0)) == yes) {
+            parser.popped()
+            out none
+        }
+        drum (8) {
+            @found_at = marks.last_named(parser, subject)
+            (found_at < 0) {
+                other_ended(item, parser)
+                out none
+            }
+            @found_entry = group.get(parser.formatting, found_at)
+            @formatting_element = found_entry.element
+            (group.contains(parser.open, formatting_element) == no) {
+                parser.erred("форматирующий не на стеке")
+                marks.unlisted(parser, formatting_element)
+                out none
+            }
+            (stack.node_in_scope(parser, formatting_element, "") == no) {
+                parser.erred("форматирующий вне области")
+                out none
+            }
+            ((formatting_element == parser.current()) == no) {
+                parser.erred("форматирующий не текущий")
+            }
+            @open_now = parser.open
+            @count = group.count(open_now)
+            @formatting_index = -1
+            @furthest = -1
+            @furthest_index = -1
+            drum (count) {
+                @id = group.get(open_now, beat)
+                (id == formatting_element) {
+                    formatting_index = beat
+                }
+                @lower = ((formatting_index >= 0) ○ (beat > formatting_index))
+                (((lower == yes) ○ (furthest < 0)) == yes) {
+                    (stack.special(parser, id) == yes) {
+                        furthest = id
+                        furthest_index = beat
+                    }
+                }
+            }
+            (furthest < 0) {
+                drum (count) {
+                    @top = parser.popped()
+                    (top == formatting_element) {
+                        leave
+                    }
+                }
+                marks.unlisted(parser, formatting_element)
+                out none
+            }
+            @common = group.get(open_now, formatting_index - 1)
+            @bookmark = found_at
+            @last = furthest
+            @at = furthest_index
+            @inner = 0
+            @moved = no
+            drum (count) {
+                inner = inner + 1
+                at = at - 1
+                @now = group.get(parser.open, at)
+                (now == formatting_element) {
+                    leave
+                }
+                @listed = marks.position(parser, now)
+                (((inner > 3) ○ (listed >= 0)) == yes) {
+                    (listed < bookmark) {
+                        bookmark = bookmark - 1
+                    }
+                    marks.unlisted(parser, now)
+                    listed = -1
+                }
+                (listed >= 0) {
+                    @entry = group.get(parser.formatting, listed)
+                    @remade = parser.copied(entry.token)
+                    @fresh = places.element_created(parser, entry.token, node.HTML)
+                    parser.formatting = group.replaced(parser.formatting, listed, state.Entry {
+                        element = fresh,
+                        token = remade
+                    })
+                    parser.open = group.replaced(parser.open, at, fresh)
+                    (moved == no) {
+                        bookmark = listed + 1
+                        moved = yes
+                    }
+                    dom_now.inserted(fresh, last, -1)
+                    last = fresh
+                }
+                (listed < 0) {
+                    stack.dropped(parser, now)
+                }
+            }
+            @location = places.adjusted_location(parser, places.appropriate_place(parser, common))
+            dom_now.removed(last)
+            @target = dom_now.at(location.parent)
+            @blocked = ((target.kind == node.Kind.DOCUMENT) ○ (dom_now.element_child(location.parent) == yes))
+            (((dom_now.ancestor_of(last, location.parent) == no) ○ (blocked == no)) == yes) {
+                dom_now.inserted(location.parent, last, location.before)
+            }
+            @formatting_entry = group.get(parser.formatting, marks.position(parser, formatting_element))
+            @kept_token = parser.copied(formatting_entry.token)
+            @made = places.element_created(parser, formatting_entry.token, node.HTML)
+            dom_now.moved_children(furthest, made)
+            dom_now.inserted(furthest, made, -1)
+            @old_place = marks.position(parser, formatting_element)
+            (old_place < bookmark) {
+                bookmark = bookmark - 1
+            }
+            marks.unlisted(parser, formatting_element)
+            @list = parser.formatting
+            @head_part = group.slice(list, 0, bookmark)
+            @tail_part = group.slice(list, bookmark, group.count(list))
+            @middle = [state.Entry {
+                element = made,
+                token = kept_token
+            }]
+            parser.formatting = group.concat(group.concat(head_part, middle), tail_part)
+            stack.dropped(parser, formatting_element)
+            @stack_now = parser.open
+            @below = -1
+            drum (stack_now) {
+                (group.get(stack_now, beat) == furthest) {
+                    below = beat + 1
+                }
+            }
+            @upper = group.slice(stack_now, 0, below)
+            @lower_part = group.slice(stack_now, below, group.count(stack_now))
+            parser.open = group.concat(group.concat(upper, [made]), lower_part)
+        }
+        out none
+    }
+}

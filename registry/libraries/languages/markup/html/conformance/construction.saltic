@@ -1,0 +1,239 @@
+-- construction — прогон тестов построения дерева html5lib-tests (их ведёт теперь
+-- web-platform-tests: html/syntax/parsing/resources/*.dat; html5lib-tests свои
+-- убрал). Каждый тест (#data, #document-fragment, #script-on / #script-off,
+-- #document) — отдельным процессом constructed: без флага сценариев — дважды (off и
+-- on). Файлы scripted_*.dat ждут исполнения JavaScript (document.write) — «отложено».
+-- Ошибки разбора (#errors) не сравниваются. Итог — таблица по файлам: прошло,
+-- упало, завис, отложено, %; провалы — в FAILED.
+--
+-- program(root, single, filter) — root — папка с *.dat, single — собранный
+--     conformance/constructed, filter — часть имени файла («» — все)
+-- Forest — хозяин: tests_of(text) -> группа Case; counted(name, kind) — плюс один;
+--     shown() — таблица; trimmed(lines) -> без пустых строк в конце
+-- Case { data, context, scripting, document } — тест из .dat
+-- LIMIT — секунд на тест; DATA, EXPECTED — файлы текущего теста; FAILED — провалы
+
+use io
+use io.file
+use core.str
+use core.group
+use core.process
+
+LIMIT = "10"
+DATA = ".cache/html5lib-tree-data.html"
+EXPECTED = ".cache/html5lib-tree-expected.txt"
+FAILED = ".cache/html5lib-tree-failed.txt"
+
+Case = Box {
+    data = "",
+    context = "",
+    scripting = "",
+    document = ""
+}
+
+Forest = Box {
+    names = [],
+    rows = []
+
+    skill counted(name, kind) {
+        @at = -1
+        drum (names) {
+            (group.get(names, beat) == name) {
+                at = beat
+            }
+        }
+        (at < 0) {
+            names = group.add(names, name)
+            rows = group.add(rows, [0, 0, 0, 0])
+            at = group.count(names) - 1
+        }
+        @slot = 1
+        pick {
+            (kind == "PASS") {
+                slot = 0
+            }
+            (kind == "TIMEOUT") {
+                slot = 2
+            }
+            (kind == "LATER") {
+                slot = 3
+            }
+        }
+        @row = group.get(rows, at)
+        row = group.replaced(row, slot, group.get(row, slot) + 1)
+        rows = group.replaced(rows, at, row)
+        out none
+    }
+
+    skill shown() {
+        @totals = [0, 0, 0, 0]
+        io.show("файл · тестов · прошло · упало · завис · отложено · % прошло из проверенных")
+        drum (names) {
+            @row = group.get(rows, beat)
+            @name = group.get(names, beat)
+            @passed = group.get(row, 0)
+            @failed = group.get(row, 1)
+            @hung = group.get(row, 2)
+            @later = group.get(row, 3)
+            @tried = passed + failed + hung
+            @share = 0
+            (tried > 0) {
+                share = passed * 100 / tried
+            }
+            @all = tried + later
+            io.show("{name} · {all} · {passed} · {failed} · {hung} · {later} · {share}%")
+            drum (4) {
+                totals = group.replaced(totals, beat, group.get(totals, beat) + group.get(row, beat))
+            }
+        }
+        @all_passed = group.get(totals, 0)
+        @all_tried = all_passed + group.get(totals, 1) + group.get(totals, 2)
+        @all_later = group.get(totals, 3)
+        @all_share = 0
+        (all_tried > 0) {
+            all_share = all_passed * 100 / all_tried
+        }
+        io.show("ИТОГО: прошло {all_passed} из {all_tried} ({all_share}%), отложено {all_later}")
+        out none
+    }
+
+    skill trimmed(lines) {
+        @kept = lines
+        drum (lines) {
+            @count = group.count(kept)
+            (count == 0) {
+                leave
+            }
+            (str.bytes(group.get(kept, count - 1)) > 0) {
+                leave
+            }
+            kept = group.slice(kept, 0, count - 1)
+        }
+        out kept
+    }
+
+    skill tests_of(text) {
+        @lines = str.split(text, "\n")
+        @cases = []
+        @section = ""
+        @data = []
+        @document = []
+        @context = ""
+        @scripting = ""
+        @open = no
+        drum (lines) {
+            @line = group.get(lines, beat)
+            @header = ((((line == "#data") ○○ (line == "#errors")) ○○ ((line == "#new-errors") ○○ (line == "#document-fragment"))) ○○ (((line == "#script-on") ○○ (line == "#script-off")) ○○ ((line == "#document") ○○ (line == "#description"))))
+            @starting = ((line == "#data") ○○ ((line == "#description") ○ (section == "#document")))
+            (((starting == yes) ○ (open == yes)) == yes) {
+                (((line == "#data") ○ (section == "#description")) == no) {
+                    @body_lines = trimmed(document)
+                    cases = group.add(cases, Case {
+                        data = str.join(data, "\n"),
+                        context = context,
+                        scripting = scripting,
+                        document = str.join(body_lines, "\n")
+                    })
+                    open = no
+                }
+            }
+            pick {
+                (header == yes) {
+                    (line == "#data") {
+                        data = []
+                        document = []
+                        context = ""
+                        scripting = ""
+                        open = yes
+                    }
+                    (line == "#script-on") {
+                        scripting = "on"
+                    }
+                    (line == "#script-off") {
+                        scripting = "off"
+                    }
+                    section = line
+                }
+                (section == "#data") {
+                    data = group.add(data, line)
+                }
+                (section == "#document-fragment") {
+                    context = line
+                }
+                (section == "#document") {
+                    document = group.add(document, line)
+                }
+            }
+        }
+        (open == yes) {
+            @body_lines = trimmed(document)
+            cases = group.add(cases, Case {
+                data = str.join(data, "\n"),
+                context = context,
+                scripting = scripting,
+                document = str.join(body_lines, "\n")
+            })
+        }
+        out cases
+    }
+}
+
+program(root, single, filter) {
+    @forest = Forest {}
+    @listed = file.list(root)
+    @ordered = str.in_order(listed)
+    @failures = []
+    drum (ordered) {
+        @name = group.get(ordered, beat)
+        @wanted = ((str.ends_with(name, ".dat") == yes) ○ (str.contains(name, filter) == yes))
+        (wanted == yes) {
+            @scripted = str.starts_with(name, "scripted_")
+            @cases = forest.tests_of(file.read("{root}/{name}"))
+            drum (cases) {
+                @one = group.get(cases, beat)
+                @modes = [one.scripting]
+                (str.bytes(one.scripting) == 0) {
+                    modes = ["off", "on"]
+                }
+                drum (modes) {
+                    @mode = group.get(modes, beat)
+                    pick {
+                        (scripted == yes) {
+                            forest.counted(name, "LATER")
+                        }
+                        {
+                            file.write(DATA, one.data)
+                            file.write(EXPECTED, one.document)
+                            @done = process.capture(["timeout", LIMIT, single, DATA, EXPECTED, one.context, mode], "", [])
+                            @first = group.get(str.filled_lines(done.output), 0) rescue |err| {
+                                ""
+                            }
+                            @kind = "FAIL"
+                            pick {
+                                (str.starts_with(first, "PASS") == yes) {
+                                    kind = "PASS"
+                                }
+                                (done.code == 124) {
+                                    kind = "TIMEOUT"
+                                }
+                            }
+                            ((kind == "PASS") == no) {
+                                @why = first
+                                (str.bytes(why) == 0) {
+                                    why = "упал без вывода, код {done.code}"
+                                }
+                                @shown_data = str.replaced(one.data, "\n", "⏎")
+                                failures = group.add(failures, "{name} · {shown_data} · {one.context} · script-{mode} — {why}")
+                            }
+                            forest.counted(name, kind)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    file.write(FAILED, str.join(failures, "\n"))
+    forest.shown()
+    io.show("провалы — {FAILED}")
+    out none
+}

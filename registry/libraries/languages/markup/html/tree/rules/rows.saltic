@@ -1,0 +1,194 @@
+-- rows — режимы строк и ячеек таблицы (WHATWG HTML 13.2.6.4.13–13.2.6.4.15): in table
+-- body, in row, in cell; «close the cell». «Clear the stack back to a table body /
+-- row context» — elements.cleared_back с BODY_CONTEXT / ROW_CONTEXT.
+--
+-- Rows — у всех (item, parser): токен и State
+--     in_table_body / in_row / in_cell — шаг режима
+--     cell_closed(parser) — close the cell
+-- Внутри: body_left / row_left(parser) — снять тело / строку и вернуться в режим выше
+
+use core.group
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.tree.mode
+use registry.libraries.languages.markup.html.tree.insertion
+use registry.libraries.languages.markup.html.tree.elements
+use registry.libraries.languages.markup.html.tree.formatting
+use registry.libraries.languages.markup.html.tree.rules.body
+use registry.libraries.languages.markup.html.tree.rules.table
+
+BODY_CONTEXT = ["tbody", "tfoot", "thead", "template", "html"]
+ROW_CONTEXT = ["tr", "template", "html"]
+SECTIONS = ["tbody", "tfoot", "thead"]
+
+Rows = Box {
+    places = Insertion {},
+    stack = Elements {},
+    marks = Formatting {},
+    tables = Table {},
+    bodies = Body {}
+
+    skill body_left(parser) {
+        stack.cleared_back(parser, BODY_CONTEXT)
+        parser.popped()
+        @machine_now = parser.mode
+        machine_now.entered(Mode.Insertion.IN_TABLE)
+        out none
+    }
+
+    skill row_left(parser) {
+        stack.cleared_back(parser, ROW_CONTEXT)
+        parser.popped()
+        @machine_now = parser.mode
+        machine_now.entered(Mode.Insertion.IN_TABLE_BODY)
+        out none
+    }
+
+    skill cell_closed(parser) {
+        stack.implied(parser, "")
+        (stack.among(parser, parser.current(), ["td", "th"]) == no) {
+            parser.erred("ячейка закрыта не у ячейки")
+        }
+        stack.popped_until(parser, ["td", "th"])
+        marks.cleared(parser)
+        @machine_now = parser.mode
+        machine_now.entered(Mode.Insertion.IN_ROW)
+        out none
+    }
+
+    skill in_table_body(item, parser) {
+        @machine_now = parser.mode
+        @start = (item.kind == token.Kind.START_TAG)
+        @ending = (item.kind == token.Kind.END_TAG)
+        @name = item.name
+        @leaving = (((start == yes) ○ (group.contains(["caption", "col", "colgroup", "tbody", "tfoot", "thead"], name) == yes)) ○○ ((ending == yes) ○ (name == "table")))
+        pick {
+            ((start == yes) ○ (name == "tr")) {
+                stack.cleared_back(parser, BODY_CONTEXT)
+                places.html_inserted(parser, item)
+                machine_now.entered(Mode.Insertion.IN_ROW)
+            }
+            ((start == yes) ○ (group.contains(["th", "td"], name) == yes)) {
+                parser.erred("ячейка без строки")
+                stack.cleared_back(parser, BODY_CONTEXT)
+                places.html_inserted(parser, Token {
+                    kind = token.Kind.START_TAG,
+                    name = "tr"
+                })
+                machine_now.entered(Mode.Insertion.IN_ROW)
+                parser.again = yes
+            }
+            ((ending == yes) ○ (group.contains(SECTIONS, name) == yes)) {
+                (stack.in_scope(parser, [name], "table") == no) {
+                    parser.erred("закрывающий тег тела вне области")
+                    out none
+                }
+                body_left(parser)
+            }
+            (leaving == yes) {
+                (stack.in_scope(parser, SECTIONS, "table") == no) {
+                    parser.erred("тег без тела таблицы")
+                    out none
+                }
+                body_left(parser)
+                parser.again = yes
+            }
+            ((ending == yes) ○ (group.contains(["body", "caption", "col", "colgroup", "html", "td", "th", "tr"], name) == yes)) {
+                parser.erred("закрывающий тег в теле таблицы")
+            }
+            {
+                tables.in_table(item, parser)
+            }
+        }
+        out none
+    }
+
+    skill in_row(item, parser) {
+        @machine_now = parser.mode
+        @start = (item.kind == token.Kind.START_TAG)
+        @ending = (item.kind == token.Kind.END_TAG)
+        @name = item.name
+        @leaving = (((start == yes) ○ (group.contains(["caption", "col", "colgroup", "tbody", "tfoot", "thead", "tr"], name) == yes)) ○○ ((ending == yes) ○ (name == "table")))
+        pick {
+            ((start == yes) ○ (group.contains(["th", "td"], name) == yes)) {
+                stack.cleared_back(parser, ROW_CONTEXT)
+                places.html_inserted(parser, item)
+                machine_now.entered(Mode.Insertion.IN_CELL)
+                marks.marker_added(parser)
+            }
+            ((ending == yes) ○ (name == "tr")) {
+                (stack.in_scope(parser, ["tr"], "table") == no) {
+                    parser.erred("/tr без tr")
+                    out none
+                }
+                row_left(parser)
+            }
+            (leaving == yes) {
+                (stack.in_scope(parser, ["tr"], "table") == no) {
+                    parser.erred("тег без строки")
+                    out none
+                }
+                row_left(parser)
+                parser.again = yes
+            }
+            ((ending == yes) ○ (group.contains(SECTIONS, name) == yes)) {
+                (stack.in_scope(parser, [name], "table") == no) {
+                    parser.erred("закрывающий тег тела вне области")
+                    out none
+                }
+                (stack.in_scope(parser, ["tr"], "table") == no) {
+                    out none
+                }
+                row_left(parser)
+                parser.again = yes
+            }
+            ((ending == yes) ○ (group.contains(["body", "caption", "col", "colgroup", "html", "td", "th"], name) == yes)) {
+                parser.erred("закрывающий тег в строке")
+            }
+            {
+                tables.in_table(item, parser)
+            }
+        }
+        out none
+    }
+
+    skill in_cell(item, parser) {
+        @machine_now = parser.mode
+        @start = (item.kind == token.Kind.START_TAG)
+        @ending = (item.kind == token.Kind.END_TAG)
+        @name = item.name
+        pick {
+            ((ending == yes) ○ (group.contains(["td", "th"], name) == yes)) {
+                (stack.in_scope(parser, [name], "table") == no) {
+                    parser.erred("закрывающий тег ячейки вне области")
+                    out none
+                }
+                stack.implied(parser, "")
+                (stack.is(parser, parser.current(), name) == no) {
+                    parser.erred("ячейка закрыта не тем")
+                }
+                stack.popped_until(parser, [name])
+                marks.cleared(parser)
+                machine_now.entered(Mode.Insertion.IN_ROW)
+            }
+            ((start == yes) ○ (group.contains(["caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"], name) == yes)) {
+                cell_closed(parser)
+                parser.again = yes
+            }
+            ((ending == yes) ○ (group.contains(["body", "caption", "col", "colgroup", "html"], name) == yes)) {
+                parser.erred("закрывающий тег в ячейке")
+            }
+            ((ending == yes) ○ (group.contains(["table", "tbody", "tfoot", "thead", "tr"], name) == yes)) {
+                (stack.in_scope(parser, [name], "table") == no) {
+                    parser.erred("закрывающий тег вне области")
+                    out none
+                }
+                cell_closed(parser)
+                parser.again = yes
+            }
+            {
+                bodies.in_body(item, parser)
+            }
+        }
+        out none
+    }
+}

@@ -1,0 +1,333 @@
+-- tree — построение дерева HTML (WHATWG HTML 13.2.6) поверх токенизатора и разбор
+-- фрагмента (13.4). Перенос алгоритма из спецификации один в один: режимы вставки —
+-- машина mode, правила режимов — rules/ (навык на режим с его именем), чужое
+-- содержимое — foreign, стек открытых — elements, форматирующие — formatting,
+-- вставка узлов — insertion, состояние — state. Токены берёт по одному из
+-- токенизатора: после каждого шага токенизатора — разобрать новые (состояния
+-- токенизатора меняются вовремя); перед шагом — флаг CDATA («adjusted current node»
+-- не из HTML). Знаки приходят кусками: каждый кусок делится на пробельные, NULL и
+-- прочие — правила режимов одинаковы для всех знаков куска.
+-- Нет: исполнения сценариев и document.write, кодировок (13.2.3), санитайзера,
+-- теневых корней и content patching; ошибки разбора — словами (кодов спецификация
+-- для дерева не даёт), без позиций.
+--
+-- Tree { parser, … } — State и правила режимов
+--     document_parsed(text, scripting) -> Dom — документ (scripting — флаг сценариев)
+--     fragment_parsed(text, name, namespace, scripting) -> Dom — фрагмент в контексте
+--         элемента name из namespace; итог — дети dom.root
+-- Внутри: ran() — токены до конца; processed(item) — LF после pre / textarea, куски,
+--     flush pending text; dispatched(item) — tree construction dispatcher с повтором;
+--     routed(item) -> yes, если по правилам HTML; moded(item) — правила режима;
+--     pieces(words) -> куски знаков
+
+use core.str
+use core.group
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.dom.node
+use registry.libraries.languages.markup.html.tokenizer.automaton
+use registry.libraries.languages.markup.html.tree.state
+use registry.libraries.languages.markup.html.tree.mode
+use registry.libraries.languages.markup.html.tree.insertion
+use registry.libraries.languages.markup.html.tree.elements
+use registry.libraries.languages.markup.html.tree.foreign
+use registry.libraries.languages.markup.html.tree.rules.before
+use registry.libraries.languages.markup.html.tree.rules.head
+use registry.libraries.languages.markup.html.tree.rules.body
+use registry.libraries.languages.markup.html.tree.rules.text
+use registry.libraries.languages.markup.html.tree.rules.table
+use registry.libraries.languages.markup.html.tree.rules.rows
+use registry.libraries.languages.markup.html.tree.rules.template
+use registry.libraries.languages.markup.html.tree.rules.after
+
+Tree = Box {
+    parser = State {},
+    places = Insertion {},
+    stack = Elements {},
+    outside = Foreign {},
+    befores = Before {},
+    heads = Head {},
+    bodies = Body {},
+    texts = Text {},
+    tables = Table {},
+    rows = Rows {},
+    templates = Template {},
+    afters = After {}
+
+    skill document_parsed(source, scripting) {
+        @dom_now = parser.dom
+        dom_now.created(Node {
+            kind = node.Kind.DOCUMENT
+        })
+        parser.scripting = scripting
+        @machine = parser.tokenizer
+        machine.loaded(source)
+        ran()
+        out dom_now
+    }
+
+    skill fragment_parsed(source, name, namespace, scripting) {
+        @dom_now = parser.dom
+        dom_now.created(Node {
+            kind = node.Kind.DOCUMENT
+        })
+        parser.scripting = scripting
+        @machine = parser.tokenizer
+        machine.loaded(source)
+        @context = dom_now.created(Node {
+            name = name,
+            namespace = namespace
+        })
+        parser.context = context
+        @stage_now = machine.stage
+        (namespace == node.HTML) {
+            pick {
+                (group.contains(["title", "textarea"], name) == yes) {
+                    stage_now.to_rcdata()
+                }
+                (group.contains(["style", "xmp", "iframe", "noembed", "noframes"], name) == yes) {
+                    stage_now.to_rawtext()
+                }
+                (name == "script") {
+                    stage_now.to_script_data()
+                }
+                (((name == "noscript") ○ (scripting == yes)) == yes) {
+                    stage_now.to_rawtext()
+                }
+                (name == "plaintext") {
+                    stage_now.to_plaintext()
+                }
+            }
+        }
+        @root = dom_now.created(Node {
+            name = "html",
+            namespace = node.HTML
+        })
+        dom_now.inserted(0, root, -1)
+        parser.pushed(root)
+        @fragment = dom_now.created(Node {
+            kind = node.Kind.FRAGMENT
+        })
+        dom_now.root = fragment
+        parser.redirect_from = root
+        parser.redirect_to = fragment
+        (((namespace == node.HTML) ○ (name == "template")) == yes) {
+            parser.templates = [Mode.Insertion.IN_TEMPLATE]
+        }
+        stack.reset(parser)
+        ran()
+        out dom_now
+    }
+
+    skill pieces(words) {
+        @made = []
+        @size = str.bytes(words)
+        @from = 0
+        @class_now = -1
+        drum (size) {
+            @byte = str.byte(words, beat)
+            @class_here = 2
+            pick {
+                (byte == 0) {
+                    class_here = 0
+                }
+                (((((byte == 9) ○○ (byte == 10)) ○○ (byte == 12)) ○○ ((byte == 13) ○○ (byte == 32))) == yes) {
+                    class_here = 1
+                }
+            }
+            @cut = (((class_here == class_now) == no) ○○ (class_here == 0))
+            (((cut == yes) ○ (beat > from)) == yes) {
+                made = group.add(made, str.slice(words, from, beat))
+                from = beat
+            }
+            class_now = class_here
+        }
+        (size > from) {
+            made = group.add(made, str.slice(words, from, size))
+        }
+        out made
+    }
+
+    skill processed(item) {
+        @piece_list = [item]
+        (item.kind == token.Kind.CHARACTER) {
+            @words = item.data
+            (((parser.skip_newline == yes) ○ (str.starts_with(words, "\n") == yes)) == yes) {
+                words = str.slice(words, 1, str.bytes(words))
+            }
+            parser.skip_newline = no
+            piece_list = []
+            @cut_list = pieces(words)
+            drum (cut_list) {
+                piece_list = group.add(piece_list, Token {
+                    kind = token.Kind.CHARACTER,
+                    data = group.get(cut_list, beat)
+                })
+            }
+        }
+        ((item.kind == token.Kind.CHARACTER) == no) {
+            parser.skip_newline = no
+            places.flushed(parser)
+        }
+        drum (piece_list) {
+            dispatched(group.get(piece_list, beat))
+        }
+        out none
+    }
+
+    skill routed(item) {
+        (group.count(parser.open) == 0) {
+            out yes
+        }
+        @dom_now = parser.dom
+        @adjusted = parser.adjusted()
+        @seen = dom_now.at(adjusted)
+        (seen.namespace == node.HTML) {
+            out yes
+        }
+        @start = (item.kind == token.Kind.START_TAG)
+        @chars = (item.kind == token.Kind.CHARACTER)
+        @marks = ((item.name == "mglyph") ○○ (item.name == "malignmark"))
+        (outside.text_point(parser, adjusted) == yes) {
+            (((start == yes) ○ (marks == no)) == yes) {
+                out yes
+            }
+            (chars == yes) {
+                out yes
+            }
+        }
+        @annotation = ((seen.namespace == node.MATHML) ○ (seen.name == "annotation-xml"))
+        ((((annotation == yes) ○ (start == yes)) ○ (item.name == "svg")) == yes) {
+            out yes
+        }
+        (outside.html_point(parser, adjusted) == yes) {
+            ((start == yes) ○○ (chars == yes)) {
+                out yes
+            }
+        }
+        out (item.kind == token.Kind.END_OF_FILE)
+    }
+
+    skill dispatched(item) {
+        always {
+            parser.again = no
+            @forced = parser.html_rules
+            parser.html_rules = no
+            @html = ((forced == yes) ○○ (routed(item) == yes))
+            pick {
+                (html == yes) {
+                    moded(item)
+                }
+                {
+                    outside.in_foreign(item, parser)
+                }
+            }
+            (parser.again == no) {
+                leave
+            }
+        }
+        out none
+    }
+
+    skill ran() {
+        @machine = parser.tokenizer
+        @stage_now = machine.stage
+        @emitter_now = machine.output
+        @draft_now = machine.draft
+        @dom_now = parser.dom
+        @seen = 0
+        always {
+            @adjusted = parser.adjusted()
+            @alien = no
+            (adjusted >= 0) {
+                @adjusted_node = dom_now.at(adjusted)
+                alien = ((adjusted_node.namespace == node.HTML) == no)
+            }
+            draft_now.foreign = alien
+            @ended = (stage_now.state == Automaton.State.END)
+            (ended == no) {
+                machine.stepped()
+            }
+            @tokens = emitter_now.tokens
+            drum (group.count(tokens) - seen) {
+                processed(group.get(tokens, seen + beat))
+            }
+            seen = group.count(tokens)
+            (ended == yes) {
+                leave
+            }
+        }
+        places.flushed(parser)
+        out none
+    }
+
+    skill moded(item) {
+        @machine_now = parser.mode
+        (machine_now.state) {
+            .INITIAL => {
+                befores.initial(item, parser)
+            },
+            .BEFORE_HTML => {
+                befores.before_html(item, parser)
+            },
+            .BEFORE_HEAD => {
+                befores.before_head(item, parser)
+            },
+            .IN_HEAD => {
+                heads.in_head(item, parser)
+            },
+            .IN_HEAD_NOSCRIPT => {
+                heads.in_head_noscript(item, parser)
+            },
+            .AFTER_HEAD => {
+                heads.after_head(item, parser)
+            },
+            .IN_BODY => {
+                bodies.in_body(item, parser)
+            },
+            .TEXT => {
+                texts.text(item, parser)
+            },
+            .IN_TABLE => {
+                tables.in_table(item, parser)
+            },
+            .IN_TABLE_TEXT => {
+                texts.in_table_text(item, parser)
+            },
+            .IN_CAPTION => {
+                tables.in_caption(item, parser)
+            },
+            .IN_COLUMN_GROUP => {
+                tables.in_column_group(item, parser)
+            },
+            .IN_TABLE_BODY => {
+                rows.in_table_body(item, parser)
+            },
+            .IN_ROW => {
+                rows.in_row(item, parser)
+            },
+            .IN_CELL => {
+                rows.in_cell(item, parser)
+            },
+            .IN_TEMPLATE => {
+                templates.in_template(item, parser)
+            },
+            .AFTER_BODY => {
+                afters.after_body(item, parser)
+            },
+            .IN_FRAMESET => {
+                afters.in_frameset(item, parser)
+            },
+            .AFTER_FRAMESET => {
+                afters.after_frameset(item, parser)
+            },
+            .AFTER_AFTER_BODY => {
+                afters.after_after_body(item, parser)
+            },
+            .AFTER_AFTER_FRAMESET => {
+                afters.after_after_frameset(item, parser)
+            },
+            .END => { }
+        }
+        out none
+    }
+}

@@ -1,0 +1,224 @@
+-- insertion — создание и вставка узлов (WHATWG HTML 13.2.6.1): appropriate place for
+-- inserting a node (с foster parenting и template contents), adjusted insertion
+-- location (перенаправление корня фрагмента), create an element for a token, insert
+-- an element / a foreign element / an HTML element, insert a character с pending text
+-- и flush pending text, insert a comment / a processing instruction. Санитайзера,
+-- custom elements, теневых корней и шаблонов с for (content patching) нет: в
+-- разборе без скриптов они не участвуют (parser sanitizer configuration — null).
+--
+-- Insertion — первым у всех — parser (State); place — Place (parent -1 — «по умолчанию»):
+--     appropriate_place(parser, override) -> Place (override -1 — current node)
+--     adjusted_location(parser, place) -> Place
+--     element_created(parser, item, namespace) -> номер элемента для токена item
+--     placed(parser, element, place) — insert an element at the adjusted insertion location
+--     foreign_inserted(parser, item, namespace) / html_inserted(parser, item) -> номер
+--         (элемент на стеке — current node)
+--     character_inserted(parser, words) — insert a character (знаки words)
+--     flushed(parser) — flush pending text
+--     comment_inserted / instruction_inserted(parser, item, place)
+-- Place { parent, before } — место вставки: родитель и «перед кем» (-1 — в конец)
+
+use core.str
+use core.group
+use registry.libraries.languages.markup.html.dom.node
+use registry.libraries.languages.markup.html.tree.adjust
+use registry.libraries.languages.markup.html.tree.elements
+
+Place = Box {
+    parent = -1,
+    before = -1
+}
+
+Insertion = Box {
+    names = Adjust {},
+    stack = Elements {}
+
+    skill appropriate_place(parser, override) {
+        @dom_now = parser.dom
+        @target = override
+        (target < 0) {
+            target = parser.current()
+        }
+        @before = -1
+        @fostered = stack.among(parser, target, ["table", "tbody", "tfoot", "thead", "tr"])
+        ((parser.foster == yes) ○ (fostered == yes)) {
+            @open_now = parser.open
+            @count = group.count(open_now)
+            @found = -1
+            @spot = -1
+            drum (count) {
+                @at = count - 1 - beat
+                @id = group.get(open_now, at)
+                ((found < 0) ○ (stack.among(parser, id, ["template", "table"]) == yes)) {
+                    found = id
+                    spot = at
+                }
+            }
+            (found < 0) {
+                out Place {
+                    parent = group.get(open_now, 0)
+                }
+            }
+            @last = dom_now.at(found)
+            pick {
+                (stack.is(parser, found, "template") == yes) {
+                    target = found
+                }
+                (last.parent >= 0) {
+                    target = last.parent
+                    before = found
+                }
+                {
+                    target = group.get(open_now, spot - 1)
+                }
+            }
+        }
+        (stack.is(parser, target, "template") == yes) {
+            @template = dom_now.at(target)
+            out Place {
+                parent = template.content
+            }
+        }
+        out Place {
+            parent = target,
+            before = before
+        }
+    }
+
+    skill adjusted_location(parser, place) {
+        @location = place
+        (location.parent < 0) {
+            location = appropriate_place(parser, -1)
+        }
+        ((location.parent == parser.redirect_from) ○ (parser.redirect_from >= 0)) {
+            out Place {
+                parent = parser.redirect_to
+            }
+        }
+        out location
+    }
+
+    skill element_created(parser, item, namespace) {
+        @dom_now = parser.dom
+        @name = names.tag_of(item.name, namespace)
+        @attributes = names.attributes_of(item.attributes, namespace)
+        @element = dom_now.created(Node {
+            name = name,
+            namespace = namespace,
+            attributes = attributes
+        })
+        ((namespace == node.HTML) ○ (name == "template")) {
+            @content = dom_now.created(Node {
+                kind = node.Kind.FRAGMENT,
+                host = element
+            })
+            @template = dom_now.at(element)
+            template.content = content
+        }
+        out element
+    }
+
+    skill placed(parser, element, place) {
+        @dom_now = parser.dom
+        @location = adjusted_location(parser, place)
+        @item = dom_now.at(element)
+        (item.parent >= 0) {
+            out none
+        }
+        (dom_now.ancestor_of(element, location.parent) == yes) {
+            out none
+        }
+        @holder = dom_now.at(location.parent)
+        ((holder.kind == node.Kind.DOCUMENT) ○ (dom_now.element_child(location.parent) == yes)) {
+            out none
+        }
+        dom_now.inserted(location.parent, element, location.before)
+        out none
+    }
+
+    skill foreign_inserted(parser, item, namespace) {
+        flushed(parser)
+        @element = element_created(parser, item, namespace)
+        placed(parser, element, Place {})
+        parser.pushed(element)
+        out element
+    }
+
+    skill html_inserted(parser, item) {
+        out foreign_inserted(parser, item, node.HTML)
+    }
+
+    skill character_inserted(parser, words) {
+        (str.bytes(words) == 0) {
+            out none
+        }
+        @dom_now = parser.dom
+        @location = adjusted_location(parser, Place {})
+        @moved = ((location.parent == parser.pending_parent) == no) ○○ ((location.before == parser.pending_before) == no)
+        ((parser.pending_open == yes) ○ (moved == yes)) {
+            flushed(parser)
+        }
+        @holder = dom_now.at(location.parent)
+        (holder.kind == node.Kind.DOCUMENT) {
+            out none
+        }
+        (parser.pending_open == no) {
+            parser.pending_parent = location.parent
+            parser.pending_before = location.before
+            parser.pending = [words]
+            parser.pending_open = yes
+            out none
+        }
+        parser.pending = group.add(parser.pending, words)
+        out none
+    }
+
+    skill flushed(parser) {
+        (parser.pending_open == no) {
+            out none
+        }
+        @dom_now = parser.dom
+        @data = str.join(parser.pending, "")
+        @parent = parser.pending_parent
+        @before = parser.pending_before
+        parser.pending_open = no
+        parser.pending = []
+        @previous = dom_now.previous_of(parent, before)
+        (previous >= 0) {
+            @sibling = dom_now.at(previous)
+            (sibling.kind == node.Kind.TEXT) {
+                dom_now.text_added(previous, data)
+                out none
+            }
+        }
+        @text = dom_now.created(Node {
+            kind = node.Kind.TEXT,
+            data = data
+        })
+        dom_now.inserted(parent, text, before)
+        out none
+    }
+
+    skill comment_inserted(parser, item, place) {
+        @dom_now = parser.dom
+        @location = adjusted_location(parser, place)
+        @comment = dom_now.created(Node {
+            kind = node.Kind.COMMENT,
+            data = item.data
+        })
+        dom_now.inserted(location.parent, comment, location.before)
+        out none
+    }
+
+    skill instruction_inserted(parser, item, place) {
+        @dom_now = parser.dom
+        @location = adjusted_location(parser, place)
+        @instruction = dom_now.created(Node {
+            kind = node.Kind.PROCESSING_INSTRUCTION,
+            name = item.target,
+            data = item.data
+        })
+        dom_now.inserted(location.parent, instruction, location.before)
+        out none
+    }
+}

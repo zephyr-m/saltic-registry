@@ -1,0 +1,145 @@
+-- dom — комната узлов дерева разбора HTML (минимальная модель WHATWG DOM для
+-- построения дерева 13.2.6): узел — номер в комнате, связи — номера (node). Номер 0 —
+-- документ. Вставка узла, у которого уже есть родитель, сначала снимает его оттуда
+-- (как «insert» в DOM). quirks — режим документа: "no-quirks", "quirks",
+-- "limited-quirks".
+--
+-- Dom { nodes, quirks, root } — все узлы, режим документа, чьи дети — итог разбора
+--     (0 — документ; у фрагмента — узел DocumentFragment)
+--     created(item) -> номер нового узла (node.Node)
+--     at(id) -> node.Node — узел (менять поля можно на месте)
+--     inserted(parent, child, before) — child в parent перед before (-1 — в конец)
+--     removed(child) — снять с родителя
+--     last_child(parent) / previous_of(parent, before) -> номер или -1 — последний
+--         ребёнок; сосед перед before (before = -1 — последний)
+--     moved_children(from, to) — все дети from — в конец to
+--     ancestor_of(ancestor, item) -> yes, если ancestor — item или его предок (через
+--         template contents — к шаблону-хозяину: host-including)
+--     element_child(parent) -> yes, если среди детей есть элемент
+--     text_added(id, words) — дописать к данным узла
+
+use core.str
+use core.group
+use registry.libraries.languages.markup.html.dom.node
+
+Dom = Box {
+    nodes = [],
+    quirks = "no-quirks",
+    root = 0
+
+    skill created(item) {
+        nodes = group.add(nodes, item)
+        out group.count(nodes) - 1
+    }
+
+    skill at(id) {
+        out group.get(nodes, id)
+    }
+
+    skill removed(child) {
+        @item = at(child)
+        (item.parent < 0) {
+            out none
+        }
+        @holder = at(item.parent)
+        holder.children = group.without(holder.children, child)
+        item.parent = -1
+        out none
+    }
+
+    skill inserted(parent, child, before) {
+        removed(child)
+        @holder = at(parent)
+        @item = at(child)
+        @kids = holder.children
+        (before < 0) {
+            holder.children = group.add(kids, child)
+            item.parent = parent
+            out none
+        }
+        @made = []
+        drum (kids) {
+            @kid = group.get(kids, beat)
+            (kid == before) {
+                made = group.add(made, child)
+            }
+            made = group.add(made, kid)
+        }
+        holder.children = made
+        item.parent = parent
+        out none
+    }
+
+    skill last_child(parent) {
+        @holder = at(parent)
+        @count = group.count(holder.children)
+        (count == 0) {
+            out -1
+        }
+        out group.get(holder.children, count - 1)
+    }
+
+    skill previous_of(parent, before) {
+        (before < 0) {
+            out last_child(parent)
+        }
+        @holder = at(parent)
+        @kids = holder.children
+        @previous = -1
+        drum (kids) {
+            @kid = group.get(kids, beat)
+            (kid == before) {
+                out previous
+            }
+            previous = kid
+        }
+        out -1
+    }
+
+    skill moved_children(from, to) {
+        @holder = at(from)
+        @kids = holder.children
+        drum (kids) {
+            @kid = group.get(kids, beat)
+            inserted(to, kid, -1)
+        }
+        out none
+    }
+
+    skill ancestor_of(ancestor, item) {
+        @now = item
+        drum (group.count(nodes) + 1) {
+            (now < 0) {
+                out no
+            }
+            (now == ancestor) {
+                out yes
+            }
+            @seen = at(now)
+            @up = seen.parent
+            ((up < 0) ○ (seen.kind == node.Kind.FRAGMENT)) {
+                up = seen.host
+            }
+            now = up
+        }
+        out no
+    }
+
+    skill element_child(parent) {
+        @holder = at(parent)
+        drum (holder.children) {
+            @kid = at(group.get(holder.children, beat))
+            (kid.kind == node.Kind.ELEMENT) {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill text_added(id, words) {
+        @item = at(id)
+        @longer = str.concat(item.data, words)
+        item.data = longer
+        out none
+    }
+}

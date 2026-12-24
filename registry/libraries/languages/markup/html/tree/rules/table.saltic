@@ -1,0 +1,280 @@
+-- table — режимы таблицы (WHATWG HTML 13.2.6.4.9, 13.2.6.4.11, 13.2.6.4.12): in table,
+-- in caption, in column group; «anything else» in table — foster parenting и правила
+-- in body (anything_else — им же пользуется in table text). «Clear the stack back to
+-- a table context» — elements.cleared_back с TABLE_CONTEXT.
+--
+-- Table — у всех (item, parser): токен и State
+--     in_table / in_caption / in_column_group — шаг режима
+--     anything_else — «Anything else» режима in table
+-- Внутри: caption_closed(item, parser) -> yes, если caption закрыт (общее двух правил)
+-- TABLE_CONTEXT, TABLE_KEEPS, TABLE_IGNORED_ENDS, CAPTION_STARTS — списки спецификации
+
+use core.str
+use core.group
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.tree.mode
+use registry.libraries.languages.markup.html.tree.insertion
+use registry.libraries.languages.markup.html.tree.elements
+use registry.libraries.languages.markup.html.tree.formatting
+use registry.libraries.languages.markup.html.tree.rules.head
+use registry.libraries.languages.markup.html.tree.rules.body
+
+TABLE_CONTEXT = ["table", "template", "html"]
+TABLE_KEEPS = ["table", "tbody", "template", "tfoot", "thead", "tr"]
+TABLE_IGNORED_ENDS = ["body", "caption", "col", "colgroup", "html", "tbody", "td", "tfoot", "th", "thead", "tr"]
+CAPTION_STARTS = ["caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"]
+
+Table = Box {
+    places = Insertion {},
+    stack = Elements {},
+    marks = Formatting {},
+    heads = Head {},
+    bodies = Body {}
+
+    skill anything_else(item, parser) {
+        parser.erred("лишнее в таблице")
+        parser.foster = yes
+        bodies.in_body(item, parser)
+        parser.foster = no
+        out none
+    }
+
+    skill in_table(item, parser) {
+        @machine_now = parser.mode
+        @start = (item.kind == token.Kind.START_TAG)
+        @ending = (item.kind == token.Kind.END_TAG)
+        @name = item.name
+        pick {
+            (item.kind == token.Kind.CHARACTER) {
+                (stack.among(parser, parser.current(), TABLE_KEEPS) == yes) {
+                    parser.table_text = []
+                    parser.original = machine_now.state
+                    machine_now.entered(Mode.Insertion.IN_TABLE_TEXT)
+                    parser.again = yes
+                    out none
+                }
+            }
+            (item.kind == token.Kind.COMMENT) {
+                places.comment_inserted(parser, item, insertion.Place {})
+                out none
+            }
+            (item.kind == token.Kind.PROCESSING_INSTRUCTION) {
+                places.instruction_inserted(parser, item, insertion.Place {})
+                out none
+            }
+            (item.kind == token.Kind.DOCTYPE) {
+                parser.erred("DOCTYPE в таблице")
+                out none
+            }
+            (item.kind == token.Kind.END_OF_FILE) {
+                bodies.in_body(item, parser)
+                out none
+            }
+        }
+        (start == yes) {
+            pick {
+                (name == "caption") {
+                    stack.cleared_back(parser, TABLE_CONTEXT)
+                    marks.marker_added(parser)
+                    places.html_inserted(parser, item)
+                    machine_now.entered(Mode.Insertion.IN_CAPTION)
+                    out none
+                }
+                (name == "colgroup") {
+                    stack.cleared_back(parser, TABLE_CONTEXT)
+                    places.html_inserted(parser, item)
+                    machine_now.entered(Mode.Insertion.IN_COLUMN_GROUP)
+                    out none
+                }
+                (name == "col") {
+                    stack.cleared_back(parser, TABLE_CONTEXT)
+                    places.html_inserted(parser, Token {
+                        kind = token.Kind.START_TAG,
+                        name = "colgroup"
+                    })
+                    machine_now.entered(Mode.Insertion.IN_COLUMN_GROUP)
+                    parser.again = yes
+                    out none
+                }
+                (group.contains(["tbody", "tfoot", "thead"], name) == yes) {
+                    stack.cleared_back(parser, TABLE_CONTEXT)
+                    places.html_inserted(parser, item)
+                    machine_now.entered(Mode.Insertion.IN_TABLE_BODY)
+                    out none
+                }
+                (group.contains(["td", "th", "tr"], name) == yes) {
+                    stack.cleared_back(parser, TABLE_CONTEXT)
+                    places.html_inserted(parser, Token {
+                        kind = token.Kind.START_TAG,
+                        name = "tbody"
+                    })
+                    machine_now.entered(Mode.Insertion.IN_TABLE_BODY)
+                    parser.again = yes
+                    out none
+                }
+                (name == "table") {
+                    parser.erred("table в table")
+                    (stack.in_scope(parser, ["table"], "table") == no) {
+                        out none
+                    }
+                    stack.popped_until(parser, ["table"])
+                    stack.reset(parser)
+                    parser.again = yes
+                    out none
+                }
+                (group.contains(["style", "script", "template"], name) == yes) {
+                    heads.in_head(item, parser)
+                    out none
+                }
+                (name == "input") {
+                    @kind_value = str.lower(parser.attribute_of(item, "type"))
+                    @hidden = ((parser.has_attribute(item, "type") == yes) ○ (kind_value == "hidden"))
+                    (hidden == yes) {
+                        parser.erred("input hidden в таблице")
+                        places.html_inserted(parser, item)
+                        parser.popped()
+                        out none
+                    }
+                }
+                (name == "form") {
+                    parser.erred("form в таблице")
+                    @templated = parser.templated()
+                    (((parser.form >= 0) ○ (templated == no)) == yes) {
+                        out none
+                    }
+                    @form = places.html_inserted(parser, item)
+                    (templated == no) {
+                        parser.form = form
+                    }
+                    parser.popped()
+                    out none
+                }
+            }
+        }
+        (ending == yes) {
+            pick {
+                (name == "table") {
+                    (stack.in_scope(parser, ["table"], "table") == no) {
+                        parser.erred("/table без table")
+                        out none
+                    }
+                    stack.popped_until(parser, ["table"])
+                    stack.reset(parser)
+                    out none
+                }
+                (group.contains(TABLE_IGNORED_ENDS, name) == yes) {
+                    parser.erred("закрывающий тег в таблице")
+                    out none
+                }
+                (name == "template") {
+                    heads.in_head(item, parser)
+                    out none
+                }
+            }
+        }
+        anything_else(item, parser)
+        out none
+    }
+
+    skill caption_closed(item, parser) {
+        (stack.in_scope(parser, ["caption"], "table") == no) {
+            parser.erred("caption вне области")
+            out no
+        }
+        stack.implied(parser, "")
+        (stack.is(parser, parser.current(), "caption") == no) {
+            parser.erred("caption закрыт не у caption")
+        }
+        stack.popped_until(parser, ["caption"])
+        marks.cleared(parser)
+        @machine_now = parser.mode
+        machine_now.entered(Mode.Insertion.IN_TABLE)
+        out yes
+    }
+
+    skill in_caption(item, parser) {
+        @start = (item.kind == token.Kind.START_TAG)
+        @ending = (item.kind == token.Kind.END_TAG)
+        @name = item.name
+        pick {
+            ((ending == yes) ○ (name == "caption")) {
+                caption_closed(item, parser)
+            }
+            ((((start == yes) ○ (group.contains(CAPTION_STARTS, name) == yes)) ○○ ((ending == yes) ○ (name == "table"))) == yes) {
+                (caption_closed(item, parser) == yes) {
+                    parser.again = yes
+                }
+            }
+            ((ending == yes) ○ (group.contains(["body", "col", "colgroup", "html", "tbody", "td", "tfoot", "th", "thead", "tr"], name) == yes)) {
+                parser.erred("закрывающий тег в caption")
+            }
+            {
+                bodies.in_body(item, parser)
+            }
+        }
+        out none
+    }
+
+    skill in_column_group(item, parser) {
+        @machine_now = parser.mode
+        @start = (item.kind == token.Kind.START_TAG)
+        @ending = (item.kind == token.Kind.END_TAG)
+        @name = item.name
+        pick {
+            (parser.blank(item) == yes) {
+                places.character_inserted(parser, item.data)
+                out none
+            }
+            (item.kind == token.Kind.COMMENT) {
+                places.comment_inserted(parser, item, insertion.Place {})
+                out none
+            }
+            (item.kind == token.Kind.PROCESSING_INSTRUCTION) {
+                places.instruction_inserted(parser, item, insertion.Place {})
+                out none
+            }
+            (item.kind == token.Kind.DOCTYPE) {
+                parser.erred("DOCTYPE в colgroup")
+                out none
+            }
+            ((start == yes) ○ (name == "html")) {
+                bodies.in_body(item, parser)
+                out none
+            }
+            ((start == yes) ○ (name == "col")) {
+                places.html_inserted(parser, item)
+                parser.popped()
+                out none
+            }
+            ((ending == yes) ○ (name == "colgroup")) {
+                (stack.is(parser, parser.current(), "colgroup") == no) {
+                    parser.erred("/colgroup без colgroup")
+                    out none
+                }
+                parser.popped()
+                machine_now.entered(Mode.Insertion.IN_TABLE)
+                out none
+            }
+            ((ending == yes) ○ (name == "col")) {
+                parser.erred("/col")
+                out none
+            }
+            (((start == yes) ○○ (ending == yes)) ○ (name == "template")) {
+                heads.in_head(item, parser)
+                out none
+            }
+            (item.kind == token.Kind.END_OF_FILE) {
+                bodies.in_body(item, parser)
+                out none
+            }
+        }
+        (stack.is(parser, parser.current(), "colgroup") == no) {
+            parser.erred("лишнее в colgroup")
+            out none
+        }
+        parser.popped()
+        machine_now.entered(Mode.Insertion.IN_TABLE)
+        parser.again = yes
+        out none
+    }
+}

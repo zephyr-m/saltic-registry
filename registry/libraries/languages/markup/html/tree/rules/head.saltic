@@ -1,0 +1,325 @@
+-- head — режимы head (WHATWG HTML 13.2.6.4.4–13.2.6.4.6): in head, in head noscript,
+-- after head; generic raw text и RCDATA element parsing algorithm (13.2.6.2). Сюда же
+-- вынесены два правила других режимов, которыми пользуется head (иначе круг in head
+-- ↔ in body): «A start tag whose tag name is "html"» режима in body — html_started, и
+-- «An end-of-file token» режима in template — template_eof. Шаблон: теневые корни
+-- (shadowrootmode) — выключены (allow declarative shadow roots — false), template с
+-- for (content patching) — как обычный.
+--
+-- Head — у режимов и правил (item, parser): токен и State
+--     in_head / in_head_noscript / after_head — шаг режима
+--     html_started — «html» в in body: атрибуты — корню, если их там нет
+--     template_started / template_ended — «template» в in head
+--     template_eof — EOF в in template
+--     generic(item, parser, raw) — raw text (raw = yes) или RCDATA element
+-- HEAD_STARTS — «base basefont bgsound link meta noframes script style template title»
+
+use core.group
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.dom.node
+use registry.libraries.languages.markup.html.tree.mode
+use registry.libraries.languages.markup.html.tree.insertion
+use registry.libraries.languages.markup.html.tree.elements
+use registry.libraries.languages.markup.html.tree.formatting
+
+HEAD_STARTS = ["base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "template", "title"]
+
+Head = Box {
+    places = Insertion {},
+    stack = Elements {},
+    marks = Formatting {}
+
+    skill generic(item, parser, raw) {
+        places.html_inserted(parser, item)
+        @tokenizer_now = parser.tokenizer
+        @stage = tokenizer_now.stage
+        pick {
+            (raw == yes) {
+                stage.to_rawtext()
+            }
+            {
+                stage.to_rcdata()
+            }
+        }
+        @machine_now = parser.mode
+        parser.original = machine_now.state
+        machine_now.entered(Mode.Insertion.TEXT)
+        out none
+    }
+
+    skill html_started(item, parser) {
+        parser.erred("лишний html")
+        (parser.holds("template") == yes) {
+            out none
+        }
+        @dom_now = parser.dom
+        @root = dom_now.at(group.get(parser.open, 0))
+        drum (item.attributes) {
+            @one = group.get(item.attributes, beat)
+            @present = no
+            drum (root.attributes) {
+                @have = group.get(root.attributes, beat)
+                (have.name == one.name) {
+                    present = yes
+                }
+            }
+            (present == no) {
+                root.attributes = group.add(root.attributes, node.Attribute {
+                    name = one.name,
+                    value = one.value
+                })
+            }
+        }
+        out none
+    }
+
+    skill template_started(item, parser) {
+        marks.marker_added(parser)
+        parser.frameset_ok = no
+        @machine_now = parser.mode
+        machine_now.entered(Mode.Insertion.IN_TEMPLATE)
+        parser.templates = group.add(parser.templates, Mode.Insertion.IN_TEMPLATE)
+        @template = places.element_created(parser, item, node.HTML)
+        @location = places.appropriate_place(parser, -1)
+        parser.pushed(template)
+        places.placed(parser, template, location)
+        out none
+    }
+
+    skill template_ended(item, parser) {
+        (parser.holds("template") == no) {
+            parser.erred("лишний /template")
+            out none
+        }
+        stack.thoroughly(parser)
+        (stack.is(parser, parser.current(), "template") == no) {
+            parser.erred("/template не у шаблона")
+        }
+        stack.popped_until(parser, ["template"])
+        marks.cleared(parser)
+        parser.templates = group.slice(parser.templates, 0, group.count(parser.templates) - 1)
+        stack.reset(parser)
+        out none
+    }
+
+    skill template_eof(item, parser) {
+        (parser.holds("template") == no) {
+            out none
+        }
+        parser.erred("EOF в шаблоне")
+        stack.popped_until(parser, ["template"])
+        marks.cleared(parser)
+        parser.templates = group.slice(parser.templates, 0, group.count(parser.templates) - 1)
+        stack.reset(parser)
+        parser.again = yes
+        out none
+    }
+
+    skill in_head(item, parser) {
+        @machine_now = parser.mode
+        @start = (item.kind == token.Kind.START_TAG)
+        @ending = (item.kind == token.Kind.END_TAG)
+        @name = item.name
+        @raw_named = ((group.contains(["noframes", "style"], name) == yes) ○○ ((name == "noscript") ○ (parser.scripting == yes)))
+        pick {
+            (parser.blank(item) == yes) {
+                places.character_inserted(parser, item.data)
+                out none
+            }
+            (item.kind == token.Kind.COMMENT) {
+                places.comment_inserted(parser, item, insertion.Place {})
+                out none
+            }
+            (item.kind == token.Kind.PROCESSING_INSTRUCTION) {
+                places.instruction_inserted(parser, item, insertion.Place {})
+                out none
+            }
+            (item.kind == token.Kind.DOCTYPE) {
+                parser.erred("DOCTYPE в head")
+                out none
+            }
+        }
+        (start == yes) {
+            pick {
+                (name == "html") {
+                    html_started(item, parser)
+                    out none
+                }
+                (group.contains(["base", "basefont", "bgsound", "link", "meta"], name) == yes) {
+                    places.html_inserted(parser, item)
+                    parser.popped()
+                    out none
+                }
+                (name == "title") {
+                    generic(item, parser, no)
+                    out none
+                }
+                (raw_named == yes) {
+                    generic(item, parser, yes)
+                    out none
+                }
+                (name == "noscript") {
+                    places.html_inserted(parser, item)
+                    machine_now.entered(Mode.Insertion.IN_HEAD_NOSCRIPT)
+                    out none
+                }
+                (name == "script") {
+                    @script = places.element_created(parser, item, node.HTML)
+                    places.placed(parser, script, insertion.Place {})
+                    parser.pushed(script)
+                    @tokenizer_now = parser.tokenizer
+                    @stage = tokenizer_now.stage
+                    stage.to_script_data()
+                    parser.original = machine_now.state
+                    machine_now.entered(Mode.Insertion.TEXT)
+                    out none
+                }
+                (name == "template") {
+                    template_started(item, parser)
+                    out none
+                }
+                (name == "head") {
+                    parser.erred("второй head")
+                    out none
+                }
+            }
+        }
+        (ending == yes) {
+            pick {
+                (name == "head") {
+                    parser.popped()
+                    machine_now.entered(Mode.Insertion.AFTER_HEAD)
+                    out none
+                }
+                (name == "template") {
+                    template_ended(item, parser)
+                    out none
+                }
+                (group.contains(["body", "html", "br"], name) == no) {
+                    parser.erred("закрывающий тег в head")
+                    out none
+                }
+            }
+        }
+        parser.popped()
+        machine_now.entered(Mode.Insertion.AFTER_HEAD)
+        parser.again = yes
+        out none
+    }
+
+    skill in_head_noscript(item, parser) {
+        @machine_now = parser.mode
+        @start = (item.kind == token.Kind.START_TAG)
+        @ending = (item.kind == token.Kind.END_TAG)
+        @name = item.name
+        @kept = ((start == yes) ○ (group.contains(["basefont", "bgsound", "link", "meta", "noframes", "style"], name) == yes))
+        @shared = (((parser.blank(item) == yes) ○○ (item.kind == token.Kind.COMMENT)) ○○ ((item.kind == token.Kind.PROCESSING_INSTRUCTION) ○○ (kept == yes)))
+        pick {
+            (item.kind == token.Kind.DOCTYPE) {
+                parser.erred("DOCTYPE в noscript")
+                out none
+            }
+            ((start == yes) ○ (name == "html")) {
+                html_started(item, parser)
+                out none
+            }
+            ((ending == yes) ○ (name == "noscript")) {
+                parser.popped()
+                machine_now.entered(Mode.Insertion.IN_HEAD)
+                out none
+            }
+            (shared == yes) {
+                in_head(item, parser)
+                out none
+            }
+            ((start == yes) ○ (group.contains(["head", "noscript"], name) == yes)) {
+                parser.erred("тег в noscript")
+                out none
+            }
+            ((ending == yes) ○ ((name == "br") == no)) {
+                parser.erred("закрывающий тег в noscript")
+                out none
+            }
+        }
+        parser.erred("лишнее в noscript")
+        parser.popped()
+        machine_now.entered(Mode.Insertion.IN_HEAD)
+        parser.again = yes
+        out none
+    }
+
+    skill after_head(item, parser) {
+        @machine_now = parser.mode
+        @start = (item.kind == token.Kind.START_TAG)
+        @ending = (item.kind == token.Kind.END_TAG)
+        @name = item.name
+        pick {
+            (parser.blank(item) == yes) {
+                places.character_inserted(parser, item.data)
+                out none
+            }
+            (item.kind == token.Kind.COMMENT) {
+                places.comment_inserted(parser, item, insertion.Place {})
+                out none
+            }
+            (item.kind == token.Kind.PROCESSING_INSTRUCTION) {
+                places.instruction_inserted(parser, item, insertion.Place {})
+                out none
+            }
+            (item.kind == token.Kind.DOCTYPE) {
+                parser.erred("DOCTYPE после head")
+                out none
+            }
+        }
+        (start == yes) {
+            pick {
+                (name == "html") {
+                    html_started(item, parser)
+                    out none
+                }
+                (name == "body") {
+                    places.html_inserted(parser, item)
+                    parser.frameset_ok = no
+                    machine_now.entered(Mode.Insertion.IN_BODY)
+                    out none
+                }
+                (name == "frameset") {
+                    places.html_inserted(parser, item)
+                    machine_now.entered(Mode.Insertion.IN_FRAMESET)
+                    out none
+                }
+                (group.contains(HEAD_STARTS, name) == yes) {
+                    parser.erred("тег head после head")
+                    parser.pushed(parser.head)
+                    in_head(item, parser)
+                    stack.dropped(parser, parser.head)
+                    out none
+                }
+                (name == "head") {
+                    parser.erred("второй head")
+                    out none
+                }
+            }
+        }
+        (ending == yes) {
+            pick {
+                (name == "template") {
+                    in_head(item, parser)
+                    out none
+                }
+                (group.contains(["body", "html", "br"], name) == no) {
+                    parser.erred("закрывающий тег после head")
+                    out none
+                }
+            }
+        }
+        places.html_inserted(parser, Token {
+            kind = token.Kind.START_TAG,
+            name = "body"
+        })
+        parser.frameset_ok = yes
+        machine_now.entered(Mode.Insertion.IN_BODY)
+        parser.again = yes
+        out none
+    }
+}

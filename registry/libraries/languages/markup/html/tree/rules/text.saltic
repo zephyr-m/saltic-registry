@@ -1,0 +1,83 @@
+-- text — режимы text и in table text (WHATWG HTML 13.2.6.4.8, 13.2.6.4.10): текст
+-- элементов только с текстом (script, style, title, textarea…) и знаки внутри
+-- таблицы (pending table character tokens: пробельные — в таблицу, прочие — foster
+-- parenting по «anything else» in table). Сценарии не исполняются (document.write и
+-- скриптов в этапе нет): script просто снимается со стека.
+--
+-- Text — у обоих (item, parser): токен и State
+--     text / in_table_text — шаг режима
+
+use core.str
+use core.group
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.tree.insertion
+use registry.libraries.languages.markup.html.tree.rules.table
+
+Text = Box {
+    places = Insertion {},
+    tables = Table {}
+
+    skill text(item, parser) {
+        @machine_now = parser.mode
+        pick {
+            (item.kind == token.Kind.CHARACTER) {
+                places.character_inserted(parser, item.data)
+                out none
+            }
+            (item.kind == token.Kind.END_OF_FILE) {
+                parser.erred("EOF в тексте элемента")
+                parser.popped()
+                machine_now.entered(parser.original)
+                parser.again = yes
+                out none
+            }
+        }
+        parser.popped()
+        machine_now.entered(parser.original)
+        out none
+    }
+
+    skill in_table_text(item, parser) {
+        (item.kind == token.Kind.CHARACTER) {
+            (parser.nul(item) == yes) {
+                parser.erred("NULL в таблице")
+                out none
+            }
+            parser.table_text = group.add(parser.table_text, item.data)
+            out none
+        }
+        @pieces = parser.table_text
+        @spaced = yes
+        drum (pieces) {
+            @piece = group.get(pieces, beat)
+            @shaped = Token {
+                kind = token.Kind.CHARACTER,
+                data = piece
+            }
+            (parser.blank(shaped) == no) {
+                spaced = no
+            }
+        }
+        pick {
+            (spaced == no) {
+                parser.erred("текст в таблице")
+                drum (pieces) {
+                    @piece = group.get(pieces, beat)
+                    tables.anything_else(Token {
+                        kind = token.Kind.CHARACTER,
+                        data = piece
+                    }, parser)
+                }
+            }
+            {
+                places.character_inserted(parser, str.join(pieces, ""))
+            }
+        }
+        places.flushed(parser)
+        parser.table_text = []
+        @machine_now = parser.mode
+        machine_now.entered(parser.original)
+        parser.again = yes
+        out none
+    }
+}

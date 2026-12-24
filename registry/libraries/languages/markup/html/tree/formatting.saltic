@@ -1,0 +1,174 @@
+-- formatting — список активных форматирующих элементов (WHATWG HTML 13.2.4.3): push с
+-- правилом «Ноева ковчега» (не больше трёх одинаковых после последнего маркера),
+-- маркеры, reconstruct the active formatting elements, clear up to the last marker.
+-- У записи — свой токен (копия): по нему элемент создаётся заново.
+--
+-- Formatting — первым у всех — parser (State):
+--     noted(parser, element, item) — push onto the list (item — токен элемента)
+--     marker_added(parser) — insert a marker
+--     reconstructed(parser) — reconstruct the active formatting elements
+--     cleared(parser) — clear the list up to the last marker
+--     position(parser, element) -> место в списке или -1
+--     unlisted(parser, element) — убрать запись элемента
+--     last_named(parser, name) -> место последнего элемента с именем name после
+--         последнего маркера или -1
+-- Внутри: alike(parser, entry, element) -> yes, если имя, пространство и атрибуты те же
+
+use core.group
+use registry.libraries.languages.markup.html.tree.state
+use registry.libraries.languages.markup.html.tree.insertion
+
+Formatting = Box {
+    places = Insertion {}
+
+    skill alike(parser, entry, element) {
+        @dom_now = parser.dom
+        @left = dom_now.at(entry.element)
+        @right = dom_now.at(element)
+        @same = (((left.name == right.name) ○ (left.namespace == right.namespace)) ○ (group.count(left.attributes) == group.count(right.attributes)))
+        (same == no) {
+            out no
+        }
+        drum (left.attributes) {
+            @one = group.get(left.attributes, beat)
+            @matched = no
+            drum (right.attributes) {
+                @other = group.get(right.attributes, beat)
+                @equal = (((one.name == other.name) ○ (one.namespace == other.namespace)) ○ (one.value == other.value))
+                (equal == yes) {
+                    matched = yes
+                }
+            }
+            (matched == no) {
+                out no
+            }
+        }
+        out yes
+    }
+
+    skill noted(parser, element, item) {
+        @list = parser.formatting
+        @count = group.count(list)
+        @same = 0
+        @earliest = -1
+        drum (count) {
+            @at = count - 1 - beat
+            @entry = group.get(list, at)
+            (entry.marker == yes) {
+                leave
+            }
+            (alike(parser, entry, element) == yes) {
+                same = same + 1
+                earliest = at
+            }
+        }
+        (same >= 3) {
+            @head_part = group.slice(list, 0, earliest)
+            @tail_part = group.slice(list, earliest + 1, count)
+            list = group.concat(head_part, tail_part)
+        }
+        parser.formatting = group.add(list, state.Entry {
+            element = element,
+            token = parser.copied(item)
+        })
+        out none
+    }
+
+    skill marker_added(parser) {
+        parser.formatting = group.add(parser.formatting, state.Entry {
+            marker = yes
+        })
+        out none
+    }
+
+    skill reconstructed(parser) {
+        @list = parser.formatting
+        @count = group.count(list)
+        (count == 0) {
+            out none
+        }
+        @last = group.get(list, count - 1)
+        (((last.marker == yes) ○○ (group.contains(parser.open, last.element) == yes)) == yes) {
+            out none
+        }
+        @at = count - 1
+        drum (count) {
+            (at == 0) {
+                leave
+            }
+            @before = group.get(list, at - 1)
+            (((before.marker == yes) ○○ (group.contains(parser.open, before.element) == yes)) == yes) {
+                leave
+            }
+            at = at - 1
+        }
+        drum (count - at) {
+            @spot = at + beat
+            @now = parser.formatting
+            @entry = group.get(now, spot)
+            @remade = parser.copied(entry.token)
+            @element = places.html_inserted(parser, entry.token)
+            parser.formatting = group.replaced(now, spot, state.Entry {
+                element = element,
+                token = remade
+            })
+        }
+        out none
+    }
+
+    skill cleared(parser) {
+        @list = parser.formatting
+        @count = group.count(list)
+        drum (count) {
+            @at = count - 1 - beat
+            @entry = group.get(list, at)
+            (entry.marker == yes) {
+                parser.formatting = group.slice(list, 0, at)
+                out none
+            }
+        }
+        parser.formatting = []
+        out none
+    }
+
+    skill position(parser, element) {
+        @list = parser.formatting
+        drum (list) {
+            @entry = group.get(list, beat)
+            (((entry.marker == no) ○ (entry.element == element)) == yes) {
+                out beat
+            }
+        }
+        out -1
+    }
+
+    skill unlisted(parser, element) {
+        @at = position(parser, element)
+        (at < 0) {
+            out none
+        }
+        @list = parser.formatting
+        @head_part = group.slice(list, 0, at)
+        @tail_part = group.slice(list, at + 1, group.count(list))
+        parser.formatting = group.concat(head_part, tail_part)
+        out none
+    }
+
+    skill last_named(parser, name) {
+        @list = parser.formatting
+        @count = group.count(list)
+        @dom_now = parser.dom
+        drum (count) {
+            @at = count - 1 - beat
+            @entry = group.get(list, at)
+            (entry.marker == yes) {
+                out -1
+            }
+            @element = dom_now.at(entry.element)
+            (((element.name == name) ○ (element.namespace == "http://www.w3.org/1999/xhtml")) == yes) {
+                out at
+            }
+        }
+        out -1
+    }
+}

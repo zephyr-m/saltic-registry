@@ -1,0 +1,145 @@
+-- ends — закрывающие теги in body (WHATWG HTML 13.2.6.4.7): template, body, html,
+-- блоки (address … ul, button, listing, pre, select), form, p, li, dd / dt, h1–h6,
+-- форматирующие (adoption agency), applet / marquee / object, br (как открывающий
+-- без атрибутов) и «any other end tag» (adoption.other_ended); «sarcasm» — тоже он.
+--
+-- Ends — у всех (item, parser): токен и State
+--     end_tag — закрывающий тег в in body
+--     form_ended / closed_scoped — правила form и «элемент в области: implied end
+--         tags, снять до имени»
+-- END_BLOCKS, FORMATTING_ENDS, ALLOWED_OPEN — списки имён спецификации
+
+use core.group
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.tree.mode
+use registry.libraries.languages.markup.html.tree.elements
+use registry.libraries.languages.markup.html.tree.formatting
+use registry.libraries.languages.markup.html.tree.insertion
+use registry.libraries.languages.markup.html.tree.rules.head
+use registry.libraries.languages.markup.html.tree.rules.body.inline
+use registry.libraries.languages.markup.html.tree.rules.body.adoption
+
+END_BLOCKS = ["address", "article", "aside", "blockquote", "button", "center", "details", "dialog", "dir", "div", "dl", "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "listing", "main", "menu", "nav", "ol", "pre", "search", "section", "select", "summary", "ul"]
+FORMATTING_ENDS = ["a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u"]
+HEADINGS_END = ["h1", "h2", "h3", "h4", "h5", "h6"]
+
+Ends = Box {
+    places = Insertion {},
+    stack = Elements {},
+    marks = Formatting {},
+    heads = Head {},
+    texts = Inline {},
+    agency = Adoption {}
+
+    skill closed_scoped(item, parser, implied_except) {
+        (stack.in_scope(parser, [item.name], "") == no) {
+            parser.erred("закрывающий тег вне области")
+            out no
+        }
+        stack.implied(parser, implied_except)
+        (stack.is(parser, parser.current(), item.name) == no) {
+            parser.erred("закрыт не текущий элемент")
+        }
+        stack.popped_until(parser, [item.name])
+        out yes
+    }
+
+    skill form_ended(item, parser) {
+        (parser.templated() == no) {
+            @form = parser.form
+            parser.form = -1
+            (((form < 0) ○○ (stack.node_in_scope(parser, form, "") == no)) == yes) {
+                parser.erred("/form без form")
+                out none
+            }
+            stack.implied(parser, "")
+            ((parser.current() == form) == no) {
+                parser.erred("/form не у form")
+            }
+            stack.dropped(parser, form)
+            out none
+        }
+        closed_scoped(item, parser, "")
+        out none
+    }
+
+    skill end_tag(item, parser) {
+        @name = item.name
+        @machine_now = parser.mode
+        pick {
+            (name == "template") {
+                heads.template_ended(item, parser)
+            }
+            (((name == "body") ○○ (name == "html")) == yes) {
+                (stack.in_scope(parser, ["body"], "") == no) {
+                    parser.erred("/body без body")
+                    out none
+                }
+                machine_now.entered(Mode.Insertion.AFTER_BODY)
+                (name == "html") {
+                    parser.again = yes
+                }
+            }
+            (group.contains(END_BLOCKS, name) == yes) {
+                closed_scoped(item, parser, "")
+            }
+            (name == "form") {
+                form_ended(item, parser)
+            }
+            (name == "p") {
+                (stack.in_scope(parser, ["p"], "button") == no) {
+                    parser.erred("/p без p")
+                    places.html_inserted(parser, Token {
+                        kind = token.Kind.START_TAG,
+                        name = "p"
+                    })
+                }
+                texts.p_closed(parser)
+            }
+            (name == "li") {
+                (stack.in_scope(parser, ["li"], "list") == no) {
+                    parser.erred("/li без li")
+                    out none
+                }
+                stack.implied(parser, "li")
+                (stack.is(parser, parser.current(), "li") == no) {
+                    parser.erred("/li не у li")
+                }
+                stack.popped_until(parser, ["li"])
+            }
+            (group.contains(["dd", "dt"], name) == yes) {
+                closed_scoped(item, parser, name)
+            }
+            (group.contains(HEADINGS_END, name) == yes) {
+                (stack.in_scope(parser, HEADINGS_END, "") == no) {
+                    parser.erred("закрывающий заголовок без пары")
+                    out none
+                }
+                stack.implied(parser, "")
+                (stack.is(parser, parser.current(), name) == no) {
+                    parser.erred("заголовок закрыт не тем")
+                }
+                stack.popped_until(parser, HEADINGS_END)
+            }
+            (group.contains(FORMATTING_ENDS, name) == yes) {
+                agency.adopted(item, parser)
+            }
+            (group.contains(["applet", "marquee", "object"], name) == yes) {
+                (closed_scoped(item, parser, "") == yes) {
+                    marks.cleared(parser)
+                }
+            }
+            (name == "br") {
+                parser.erred("/br")
+                texts.voided(Token {
+                    kind = token.Kind.START_TAG,
+                    name = "br"
+                }, parser)
+            }
+            {
+                agency.other_ended(item, parser)
+            }
+        }
+        out none
+    }
+}

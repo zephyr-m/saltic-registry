@@ -1,0 +1,234 @@
+-- starts — открывающие теги in body (WHATWG HTML 13.2.6.4.7), блочная часть: html,
+-- теги head, body, frameset, блоки (address … ul), h1–h6, pre / listing, form, li,
+-- dd / dt, plaintext, button, table, запретные (caption … tr) — по порядку
+-- спецификации; остальное — inline (там же «close a p element»).
+--
+-- Starts — у всех (item, parser): токен и State
+--     start_tag — открывающий тег в in body
+--     bodied / framed / headed / formed / listed / buttoned — правила body,
+--         frameset, h1–h6, form, li и dd / dt, button
+-- BLOCKS, HEADINGS, REFUSED — списки имён спецификации
+
+use core.group
+use registry.libraries.languages.markup.html.dom.node
+use registry.libraries.languages.markup.html.tree.mode
+use registry.libraries.languages.markup.html.tree.insertion
+use registry.libraries.languages.markup.html.tree.elements
+use registry.libraries.languages.markup.html.tree.formatting
+use registry.libraries.languages.markup.html.tree.rules.head
+use registry.libraries.languages.markup.html.tree.rules.body.inline
+
+BLOCKS = ["address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div", "dl", "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "main", "menu", "nav", "ol", "p", "search", "section", "summary", "ul"]
+HEADINGS = ["h1", "h2", "h3", "h4", "h5", "h6"]
+REFUSED = ["caption", "col", "colgroup", "frame", "head", "tbody", "td", "tfoot", "th", "thead", "tr"]
+
+Starts = Box {
+    places = Insertion {},
+    stack = Elements {},
+    marks = Formatting {},
+    heads = Head {},
+    texts = Inline {}
+
+    skill bodied(item, parser) {
+        parser.erred("второй body")
+        @open_now = parser.open
+        (group.count(open_now) < 2) {
+            out none
+        }
+        @second = group.get(open_now, 1)
+        (((stack.is(parser, second, "body") == no) ○○ (parser.holds("template") == yes)) == yes) {
+            out none
+        }
+        parser.frameset_ok = no
+        @dom_now = parser.dom
+        @body = dom_now.at(second)
+        drum (item.attributes) {
+            @one = group.get(item.attributes, beat)
+            @present = no
+            drum (body.attributes) {
+                @have = group.get(body.attributes, beat)
+                (have.name == one.name) {
+                    present = yes
+                }
+            }
+            (present == no) {
+                body.attributes = group.add(body.attributes, node.Attribute {
+                    name = one.name,
+                    value = one.value
+                })
+            }
+        }
+        out none
+    }
+
+    skill framed(item, parser) {
+        parser.erred("frameset в body")
+        @open_now = parser.open
+        (group.count(open_now) < 2) {
+            out none
+        }
+        @second = group.get(open_now, 1)
+        (stack.is(parser, second, "body") == no) {
+            out none
+        }
+        (parser.frameset_ok == no) {
+            out none
+        }
+        @dom_now = parser.dom
+        dom_now.removed(second)
+        drum (group.count(open_now)) {
+            (group.count(parser.open) == 1) {
+                leave
+            }
+            parser.popped()
+        }
+        places.html_inserted(parser, item)
+        @machine_now = parser.mode
+        machine_now.entered(Mode.Insertion.IN_FRAMESET)
+        out none
+    }
+
+    skill headed(item, parser) {
+        (stack.in_scope(parser, ["p"], "button") == yes) {
+            texts.p_closed(parser)
+        }
+        (stack.among(parser, parser.current(), HEADINGS) == yes) {
+            parser.erred("заголовок в заголовке")
+            parser.popped()
+        }
+        places.html_inserted(parser, item)
+        out none
+    }
+
+    skill formed(item, parser) {
+        @templated = parser.templated()
+        (((parser.form >= 0) ○ (templated == no)) == yes) {
+            parser.erred("form в form")
+            out none
+        }
+        (stack.in_scope(parser, ["p"], "button") == yes) {
+            texts.p_closed(parser)
+        }
+        @form = places.html_inserted(parser, item)
+        (templated == no) {
+            parser.form = form
+        }
+        out none
+    }
+
+    skill listed(item, parser) {
+        parser.frameset_ok = no
+        @open_now = parser.open
+        @count = group.count(open_now)
+        @kinds = ["dd", "dt"]
+        (item.name == "li") {
+            kinds = ["li"]
+        }
+        drum (count) {
+            @id = group.get(open_now, count - 1 - beat)
+            (stack.among(parser, id, kinds) == yes) {
+                @dom_now = parser.dom
+                @found = dom_now.at(id)
+                stack.implied(parser, found.name)
+                (stack.is(parser, parser.current(), found.name) == no) {
+                    parser.erred("пункт закрыт не у пункта")
+                }
+                stack.popped_until(parser, [found.name])
+                leave
+            }
+            @special = stack.special(parser, id)
+            @kept = stack.among(parser, id, ["address", "div", "p"])
+            ((special == yes) ○ (kept == no)) {
+                leave
+            }
+        }
+        (stack.in_scope(parser, ["p"], "button") == yes) {
+            texts.p_closed(parser)
+        }
+        places.html_inserted(parser, item)
+        out none
+    }
+
+    skill buttoned(item, parser) {
+        (stack.in_scope(parser, ["button"], "") == yes) {
+            parser.erred("button в button")
+            stack.implied(parser, "")
+            stack.popped_until(parser, ["button"])
+        }
+        marks.reconstructed(parser)
+        places.html_inserted(parser, item)
+        parser.frameset_ok = no
+        out none
+    }
+
+    skill start_tag(item, parser) {
+        @name = item.name
+        @machine_now = parser.mode
+        @dom_now = parser.dom
+        pick {
+            (name == "html") {
+                heads.html_started(item, parser)
+            }
+            (group.contains(head.HEAD_STARTS, name) == yes) {
+                heads.in_head(item, parser)
+            }
+            (name == "body") {
+                bodied(item, parser)
+            }
+            (name == "frameset") {
+                framed(item, parser)
+            }
+            (group.contains(BLOCKS, name) == yes) {
+                (stack.in_scope(parser, ["p"], "button") == yes) {
+                    texts.p_closed(parser)
+                }
+                places.html_inserted(parser, item)
+            }
+            (group.contains(HEADINGS, name) == yes) {
+                headed(item, parser)
+            }
+            (group.contains(["pre", "listing"], name) == yes) {
+                (stack.in_scope(parser, ["p"], "button") == yes) {
+                    texts.p_closed(parser)
+                }
+                places.html_inserted(parser, item)
+                parser.skip_newline = yes
+                parser.frameset_ok = no
+            }
+            (name == "form") {
+                formed(item, parser)
+            }
+            (group.contains(["li", "dd", "dt"], name) == yes) {
+                listed(item, parser)
+            }
+            (name == "plaintext") {
+                (stack.in_scope(parser, ["p"], "button") == yes) {
+                    texts.p_closed(parser)
+                }
+                places.html_inserted(parser, item)
+                @tokenizer_now = parser.tokenizer
+                @stage = tokenizer_now.stage
+                stage.to_plaintext()
+            }
+            (name == "button") {
+                buttoned(item, parser)
+            }
+            (name == "table") {
+                @closing = (((dom_now.quirks == "quirks") == no) ○ (stack.in_scope(parser, ["p"], "button") == yes))
+                (closing == yes) {
+                    texts.p_closed(parser)
+                }
+                places.html_inserted(parser, item)
+                parser.frameset_ok = no
+                machine_now.entered(Mode.Insertion.IN_TABLE)
+            }
+            (group.contains(REFUSED, name) == yes) {
+                parser.erred("тег таблицы или head в body")
+            }
+            {
+                texts.started_inline(item, parser)
+            }
+        }
+        out none
+    }
+}

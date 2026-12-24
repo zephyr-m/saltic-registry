@@ -1,0 +1,160 @@
+-- foreign — чужое содержимое (WHATWG HTML 13.2.6.5): SVG и MathML внутри HTML;
+-- точки встраивания (13.2.6: MathML text integration point, HTML integration point),
+-- выход из чужого содержимого по тегу HTML (BREAKOUT), «any other start / end tag».
+-- Правка имён — adjust (при создании элемента).
+--
+-- Foreign — у правил (item, parser): токен и State
+--     in_foreign(item, parser) — the rules for parsing tokens in foreign content
+--     text_point(parser, id) / html_point(parser, id) -> yes для MathML text integration
+--         point / HTML integration point
+-- BREAKOUT — теги, которыми HTML выходит из чужого содержимого
+
+use core.str
+use core.group
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.dom.node
+use registry.libraries.languages.markup.html.tree.insertion
+use registry.libraries.languages.markup.html.tree.elements
+use registry.libraries.languages.markup.html.tree.rules.head
+use registry.libraries.languages.markup.html.tokenizer.letters
+
+BREAKOUT = ["b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt", "em", "embed", "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li", "listing", "menu", "meta", "nobr", "ol", "p", "pre", "ruby", "s", "small", "span", "strong", "strike", "sub", "sup", "table", "tt", "u", "ul", "var"]
+
+Foreign = Box {
+    places = Insertion {},
+    stack = Elements {},
+    heads = Head {}
+
+    skill text_point(parser, id) {
+        (id < 0) {
+            out no
+        }
+        @dom_now = parser.dom
+        @item = dom_now.at(id)
+        out ((item.namespace == node.MATHML) ○ (group.contains(["mi", "mo", "mn", "ms", "mtext"], item.name) == yes))
+    }
+
+    skill html_point(parser, id) {
+        (id < 0) {
+            out no
+        }
+        @dom_now = parser.dom
+        @item = dom_now.at(id)
+        (item.namespace == node.SVG) {
+            out group.contains(["foreignObject", "desc", "title"], item.name)
+        }
+        (((item.namespace == node.MATHML) ○ (item.name == "annotation-xml")) == no) {
+            out no
+        }
+        drum (item.attributes) {
+            @one = group.get(item.attributes, beat)
+            @value = str.lower(one.value)
+            @html_kind = ((value == "text/html") ○○ (value == "application/xhtml+xml"))
+            (((one.name == "encoding") ○ (html_kind == yes)) == yes) {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill in_foreign(item, parser) {
+        @dom_now = parser.dom
+        @start = (item.kind == token.Kind.START_TAG)
+        @ending = (item.kind == token.Kind.END_TAG)
+        @name = item.name
+        pick {
+            (item.kind == token.Kind.CHARACTER) {
+                (parser.nul(item) == yes) {
+                    parser.erred("NULL в чужом содержимом")
+                    places.character_inserted(parser, letters.REPLACEMENT)
+                    out none
+                }
+                places.character_inserted(parser, item.data)
+                (parser.blank(item) == no) {
+                    parser.frameset_ok = no
+                }
+                out none
+            }
+            (item.kind == token.Kind.COMMENT) {
+                places.comment_inserted(parser, item, insertion.Place {})
+                out none
+            }
+            (item.kind == token.Kind.PROCESSING_INSTRUCTION) {
+                places.instruction_inserted(parser, item, insertion.Place {})
+                out none
+            }
+            (item.kind == token.Kind.DOCTYPE) {
+                parser.erred("DOCTYPE в чужом содержимом")
+                out none
+            }
+        }
+        @font = ((name == "font") ○ ((((parser.has_attribute(item, "color") == yes) ○○ (parser.has_attribute(item, "face") == yes)) ○○ (parser.has_attribute(item, "size") == yes))))
+        @broken = (((start == yes) ○ ((group.contains(BREAKOUT, name) == yes) ○○ (font == yes))) ○○ ((ending == yes) ○ ((name == "br") ○○ (name == "p"))))
+        (broken == yes) {
+            parser.erred("HTML внутри чужого содержимого")
+            drum (group.count(parser.open)) {
+                @top = parser.current()
+                @top_node = dom_now.at(top)
+                @html = (top_node.namespace == node.HTML)
+                ((((text_point(parser, top) == yes) ○○ (html_point(parser, top) == yes)) ○○ (html == yes)) == yes) {
+                    leave
+                }
+                parser.popped()
+            }
+            parser.again = yes
+            parser.html_rules = yes
+            out none
+        }
+        (start == yes) {
+            @adjusted_node = dom_now.at(parser.adjusted())
+            @space = adjusted_node.namespace
+            places.foreign_inserted(parser, item, space)
+            (item.self_closing == yes) {
+                parser.popped()
+            }
+            out none
+        }
+        @current_node = dom_now.at(parser.current())
+        @svg_script = ((current_node.namespace == node.SVG) ○ (current_node.name == "script"))
+        (((name == "script") ○ (svg_script == yes)) == yes) {
+            parser.popped()
+            out none
+        }
+        @open_now = parser.open
+        @count = group.count(open_now)
+        @first = current_node
+        ((str.lower(first.name) == name) == no) {
+            parser.erred("закрывающий тег чужого содержимого не тот")
+        }
+        drum (count) {
+            @at = count - 1 - beat
+            @id = group.get(open_now, at)
+            @seen = dom_now.at(id)
+            (at == 0) {
+                out none
+            }
+            (str.lower(seen.name) == name) {
+                drum (count) {
+                    @top = parser.popped()
+                    (top == id) {
+                        out none
+                    }
+                }
+                out none
+            }
+            @above = dom_now.at(group.get(open_now, at - 1))
+            (above.namespace == node.HTML) {
+                (stack.is(parser, group.get(open_now, at - 1), "template") == yes) {
+                    (name == "template") {
+                        heads.in_head(item, parser)
+                    }
+                    out none
+                }
+                parser.again = yes
+                parser.html_rules = yes
+                out none
+            }
+        }
+        out none
+    }
+}
