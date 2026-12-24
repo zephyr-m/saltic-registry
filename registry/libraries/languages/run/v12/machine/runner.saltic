@@ -9,10 +9,10 @@
 --
 -- Runner { room, regs, kinds, ops, weaving, js, global, result, problem,
 --     calls, names, natives_ops, object_shape, last_thrown, direct_eval,
---     evals, quiet } — комната, регистры, значения, команды, строки, числа,
+--     evals, quiet, calling_name } — комната, регистры, значения, команды, строки, числа,
 --     глобальное окружение, итог, что не так, вызовы, имена, родные функции,
 --     Object.prototype, брошенное, «CALL — прямой eval», компиляция eval,
---     тихие команды (stepping)
+--     тихие команды (stepping), что вызывает CALL (из второго операнда — для причины «не функция»)
 --     executed(code) -> datum.Value — исполнить программу
 -- Внутри: key_of(v) -> ключ (ToString); named_value / property /
 --     property_set / name_set — над scoping (отказ → fault с причиной);
@@ -58,7 +58,8 @@ Runner = Box {
     last_thrown = datum.Value {},
     direct_eval = no,
     evals = Evaluating {},
-    quiet = Stepping {}
+    quiet = Stepping {},
+    calling_name = ""
 
     skill fault(kind, reason) {
         problem = reason
@@ -112,6 +113,8 @@ Runner = Box {
     }
 
     skill called(callee, receiver, args, constructing, made) {
+        @named_call = calling_name
+        calling_name = ""
         @direct = direct_eval
         direct_eval = no
         ((callee.kind == datum.Kind.OBJECT) ○ (str.bytes(room.native_of(callee.handle)) > 0)) {
@@ -139,7 +142,11 @@ Runner = Box {
             out none
         }
         @entry = calls.entered(room, regs.plan, callee, receiver, args, global, object_shape) rescue |err| {
-            out fault(err, calls.problem)
+            @reason = calls.problem
+            (str.bytes(named_call) > 0) {
+                reason = "{named_call} — не функция"
+            }
+            out fault(err, reason)
         }
         regs.framed(constructing, made)
         regs.went_to(entry.body, entry.scope, entry.this_value)
@@ -367,6 +374,11 @@ Runner = Box {
                 regs.stacked(result)
             }
             (op == opcode.Op.CALL) {
+                calling_name = ""
+                (step.b > 0) {
+                    @label = code_now.name_at(step.b - 1)
+                    calling_name = weaving.unwoven(label)
+                }
                 @args = regs.gathered(step.a)
                 @callee = kinds.copied(regs.unstacked())
                 @receiver = kinds.copied(regs.unstacked())
