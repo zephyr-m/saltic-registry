@@ -1,5 +1,6 @@
 -- lexer — первый шаг V12: текст JavaScript ES5 → лента токенов (ECMA-262 §11).
--- Пробелы, переводы строк и комментарии пропускает, но помнит перевод строки
+-- Пробелы, переводы строк и комментарии пропускает (что пробел и что конец строки
+-- ES5 — знает spacing: Zs, NBSP, BOM, U+2028, U+2029), но помнит перевод строки
 -- перед токеном (ASI). Главная хитрость JS — «/»: деление или регулярка
 -- решается по предыдущему токену (regex_allowed). Байт ≥ 128 в имени считается
 -- буквой Unicode (точная таблица ID_Start — позже).
@@ -12,7 +13,9 @@
 --     name() / numeric_token() / quoted(quote) / regex_token() / sign() — виды токенов;
 --     escape() -> единицы UTF-16 одного экрана в строке; failed(reason) —
 --     ошибка; regex_allowed() -> yes, если «/» — начало регулярки;
---     octet(i) -> байт или -1; decimal_byte / hex / start / part(c) -> yes/no;
+--     octet(i) -> байт или -1; decimal_byte / hex(c) -> yes/no; start_at / part_at(i) ->
+--     yes, если с места i — начало или часть имени (байт ≥ 128 — буква, кроме пробелов
+--     и концов строк ES5 — их знает spacing);
 --     hex_value(from, count) -> число; единицы UTF-16 — strand.units_of
 -- KEYWORDS — слова языка ES5 и запасные; FOUR, THREE, TWO, ONE — знаки по
 --     длине (берётся самый длинный); VALUED — слова, после которых «/» — деление
@@ -23,6 +26,7 @@ use craft.text.parse
 use craft.protocols.data.json.text
 use syntax.token
 use matter.strand
+use syntax.spacing
 
 KEYWORDS = ["break", "case", "catch", "continue", "debugger", "default", "delete", "do", "else", "finally", "for", "function", "if", "in", "instanceof", "new", "return", "switch", "this", "throw", "try", "typeof", "var", "void", "while", "with", "null", "true", "false", "class", "const", "enum", "export", "extends", "import", "super", "implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"]
 FOUR = [">>>="]
@@ -40,6 +44,7 @@ Lexer = Box {
     problem = "",
     digits = Parse {},
     text_ops = Text {},
+    gaps = Spacing {},
     weaving = strand.Strands {}
 
     skill read(input) {
@@ -56,7 +61,7 @@ Lexer = Box {
             }
             @c = octet(at)
             pick {
-                (start(c) == yes) {
+                (start_at(at) == yes) {
                     name()
                 }
                 (decimal_byte(c) == yes) {
@@ -118,48 +123,46 @@ Lexer = Box {
         out ((c >= 97) ○ (c <= 102))
     }
 
-    skill start(c) {
+    skill start_at(i) {
+        @c = octet(i)
         (str.is_latin(c) == yes) {
             out yes
         }
-        out ((((c == 36) ○○ (c == 95)) ○○ (c == 92)) ○○ (c >= 128))
+        (c >= 128) {
+            @gap = gaps.gap_at(source, i)
+            out (group.get(gap, 0) == spacing.NONE)
+        }
+        out (((c == 36) ○○ (c == 95)) ○○ (c == 92))
     }
 
-    skill part(c) {
-        out ((start(c) == yes) ○○ (decimal_byte(c) == yes))
+    skill part_at(i) {
+        @c = octet(i)
+        out ((start_at(i) == yes) ○○ (decimal_byte(c) == yes))
     }
 
     skill skipped() {
         drum (str.bytes(source) + 1) {
             @c = octet(at)
+            @gap = gaps.gap_at(source, at)
+            @kind = group.get(gap, 0)
+            @width = group.get(gap, 1)
             pick {
-                ((((c == 32) ○○ (c == 9)) ○○ (c == 11)) ○○ (c == 12)) {
-                    at = at + 1
+                (kind == spacing.BLANK) {
+                    at = at + width
                 }
-                ((c == 194) ○ (octet(at + 1) == 160)) {
-                    at = at + 2
-                }
-                ((c == 239) ○ (octet(at + 1) == 187)) {
-                    at = at + 3
-                }
-                (c == 10) {
+                (kind == spacing.BREAK) {
                     line = line + 1
                     fresh = yes
-                    at = at + 1
-                }
-                (c == 13) {
-                    line = line + 1
-                    fresh = yes
-                    at = at + 1
-                    (octet(at) == 10) {
-                        at = at + 1
-                    }
+                    at = at + width
                 }
                 ((c == 47) ○ (octet(at + 1) == 47)) {
-                    @end = str.find(source, "\n", at)
-                    at = end
-                    (end < 0) {
-                        at = str.bytes(source)
+                    at = at + 2
+                    drum (str.bytes(source) - at) {
+                        @ahead = gaps.gap_at(source, at)
+                        (group.get(ahead, 0) == spacing.BREAK) {
+                            leave
+                        }
+                        at = at + 1
                     }
                 }
                 ((c == 47) ○ (octet(at + 1) == 42)) {
@@ -167,11 +170,19 @@ Lexer = Box {
                     (close < 0) {
                         out failed("комментарий /* не закрыт")
                     }
-                    @inside = str.slice(source, at, close)
-                    @breaks = group.count(str.split(inside, "\n")) - 1
-                    (breaks > 0) {
-                        line = line + breaks
-                        fresh = yes
+                    at = at + 2
+                    drum (close - at) {
+                        @ahead = gaps.gap_at(source, at)
+                        @step = 1
+                        (group.get(ahead, 0) == spacing.BREAK) {
+                            line = line + 1
+                            fresh = yes
+                            step = group.get(ahead, 1)
+                        }
+                        at = at + step
+                        (at >= close) {
+                            leave
+                        }
                     }
                     at = close + 2
                 }
@@ -187,7 +198,7 @@ Lexer = Box {
         @from = at
         drum (str.bytes(source) - at) {
             @c = octet(at)
-            (part(c) == no) {
+            (part_at(at) == no) {
                 leave
             }
             at = at + 1
@@ -251,7 +262,7 @@ Lexer = Box {
                 }
             }
         }
-        (start(octet(at)) == yes) {
+        (start_at(at) == yes) {
             out failed("сразу после числа — буква")
         }
         out taken(token.Kind.NUMBER, from, [])
@@ -399,7 +410,7 @@ Lexer = Box {
                 ((c == 47) ○ (inside == no)) {
                     at = at + 1
                     drum (str.bytes(source) - at) {
-                        (part(octet(at)) == no) {
+                        (part_at(at) == no) {
                             leave
                         }
                         at = at + 1

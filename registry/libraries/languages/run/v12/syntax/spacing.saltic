@@ -1,0 +1,105 @@
+-- spacing — пробелы и концы строк ES5 в тексте UTF-8 (ECMA-262 ES5.1 §7.2
+-- WhiteSpace: TAB, VT, FF, SP, NBSP, BOM и категория Zs; §7.3 LineTerminator:
+-- LF, CR, LS U+2028, PS U+2029; CR LF — один конец строки). Лексер видит
+-- байты; здесь — кодовая точка с места и её класс.
+--
+-- Spacing — без полей:
+--     point_at(source, at) -> [кодовая точка, байтов] (за концом — [-1, 0]; байт-продолжение
+--         0x80…0xBF — не начало знака: [-1, 1])
+--     gap_at(source, at) -> [вид, байтов]: вид NONE, BLANK или BREAK
+-- Внутри: blank(point) / breaking(point) -> yes/no
+-- BLANKS — пробелы вне Zs-диапазона; WIDE_FROM, WIDE_TO — U+2000…U+200A; BREAKS
+
+use core.str
+use core.group
+
+NONE = 0
+BLANK = 1
+BREAK = 2
+BLANKS = [
+    9,
+    11,
+    12,
+    32,
+    160,
+    5760,
+    8239,
+    8287,
+    12288,
+    65279
+]
+WIDE_FROM = 8192
+WIDE_TO = 8202
+BREAKS = [
+    10,
+    13,
+    8232,
+    8233
+]
+CR = 13
+LF = 10
+CONTINUATION_END = 192
+
+Spacing = Box {
+    skill point_at(source, at) {
+        @size = str.bytes(source)
+        (at >= size) {
+            out [-1, 0]
+        }
+        @first = str.byte(source, at)
+        (first < 128) {
+            out [first, 1]
+        }
+        (first < CONTINUATION_END) {
+            out [-1, 1]
+        }
+        @length = 2
+        @point = first - 192
+        (first >= 224) {
+            length = 3
+            point = first - 224
+        }
+        (first >= 240) {
+            length = 4
+            point = first - 240
+        }
+        ((at + length) > size) {
+            out [first, 1]
+        }
+        drum (length - 1) {
+            @next = str.byte(source, at + beat + 1)
+            point = point * 64 + (next - 128)
+        }
+        out [point, length]
+    }
+
+    skill blank(point) {
+        (group.contains(BLANKS, point) == yes) {
+            out yes
+        }
+        out ((point >= WIDE_FROM) ○ (point <= WIDE_TO))
+    }
+
+    skill breaking(point) {
+        out group.contains(BREAKS, point)
+    }
+
+    skill gap_at(source, at) {
+        @read = point_at(source, at)
+        @point = group.get(read, 0)
+        @length = group.get(read, 1)
+        (blank(point) == yes) {
+            out [BLANK, length]
+        }
+        (breaking(point) == no) {
+            out [NONE, 0]
+        }
+        @inside = ((at + 1) < str.bytes(source))
+        (((point == CR) ○ (inside == yes)) == yes) {
+            (str.byte(source, at + 1) == LF) {
+                out [BREAK, 2]
+            }
+        }
+        out [BREAK, length]
+    }
+}
