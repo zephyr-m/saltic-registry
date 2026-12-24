@@ -1,0 +1,348 @@
+-- globals — числовые функции глобального объекта V12 (ES5.1 §15.1.2): isNaN и
+-- isFinite (ToNumber), parseInt (ToString строки, ToInt32 основания, ведущие
+-- StrWhiteSpaceChar срезаются, знак, основание 0 — 10, «0x» — 16, вне 2…36 —
+-- NaN, цифры — самый длинный годный префикс; основание 10 — точно, прочие —
+-- умножением и сложением) и parseFloat (самый длинный префикс StrDecimalLiteral,
+-- Infinity со знаком, иначе NaN). Аргумент-объект превращает машина — протокол
+-- «позови и верни»: у parseInt бывает два круга (строка, потом основание).
+--
+-- GlobalFrame { name, args, text, phase } — кадр: ждём ответа машины
+-- Globals { kinds, weaving, js, problem, frames, kind_out, value_out }
+--     global_named(name) -> yes, если функция отсюда
+--     global_called(room, name, args) -> итог или NeedsCall
+--     global_resumed(room, got) -> итог или NeedsCall; frame_dropped()
+-- Внутри: parsed_result(name, text, radix) -> итог; judged(name, n) -> isNaN / isFinite;
+--     leading_trimmed(units) -> единицы без ведущих пробелов; digit_value(u) ->
+--     0…35 или -1; integer_parsed(units, radix) / float_parsed(units) -> Number
+
+use core.str
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+
+NAMES = [
+    "isNaN",
+    "isFinite",
+    "parseInt",
+    "parseFloat"
+]
+PLUS = 43
+MINUS = 45
+DOT = 46
+ZERO = 48
+NINE = 57
+SMALL_A = 97
+SMALL_Z = 122
+BIG_A = 65
+BIG_Z = 90
+SMALL_E = 101
+BIG_E = 69
+SMALL_X = 120
+BIG_X = 88
+INFINITY = "Infinity"
+
+GlobalFrame = Box {
+    name = "",
+    args = [],
+    text = strand.Strand {},
+    phase = "text"
+}
+
+Globals = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    problem = "",
+    frames = [],
+    kind_out = "number",
+    value_out = datum.Value {}
+
+    skill global_named(name) {
+        out group.contains(NAMES, name)
+    }
+
+    skill judged(name, n) {
+        @missing = js.is_nan(n)
+        (name == "isNaN") {
+            out kinds.truth_of(missing)
+        }
+        @spread = js.subtracted(n, n)
+        @finite = (js.is_nan(spread) == no)
+        out kinds.truth_of(finite)
+    }
+
+    skill global_called(room, name, args) {
+        @first = kinds.argument_at(args, 0)
+        @counting = ((name == "isNaN") ○○ (name == "isFinite"))
+        (first.kind == datum.Kind.OBJECT) {
+            @phase = "text"
+            kind_out = "string"
+            (counting == yes) {
+                phase = "number"
+                kind_out = "number"
+            }
+            frames = group.add(frames, GlobalFrame {
+                name = name,
+                args = args,
+                phase = phase
+            })
+            value_out = kinds.copied(first)
+            out error.NeedsCall
+        }
+        (counting == yes) {
+            @n = kinds.as_number(first)
+            out judged(name, n)
+        }
+        @text = kinds.as_words(first)
+        @radix = kinds.argument_at(args, 1)
+        @asks = ((name == "parseInt") ○ (radix.kind == datum.Kind.OBJECT))
+        (asks == yes) {
+            frames = group.add(frames, GlobalFrame {
+                name = name,
+                args = args,
+                text = text,
+                phase = "radix"
+            })
+            kind_out = "number"
+            value_out = kinds.copied(radix)
+            out error.NeedsCall
+        }
+        out parsed_result(name, text, radix)
+    }
+
+    skill global_resumed(room, got) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        @name = frame.name
+        (frame.phase == "number") {
+            frame_dropped()
+            out judged(name, got.figure)
+        }
+        (frame.phase == "radix") {
+            @text = frame.text
+            frame_dropped()
+            out parsed_result(name, text, got)
+        }
+        @text = got.words
+        @radix = kinds.argument_at(frame.args, 1)
+        @asks = ((name == "parseInt") ○ (radix.kind == datum.Kind.OBJECT))
+        (asks == yes) {
+            @waiting = GlobalFrame {
+                name = name,
+                args = frame.args,
+                text = text,
+                phase = "radix"
+            }
+            @last = group.count(frames) - 1
+            frames = group.replaced(frames, last, waiting)
+            kind_out = "number"
+            value_out = kinds.copied(radix)
+            out error.NeedsCall
+        }
+        frame_dropped()
+        out parsed_result(name, text, radix)
+    }
+
+    skill frame_dropped() {
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        out none
+    }
+
+    skill parsed_result(name, text, radix) {
+        (name == "parseFloat") {
+            out kinds.figure_of(float_parsed(text.units))
+        }
+        @r = 0
+        ((radix.kind == datum.Kind.UNDEFINED) == no) {
+            @radix_number = kinds.as_number(radix)
+            r = js.signed32(radix_number)
+        }
+        out kinds.figure_of(integer_parsed(text.units, r))
+    }
+
+    skill leading_trimmed(units) {
+        @count = group.count(units)
+        @start = 0
+        drum (count) {
+            @unit = group.get(units, start)
+            (weaving.blank_unit(unit) == no) {
+                leave
+            }
+            start = start + 1
+        }
+        out group.slice(units, start, count)
+    }
+
+    skill digit_value(u) {
+        ((u >= ZERO) ○ (u <= NINE)) {
+            out u - ZERO
+        }
+        ((u >= SMALL_A) ○ (u <= SMALL_Z)) {
+            out u - SMALL_A + 10
+        }
+        ((u >= BIG_A) ○ (u <= BIG_Z)) {
+            out u - BIG_A + 10
+        }
+        out -1
+    }
+
+    skill integer_parsed(units, radix) {
+        @s = leading_trimmed(units)
+        @negative = no
+        (group.count(s) > 0) {
+            @head = group.get(s, 0)
+            (head == MINUS) {
+                negative = yes
+            }
+            ((head == PLUS) ○○ (head == MINUS)) {
+                s = group.slice(s, 1, group.count(s))
+            }
+        }
+        @r = radix
+        @strip = yes
+        ((r == 0) == no) {
+            ((r < 2) ○○ (r > 36)) {
+                out js.nan()
+            }
+            ((r == 16) == no) {
+                strip = no
+            }
+        }
+        (r == 0) {
+            r = 10
+        }
+        ((strip == yes) ○ (group.count(s) > 1)) {
+            @lead = group.get(s, 0)
+            @mark = group.get(s, 1)
+            (((lead == ZERO) ○ ((mark == SMALL_X) ○○ (mark == BIG_X))) == yes) {
+                s = group.slice(s, 2, group.count(s))
+                r = 16
+            }
+        }
+        @digits = []
+        drum (s) {
+            @value = digit_value(group.get(s, beat))
+            (((value < 0) ○○ (value >= r)) == yes) {
+                leave
+            }
+            digits = group.add(digits, value)
+        }
+        (group.count(digits) == 0) {
+            out js.nan()
+        }
+        @total = js.small(0)
+        (r == 10) {
+            @written = ""
+            drum (digits) {
+                @digit = group.get(digits, beat)
+                written = str.concat(written, str.from_byte(ZERO + digit))
+            }
+            total = js.decimal_value(written)
+        }
+        ((r == 10) == no) {
+            @base = js.small(r)
+            drum (digits) {
+                @digit = js.small(group.get(digits, beat))
+                @scaled = js.multiplied(total, base)
+                total = js.summed(scaled, digit)
+            }
+        }
+        (negative == yes) {
+            out js.opposite(total)
+        }
+        out total
+    }
+
+    skill float_parsed(units) {
+        @s = leading_trimmed(units)
+        @size = group.count(s)
+        @at = 0
+        @negative = no
+        (size > 0) {
+            @head = group.get(s, 0)
+            (head == MINUS) {
+                negative = yes
+            }
+            ((head == PLUS) ○○ (head == MINUS)) {
+                at = 1
+            }
+        }
+        @endless = weaving.woven(INFINITY)
+        @tail = group.slice(s, at, size)
+        @needed = group.count(endless.units)
+        @spelled = no
+        (group.count(tail) >= needed) {
+            @front = strand.Strand {
+                units = group.slice(tail, 0, needed)
+            }
+            spelled = weaving.alike(front, endless)
+        }
+        (spelled == yes) {
+            out js.infinite(negative)
+        }
+        @start = at
+        @whole = 0
+        drum (size - at) {
+            @u = group.get(s, at)
+            (((u >= ZERO) ○ (u <= NINE)) == no) {
+                leave
+            }
+            whole = whole + 1
+            at = at + 1
+        }
+        @fraction = 0
+        @dotted = no
+        (at < size) {
+            dotted = (group.get(s, at) == DOT)
+        }
+        (dotted == yes) {
+            at = at + 1
+            drum (size - at) {
+                @u = group.get(s, at)
+                (((u >= ZERO) ○ (u <= NINE)) == no) {
+                    leave
+                }
+                fraction = fraction + 1
+                at = at + 1
+            }
+        }
+        ((whole + fraction) == 0) {
+            out js.nan()
+        }
+        @end = at
+        (at < size) {
+            @mark = group.get(s, at)
+            ((mark == SMALL_E) ○○ (mark == BIG_E)) {
+                @probe = at + 1
+                (probe < size) {
+                    @power_sign = group.get(s, probe)
+                    ((power_sign == PLUS) ○○ (power_sign == MINUS)) {
+                        probe = probe + 1
+                    }
+                }
+                @power = 0
+                drum (size - probe) {
+                    @u = group.get(s, probe)
+                    (((u >= ZERO) ○ (u <= NINE)) == no) {
+                        leave
+                    }
+                    power = power + 1
+                    probe = probe + 1
+                }
+                (power > 0) {
+                    end = probe
+                }
+            }
+        }
+        @written = ""
+        drum (end - start) {
+            @unit = group.get(s, start + beat)
+            written = str.concat(written, str.from_byte(unit))
+        }
+        @value = js.decimal_value(written)
+        (negative == yes) {
+            out js.opposite(value)
+        }
+        out value
+    }
+}

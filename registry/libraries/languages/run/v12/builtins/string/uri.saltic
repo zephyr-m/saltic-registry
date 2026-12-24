@@ -1,0 +1,294 @@
+-- uri — функции URI глобального объекта V12 (ES5.1 §15.1.3): encodeURI и
+-- encodeURIComponent — алгоритм Encode (единицы вне набора — UTF-8 по байтам
+-- «%XY» заглавными; одинокий суррогат — URIError), decodeURI и
+-- decodeURIComponent — алгоритм Decode («%XY» → UTF-8 → кодовая точка; плохой
+-- «%», лишний или неполный байт, длинная запись, суррогат, за U+10FFFF —
+-- URIError; знак из набора reserved остаётся «%XY» как был). Набор: uriReserved
+-- «;/?:@&=+$,», uriUnescaped — латиница, цифры, «-_.!~*'()», и «#» у encodeURI
+-- и decodeURI. Аргумент-объект — ToString через машину («позови и верни»).
+--
+-- Uris { kinds, problem, frames, kind_out, value_out }
+--     uri_named(name) -> yes; uri_called(room, name, args) -> итог или NeedsCall
+--     uri_resumed(room, got) -> итог; frame_dropped()
+-- Внутри: kept_set(name) -> единицы, что не трогаются; encoded(units, keep) /
+--     decoded(units, reserved) -> единицы или URIError; hex_of(u) -> 0…15 или -1;
+--     percent(byte) -> «%XY» единицами; byte_at(units, k) -> байт «%XY» с места k;
+--     finished_uri(name, text) -> строка JS
+
+use core.group
+use matter.datum
+use matter.strand
+
+NAMES = [
+    "encodeURI",
+    "encodeURIComponent",
+    "decodeURI",
+    "decodeURIComponent"
+]
+RESERVED = ";/?:@&=+$,"
+MARKS = "-_.!~*'()"
+HASH = "#"
+PERCENT = 37
+HIGH_FROM = 55296
+LOW_FROM = 56320
+LOW_TO = 57343
+SURROGATE_BASE = 65536
+TOP = 1114111
+
+Uris = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    problem = "",
+    frames = [],
+    kind_out = "string",
+    value_out = datum.Value {}
+
+    skill uri_named(name) {
+        out group.contains(NAMES, name)
+    }
+
+    skill kept_set(name) {
+        @reserved = weaving.woven(RESERVED)
+        @hash = weaving.woven(HASH)
+        (name == "decodeURIComponent") {
+            out []
+        }
+        (name == "decodeURI") {
+            out group.concat(reserved.units, hash.units)
+        }
+        @marks = weaving.woven(MARKS)
+        @kept = marks.units
+        drum (26) {
+            kept = group.add(group.add(kept, 65 + beat), 97 + beat)
+        }
+        drum (10) {
+            kept = group.add(kept, 48 + beat)
+        }
+        (name == "encodeURI") {
+            kept = group.concat(group.concat(kept, reserved.units), hash.units)
+        }
+        out kept
+    }
+
+    skill uri_called(room, name, args) {
+        @given = kinds.argument_at(args, 0)
+        (given.kind == datum.Kind.OBJECT) {
+            frames = group.add(frames, name)
+            value_out = kinds.copied(given)
+            out error.NeedsCall
+        }
+        @text = kinds.as_words(given)
+        out finished_uri(name, text)
+    }
+
+    skill uri_resumed(room, got) {
+        @name = group.get(frames, group.count(frames) - 1)
+        frame_dropped()
+        out finished_uri(name, got.words)
+    }
+
+    skill frame_dropped() {
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        out none
+    }
+
+    skill finished_uri(name, text) {
+        @set = kept_set(name)
+        @units = []
+        @encoding = ((name == "encodeURI") ○○ (name == "encodeURIComponent"))
+        (encoding == yes) {
+            units = encoded(text.units, set)
+        }
+        (encoding == no) {
+            units = decoded(text.units, set)
+        }
+        out kinds.words_of(strand.Strand {
+            units = units
+        })
+    }
+
+    skill percent(byte) {
+        @high = byte / 16
+        @low = byte - high * 16
+        @high_code = 48 + high
+        (high > 9) {
+            high_code = 55 + high
+        }
+        @low_code = 48 + low
+        (low > 9) {
+            low_code = 55 + low
+        }
+        out [PERCENT, high_code, low_code]
+    }
+
+    skill encoded(units, keep) {
+        @made = []
+        @size = group.count(units)
+        @k = 0
+        drum (size) {
+            (k >= size) {
+                leave
+            }
+            @c = group.get(units, k)
+            (group.contains(keep, c) == yes) {
+                made = group.add(made, c)
+                k = k + 1
+            }
+            (group.contains(keep, c) == no) {
+                @v = c
+                @lone_low = ((c >= LOW_FROM) ○ (c <= LOW_TO))
+                (lone_low == yes) {
+                    problem = "encodeURI: одинокая младшая половина суррогатной пары"
+                    out error.URIError
+                }
+                ((c >= HIGH_FROM) ○ (c < LOW_FROM)) {
+                    (k + 1 >= size) {
+                        problem = "encodeURI: старшая половина суррогатной пары без младшей"
+                        out error.URIError
+                    }
+                    @pair = group.get(units, k + 1)
+                    (((pair >= LOW_FROM) ○ (pair <= LOW_TO)) == no) {
+                        problem = "encodeURI: старшая половина суррогатной пары без младшей"
+                        out error.URIError
+                    }
+                    v = (c - HIGH_FROM) * 1024 + (pair - LOW_FROM) + SURROGATE_BASE
+                    k = k + 1
+                }
+                @bytes = []
+                pick {
+                    (v < 128) {
+                        bytes = [v]
+                    }
+                    (v < 2048) {
+                        bytes = [192 + v / 64, 128 + v % 64]
+                    }
+                    (v < SURROGATE_BASE) {
+                        bytes = [224 + v / 4096, 128 + v / 64 % 64, 128 + v % 64]
+                    }
+                    {
+                        bytes = [240 + v / 262144, 128 + v / 4096 % 64, 128 + v / 64 % 64, 128 + v % 64]
+                    }
+                }
+                drum (bytes) {
+                    @escape = percent(group.get(bytes, beat))
+                    made = group.concat(made, escape)
+                }
+                k = k + 1
+            }
+        }
+        out made
+    }
+
+    skill hex_of(u) {
+        ((u >= 48) ○ (u <= 57)) {
+            out u - 48
+        }
+        ((u >= 65) ○ (u <= 70)) {
+            out u - 55
+        }
+        ((u >= 97) ○ (u <= 102)) {
+            out u - 87
+        }
+        out -1
+    }
+
+    skill byte_at(units, k) {
+        @size = group.count(units)
+        @reach = ((k + 2) < size)
+        (reach == no) {
+            problem = "decodeURI: после «%» нужны две шестнадцатеричные цифры"
+            out error.URIError
+        }
+        @mark = group.get(units, k)
+        ((mark == PERCENT) == no) {
+            problem = "decodeURI: ждали «%» продолжения UTF-8"
+            out error.URIError
+        }
+        @high = hex_of(group.get(units, k + 1))
+        @low = hex_of(group.get(units, k + 2))
+        (((high < 0) ○○ (low < 0)) == yes) {
+            problem = "decodeURI: после «%» нужны две шестнадцатеричные цифры"
+            out error.URIError
+        }
+        out high * 16 + low
+    }
+
+    skill decoded(units, reserved) {
+        @made = []
+        @size = group.count(units)
+        @k = 0
+        drum (size) {
+            (k >= size) {
+                leave
+            }
+            @c = group.get(units, k)
+            ((c == PERCENT) == no) {
+                made = group.add(made, c)
+                k = k + 1
+            }
+            (c == PERCENT) {
+                @start = k
+                @b = byte_at(units, k)
+                k = k + 3
+                (b < 128) {
+                    (group.contains(reserved, b) == yes) {
+                        made = group.concat(made, group.slice(units, start, k))
+                    }
+                    (group.contains(reserved, b) == no) {
+                        made = group.add(made, b)
+                    }
+                }
+                (b >= 128) {
+                    @n = 1
+                    @v = 0
+                    pick {
+                        (b >= 248) {
+                            n = 5
+                        }
+                        (b >= 240) {
+                            n = 4
+                            v = b - 240
+                        }
+                        (b >= 224) {
+                            n = 3
+                            v = b - 224
+                        }
+                        (b >= 192) {
+                            n = 2
+                            v = b - 192
+                        }
+                    }
+                    (((n == 1) ○○ (n > 4)) == yes) {
+                        problem = "decodeURI: байт {b} не начинает знак UTF-8"
+                        out error.URIError
+                    }
+                    drum (n - 1) {
+                        @next = byte_at(units, k)
+                        (((next < 128) ○○ (next >= 192)) == yes) {
+                            problem = "decodeURI: байт {next} — не продолжение UTF-8"
+                            out error.URIError
+                        }
+                        v = v * 64 + (next - 128)
+                        k = k + 3
+                    }
+                    @overlong = (((n == 2) ○ (v < 128)) ○○ (((n == 3) ○ (v < 2048)) ○○ ((n == 4) ○ (v < SURROGATE_BASE))))
+                    @surrogate = ((v >= HIGH_FROM) ○ (v <= LOW_TO))
+                    (((overlong ○○ surrogate) ○○ (v > TOP)) == yes) {
+                        problem = "decodeURI: недопустимая запись UTF-8 (длинная, суррогат или за U+10FFFF)"
+                        out error.URIError
+                    }
+                    (v < SURROGATE_BASE) {
+                        made = group.add(made, v)
+                    }
+                    (v >= SURROGATE_BASE) {
+                        @offset = v - SURROGATE_BASE
+                        @high_half = offset / 1024 + HIGH_FROM
+                        @low_half = offset % 1024 + LOW_FROM
+                        made = group.add(group.add(made, high_half), low_half)
+                    }
+                }
+            }
+        }
+        out made
+    }
+}

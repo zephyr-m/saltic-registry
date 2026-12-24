@@ -4,7 +4,8 @@
 -- Object и Object.prototype, errors — ошибки как объекты JS, function —
 -- Function.prototype, array (+ arraylike, array_walks, array_sort) — Array и
 -- все методы ES5, string (+ string_methods) — String, number (+ boolean,
--- number_text) — Number и Boolean, math — Math, errors — Error и шесть родных, json (+ writing) — JSON; дальше — date, globals. Глобальный eval
+-- number_text, globals) — Number, Boolean, isNaN и parse*, string (+ uri) — и функции URI,
+-- math — Math, errors — Error и шесть родных, json (+ writing) — JSON; дальше — date. Глобальный eval
 -- — родной, исполняет машина (runner.eval_run).
 --
 -- Builtins { kinds, weaving, js, problem, shape, objects, failures } —
@@ -37,8 +38,10 @@ use builtins.array
 use builtins.array.array_walks
 use builtins.array.array_sort
 use builtins.string
+use builtins.string.uri
 use builtins.number
 use builtins.number.boolean
+use builtins.number.globals
 use builtins.math
 use builtins.json
 
@@ -66,6 +69,8 @@ Builtins = Box {
     strings = string.Strings {},
     figures = number.Figures {},
     truths = boolean.Truths {},
+    numerals = globals.Globals {},
+    addresses = uri.Uris {},
     maths = math.Maths {},
     jsons = json.Jsons {},
     number_shape = -1,
@@ -180,6 +185,14 @@ Builtins = Box {
         room.put_hidden(global, weaving.woven("JSON"), kinds.handle_of(notation))
         planted(room, notation, "parse", "JSON.parse")
         planted(room, notation, "stringify", "JSON.stringify")
+        drum (globals.NAMES) {
+            @global_name = group.get(globals.NAMES, beat)
+            planted(room, global, global_name, global_name)
+        }
+        drum (uri.NAMES) {
+            @uri_name = group.get(uri.NAMES, beat)
+            planted(room, global, uri_name, uri_name)
+        }
         planted(room, global, "eval", "eval")
         @maker_function = planted(room, global, "Function", "Function")
         room.put_hidden(maker_function, weaving.woven("prototype"), kinds.handle_of(function_shape))
@@ -272,6 +285,30 @@ Builtins = Box {
         (str.starts_with(name, "JSON.") == yes) {
             @made = jsons.json_called(room, name, args, shape, array_shape) rescue |err| {
                 problem = jsons.problem
+                out err
+            }
+            out made
+        }
+        (addresses.uri_named(name) == yes) {
+            @made = addresses.uri_called(room, name, args) rescue |err| {
+                (err == error.NeedsCall) {
+                    request_taken(addresses.kind_out, receiver, receiver, [], addresses.value_out)
+                    waiting = group.add(waiting, "uri")
+                    out error.NeedsCall
+                }
+                problem = addresses.problem
+                out err
+            }
+            out made
+        }
+        (numerals.global_named(name) == yes) {
+            @made = numerals.global_called(room, name, args) rescue |err| {
+                (err == error.NeedsCall) {
+                    request_taken(numerals.kind_out, receiver, receiver, [], numerals.value_out)
+                    waiting = group.add(waiting, "global")
+                    out error.NeedsCall
+                }
+                problem = numerals.problem
                 out err
             }
             out made
@@ -412,6 +449,29 @@ Builtins = Box {
             answer = made
             out none
         }
+        (kind == "uri") {
+            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+            @made = addresses.uri_resumed(room, got) rescue |err| {
+                problem = addresses.problem
+                out err
+            }
+            answer = made
+            out none
+        }
+        (kind == "global") {
+            @made = numerals.global_resumed(room, got) rescue |err| {
+                (err == error.NeedsCall) {
+                    request_taken(numerals.kind_out, got, got, [], numerals.value_out)
+                    out error.NeedsCall
+                }
+                waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+                problem = numerals.problem
+                out err
+            }
+            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+            answer = made
+            out none
+        }
         (kind == "error") {
             waiting = group.slice(waiting, 0, group.count(waiting) - 1)
             answer = failures.error_resumed(room, got)
@@ -497,6 +557,12 @@ Builtins = Box {
             }
             (kind == "error") {
                 failures.frame_dropped()
+            }
+            (kind == "global") {
+                numerals.frame_dropped()
+            }
+            (kind == "uri") {
+                addresses.frame_dropped()
             }
             (kind == "number") {
                 figures.frame_dropped()
