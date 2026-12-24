@@ -2,10 +2,12 @@
 -- Пробелы, переводы строк и комментарии пропускает (что пробел и что конец строки
 -- ES5 — знает spacing: Zs, NBSP, BOM, U+2028, U+2029), но помнит перевод строки
 -- перед токеном (ASI). Главная хитрость JS — «/»: деление или регулярка
--- решается по предыдущему токену (regex_allowed). Байт ≥ 128 в имени считается
+-- решается по предыдущему токену (regex_allowed). Шаблон ES2015 (§11.8.6): `…${ — кусок
+-- TEMPLATE, стек holes помнит глубину «{», и «}» этой глубины продолжает шаблон
+-- (quoted(125)); перевод строки внутри — часть значения (CR LF — LF). Байт ≥ 128 в имени считается
 -- буквой Unicode (точная таблица ID_Start — позже).
 --
--- Lexer { source, at, line, fresh, tokens, problem } — текст, место, строка,
+-- Lexer { source, at, line, fresh, tokens, problem, curly, holes } — текст, место, строка,
 --     перевод строки перед следующим токеном, готовые токены, что не так
 --     read(source) -> группа token.Token (последний — END); ошибка в тексте —
 --         BadSource, причина и строка — в problem
@@ -42,6 +44,8 @@ Lexer = Box {
     fresh = no,
     tokens = [],
     problem = "",
+    curly = 0,
+    holes = [],
     digits = Parse {},
     text_ops = Text {},
     gaps = Spacing {},
@@ -54,6 +58,8 @@ Lexer = Box {
         fresh = no
         tokens = []
         problem = ""
+        curly = 0
+        holes = []
         drum (str.bytes(source) + 1) {
             skipped()
             (at >= str.bytes(source)) {
@@ -70,7 +76,7 @@ Lexer = Box {
                 (((c == 46) ○ (decimal_byte(octet(at + 1)) == yes)) == yes) {
                     numeric_token()
                 }
-                (((c == 34) ○○ (c == 39)) == yes) {
+                ((((c == 34) ○○ (c == 39)) ○○ (c == 96)) == yes) {
                     quoted(c)
                 }
                 (((c == 47) ○ (regex_allowed() == yes)) == yes) {
@@ -271,18 +277,47 @@ Lexer = Box {
     skill quoted(quote) {
         @from = at
         @units = []
+        @template = ((quote == 96) ○○ (quote == 125))
         at = at + 1
         drum (str.bytes(source) - at + 1) {
             @c = octet(at)
+            @opening = ((template == yes) ○ ((c == 36) ○ (octet(at + 1) == 123)))
+            @ending = ((template == yes) ○ (c == 96))
+            @broken = (((c == 10) ○○ (c == 13)) ○ (template == yes))
             pick {
-                (c == quote) {
+                (opening == yes) {
+                    at = at + 2
+                    holes = group.add(holes, curly)
+                    out taken(token.Kind.TEMPLATE, from, units)
+                }
+                (ending == yes) {
+                    at = at + 1
+                    out taken(token.Kind.TEMPLATE, from, units)
+                }
+                (((c == quote) ○ (template == no)) == yes) {
                     at = at + 1
                     out taken(token.Kind.STRING, from, units)
+                }
+                (broken == yes) {
+                    @pair = ((c == 13) ○ (octet(at + 1) == 10))
+                    at = at + 1
+                    (pair == yes) {
+                        at = at + 1
+                    }
+                    line = line + 1
+                    units = group.add(units, 10)
                 }
                 (((c == 10) ○○ (c == 13)) ○○ (c < 0)) {
                     out failed("строка не закрыта")
                 }
                 (c == 92) {
+                    (template == yes) {
+                        @digit = decimal_byte(octet(at + 1))
+                        @zero_alone = ((octet(at + 1) == 48) ○ (decimal_byte(octet(at + 2)) == no))
+                        (((digit == yes) ○ (zero_alone == no)) == yes) {
+                            out failed("в шаблоне нет восьмеричных экранов")
+                        }
+                    }
                     units = group.concat(units, escape())
                 }
                 (c < 128) {
@@ -382,6 +417,9 @@ Lexer = Box {
             (last.kind == token.Kind.PUNCT) {
                 out (group.contains([")", "]", "\}"], last.text) == no)
             }
+            (last.kind == token.Kind.TEMPLATE) {
+                out str.ends_with(last.text, "$\{")
+            }
         }
         out no
     }
@@ -427,6 +465,21 @@ Lexer = Box {
 
     skill sign() {
         @from = at
+        @brace = octet(at)
+        @resumed = no
+        ((brace == 125) ○ (group.count(holes) > 0)) {
+            resumed = (group.get(holes, group.count(holes) - 1) == curly)
+        }
+        (resumed == yes) {
+            holes = group.slice(holes, 0, group.count(holes) - 1)
+            out quoted(125)
+        }
+        (brace == 123) {
+            curly = curly + 1
+        }
+        (brace == 125) {
+            curly = curly - 1
+        }
         drum ([FOUR, THREE, TWO]) {
             @size = 4 - beat
             @piece = str.slice(source, at, at + size) rescue |err| { "" }
