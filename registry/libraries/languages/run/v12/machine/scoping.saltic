@@ -5,7 +5,8 @@
 -- повторов), ++ и --. Состояние машины не трогает: комнату (heap.Heap) и
 -- окружения получает параметрами; отказ — ошибка, причина — в problem.
 --
--- with: окружение с bound отсылает поиск к объекту (from_with).
+-- with: окружение с bound отсылает поиск к объекту (from_with). Блок ES2015 (lexicals): чтение
+-- и запись привязки в мёртвой зоне — ReferenceError, запись в const — TypeError.
 -- Scoping { kinds, weaving, js, problem, pending, holder_now, from_with,
 --     string_shape, number_shape, boolean_shape } — свойства простых — из их
 --     прототипов (shape_property);
@@ -33,6 +34,7 @@ use core.group
 use matter.datum
 use matter.strand
 use matter.numeric
+use machine.lexical
 
 ENGINE_MARK = 37
 
@@ -46,7 +48,8 @@ Scoping = Box {
     from_with = no,
     string_shape = -1,
     number_shape = -1,
-    boolean_shape = -1
+    boolean_shape = -1,
+    lexicals = lexical.Lexicals {}
 
     skill is_engine(name) {
         out (weaving.unit_at(name, 0) == ENGINE_MARK)
@@ -98,7 +101,13 @@ Scoping = Box {
             out error.ReferenceError
         }
         holder_now = found
-        out fetched(room, kinds.handle_of(found), name)
+        @seen = fetched(room, kinds.handle_of(found), name)
+        (seen.kind == datum.Kind.HOLE) {
+            @text = weaving.unwoven(name)
+            problem = "{text}: обращение до объявления (let / const)"
+            out error.ReferenceError
+        }
+        out seen
     }
 
     skill assigned_name(room, scope, global, name, v, strict) {
@@ -116,6 +125,18 @@ Scoping = Box {
             found = global
         }
         holder_now = found
+        (lexicals.is_lexical(room, found) == yes) {
+            @kept = room.own(found, name)
+            @text = weaving.unwoven(name)
+            (kept.kind == datum.Kind.HOLE) {
+                problem = "{text}: присваивание до объявления (let / const)"
+                out error.ReferenceError
+            }
+            (room.writable(found, name) == no) {
+                problem = "{text}: присваивание константе"
+                out error.TypeError
+            }
+        }
         member_set(room, kinds.handle_of(found), name, v, strict)
         out none
     }

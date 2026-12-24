@@ -1,5 +1,5 @@
 -- statements — инструкции ES5 (ECMA-262 §12–§13): по первому слову — блок,
--- var, function, if, while, do, for и for-in, continue, break, return, throw,
+-- var (и let / const ES2015), function, if, while, do, for и for-in, continue, break, return, throw,
 -- try, switch, with, debugger, метка, выражение. После return, break,
 -- continue и throw перевод строки сам ставит «;». Выражения разбирает
 -- expressions; курсор (cursor.Cursor) приходит параметром flow.
@@ -9,7 +9,10 @@
 --     function_of(flow, kind) — после слова function (или имени get / set):
 --         "function" (объявление, имя обязательно) или
 --         "lambda" (выражение) с детьми "params" и "block"
--- Внутри: declared(flow, no_in) — var (no_in — в начале for); looped(flow) —
+-- Внутри: declarations_of(flow, no_in, word) — var -> "var"; let / const (ES2015 §13.3.1) ->
+--     "lexical" с text let или const (const без значения — ошибка, кроме for-in); no_in —
+--     в начале for; body_of(flow) — тело if, while, do, for, with, метки: let / const там —
+--     ранняя ошибка (Statement, не StatementListItem, ES2015 §13); looped(flow) —
 --     for и for-in; tried(flow) — try; switched(flow) — switch; jumped(flow,
 --     word) — continue / break; returned(flow) — return
 
@@ -35,9 +38,9 @@ Statements = Box {
         }
         (here.kind == token.Kind.KEYWORD) {
             pick {
-                (word == "var") {
+                (((word == "var") ○○ (word == "let")) ○○ (word == "const")) {
                     flow.next()
-                    @list = declared(flow, no)
+                    @list = declarations_of(flow, no, word)
                     flow.finished()
                     out list
                 }
@@ -50,10 +53,10 @@ Statements = Box {
                     flow.required("(")
                     @test = forms.phrase(flow, no)
                     flow.required(")")
-                    @then = sentence(flow)
+                    @then = body_of(flow)
                     (flow.is(token.Kind.KEYWORD, "else") == yes) {
                         flow.next()
-                        @other = sentence(flow)
+                        @other = body_of(flow)
                         out flow.noded("if", "", [test, then, other])
                     }
                     out flow.noded("if", "", [test, then])
@@ -63,12 +66,12 @@ Statements = Box {
                     flow.required("(")
                     @test = forms.phrase(flow, no)
                     flow.required(")")
-                    @body = sentence(flow)
+                    @body = body_of(flow)
                     out flow.noded("while", "", [test, body])
                 }
                 (word == "do") {
                     flow.next()
-                    @body = sentence(flow)
+                    @body = body_of(flow)
                     (flow.is(token.Kind.KEYWORD, "while") == no) {
                         out flow.failed("после do ожидалось while")
                     }
@@ -111,7 +114,7 @@ Statements = Box {
                     flow.required("(")
                     @scope = forms.phrase(flow, no)
                     flow.required(")")
-                    @body = sentence(flow)
+                    @body = body_of(flow)
                     out flow.noded("with", "", [scope, body])
                 }
                 (word == "debugger") {
@@ -124,7 +127,7 @@ Statements = Box {
         ((here.kind == token.Kind.NAME) ○ ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (flow.ahead_text(1) == ":"))) {
             flow.next()
             flow.next()
-            @body = sentence(flow)
+            @body = body_of(flow)
             out flow.noded("label", word, [body])
         }
         @value = forms.phrase(flow, no)
@@ -173,17 +176,30 @@ Statements = Box {
         out flow.noded("block", "", body)
     }
 
-    skill declared(flow, no_in) {
+    skill body_of(flow) {
+        @made = sentence(flow)
+        (made.kind == "lexical") {
+            out flow.failed("{made.text} нельзя телом инструкции — только в блоке")
+        }
+        out made
+    }
+
+    skill declarations_of(flow, no_in, word) {
         @items = []
         drum (group.count(flow.tokens)) {
             @here = flow.next()
             ((here.kind == token.Kind.NAME) == no) {
-                out flow.failed("после var ожидалось имя")
+                out flow.failed("после {word} ожидалось имя")
             }
             @value = []
             (flow.is(token.Kind.PUNCT, "=") == yes) {
                 flow.next()
                 value = [forms.assigned(flow, no_in)]
+            }
+            @bare = ((word == "const") ○ (group.count(value) == 0))
+            @head = ((no_in == yes) ○ (flow.is(token.Kind.KEYWORD, "in") == yes))
+            (((bare == yes) ○ (head == no)) == yes) {
+                out flow.failed("const {here.text} без значения")
             }
             items = group.add(items, flow.noded("let", here.text, value))
             (flow.is(token.Kind.PUNCT, ",") == no) {
@@ -191,7 +207,10 @@ Statements = Box {
             }
             flow.next()
         }
-        out flow.noded("var", "", items)
+        (word == "var") {
+            out flow.noded("var", "", items)
+        }
+        out flow.noded("lexical", word, items)
     }
 
     skill looped(flow) {
@@ -199,9 +218,15 @@ Statements = Box {
         flow.required("(")
         @start = flow.noded("empty", "", [])
         (flow.is(token.Kind.PUNCT, ";") == no) {
-            (flow.is(token.Kind.KEYWORD, "var") == yes) {
+            @opening = flow.current()
+            @word = opening.text
+            @declaring = (opening.kind == token.Kind.KEYWORD)
+            (declaring == yes) {
+                declaring = (((word == "var") ○○ (word == "let")) ○○ (word == "const"))
+            }
+            (declaring == yes) {
                 flow.next()
-                start = declared(flow, yes)
+                start = declarations_of(flow, yes, word)
             }
             (start.kind == "empty") {
                 start = forms.phrase(flow, yes)
@@ -211,7 +236,7 @@ Statements = Box {
             flow.next()
             @source = forms.phrase(flow, no)
             flow.required(")")
-            @body = sentence(flow)
+            @body = body_of(flow)
             out flow.noded("forin", "", [start, source, body])
         }
         flow.required(";")
@@ -225,7 +250,7 @@ Statements = Box {
             step = forms.phrase(flow, no)
         }
         flow.required(")")
-        @body = sentence(flow)
+        @body = body_of(flow)
         out flow.noded("for", "", [start, test, step, body])
     }
 

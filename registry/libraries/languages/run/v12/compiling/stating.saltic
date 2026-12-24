@@ -6,7 +6,9 @@
 -- стражи (Guard) при break / continue / return сами вставляют TRY_EXIT,
 -- CATCH_EXIT и копию finally (у Box один хозяин — узел копируем). Итог
 -- программы — значение последней инструкции-выражения (RESULT). with —
--- WITH_ENTER (окружение-переходник к объекту) и страж «catch» на выход.
+-- WITH_ENTER (окружение-переходник к объекту) и страж «catch» на выход. let / const
+-- (ES2015): блок, for (let;;) и for (let x in o) — своё окружение (blocks), тот же страж
+-- «catch»; у for — копия окружения на каждый виток (BLOCK_RENEW), у for-in — новое.
 --
 -- Guard { kind, finale, has_finale } — страж: "try" или "catch" и его finally
 -- Loop { label, switching, breaks, continues, guarded } — метка, это switch
@@ -28,6 +30,7 @@ use core.group
 use compiling.opcode
 use compiling.bytecode
 use compiling.expressing
+use compiling.blocks
 use syntax.node
 use matter.datum
 use matter.numeric
@@ -49,6 +52,7 @@ Loop = Box {
 
 Stating = Box {
     forms = Expressing {},
+    scopes = Blocks {},
     weaving = strand.Strands {},
     js = numeric.Numbers {},
     kinds = datum.Values {},
@@ -141,12 +145,24 @@ Stating = Box {
                 forms.compiled(code, group.get(tree.items, 0))
                 code.emitted(opcode.Op.RESULT, 0, 0)
             }
-            (kind == "var") {
+            (((kind == "var") ○○ (kind == "lexical")) == yes) {
                 declared(code, tree)
             }
             (kind == "block") {
+                @scoped = scopes.block_opened(code, tree.items) rescue |err| {
+                    out syntax_said(scopes.problem)
+                }
+                (scoped == yes) {
+                    guards = group.add(guards, Guard {
+                        kind = "catch"
+                    })
+                }
                 drum (tree.items) {
                     stated(code, group.get(tree.items, beat))
+                }
+                (scoped == yes) {
+                    guards = group.slice(guards, 0, group.count(guards) - 1)
+                    code.emitted(opcode.Op.CATCH_EXIT, 0, 0)
                 }
             }
             (kind == "if") {
@@ -322,11 +338,22 @@ Stating = Box {
     }
 
     skill declared(code, tree) {
+        @lexical = (tree.kind == "lexical")
         drum (tree.items) {
             @one = group.get(tree.items, beat)
-            (group.count(one.items) > 0) {
+            @slot = forms.name_in(code, one.text)
+            @valued = (group.count(one.items) > 0)
+            (valued == yes) {
                 forms.compiled(code, group.get(one.items, 0))
-                code.emitted(opcode.Op.STORE, forms.name_in(code, one.text), 0)
+            }
+            (lexical == yes) {
+                (valued == no) {
+                    code.emitted(opcode.Op.UNDEFINED, 0, 0)
+                }
+                code.emitted(opcode.Op.LEXICAL_INIT, slot, 0)
+            }
+            (((lexical == no) ○ (valued == yes)) == yes) {
+                code.emitted(opcode.Op.STORE, slot, 0)
                 code.emitted(opcode.Op.POP, 0, 0)
             }
         }
@@ -373,10 +400,22 @@ Stating = Box {
         @start_part = group.get(tree.items, 0)
         @test = group.get(tree.items, 1)
         @step = group.get(tree.items, 2)
-        (start_part.kind == "var") {
+        @renewed = scopes.block_opened(code, [start_part]) rescue |err| {
+            out syntax_said(scopes.problem)
+        }
+        (renewed == yes) {
+            guards = group.add(guards, Guard {
+                kind = "catch"
+            })
+        }
+        @declaring = ((start_part.kind == "var") ○○ (start_part.kind == "lexical"))
+        (declaring == yes) {
             declared(code, start_part)
         }
-        (((start_part.kind == "var") ○○ (start_part.kind == "empty")) == no) {
+        (renewed == yes) {
+            code.emitted(opcode.Op.BLOCK_RENEW, 0, 0)
+        }
+        (((declaring == yes) ○○ (start_part.kind == "empty")) == no) {
             forms.compiled(code, start_part)
             code.emitted(opcode.Op.POP, 0, 0)
         }
@@ -389,6 +428,9 @@ Stating = Box {
         opened(no)
         stated(code, group.get(tree.items, 3))
         @resume = code.here()
+        (renewed == yes) {
+            code.emitted(opcode.Op.BLOCK_RENEW, 0, 0)
+        }
         ((step.kind == "empty") == no) {
             forms.compiled(code, step)
             code.emitted(opcode.Op.POP, 0, 0)
@@ -397,7 +439,12 @@ Stating = Box {
         (exit >= 0) {
             code.patched(exit, code.here())
         }
-        out closed(code, resume)
+        closed(code, resume)
+        (renewed == yes) {
+            guards = group.slice(guards, 0, group.count(guards) - 1)
+            code.emitted(opcode.Op.CATCH_EXIT, 0, 0)
+        }
+        out none
     }
 
     skill looped_in(code, tree) {
@@ -406,13 +453,16 @@ Stating = Box {
         @index = forms.name_in(code, "%i{hidden}")
         @left = group.get(tree.items, 0)
         @target = left.text
+        @lexical_left = (left.kind == "lexical")
         (left.kind == "var") {
             declared(code, left)
+        }
+        (((left.kind == "var") ○○ (lexical_left == yes)) == yes) {
             @first = group.get(left.items, 0)
             target = first.text
         }
         @member_left = ((left.kind == "member") ○○ (left.kind == "index"))
-        @named_left = ((left.kind == "var") ○○ (left.kind == "name"))
+        @named_left = (((left.kind == "var") ○○ (left.kind == "name")) ○○ (lexical_left == yes))
         (((named_left == yes) ○○ (member_left == yes)) == no) {
             forms.problem = "не сделано: for-in с левой частью «{left.kind}» (годится var, имя, a.b и a[b])"
             out error.Unsupported
@@ -452,14 +502,35 @@ Stating = Box {
         (member_left == yes) {
             code.emitted(opcode.Op.SET, 0, 0)
         }
-        (named_left == yes) {
+        @stored = ((named_left == yes) ○ (lexical_left == no))
+        (stored == yes) {
             code.emitted(opcode.Op.STORE, slot, 0)
         }
-        code.emitted(opcode.Op.POP, 0, 0)
+        (lexical_left == yes) {
+            @constant = 0
+            (left.text == "const") {
+                constant = 1
+            }
+            code.emitted(opcode.Op.BLOCK_ENTER, 0, 0)
+            code.emitted(opcode.Op.LEXICAL, slot, constant)
+            code.emitted(opcode.Op.LEXICAL_INIT, slot, 0)
+        }
+        (lexical_left == no) {
+            code.emitted(opcode.Op.POP, 0, 0)
+        }
         code.emitted(opcode.Op.UPDATE_NAME, index, 1)
         code.emitted(opcode.Op.POP, 0, 0)
         opened(no)
+        (lexical_left == yes) {
+            guards = group.add(guards, Guard {
+                kind = "catch"
+            })
+        }
         stated(code, group.get(tree.items, 2))
+        (lexical_left == yes) {
+            guards = group.slice(guards, 0, group.count(guards) - 1)
+            code.emitted(opcode.Op.CATCH_EXIT, 0, 0)
+        }
         code.emitted(opcode.Op.JUMP, start, 0)
         code.patched(exit, code.here())
         out closed(code, start)

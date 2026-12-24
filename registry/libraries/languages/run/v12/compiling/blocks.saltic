@@ -1,0 +1,73 @@
+-- blocks — лексические окружения ES2015 (§8.1, §13.2.14 BlockDeclarationInstantiation)
+-- в коде V12: у списка инструкций с let / const — своё окружение (BLOCK_ENTER), каждое
+-- имя — привязка в мёртвой зоне (LEXICAL a b: b = 1 у const), значение даёт само
+-- объявление (LEXICAL_INIT у stating). Выход — CATCH_EXIT (тот же «выйти в
+-- родительское окружение», что у catch и with; страж «catch» — у stating). Повтор
+-- имени в одном окружении и let / const рядом с var того же имени — ранняя ошибка.
+--
+-- Blocks { weaving, problem }
+--     lexical_names(items) -> группа [имя, const?] объявлений списка; BadSyntax
+--     block_opened(code, items) -> yes, если у списка свои let / const (команды
+--         выпущены); BadSyntax
+--     clashed(lexical, names) — BadSyntax, если имя let / const есть среди var-имён
+
+use core.group
+use compiling.opcode
+use matter.strand
+
+Blocks = Box {
+    weaving = strand.Strands {},
+    problem = ""
+
+    skill lexical_names(items) {
+        @found = []
+        @seen = []
+        drum (items) {
+            @item = group.get(items, beat)
+            (item.kind == "lexical") {
+                @constant = (item.text == "const")
+                drum (item.items) {
+                    @one = group.get(item.items, beat)
+                    (group.contains(seen, one.text) == yes) {
+                        problem = "{one.text} уже объявлено в этом блоке"
+                        out error.BadSyntax
+                    }
+                    seen = group.add(seen, one.text)
+                    found = group.add(found, [one.text, constant])
+                }
+            }
+        }
+        out found
+    }
+
+    skill clashed(lexical, names) {
+        drum (lexical) {
+            @pair = group.get(lexical, beat)
+            @name = group.get(pair, 0)
+            (group.contains(names, name) == yes) {
+                problem = "{name} объявлено и через var, и через let / const"
+                out error.BadSyntax
+            }
+        }
+        out none
+    }
+
+    skill block_opened(code, items) {
+        @lexical = lexical_names(items)
+        (group.count(lexical) == 0) {
+            out no
+        }
+        code.emitted(opcode.Op.BLOCK_ENTER, 0, 0)
+        drum (lexical) {
+            @pair = group.get(lexical, beat)
+            @name = weaving.woven(group.get(pair, 0))
+            @slot = code.named(name)
+            @flag = 0
+            (group.get(pair, 1) == yes) {
+                flag = 1
+            }
+            code.emitted(opcode.Op.LEXICAL, slot, flag)
+        }
+        out yes
+    }
+}
