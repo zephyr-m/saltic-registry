@@ -1,0 +1,147 @@
+-- http — клиент HTTP/1.1 поверх TLS 1.3 (решение автора 04.12.2026, путь к
+-- бирже) или без шифрования (secure = no, канал unsealed — http:// к локальным
+-- службам, с http 12): запрос пишет request, ответ собирает reader, канал — tls13.
+-- Соединение живёт между запросами (keep-alive): сервер ответил «Connection:
+-- close» или закрыл — следующий запрос сам откроет новое; закрыл молча, не
+-- прислав ни байта ответа (предел keep-alive у сервера), — переподключение и тот
+-- же запрос ещё раз (с http 12). Сжатие не просим
+-- (Accept-Encoding: identity); HTTP/2, переадресации, куки — нет.
+--
+-- Http { link, bare, secure, parser, writer, host, port, open, heard } — канал Tls13
+--     или unsealed.Unsealed (secure = no), разбор
+--     Reader, запись Request, куда, открыт ли канал
+--     connect(host, port) — имя → адрес, TCP, рукопожатие и удостоверение
+--         сервера (ошибки tls13 и trust — как есть)
+--     get(path, headers) -> response.Response; post(path, headers, body) ->
+--         Response; headers — [[имя, значение]], body — буфер core.bytes
+--     asked(method, path, headers, body) -> Response — любой метод
+--     hang_up() — закрыть канал (close_notify)
+--     ошибки: reader (BadStatus, BadHeader, BadLength, BadChunk), Closed —
+--         сервер закрыл, не дослав ответ
+-- Внутри: exchanged(message) -> ответ на отправленный запрос; heard — пришёл ли
+--     хоть байт; listened() — дочитать кусок из канала в parser; LIMIT — записей TLS
+--     на один ответ
+
+use core.str
+use core.bytes
+use reader
+use request
+use tarantul.tls13
+use unsealed
+
+LIMIT = 100000
+
+Http = Box {
+    link = Tls13 {},
+    bare = Unsealed {},
+    secure = yes,
+    parser = Reader {},
+    writer = Request {},
+    host = "",
+    port = 443,
+    open = no,
+    heard = no
+
+    skill connect(name, number) {
+        host = name
+        port = number
+        parser = Reader {}
+        (secure == no) {
+            bare = Unsealed {}
+            bare.connect(host, port)
+            open = yes
+            out none
+        }
+        link = Tls13 {}
+        link.connect(host, port)
+        open = yes
+    }
+
+    skill get(path, headers) {
+        out asked("GET", path, headers, bytes.new(0))
+    }
+
+    skill post(path, headers, body) {
+        out asked("POST", path, headers, body)
+    }
+
+    skill asked(method, path, headers, body) {
+        (open == no) {
+            connect(host, port)
+        }
+        @message = writer.written(method, host, path, headers, body)
+        @answer = exchanged(message) rescue |err| {
+            (((err == error.Closed) ○ (heard == no)) == no) {
+                out err
+            }
+            connect(host, port)
+            exchanged(message)
+        }
+        @connection = answer.valued("connection") rescue |err| { "" }
+        (str.lower(connection) == "close") {
+            hang_up()
+        }
+        out answer
+    }
+
+    skill exchanged(message) {
+        heard = no
+        (secure == no) {
+            bare.send(message)
+        }
+        (secure == yes) {
+            link.send(message)
+        }
+        drum (LIMIT) {
+            (parser.ready() == yes) {
+                leave
+            }
+            (open == no) {
+                out error.Closed
+            }
+            listened()
+        }
+        out parser.response()
+    }
+
+    skill listened() {
+        (secure == no) {
+            @raw = bare.incoming() rescue |err| {
+                (err == error.Closed) {
+                    parser.stop()
+                    open = no
+                    out none
+                }
+                out err
+            }
+            (bytes.count(raw) > 0) {
+                heard = yes
+            }
+            parser.feed(raw)
+            out none
+        }
+        @piece = link.incoming() rescue |err| {
+            (err == error.Closed) {
+                parser.stop()
+                open = no
+                out none
+            }
+            out err
+        }
+        (bytes.count(piece) > 0) {
+            heard = yes
+        }
+        parser.feed(piece)
+        out none
+    }
+
+    skill hang_up() {
+        ((open == yes) ○ (secure == no)) {
+            bare.close()
+        }
+        ((open == yes) ○ (secure == yes)) {
+            link.close()
+        }
+        open = no
+    }
+}

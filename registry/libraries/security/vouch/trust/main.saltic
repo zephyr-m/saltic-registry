@@ -1,0 +1,255 @@
+-- trust — удостоверение сервера TLS (решение автора 04.12.2026): цепочка до корня
+-- системы (RFC 5280) — имя хоста, сроки у всех, каждый подписан следующим CA,
+-- последний — корнем; строгая (с trust 9): выше листа — только CA с keyCertSign и
+-- pathlen, лист — digitalSignature и serverAuth, если keyUsage / EKU есть;
+-- критическое непонятое — Unsupported. Дети (с trust 12): attestation — подписи
+-- (сертификаты, CertificateVerify, TLS 1.2), ocsp — приложенный ответ OCSP.
+-- DER — x509, PEM — base64, «сейчас» — core.time.
+--
+-- Trust { roots, missing, voice } — разобранные корни; критическое, которого не
+--     понимаем; voice — attestation.Attestation (voice.missing — OID, кривая, схема)
+--     load(path) -> сколько корней прочитано из PEM (ca-certificates.crt)
+--     anchored(der) — добавить свой корень (проверки, локальный сервер)
+--     attested(der, scheme, signature, data), spoken(der, scheme, signature,
+--         hashed) — подписи (attestation.attested / spoken)
+--     vouched(chain, host, now) -> yes — цепочка DER (первым — сервер) ведёт к
+--         корню (now — «ГГГГММДДЧЧММССZ»); хост-адрес IP — по адресам (x509 6);
+--         WrongHost, Expired, BadUsage (лист), BadChain (подпись, не CA, keyUsage,
+--         pathlen), UntrustedRoot, Unsupported, DistrustedCaKey (центр на P-256)
+--     standing(chain, answer, now) -> статус отзыва листа по OCSPResponse из
+--         рукопожатия (издатель — из цепочки или корней): «absent», «refused»,
+--         «good», «unknown»; ошибки ocsp.judged (CertificateRevoked и др.)
+--     instant() -> «сейчас» UTC «ГГГГММДДЧЧММССZ» (core.time: today, now, civil)
+-- Внутри: later(a, b) — срок a позже b; strange(one) -> OID критического
+--     непонятого или «»; served(leaf) — правила листа; entitled(one, below) ->
+--     yes, если CA вправе подписывать (keyCertSign, pathlen ≥ below);
+--     distrusted(one, now) -> yes, если ключ центра P-256 и now ≥ DISTRUST_P256
+-- OID_SERVER, OID_ANY — EKU; UNDERSTOOD — понятые расширения; USAGE_* — биты
+--     keyUsage; DEPTH — длина цепочки; DISTRUST_P256 — причина: Chrome с 15.03.2027
+--     не доверяет центрам (промежуточным, корням) на ECDSA P-256; лист на P-256 — можно
+
+use core.str
+use core.time
+use core.bytes
+use core.group
+use core.num
+use io.file
+use attestation
+use ocsp
+use tarantul.x509
+use tarantul.base64
+
+OID_SERVER = "1.3.6.1.5.5.7.3.1"
+OID_ANY = "2.5.29.37.0"
+UNDERSTOOD = ["2.5.29.15", "2.5.29.17", "2.5.29.19", "2.5.29.37"]
+USAGE_SIGN = 128
+USAGE_CA = 4
+DEPTH = 8
+DISTRUST_P256 = "20270315000000Z"
+
+Trust = Box {
+    roots = [],
+    missing = "",
+    parser = X509 {},
+    text = Base64 {},
+    voice = Attestation {},
+    stapling = Ocsp {}
+
+    skill load(path) {
+        @blocks = text.pem_blocks(file.read(path), "CERTIFICATE")
+        @found = []
+        drum (blocks) {
+            @readable = yes
+            @made = parser.certificate(group.get(blocks, beat)) rescue |err| {
+                readable = no
+                x509.Certificate {}
+            }
+            (readable == yes) {
+                found = group.add(found, made)
+            }
+        }
+        roots = group.concat(roots, found)
+        out group.count(found)
+    }
+
+    skill anchored(der) {
+        roots = group.add(roots, parser.certificate(der))
+    }
+
+    skill attested(der, scheme, signature, data) {
+        out voice.attested(der, scheme, signature, data)
+    }
+
+    skill spoken(der, scheme, signature, hashed) {
+        out voice.spoken(der, scheme, signature, hashed)
+    }
+
+    skill instant() {
+        @parts = time.civil(time.today())
+        @seconds = time.now() / 1000
+        @year = group.get(parts, 0)
+        @month = time.two(group.get(parts, 1))
+        @day = time.two(group.get(parts, 2))
+        @hour = time.two(seconds / 3600)
+        @minute = time.two(seconds / 60 % 60)
+        @second = time.two(seconds % 60)
+        out "{year}{month}{day}{hour}{minute}{second}Z"
+    }
+
+    skill later(a, b) {
+        drum (str.bytes(a)) {
+            @left = str.byte(a, beat)
+            @right = str.byte(b, beat)
+            (left > right) {
+                out yes
+            }
+            (left < right) {
+                out no
+            }
+        }
+        out no
+    }
+
+    skill strange(one) {
+        drum (one.critical) {
+            @ident = group.get(one.critical, beat)
+            (group.contains(UNDERSTOOD, ident) == no) {
+                out ident
+            }
+        }
+        out ""
+    }
+
+    skill served(leaf) {
+        @odd = strange(leaf)
+        ((odd == "") == no) {
+            missing = "критическое {odd}"
+            out error.Unsupported
+        }
+        ((leaf.usage >= 0) ○ (num.and(leaf.usage, USAGE_SIGN) == 0)) {
+            out error.BadUsage
+        }
+        (((group.count(leaf.purposes) > 0) ○ (group.contains(leaf.purposes, OID_SERVER) == no)) ○ (group.contains(leaf.purposes, OID_ANY) == no)) {
+            out error.BadUsage
+        }
+        out yes
+    }
+
+    skill entitled(one, below) {
+        ((one.usage >= 0) ○ (num.and(one.usage, USAGE_CA) == 0)) {
+            out no
+        }
+        ((one.path_most >= 0) ○ (below > one.path_most)) {
+            out no
+        }
+        out yes
+    }
+
+    skill distrusted(one, now) {
+        (((one.key_kind == attestation.OID_EC) ○ (one.key_curve == attestation.OID_P256)) == no) {
+            out no
+        }
+        out (later(DISTRUST_P256, now) == no)
+    }
+
+    skill vouched(chain, host, now) {
+        @parsed = []
+        drum (chain) {
+            parsed = group.add(parsed, parser.certificate(group.get(chain, beat)))
+        }
+        ((group.count(parsed) == 0) ○○ (parser.matches(group.get(parsed, 0), host) == no)) {
+            out error.WrongHost
+        }
+        drum (parsed) {
+            @one = group.get(parsed, beat)
+            ((later(one.since, now) == yes) ○○ (later(now, one.until) == yes)) {
+                out error.Expired
+            }
+        }
+        @current = group.get(parsed, 0)
+        served(current)
+        @index = 0
+        @below = 0
+        drum (DEPTH) {
+            drum (roots) {
+                @anchor = group.get(roots, beat)
+                (bytes.same(anchor.subject, current.issuer) == yes) {
+                    (voice.signs(anchor, current) == yes) {
+                        (entitled(anchor, below) == no) {
+                            out error.BadChain
+                        }
+                        (distrusted(anchor, now) == yes) {
+                            out error.DistrustedCaKey
+                        }
+                        out yes
+                    }
+                }
+            }
+            @at = 0 - 1
+            @plain = 0 - 1
+            drum (parsed) {
+                @one = group.get(parsed, beat)
+                ((bytes.same(one.subject, current.issuer) == yes) ○ ((beat == index) == no)) {
+                    ((one.authority == yes) ○ (at < 0)) {
+                        at = beat
+                    }
+                    (plain < 0) {
+                        plain = beat
+                    }
+                }
+            }
+            ((at < 0) ○ (plain >= 0)) {
+                out error.BadChain
+            }
+            (at < 0) {
+                out error.UntrustedRoot
+            }
+            @next = group.get(parsed, at)
+            (voice.signs(next, current) == no) {
+                out error.BadChain
+            }
+            (entitled(next, below) == no) {
+                out error.BadChain
+            }
+            (distrusted(next, now) == yes) {
+                out error.DistrustedCaKey
+            }
+            @odd = strange(next)
+            ((odd == "") == no) {
+                missing = "критическое {odd}"
+                out error.Unsupported
+            }
+            current = next
+            index = at
+            below = below + 1
+        }
+        out error.UntrustedRoot
+    }
+
+    skill standing(chain, answer, now) {
+        (bytes.count(answer) == 0) {
+            out "absent"
+        }
+        @leaf = parser.certificate(group.get(chain, 0))
+        @issuer = x509.Certificate {}
+        @found = no
+        drum (group.count(chain) - 1) {
+            @one = parser.certificate(group.get(chain, beat + 1))
+            ((found == no) ○ (bytes.same(one.subject, leaf.issuer) == yes)) {
+                issuer = one
+                found = yes
+            }
+        }
+        drum (roots) {
+            @anchor = group.get(roots, beat)
+            ((found == no) ○ (bytes.same(anchor.subject, leaf.issuer) == yes)) {
+                issuer = anchor
+                found = yes
+            }
+        }
+        (found == no) {
+            out error.ForeignOcsp
+        }
+        out stapling.judged(leaf, issuer, answer, now)
+    }
+}

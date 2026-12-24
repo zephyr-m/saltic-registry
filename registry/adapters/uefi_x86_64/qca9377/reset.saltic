@@ -1,0 +1,65 @@
+-- reset — холодный и тёплый сброс, как ath10k_pci_qca6174_chip_reset.
+-- Холодный: бит 0 в SOC_GLOBAL_RESET, паузы по 20 мс, потом ждать загрузчик.
+-- Тёплый: перезапуск процессора карты (0x40) и копирующих движков (0x1) в
+-- SOC_RESET_CONTROL, между ними — кольца заново. Перед холодным: bus master,
+-- ASPM выкл. (иначе загрузчик молчит), прерывания погашены и включены (INTx).
+--
+-- cold(chip) -> текст индикатора загрузчика; TargetNotReady
+-- warm(chip) -> текст двух ожиданий загрузчика
+
+use registry.adapters.uefi_x86_64.firmware
+use registry.adapters.uefi_x86_64.qca9377.card
+use registry.adapters.uefi_x86_64.qca9377.rings
+
+GLOBAL_RESET = 524296
+SOC_RESET = 2048
+LF_TIMER = 2128
+CPU_WARM = 64
+ENGINES_RESET = 1
+LF_ENABLE = 4
+COMMAND_MEMORY_MASTER = 6
+LINK_CONTROL = 128
+
+Reset = Box {
+    rings_ops = Rings {},
+    card_ops = card.CardKit {},
+    firmware_ops = Firmware {}
+
+    skill cold(chip) {
+        firmware_ops.write16(chip.config, chip.base, 4, COMMAND_MEMORY_MASTER)
+        @link = firmware_ops.read16(chip.config, chip.base, LINK_CONTROL)
+        firmware_ops.write16(chip.config, chip.base, LINK_CONTROL, link - link % 4)
+        card_ops.card_wake(chip)
+        card_ops.interrupts_off(chip)
+        card_ops.interrupts_on(chip)
+        card_ops.card_put(chip, GLOBAL_RESET, 1)
+        card_ops.stall(chip, 20000)
+        card_ops.card_put(chip, GLOBAL_RESET, 0)
+        card_ops.stall(chip, 20000)
+        out card_ops.wait_loader(chip)
+    }
+
+    skill restart_cpu(chip) {
+        card_ops.card_put(chip, card.FW_INDICATOR, 0)
+        @control = firmware_ops.fw_read32(chip.bar, chip.base, SOC_RESET)
+        out card_ops.change_low(chip, SOC_RESET, card_ops.with_bit(control % firmware.PAGE, CPU_WARM))
+    }
+
+    skill warm(chip) {
+        card_ops.interrupts_off(chip)
+        card_ops.stall(chip, 20000)
+        restart_cpu(chip)
+        rings_ops.prepare(chip)
+        @first = card_ops.wait_loader(chip)
+        @timer = firmware_ops.fw_read32(chip.bar, chip.base, LF_TIMER)
+        card_ops.change_low(chip, LF_TIMER, card_ops.without_bit(timer % firmware.PAGE, LF_ENABLE))
+        @control = firmware_ops.fw_read32(chip.bar, chip.base, SOC_RESET)
+        card_ops.change_low(chip, SOC_RESET, card_ops.with_bit(control % firmware.PAGE, ENGINES_RESET))
+        card_ops.stall(chip, 10000)
+        card_ops.change_low(chip, SOC_RESET, card_ops.without_bit(control % firmware.PAGE, ENGINES_RESET))
+        restart_cpu(chip)
+        rings_ops.prepare(chip)
+        @second = card_ops.wait_loader(chip)
+        out "{first}, потом {second}"
+    }
+}

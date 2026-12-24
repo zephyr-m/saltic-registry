@@ -105,7 +105,7 @@ Saltic.
   когда пальцев больше, точки идут раньше числа, когда меньше — позже, в конце такт;
   после уменьшения числа до такта точки только переставляют середину — без скачка, когда
   Android сдвигает второй палец на место первого.
-- Сырой ввод → изменения: окно Wayland (`адаптер реестра wayland (registry/adapters/linux/wayland/wayland/screen)`,
+- Сырой ввод → изменения: окно Wayland (`адаптер реестра wayland (registry/adapters/linux/wayland/screen)`,
   `way_events`; байты протокола — `wayland/wire (реестр)`), время — из
   событий Wayland. Первая программа на жестах — SalticIDE в Linux (общая часть —
   `soft/development/salticide/`); на жестах и Полигон.
