@@ -1,0 +1,136 @@
+-- tag — тег (WHATWG HTML 13.2.5.6–13.2.5.8, 13.2.5.40): Tag open, End tag open,
+-- Tag name, Self-closing start tag. Имя тега — строчными латиницы, NULL → U+FFFD.
+--
+-- Tag — у всех навыков (input, stage, draft, output): Stream, Automaton, Current,
+--     Emitter
+--     tag_open / end_tag_open / tag_name / self_closing_start_tag — шаг состояния
+
+use core.str
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.tokenizer.letters
+
+Tag = Box {
+    kinds = Letters {}
+
+    skill tag_open(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 33) {
+                stage.to_markup_declaration_open()
+            }
+            (c == 47) {
+                stage.to_end_tag_open()
+            }
+            (kinds.alpha(c) == yes) {
+                draft.started(token.Kind.START_TAG)
+                input.reconsumed()
+                stage.to_tag_name()
+            }
+            (c == 63) {
+                draft.buffer = ""
+                stage.to_processing_instruction_open()
+            }
+            (c < 0) {
+                output.error("eof-before-tag-name")
+                output.character("<")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                output.error("invalid-first-character-of-tag-name")
+                output.character("<")
+                input.reconsumed()
+                stage.to_data()
+            }
+        }
+        out none
+    }
+
+    skill end_tag_open(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (kinds.alpha(c) == yes) {
+                draft.started(token.Kind.END_TAG)
+                input.reconsumed()
+                stage.to_tag_name()
+            }
+            (c == 62) {
+                output.error("missing-end-tag-name")
+                stage.to_data()
+            }
+            (c < 0) {
+                output.error("eof-before-tag-name")
+                output.character("</")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                output.error("invalid-first-character-of-tag-name")
+                draft.started(token.Kind.COMMENT)
+                input.reconsumed()
+                stage.to_bogus_comment()
+            }
+        }
+        out none
+    }
+
+    skill tag_name(input, stage, draft, output) {
+        @c = input.consumed(output)
+        @added = input.letter
+        pick {
+            (kinds.blank(c) == yes) {
+                stage.to_before_attribute_name()
+                out none
+            }
+            (c == 47) {
+                stage.to_self_closing_start_tag()
+                out none
+            }
+            (c == 62) {
+                stage.to_data()
+                @tag = draft.finished()
+                output.emitted(tag)
+                out none
+            }
+            (c < 0) {
+                output.error("eof-in-tag")
+                output.ended()
+                stage.to_end()
+                out none
+            }
+            (kinds.upper(c) == yes) {
+                added = str.from_code(c + 32)
+            }
+            (c == 0) {
+                output.error("unexpected-null-character")
+                added = letters.REPLACEMENT
+            }
+        }
+        @named = str.concat(draft.item.name, added)
+        draft.item.name = named
+        out none
+    }
+
+    skill self_closing_start_tag(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 62) {
+                draft.item.self_closing = yes
+                stage.to_data()
+                @tag = draft.finished()
+                output.emitted(tag)
+            }
+            (c < 0) {
+                output.error("eof-in-tag")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                output.error("unexpected-solidus-in-tag")
+                input.reconsumed()
+                stage.to_before_attribute_name()
+            }
+        }
+        out none
+    }
+}

@@ -1,0 +1,176 @@
+-- doctype — DOCTYPE до идентификаторов (WHATWG HTML 13.2.5.53–13.2.5.56, 13.2.5.68):
+-- DOCTYPE, Before DOCTYPE name, DOCTYPE name, After DOCTYPE name, Bogus DOCTYPE.
+-- После имени «PUBLIC» и «SYSTEM» узнаются без регистра взглядом вперёд с текущего
+-- знака; идентификаторы — в identifier.
+--
+-- Doctype — у всех навыков (input, stage, draft, output): Stream, Automaton, Current,
+--     Emitter
+--     doctype / before_doctype_name / doctype_name / after_doctype_name /
+--     bogus_doctype — шаг состояния
+-- Внутри: quirked(draft, output) — «eof-in-doctype»: force-quirks, токен и конец
+
+use core.str
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.tokenizer.letters
+
+Doctype = Box {
+    kinds = Letters {}
+
+    skill quirked(draft, output) {
+        output.error("eof-in-doctype")
+        draft.item.force_quirks = yes
+        @made = draft.finished()
+        output.emitted(made)
+        output.ended()
+        out none
+    }
+
+    skill doctype(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (kinds.blank(c) == yes) {
+                stage.to_before_doctype_name()
+            }
+            (c == 62) {
+                input.reconsumed()
+                stage.to_before_doctype_name()
+            }
+            (c < 0) {
+                draft.started(token.Kind.DOCTYPE)
+                quirked(draft, output)
+                stage.to_end()
+            }
+            {
+                output.error("missing-whitespace-before-doctype-name")
+                input.reconsumed()
+                stage.to_before_doctype_name()
+            }
+        }
+        out none
+    }
+
+    skill before_doctype_name(input, stage, draft, output) {
+        @c = input.consumed(output)
+        @name = input.letter
+        pick {
+            (kinds.blank(c) == yes) {
+                out none
+            }
+            (c == 62) {
+                output.error("missing-doctype-name")
+                draft.started(token.Kind.DOCTYPE)
+                draft.item.force_quirks = yes
+                stage.to_data()
+                @made = draft.finished()
+                output.emitted(made)
+                out none
+            }
+            (c < 0) {
+                draft.started(token.Kind.DOCTYPE)
+                quirked(draft, output)
+                stage.to_end()
+                out none
+            }
+            (kinds.upper(c) == yes) {
+                name = str.from_code(c + 32)
+            }
+            (c == 0) {
+                output.error("unexpected-null-character")
+                name = letters.REPLACEMENT
+            }
+        }
+        draft.started(token.Kind.DOCTYPE)
+        draft.item.name = name
+        draft.item.has_name = yes
+        stage.to_doctype_name()
+        out none
+    }
+
+    skill doctype_name(input, stage, draft, output) {
+        @c = input.consumed(output)
+        @added = input.letter
+        pick {
+            (kinds.blank(c) == yes) {
+                stage.to_after_doctype_name()
+                out none
+            }
+            (c == 62) {
+                stage.to_data()
+                @made = draft.finished()
+                output.emitted(made)
+                out none
+            }
+            (c < 0) {
+                quirked(draft, output)
+                stage.to_end()
+                out none
+            }
+            (kinds.upper(c) == yes) {
+                added = str.from_code(c + 32)
+            }
+            (c == 0) {
+                output.error("unexpected-null-character")
+                added = letters.REPLACEMENT
+            }
+        }
+        @named = str.concat(draft.item.name, added)
+        draft.item.name = named
+        out none
+    }
+
+    skill after_doctype_name(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (kinds.blank(c) == yes) {
+                out none
+            }
+            (c == 62) {
+                stage.to_data()
+                @made = draft.finished()
+                output.emitted(made)
+                out none
+            }
+            (c < 0) {
+                quirked(draft, output)
+                stage.to_end()
+                out none
+            }
+        }
+        input.reconsumed()
+        pick {
+            (input.ahead("public", yes, output) == yes) {
+                stage.to_after_doctype_public_keyword()
+            }
+            (input.ahead("system", yes, output) == yes) {
+                stage.to_after_doctype_system_keyword()
+            }
+            {
+                output.error("invalid-character-sequence-after-doctype-name")
+                draft.item.force_quirks = yes
+                stage.to_bogus_doctype()
+            }
+        }
+        out none
+    }
+
+    skill bogus_doctype(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 62) {
+                stage.to_data()
+                @made = draft.finished()
+                output.emitted(made)
+            }
+            (c == 0) {
+                output.error("unexpected-null-character")
+            }
+            (c < 0) {
+                @made = draft.finished()
+                output.emitted(made)
+                output.ended()
+                stage.to_end()
+            }
+        }
+        out none
+    }
+}

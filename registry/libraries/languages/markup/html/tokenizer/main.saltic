@@ -1,0 +1,325 @@
+-- tokenizer — токенизатор HTML строго по WHATWG HTML 13.2.5 «Tokenization»: машина
+-- состояний спецификации один в один (state machine transcription, как html5ever и
+-- Servo). Граф состояний — automaton; шаг каждого состояния — навык с его именем у
+-- обработчиков: text/ (текст, сырой текст, сценарий, CDATA), markup/ (теги, атрибуты,
+-- комментарии, DOCTYPE, инструкции обработки), reference/ (ссылки «&…;»). Вход —
+-- stream (нормализация переводов строк, ошибки потока), строимое — current, выход —
+-- emitter. Построения дерева (13.2.6) здесь нет: что ему нужно от токенизатора —
+-- события stage (switch to RCDATA…), draft.foreign («adjusted current node»).
+--
+-- Tokenizer { input, stage, draft, output, … } — поток, машина, строимое, выход;
+--     остальные поля — обработчики состояний
+--     loaded(text) — новый текст; начало — Data state, если не сменить stage
+--     run() -> Emitter { tokens, errors } — крутить машину до END_OF_FILE
+--     stepped() — один шаг текущего состояния
+-- Позиции ошибок (строка, столбец) пока не считаются — только коды.
+
+use registry.libraries.languages.markup.html.tokenizer.stream
+use registry.libraries.languages.markup.html.tokenizer.automaton
+use registry.libraries.languages.markup.html.tokenizer.current
+use registry.libraries.languages.markup.html.tokenizer.emitter
+use registry.libraries.languages.markup.html.tokenizer.text.plain
+use registry.libraries.languages.markup.html.tokenizer.text.closing
+use registry.libraries.languages.markup.html.tokenizer.text.escaped
+use registry.libraries.languages.markup.html.tokenizer.text.doubled
+use registry.libraries.languages.markup.html.tokenizer.text.cdata
+use registry.libraries.languages.markup.html.tokenizer.markup.tag
+use registry.libraries.languages.markup.html.tokenizer.markup.attribute
+use registry.libraries.languages.markup.html.tokenizer.markup.comment
+use registry.libraries.languages.markup.html.tokenizer.markup.doctype
+use registry.libraries.languages.markup.html.tokenizer.markup.identifier
+use registry.libraries.languages.markup.html.tokenizer.markup.instruction
+use registry.libraries.languages.markup.html.tokenizer.reference
+
+Tokenizer = Box {
+    input = Stream {},
+    stage = Automaton {},
+    draft = Current {},
+    output = Emitter {},
+    texts = Plain {},
+    closers = Closing {},
+    escapes = Escaped {},
+    doubles = Doubled {},
+    sections = Cdata {},
+    tags = Tag {},
+    attributes = Attribute {},
+    comments = Comment {},
+    doctypes = Doctype {},
+    identifiers = Identifier {},
+    instructions = Instruction {},
+    references = Reference {}
+
+    skill loaded(text) {
+        input.loaded(text)
+        out none
+    }
+
+    skill run() {
+        always {
+            (stage.state == Automaton.State.END) {
+                leave
+            }
+            stepped()
+        }
+        out output
+    }
+
+    skill stepped() {
+        (stage.state) {
+            .DATA => {
+                texts.data(input, stage, draft, output)
+            },
+            .RCDATA => {
+                texts.rcdata(input, stage, draft, output)
+            },
+            .RAWTEXT => {
+                texts.rawtext(input, stage, draft, output)
+            },
+            .SCRIPT_DATA => {
+                texts.script_data(input, stage, draft, output)
+            },
+            .PLAINTEXT => {
+                texts.plaintext(input, stage, draft, output)
+            },
+            .TAG_OPEN => {
+                tags.tag_open(input, stage, draft, output)
+            },
+            .END_TAG_OPEN => {
+                tags.end_tag_open(input, stage, draft, output)
+            },
+            .TAG_NAME => {
+                tags.tag_name(input, stage, draft, output)
+            },
+            .RCDATA_LESS_THAN_SIGN => {
+                closers.rcdata_less_than_sign(input, stage, draft, output)
+            },
+            .RCDATA_END_TAG_OPEN => {
+                closers.rcdata_end_tag_open(input, stage, draft, output)
+            },
+            .RCDATA_END_TAG_NAME => {
+                closers.rcdata_end_tag_name(input, stage, draft, output)
+            },
+            .RAWTEXT_LESS_THAN_SIGN => {
+                closers.rawtext_less_than_sign(input, stage, draft, output)
+            },
+            .RAWTEXT_END_TAG_OPEN => {
+                closers.rawtext_end_tag_open(input, stage, draft, output)
+            },
+            .RAWTEXT_END_TAG_NAME => {
+                closers.rawtext_end_tag_name(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_LESS_THAN_SIGN => {
+                closers.script_data_less_than_sign(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_END_TAG_OPEN => {
+                closers.script_data_end_tag_open(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_END_TAG_NAME => {
+                closers.script_data_end_tag_name(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_ESCAPE_START => {
+                escapes.script_data_escape_start(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_ESCAPE_START_DASH => {
+                escapes.script_data_escape_start_dash(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_ESCAPED => {
+                escapes.script_data_escaped(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_ESCAPED_DASH => {
+                escapes.script_data_escaped_dash(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_ESCAPED_DASH_DASH => {
+                escapes.script_data_escaped_dash_dash(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_ESCAPED_LESS_THAN_SIGN => {
+                escapes.script_data_escaped_less_than_sign(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_ESCAPED_END_TAG_OPEN => {
+                escapes.script_data_escaped_end_tag_open(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_ESCAPED_END_TAG_NAME => {
+                escapes.script_data_escaped_end_tag_name(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_DOUBLE_ESCAPE_START => {
+                doubles.script_data_double_escape_start(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_DOUBLE_ESCAPED => {
+                doubles.script_data_double_escaped(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_DOUBLE_ESCAPED_DASH => {
+                doubles.script_data_double_escaped_dash(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_DOUBLE_ESCAPED_DASH_DASH => {
+                doubles.script_data_double_escaped_dash_dash(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_DOUBLE_ESCAPED_LESS_THAN_SIGN => {
+                doubles.script_data_double_escaped_less_than_sign(input, stage, draft, output)
+            },
+            .SCRIPT_DATA_DOUBLE_ESCAPE_END => {
+                doubles.script_data_double_escape_end(input, stage, draft, output)
+            },
+            .BEFORE_ATTRIBUTE_NAME => {
+                attributes.before_attribute_name(input, stage, draft, output)
+            },
+            .ATTRIBUTE_NAME => {
+                attributes.attribute_name(input, stage, draft, output)
+            },
+            .AFTER_ATTRIBUTE_NAME => {
+                attributes.after_attribute_name(input, stage, draft, output)
+            },
+            .BEFORE_ATTRIBUTE_VALUE => {
+                attributes.before_attribute_value(input, stage, draft, output)
+            },
+            .ATTRIBUTE_VALUE_DOUBLE_QUOTED => {
+                attributes.attribute_value_double_quoted(input, stage, draft, output)
+            },
+            .ATTRIBUTE_VALUE_SINGLE_QUOTED => {
+                attributes.attribute_value_single_quoted(input, stage, draft, output)
+            },
+            .ATTRIBUTE_VALUE_UNQUOTED => {
+                attributes.attribute_value_unquoted(input, stage, draft, output)
+            },
+            .AFTER_ATTRIBUTE_VALUE_QUOTED => {
+                attributes.after_attribute_value_quoted(input, stage, draft, output)
+            },
+            .SELF_CLOSING_START_TAG => {
+                tags.self_closing_start_tag(input, stage, draft, output)
+            },
+            .BOGUS_COMMENT => {
+                comments.bogus_comment(input, stage, draft, output)
+            },
+            .MARKUP_DECLARATION_OPEN => {
+                comments.markup_declaration_open(input, stage, draft, output)
+            },
+            .COMMENT_START => {
+                comments.comment_start(input, stage, draft, output)
+            },
+            .COMMENT_START_DASH => {
+                comments.comment_start_dash(input, stage, draft, output)
+            },
+            .COMMENT => {
+                comments.comment(input, stage, draft, output)
+            },
+            .COMMENT_LESS_THAN_SIGN => {
+                comments.comment_less_than_sign(input, stage, draft, output)
+            },
+            .COMMENT_LESS_THAN_SIGN_BANG => {
+                comments.comment_less_than_sign_bang(input, stage, draft, output)
+            },
+            .COMMENT_LESS_THAN_SIGN_BANG_DASH => {
+                comments.comment_less_than_sign_bang_dash(input, stage, draft, output)
+            },
+            .COMMENT_LESS_THAN_SIGN_BANG_DASH_DASH => {
+                comments.comment_less_than_sign_bang_dash_dash(input, stage, draft, output)
+            },
+            .COMMENT_END_DASH => {
+                comments.comment_end_dash(input, stage, draft, output)
+            },
+            .COMMENT_END => {
+                comments.comment_end(input, stage, draft, output)
+            },
+            .COMMENT_END_BANG => {
+                comments.comment_end_bang(input, stage, draft, output)
+            },
+            .DOCTYPE => {
+                doctypes.doctype(input, stage, draft, output)
+            },
+            .BEFORE_DOCTYPE_NAME => {
+                doctypes.before_doctype_name(input, stage, draft, output)
+            },
+            .DOCTYPE_NAME => {
+                doctypes.doctype_name(input, stage, draft, output)
+            },
+            .AFTER_DOCTYPE_NAME => {
+                doctypes.after_doctype_name(input, stage, draft, output)
+            },
+            .AFTER_DOCTYPE_PUBLIC_KEYWORD => {
+                identifiers.after_doctype_public_keyword(input, stage, draft, output)
+            },
+            .BEFORE_DOCTYPE_PUBLIC_IDENTIFIER => {
+                identifiers.before_doctype_public_identifier(input, stage, draft, output)
+            },
+            .DOCTYPE_PUBLIC_IDENTIFIER_DOUBLE_QUOTED => {
+                identifiers.doctype_public_identifier_double_quoted(input, stage, draft, output)
+            },
+            .DOCTYPE_PUBLIC_IDENTIFIER_SINGLE_QUOTED => {
+                identifiers.doctype_public_identifier_single_quoted(input, stage, draft, output)
+            },
+            .AFTER_DOCTYPE_PUBLIC_IDENTIFIER => {
+                identifiers.after_doctype_public_identifier(input, stage, draft, output)
+            },
+            .BETWEEN_DOCTYPE_PUBLIC_AND_SYSTEM_IDENTIFIERS => {
+                identifiers.between_doctype_public_and_system_identifiers(input, stage, draft, output)
+            },
+            .AFTER_DOCTYPE_SYSTEM_KEYWORD => {
+                identifiers.after_doctype_system_keyword(input, stage, draft, output)
+            },
+            .BEFORE_DOCTYPE_SYSTEM_IDENTIFIER => {
+                identifiers.before_doctype_system_identifier(input, stage, draft, output)
+            },
+            .DOCTYPE_SYSTEM_IDENTIFIER_DOUBLE_QUOTED => {
+                identifiers.doctype_system_identifier_double_quoted(input, stage, draft, output)
+            },
+            .DOCTYPE_SYSTEM_IDENTIFIER_SINGLE_QUOTED => {
+                identifiers.doctype_system_identifier_single_quoted(input, stage, draft, output)
+            },
+            .AFTER_DOCTYPE_SYSTEM_IDENTIFIER => {
+                identifiers.after_doctype_system_identifier(input, stage, draft, output)
+            },
+            .BOGUS_DOCTYPE => {
+                doctypes.bogus_doctype(input, stage, draft, output)
+            },
+            .CDATA_SECTION => {
+                sections.cdata_section(input, stage, draft, output)
+            },
+            .CDATA_SECTION_BRACKET => {
+                sections.cdata_section_bracket(input, stage, draft, output)
+            },
+            .CDATA_SECTION_END => {
+                sections.cdata_section_end(input, stage, draft, output)
+            },
+            .PROCESSING_INSTRUCTION_OPEN => {
+                instructions.processing_instruction_open(input, stage, draft, output)
+            },
+            .PROCESSING_INSTRUCTION_TARGET => {
+                instructions.processing_instruction_target(input, stage, draft, output)
+            },
+            .AFTER_PROCESSING_INSTRUCTION_TARGET => {
+                instructions.after_processing_instruction_target(input, stage, draft, output)
+            },
+            .PROCESSING_INSTRUCTION_DATA => {
+                instructions.processing_instruction_data(input, stage, draft, output)
+            },
+            .PROCESSING_INSTRUCTION_QUESTIONABLE => {
+                instructions.processing_instruction_questionable(input, stage, draft, output)
+            },
+            .CHARACTER_REFERENCE => {
+                references.character_reference(input, stage, draft, output)
+            },
+            .NAMED_CHARACTER_REFERENCE => {
+                references.named_character_reference(input, stage, draft, output)
+            },
+            .AMBIGUOUS_AMPERSAND => {
+                references.ambiguous_ampersand(input, stage, draft, output)
+            },
+            .NUMERIC_CHARACTER_REFERENCE => {
+                references.numeric_character_reference(input, stage, draft, output)
+            },
+            .HEXADECIMAL_CHARACTER_REFERENCE_START => {
+                references.hexadecimal_character_reference_start(input, stage, draft, output)
+            },
+            .HEXADECIMAL_CHARACTER_REFERENCE => {
+                references.hexadecimal_character_reference(input, stage, draft, output)
+            },
+            .DECIMAL_CHARACTER_REFERENCE => {
+                references.decimal_character_reference(input, stage, draft, output)
+            },
+            .NUMERIC_CHARACTER_REFERENCE_END => {
+                references.numeric_character_reference_end(input, stage, draft, output)
+            },
+            .END => { }
+        }
+        out none
+    }
+}

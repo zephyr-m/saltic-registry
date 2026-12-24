@@ -1,0 +1,186 @@
+-- conformance — прогон html5lib-tests токенизатора (мерило Firefox, Servo, html5ever).
+-- Не проверка реестра: нужен скачанный набор (git clone --depth 1
+-- https://github.com/html5lib/html5lib-tests). Читает tokenizer/*.test (JSON), каждый
+-- тест в каждом начальном состоянии (initialStates, без них — Data state) пишет в
+-- CASE и гоняет отдельным процессом single (timeout LIMIT секунд). Итог — таблица
+-- по файлам: тестов, прошло (токены и ошибки), токены верны (ошибки — нет), упало,
+-- завис, %; провалы — в FAILED (файл, описание, состояние, что вышло).
+-- Грабли: craft json читает большие файлы медленно (квадратично), test3.test
+-- и namedEntities.test идут минуты и часы — filter, чтобы взять только нужное.
+--
+-- program(root, single, filter) — root — папка html5lib-tests, single — собранный
+--     conformance/single, filter — часть имени файла теста («» — все)
+-- Tally — хозяин: counted(name, kind) — плюс один; shown() — таблица; tests_of(path)
+--     -> группа тестов файла (json.Value); states_of(test) -> начальные состояния;
+--     described(test) -> описание теста
+-- LIMIT — секунд на тест; CASE — файл текущего теста; FAILED — список провалов
+
+use io
+use io.file
+use core.str
+use core.group
+use core.process
+use craft.protocols.data.json.reader
+use craft.protocols.data.json.value
+use craft.protocols.data.json.writer
+use craft.protocols.data.json.text
+
+LIMIT = "10"
+CASE = ".cache/html5lib-case.json"
+FAILED = ".cache/html5lib-failed.txt"
+
+Tally = Box {
+    names = [],
+    rows = [],
+    values = Value {},
+    texts = Text {}
+
+    skill counted(name, kind) {
+        @at = -1
+        drum (names) {
+            (group.get(names, beat) == name) {
+                at = beat
+            }
+        }
+        (at < 0) {
+            names = group.add(names, name)
+            rows = group.add(rows, [0, 0, 0, 0])
+            at = group.count(names) - 1
+        }
+        @row = group.get(rows, at)
+        @slot = 2
+        pick {
+            (kind == "PASS") {
+                slot = 0
+            }
+            (kind == "ERRORS") {
+                slot = 1
+            }
+            (kind == "TIMEOUT") {
+                slot = 3
+            }
+        }
+        row = group.replaced(row, slot, group.get(row, slot) + 1)
+        rows = group.replaced(rows, at, row)
+        out none
+    }
+
+    skill shown() {
+        @totals = [0, 0, 0, 0]
+        io.show("файл · тестов · прошло · токены верны, ошибки нет · упало · завис · % прошло")
+        drum (names) {
+            @row = group.get(rows, beat)
+            @name = group.get(names, beat)
+            @passed = group.get(row, 0)
+            @errors_only = group.get(row, 1)
+            @failed = group.get(row, 2)
+            @hung = group.get(row, 3)
+            @tried = passed + errors_only + failed + hung
+            @share = passed * 100 / tried
+            io.show("{name} · {tried} · {passed} · {errors_only} · {failed} · {hung} · {share}%")
+            drum (4) {
+                totals = group.replaced(totals, beat, group.get(totals, beat) + group.get(row, beat))
+            }
+        }
+        @all_passed = group.get(totals, 0)
+        @all_errors = group.get(totals, 1)
+        @all_tried = all_passed + all_errors + group.get(totals, 2) + group.get(totals, 3)
+        @all_share = 0
+        (all_tried > 0) {
+            all_share = all_passed * 100 / all_tried
+        }
+        @tokens_right = all_passed + all_errors
+        io.show("ИТОГО: прошло {all_passed} из {all_tried} ({all_share}%), токены верны — {tokens_right}")
+        out none
+    }
+
+    skill tests_of(path) {
+        @reading = Reader {}
+        @source = file.read(path)
+        @parsed = reading.parse(source)
+        (parsed.ok == no) {
+            io.show("{path}: не JSON — {parsed.message}")
+            out []
+        }
+        @found = values.get(parsed.value, "tests")
+        (found.found == no) {
+            found = values.get(parsed.value, "xmlViolationTests")
+        }
+        @list = found.value
+        out list.items
+    }
+
+    skill described(test) {
+        @found = values.get(test, "description")
+        @words = found.value
+        out texts.utf8(words.string)
+    }
+
+    skill states_of(test) {
+        @found = values.get(test, "initialStates")
+        (found.found == no) {
+            out ["Data state"]
+        }
+        @list = found.value
+        @states = []
+        drum (list.items) {
+            @one = group.get(list.items, beat)
+            states = group.add(states, texts.utf8(one.string))
+        }
+        out states
+    }
+}
+
+program(root, single, filter) {
+    @tally = Tally {}
+    @encoder = Writer {}
+    @folder = "{root}/tokenizer"
+    @listed = file.list(folder)
+    @ordered = str.in_order(listed)
+    @failures = []
+    drum (ordered) {
+        @name = group.get(ordered, beat)
+        @wanted = ((str.ends_with(name, ".test") == yes) ○ (str.contains(name, filter) == yes))
+        (wanted == yes) {
+            io.show("html5lib: читаю {name}")
+            @tests = tally.tests_of("{folder}/{name}")
+            drum (tests) {
+                @test = group.get(tests, beat)
+                file.write(CASE, encoder.encode(test))
+                @states = tally.states_of(test)
+                drum (states) {
+                    @state = group.get(states, beat)
+                    @done = process.capture(["timeout", LIMIT, single, CASE, state], "", [])
+                    @first = group.get(str.filled_lines(done.output), 0) rescue |err| {
+                        ""
+                    }
+                    @kind = "FAIL"
+                    pick {
+                        (str.starts_with(first, "PASS") == yes) {
+                            kind = "PASS"
+                        }
+                        (str.starts_with(first, "ERRORS") == yes) {
+                            kind = "ERRORS"
+                        }
+                        (done.code == 124) {
+                            kind = "TIMEOUT"
+                        }
+                    }
+                    ((kind == "PASS") == no) {
+                        @description = tally.described(test)
+                        @why = first
+                        (str.bytes(why) == 0) {
+                            why = "упал без вывода, код {done.code}"
+                        }
+                        failures = group.add(failures, "{name} · {description} · {state} — {why}")
+                    }
+                    tally.counted(name, kind)
+                }
+            }
+        }
+    }
+    file.write(FAILED, str.join(failures, "\n"))
+    tally.shown()
+    io.show("провалы — {FAILED}")
+    out none
+}

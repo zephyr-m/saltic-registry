@@ -1,0 +1,177 @@
+-- escaped — сценарий внутри «<!--» (WHATWG HTML 13.2.5.18–13.2.5.25): Script data
+-- escape start, escape start dash, escaped, escaped dash, escaped dash dash, escaped
+-- less-than sign, escaped end tag open, escaped end tag name. Общие пункты «end tag
+-- name» — closing.named_end.
+--
+-- Escaped — у всех навыков (input, stage, draft, output): Stream, Automaton, Current,
+--     Emitter
+--     script_data_escape_start / script_data_escape_start_dash /
+--     script_data_escaped / script_data_escaped_dash / script_data_escaped_dash_dash /
+--     script_data_escaped_less_than_sign / script_data_escaped_end_tag_open /
+--     script_data_escaped_end_tag_name — шаг состояния
+
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.tokenizer.letters
+use registry.libraries.languages.markup.html.tokenizer.text.closing
+
+Escaped = Box {
+    kinds = Letters {},
+    ends = Closing {}
+
+    skill script_data_escape_start(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (c == 45) {
+            stage.to_script_data_escape_start_dash()
+            output.character("-")
+            out none
+        }
+        input.reconsumed()
+        stage.to_script_data()
+        out none
+    }
+
+    skill script_data_escape_start_dash(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (c == 45) {
+            stage.to_script_data_escaped_dash_dash()
+            output.character("-")
+            out none
+        }
+        input.reconsumed()
+        stage.to_script_data()
+        out none
+    }
+
+    skill script_data_escaped(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 45) {
+                stage.to_script_data_escaped_dash()
+                output.character("-")
+            }
+            (c == 60) {
+                stage.to_script_data_escaped_less_than_sign()
+            }
+            (c == 0) {
+                output.error("unexpected-null-character")
+                output.character(letters.REPLACEMENT)
+            }
+            (c < 0) {
+                output.error("eof-in-script-html-comment-like-text")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                output.character(input.letter)
+            }
+        }
+        out none
+    }
+
+    skill script_data_escaped_dash(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 45) {
+                stage.to_script_data_escaped_dash_dash()
+                output.character("-")
+            }
+            (c == 60) {
+                stage.to_script_data_escaped_less_than_sign()
+            }
+            (c == 0) {
+                output.error("unexpected-null-character")
+                stage.to_script_data_escaped()
+                output.character(letters.REPLACEMENT)
+            }
+            (c < 0) {
+                output.error("eof-in-script-html-comment-like-text")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                stage.to_script_data_escaped()
+                output.character(input.letter)
+            }
+        }
+        out none
+    }
+
+    skill script_data_escaped_dash_dash(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 45) {
+                output.character("-")
+            }
+            (c == 60) {
+                stage.to_script_data_escaped_less_than_sign()
+            }
+            (c == 62) {
+                stage.to_script_data()
+                output.character(">")
+            }
+            (c == 0) {
+                output.error("unexpected-null-character")
+                stage.to_script_data_escaped()
+                output.character(letters.REPLACEMENT)
+            }
+            (c < 0) {
+                output.error("eof-in-script-html-comment-like-text")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                stage.to_script_data_escaped()
+                output.character(input.letter)
+            }
+        }
+        out none
+    }
+
+    skill script_data_escaped_less_than_sign(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 47) {
+                draft.buffer = ""
+                stage.to_script_data_escaped_end_tag_open()
+            }
+            (kinds.alpha(c) == yes) {
+                draft.buffer = ""
+                output.character("<")
+                input.reconsumed()
+                stage.to_script_data_double_escape_start()
+            }
+            {
+                output.character("<")
+                input.reconsumed()
+                stage.to_script_data_escaped()
+            }
+        }
+        out none
+    }
+
+    skill script_data_escaped_end_tag_open(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (kinds.alpha(c) == yes) {
+            draft.started(token.Kind.END_TAG)
+            input.reconsumed()
+            stage.to_script_data_escaped_end_tag_name()
+            out none
+        }
+        output.character("</")
+        input.reconsumed()
+        stage.to_script_data_escaped()
+        out none
+    }
+
+    skill script_data_escaped_end_tag_name(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (ends.named_end(c, input, stage, draft, output) == yes) {
+            out none
+        }
+        output.character("</")
+        output.character(draft.buffer)
+        input.reconsumed()
+        stage.to_script_data_escaped()
+        out none
+    }
+}

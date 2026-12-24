@@ -1,0 +1,290 @@
+-- comment — комментарии (WHATWG HTML 13.2.5.41–13.2.5.52): Bogus comment, Markup
+-- declaration open, Comment start, Comment start dash, Comment, Comment less-than
+-- sign, … bang, … bang dash, … bang dash dash, Comment end dash, Comment end,
+-- Comment end bang. Markup declaration open смотрит вперёд (input.ahead), не
+-- потребляя знак: «--», «DOCTYPE» без регистра, «[CDATA[» — раздел CDATA только при
+-- draft.foreign (узел чужого пространства имён — его ставит построение дерева).
+--
+-- Comment — у всех навыков (input, stage, draft, output): Stream, Automaton,
+--     Current, Emitter
+--     bogus_comment / markup_declaration_open / comment_start / comment_start_dash /
+--     comment / comment_less_than_sign / comment_less_than_sign_bang /
+--     comment_less_than_sign_bang_dash / comment_less_than_sign_bang_dash_dash /
+--     comment_end_dash / comment_end / comment_end_bang — шаг состояния
+
+use core.str
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.tokenizer.letters
+
+Comment = Box {
+    skill bogus_comment(input, stage, draft, output) {
+        @c = input.consumed(output)
+        @added = input.letter
+        pick {
+            (c == 62) {
+                stage.to_data()
+                @made = draft.finished()
+                output.emitted(made)
+                out none
+            }
+            (c < 0) {
+                @made = draft.finished()
+                output.emitted(made)
+                output.ended()
+                stage.to_end()
+                out none
+            }
+            (c == 0) {
+                output.error("unexpected-null-character")
+                added = letters.REPLACEMENT
+            }
+        }
+        @data = str.concat(draft.item.data, added)
+        draft.item.data = data
+        out none
+    }
+
+    skill markup_declaration_open(input, stage, draft, output) {
+        pick {
+            (input.ahead("--", no, output) == yes) {
+                draft.started(token.Kind.COMMENT)
+                stage.to_comment_start()
+            }
+            (input.ahead("doctype", yes, output) == yes) {
+                stage.to_doctype()
+            }
+            (input.ahead("[CDATA[", no, output) == yes) {
+                (draft.foreign == yes) {
+                    stage.to_cdata_section()
+                    out none
+                }
+                output.error("cdata-in-html-content")
+                draft.started(token.Kind.COMMENT)
+                draft.item.data = "[CDATA["
+                stage.to_bogus_comment()
+            }
+            {
+                output.error("incorrectly-opened-comment")
+                draft.started(token.Kind.COMMENT)
+                stage.to_bogus_comment()
+            }
+        }
+        out none
+    }
+
+    skill comment_start(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 45) {
+                stage.to_comment_start_dash()
+            }
+            (c == 62) {
+                output.error("abrupt-closing-of-empty-comment")
+                stage.to_data()
+                @made = draft.finished()
+                output.emitted(made)
+            }
+            {
+                input.reconsumed()
+                stage.to_comment()
+            }
+        }
+        out none
+    }
+
+    skill comment_start_dash(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 45) {
+                stage.to_comment_end()
+            }
+            (c == 62) {
+                output.error("abrupt-closing-of-empty-comment")
+                stage.to_data()
+                @made = draft.finished()
+                output.emitted(made)
+            }
+            (c < 0) {
+                output.error("eof-in-comment")
+                @made = draft.finished()
+                output.emitted(made)
+                output.ended()
+                stage.to_end()
+            }
+            {
+                @data = str.concat(draft.item.data, "-")
+                draft.item.data = data
+                input.reconsumed()
+                stage.to_comment()
+            }
+        }
+        out none
+    }
+
+    skill comment(input, stage, draft, output) {
+        @c = input.consumed(output)
+        @added = input.letter
+        pick {
+            (c == 60) {
+                stage.to_comment_less_than_sign()
+            }
+            (c == 45) {
+                stage.to_comment_end_dash()
+                out none
+            }
+            (c == 0) {
+                output.error("unexpected-null-character")
+                added = letters.REPLACEMENT
+            }
+            (c < 0) {
+                output.error("eof-in-comment")
+                @made = draft.finished()
+                output.emitted(made)
+                output.ended()
+                stage.to_end()
+                out none
+            }
+        }
+        @data = str.concat(draft.item.data, added)
+        draft.item.data = data
+        out none
+    }
+
+    skill comment_less_than_sign(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 33) {
+                @data = str.concat(draft.item.data, input.letter)
+                draft.item.data = data
+                stage.to_comment_less_than_sign_bang()
+            }
+            (c == 60) {
+                @data = str.concat(draft.item.data, input.letter)
+                draft.item.data = data
+            }
+            {
+                input.reconsumed()
+                stage.to_comment()
+            }
+        }
+        out none
+    }
+
+    skill comment_less_than_sign_bang(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (c == 45) {
+            stage.to_comment_less_than_sign_bang_dash()
+            out none
+        }
+        input.reconsumed()
+        stage.to_comment()
+        out none
+    }
+
+    skill comment_less_than_sign_bang_dash(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (c == 45) {
+            stage.to_comment_less_than_sign_bang_dash_dash()
+            out none
+        }
+        input.reconsumed()
+        stage.to_comment_end_dash()
+        out none
+    }
+
+    skill comment_less_than_sign_bang_dash_dash(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (((c == 62) ○○ (c < 0)) == no) {
+            output.error("nested-comment")
+        }
+        input.reconsumed()
+        stage.to_comment_end()
+        out none
+    }
+
+    skill comment_end_dash(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 45) {
+                stage.to_comment_end()
+            }
+            (c < 0) {
+                output.error("eof-in-comment")
+                @made = draft.finished()
+                output.emitted(made)
+                output.ended()
+                stage.to_end()
+            }
+            {
+                @data = str.concat(draft.item.data, "-")
+                draft.item.data = data
+                input.reconsumed()
+                stage.to_comment()
+            }
+        }
+        out none
+    }
+
+    skill comment_end(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 62) {
+                stage.to_data()
+                @made = draft.finished()
+                output.emitted(made)
+            }
+            (c == 33) {
+                stage.to_comment_end_bang()
+            }
+            (c == 45) {
+                @data = str.concat(draft.item.data, "-")
+                draft.item.data = data
+            }
+            (c < 0) {
+                output.error("eof-in-comment")
+                @made = draft.finished()
+                output.emitted(made)
+                output.ended()
+                stage.to_end()
+            }
+            {
+                @data = str.concat(draft.item.data, "--")
+                draft.item.data = data
+                input.reconsumed()
+                stage.to_comment()
+            }
+        }
+        out none
+    }
+
+    skill comment_end_bang(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 45) {
+                @data = str.concat(draft.item.data, "--!")
+                draft.item.data = data
+                stage.to_comment_end_dash()
+            }
+            (c == 62) {
+                output.error("incorrectly-closed-comment")
+                stage.to_data()
+                @made = draft.finished()
+                output.emitted(made)
+            }
+            (c < 0) {
+                output.error("eof-in-comment")
+                @made = draft.finished()
+                output.emitted(made)
+                output.ended()
+                stage.to_end()
+            }
+            {
+                @data = str.concat(draft.item.data, "--!")
+                draft.item.data = data
+                input.reconsumed()
+                stage.to_comment()
+            }
+        }
+        out none
+    }
+}

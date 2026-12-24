@@ -1,0 +1,254 @@
+-- reference — ссылки на знаки «&…;» (WHATWG HTML 13.2.5.77–13.2.5.84): Character
+-- reference, Named character reference, Ambiguous ampersand, Numeric character
+-- reference, Hexadecimal character reference start, Hexadecimal character reference,
+-- Decimal character reference, Numeric character reference end. Знаки ссылки уходят
+-- в значение атрибута или текстом (draft.flushed), потом — в состояние возврата
+-- (draft.returned). Таблица имён — named, её данные — generated/entities.
+--
+-- Reference — у всех навыков (input, stage, draft, output): Stream, Automaton,
+--     Current, Emitter
+--     character_reference / named_character_reference / ambiguous_ampersand /
+--     numeric_character_reference / hexadecimal_character_reference_start /
+--     hexadecimal_character_reference / decimal_character_reference /
+--     numeric_character_reference_end — шаг состояния
+-- Внутри: grown(draft, digit, base) — код ссылки × base + цифра (выше TOP не растёт)
+-- C1 — замены кодов 0x80–0x9F (таблица спецификации); TOP — 0x10FFFF
+
+use core.str
+use core.group
+use registry.libraries.languages.markup.html.tokenizer.letters
+use registry.libraries.languages.markup.html.tokenizer.reference.named
+
+TOP = 1114111
+C1 = [
+    [128, 8364],
+    [130, 8218],
+    [131, 402],
+    [132, 8222],
+    [133, 8230],
+    [134, 8224],
+    [135, 8225],
+    [136, 710],
+    [137, 8240],
+    [138, 352],
+    [139, 8249],
+    [140, 338],
+    [142, 381],
+    [145, 8216],
+    [146, 8217],
+    [147, 8220],
+    [148, 8221],
+    [149, 8226],
+    [150, 8211],
+    [151, 8212],
+    [152, 732],
+    [153, 8482],
+    [154, 353],
+    [155, 8250],
+    [156, 339],
+    [158, 382],
+    [159, 376]
+]
+
+Reference = Box {
+    kinds = Letters {},
+    table = Named {}
+
+    skill character_reference(input, stage, draft, output) {
+        draft.buffer = "&"
+        @c = input.consumed(output)
+        pick {
+            (kinds.alnum(c) == yes) {
+                input.reconsumed()
+                stage.to_named_character_reference()
+            }
+            (c == 35) {
+                draft.buffer = "&#"
+                stage.to_numeric_character_reference()
+            }
+            {
+                draft.flushed(output)
+                input.reconsumed()
+                draft.returned(stage)
+            }
+        }
+        out none
+    }
+
+    skill named_character_reference(input, stage, draft, output) {
+        @name = table.longest(input)
+        (str.bytes(name) == 0) {
+            draft.flushed(output)
+            stage.to_ambiguous_ampersand()
+            out none
+        }
+        input.ahead(name, no, output)
+        @consumed_text = str.concat(draft.buffer, name)
+        draft.buffer = consumed_text
+        @closed = str.ends_with(name, ";")
+        @next = input.octet(input.cursor())
+        @historical = ((next == 61) ○○ (kinds.alnum(next) == yes))
+        (((draft.in_attribute() == yes) ○ (closed == no)) ○ (historical == yes)) {
+            draft.flushed(output)
+            draft.returned(stage)
+            out none
+        }
+        (closed == no) {
+            output.error("missing-semicolon-after-character-reference")
+        }
+        draft.buffer = table.letters_of(name)
+        draft.flushed(output)
+        draft.returned(stage)
+        out none
+    }
+
+    skill ambiguous_ampersand(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (kinds.alnum(c) == yes) {
+                (draft.in_attribute() == yes) {
+                    @valued = str.concat(draft.attribute.value, input.letter)
+                    draft.attribute.value = valued
+                    out none
+                }
+                output.character(input.letter)
+            }
+            (c == 59) {
+                output.error("unknown-named-character-reference")
+                input.reconsumed()
+                draft.returned(stage)
+            }
+            {
+                input.reconsumed()
+                draft.returned(stage)
+            }
+        }
+        out none
+    }
+
+    skill numeric_character_reference(input, stage, draft, output) {
+        draft.code = 0
+        @c = input.consumed(output)
+        pick {
+            ((c == 120) ○○ (c == 88)) {
+                @marked = str.concat(draft.buffer, input.letter)
+                draft.buffer = marked
+                stage.to_hexadecimal_character_reference_start()
+            }
+            (kinds.digit(c) == yes) {
+                input.reconsumed()
+                stage.to_decimal_character_reference()
+            }
+            {
+                output.error("absence-of-digits-in-numeric-character-reference")
+                draft.flushed(output)
+                input.reconsumed()
+                draft.returned(stage)
+            }
+        }
+        out none
+    }
+
+    skill hexadecimal_character_reference_start(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (kinds.hex(c) == yes) {
+            input.reconsumed()
+            stage.to_hexadecimal_character_reference()
+            out none
+        }
+        output.error("absence-of-digits-in-numeric-character-reference")
+        draft.flushed(output)
+        input.reconsumed()
+        draft.returned(stage)
+        out none
+    }
+
+    skill grown(draft, digit, base) {
+        @bigger = draft.code * base + digit
+        (bigger > TOP) {
+            bigger = TOP + 1
+        }
+        draft.code = bigger
+        out none
+    }
+
+    skill hexadecimal_character_reference(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (kinds.digit(c) == yes) {
+                grown(draft, c - 48, 16)
+            }
+            (kinds.upper_hex(c) == yes) {
+                grown(draft, c - 55, 16)
+            }
+            (kinds.lower_hex(c) == yes) {
+                grown(draft, c - 87, 16)
+            }
+            (c == 59) {
+                stage.to_numeric_character_reference_end()
+            }
+            {
+                output.error("missing-semicolon-after-character-reference")
+                input.reconsumed()
+                stage.to_numeric_character_reference_end()
+            }
+        }
+        out none
+    }
+
+    skill decimal_character_reference(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (kinds.digit(c) == yes) {
+                grown(draft, c - 48, 10)
+            }
+            (c == 59) {
+                stage.to_numeric_character_reference_end()
+            }
+            {
+                output.error("missing-semicolon-after-character-reference")
+                input.reconsumed()
+                stage.to_numeric_character_reference_end()
+            }
+        }
+        out none
+    }
+
+    skill numeric_character_reference_end(input, stage, draft, output) {
+        @number = draft.code
+        @plane = number % 65536
+        @nonchar = (((number >= 64976) ○ (number <= 65007)) ○○ (plane >= 65534))
+        @control = (((number >= 1) ○ (number <= 31)) ○○ ((number >= 127) ○ (number <= 159)))
+        @spaced = (((number == 9) ○○ (number == 10)) ○○ (number == 12))
+        pick {
+            (number == 0) {
+                output.error("null-character-reference")
+                number = 65533
+            }
+            (number > TOP) {
+                output.error("character-reference-outside-unicode-range")
+                number = 65533
+            }
+            ((number >= 55296) ○ (number <= 57343)) {
+                output.error("surrogate-character-reference")
+                number = 65533
+            }
+            (nonchar == yes) {
+                output.error("noncharacter-character-reference")
+            }
+            ((control == yes) ○ (spaced == no)) {
+                output.error("control-character-reference")
+                drum (C1) {
+                    @row = group.get(C1, beat)
+                    (group.get(row, 0) == number) {
+                        number = group.get(row, 1)
+                    }
+                }
+            }
+        }
+        draft.buffer = str.from_code(number)
+        draft.flushed(output)
+        draft.returned(stage)
+        out none
+    }
+}

@@ -1,0 +1,147 @@
+-- instruction — инструкции обработки «<?цель данные?>» (WHATWG HTML 13.2.5.72–13.2.5.76):
+-- Processing instruction open, target, After processing instruction target,
+-- Processing instruction data, Processing instruction questionable. Цель копится во
+-- временном буфере; «xml» и «xml-stylesheet» (без регистра) и неверная цель
+-- превращают буфер в комментарий «?…» (convert the temporary buffer to a comment).
+--
+-- Instruction — у состояний (input, stage, draft, output): Stream, Automaton,
+--     Current, Emitter
+--     processing_instruction_open / processing_instruction_target /
+--     after_processing_instruction_target / processing_instruction_data /
+--     processing_instruction_questionable — шаг состояния
+-- Внутри: commented(draft) — буфер в комментарий; DISALLOWED — запретные цели
+
+use core.str
+use core.group
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.tokenizer.letters
+
+DISALLOWED = ["xml", "xml-stylesheet"]
+
+Instruction = Box {
+    kinds = Letters {}
+
+    skill commented(draft) {
+        draft.started(token.Kind.COMMENT)
+        draft.item.data = "?{draft.buffer}"
+        out none
+    }
+
+    skill processing_instruction_open(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            ((kinds.alpha(c) == yes) ○○ (c == 95)) {
+                input.reconsumed()
+                stage.to_processing_instruction_target()
+            }
+            (c < 0) {
+                output.error("eof-in-processing-instruction")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                output.error("invalid-first-character-of-processing-instruction-target")
+                commented(draft)
+                input.reconsumed()
+                stage.to_bogus_comment()
+            }
+        }
+        out none
+    }
+
+    skill processing_instruction_target(input, stage, draft, output) {
+        @c = input.consumed(output)
+        @ending = (((kinds.blank(c) == yes) ○○ (c == 63)) ○○ (c == 62))
+        @named = (((kinds.alnum(c) == yes) ○○ (c == 45)) ○○ (c == 95))
+        pick {
+            (ending == yes) {
+                @target = draft.buffer
+                @folded = str.lower(target)
+                (group.contains(DISALLOWED, folded) == yes) {
+                    output.error("disallowed-processing-instruction-target")
+                    commented(draft)
+                    input.reconsumed()
+                    stage.to_bogus_comment()
+                    out none
+                }
+                draft.started(token.Kind.PROCESSING_INSTRUCTION)
+                draft.item.target = target
+                input.reconsumed()
+                stage.to_after_processing_instruction_target()
+            }
+            (named == yes) {
+                @kept = str.concat(draft.buffer, input.letter)
+                draft.buffer = kept
+            }
+            (c < 0) {
+                output.error("eof-in-processing-instruction")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                output.error("invalid-processing-instruction-target")
+                commented(draft)
+                input.reconsumed()
+                stage.to_bogus_comment()
+            }
+        }
+        out none
+    }
+
+    skill after_processing_instruction_target(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (kinds.blank(c) == yes) {
+            out none
+        }
+        input.reconsumed()
+        stage.to_processing_instruction_data()
+        out none
+    }
+
+    skill processing_instruction_data(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 63) {
+                stage.to_processing_instruction_questionable()
+            }
+            (c == 62) {
+                stage.to_data()
+                @made = draft.finished()
+                output.emitted(made)
+            }
+            (c < 0) {
+                output.error("eof-in-processing-instruction")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                @data = str.concat(draft.item.data, input.letter)
+                draft.item.data = data
+            }
+        }
+        out none
+    }
+
+    skill processing_instruction_questionable(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 62) {
+                stage.to_data()
+                @made = draft.finished()
+                output.emitted(made)
+            }
+            (c < 0) {
+                output.error("eof-in-processing-instruction")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                @data = str.concat(draft.item.data, "?")
+                draft.item.data = data
+                input.reconsumed()
+                stage.to_processing_instruction_data()
+            }
+        }
+        out none
+    }
+}

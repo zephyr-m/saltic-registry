@@ -1,0 +1,182 @@
+-- doubled — сценарий внутри «<!--<script>» (WHATWG HTML 13.2.5.26–13.2.5.31): Script
+-- data double escape start, double escaped, double escaped dash, dash dash, double
+-- escaped less-than sign, double escape end. Временный буфер копит имя тега, чтобы
+-- узнать «script».
+--
+-- Doubled — у всех навыков (input, stage, draft, output): Stream, Automaton, Current,
+--     Emitter
+--     script_data_double_escape_start / script_data_double_escaped /
+--     script_data_double_escaped_dash / script_data_double_escaped_dash_dash /
+--     script_data_double_escaped_less_than_sign / script_data_double_escape_end
+-- Внутри: buffered(c, input, draft, output) -> yes, если c — буква: в буфер строчной
+--     и текстом (общие пункты двух «escape start / end»)
+
+use core.str
+use registry.libraries.languages.markup.html.tokenizer.letters
+
+Doubled = Box {
+    kinds = Letters {}
+
+    skill buffered(c, input, draft, output) {
+        @upper = kinds.upper(c)
+        @lower = kinds.lower(c)
+        ((upper == no) ○ (lower == no)) {
+            out no
+        }
+        @small = input.letter
+        (upper == yes) {
+            small = str.from_code(c + 32)
+        }
+        @kept = str.concat(draft.buffer, small)
+        draft.buffer = kept
+        output.character(input.letter)
+        out yes
+    }
+
+    skill script_data_double_escape_start(input, stage, draft, output) {
+        @c = input.consumed(output)
+        @ending = (((kinds.blank(c) == yes) ○○ (c == 47)) ○○ (c == 62))
+        (ending == yes) {
+            pick {
+                (draft.buffer == "script") {
+                    stage.to_script_data_double_escaped()
+                }
+                {
+                    stage.to_script_data_escaped()
+                }
+            }
+            output.character(input.letter)
+            out none
+        }
+        (buffered(c, input, draft, output) == yes) {
+            out none
+        }
+        input.reconsumed()
+        stage.to_script_data_escaped()
+        out none
+    }
+
+    skill script_data_double_escaped(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 45) {
+                stage.to_script_data_double_escaped_dash()
+                output.character("-")
+            }
+            (c == 60) {
+                stage.to_script_data_double_escaped_less_than_sign()
+                output.character("<")
+            }
+            (c == 0) {
+                output.error("unexpected-null-character")
+                output.character(letters.REPLACEMENT)
+            }
+            (c < 0) {
+                output.error("eof-in-script-html-comment-like-text")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                output.character(input.letter)
+            }
+        }
+        out none
+    }
+
+    skill script_data_double_escaped_dash(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 45) {
+                stage.to_script_data_double_escaped_dash_dash()
+                output.character("-")
+            }
+            (c == 60) {
+                stage.to_script_data_double_escaped_less_than_sign()
+                output.character("<")
+            }
+            (c == 0) {
+                output.error("unexpected-null-character")
+                stage.to_script_data_double_escaped()
+                output.character(letters.REPLACEMENT)
+            }
+            (c < 0) {
+                output.error("eof-in-script-html-comment-like-text")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                stage.to_script_data_double_escaped()
+                output.character(input.letter)
+            }
+        }
+        out none
+    }
+
+    skill script_data_double_escaped_dash_dash(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 45) {
+                output.character("-")
+            }
+            (c == 60) {
+                stage.to_script_data_double_escaped_less_than_sign()
+                output.character("<")
+            }
+            (c == 62) {
+                stage.to_script_data()
+                output.character(">")
+            }
+            (c == 0) {
+                output.error("unexpected-null-character")
+                stage.to_script_data_double_escaped()
+                output.character(letters.REPLACEMENT)
+            }
+            (c < 0) {
+                output.error("eof-in-script-html-comment-like-text")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                stage.to_script_data_double_escaped()
+                output.character(input.letter)
+            }
+        }
+        out none
+    }
+
+    skill script_data_double_escaped_less_than_sign(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (c == 47) {
+            draft.buffer = ""
+            stage.to_script_data_double_escape_end()
+            output.character("/")
+            out none
+        }
+        input.reconsumed()
+        stage.to_script_data_double_escaped()
+        out none
+    }
+
+    skill script_data_double_escape_end(input, stage, draft, output) {
+        @c = input.consumed(output)
+        @ending = (((kinds.blank(c) == yes) ○○ (c == 47)) ○○ (c == 62))
+        (ending == yes) {
+            pick {
+                (draft.buffer == "script") {
+                    stage.to_script_data_escaped()
+                }
+                {
+                    stage.to_script_data_double_escaped()
+                }
+            }
+            output.character(input.letter)
+            out none
+        }
+        (buffered(c, input, draft, output) == yes) {
+            out none
+        }
+        input.reconsumed()
+        stage.to_script_data_double_escaped()
+        out none
+    }
+}

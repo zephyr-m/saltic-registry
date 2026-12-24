@@ -1,0 +1,245 @@
+-- attribute — атрибуты тега (WHATWG HTML 13.2.5.32–13.2.5.39): Before attribute
+-- name, Attribute name, After attribute name, Before attribute value, значение в
+-- двойных, одинарных кавычках и без кавычек, After attribute value (quoted). Выход
+-- из Attribute name state — draft.attribute_left (проверка повтора имени).
+--
+-- Attribute — у состояний (input, stage, draft, output): Stream, Automaton, Current,
+--     Emitter
+--     before_attribute_name / attribute_name / after_attribute_name /
+--     before_attribute_value / attribute_value_double_quoted /
+--     attribute_value_single_quoted / attribute_value_unquoted /
+--     after_attribute_value_quoted — шаг состояния
+-- Внутри: name_added / value_added(draft, text) — к имени / значению атрибута;
+--     value_quoted(quote, back, input, stage, draft, output) — общее двух значений в кавычках
+
+use core.str
+use registry.libraries.languages.markup.html.tokenizer.letters
+use registry.libraries.languages.markup.html.tokenizer.automaton
+
+Attribute = Box {
+    kinds = Letters {}
+
+    skill name_added(draft, text) {
+        @named = str.concat(draft.attribute.name, text)
+        draft.attribute.name = named
+        out none
+    }
+
+    skill value_added(draft, text) {
+        @valued = str.concat(draft.attribute.value, text)
+        draft.attribute.value = valued
+        out none
+    }
+
+    skill before_attribute_name(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (kinds.blank(c) == yes) {
+                out none
+            }
+            (((c == 47) ○○ (c == 62)) ○○ (c < 0)) {
+                input.reconsumed()
+                stage.to_after_attribute_name()
+            }
+            (c == 61) {
+                output.error("unexpected-equals-sign-before-attribute-name")
+                draft.attribute_started(input.letter)
+                stage.to_attribute_name()
+            }
+            {
+                draft.attribute_started("")
+                input.reconsumed()
+                stage.to_attribute_name()
+            }
+        }
+        out none
+    }
+
+    skill attribute_name(input, stage, draft, output) {
+        @c = input.consumed(output)
+        @ending = (((kinds.blank(c) == yes) ○○ (c == 47)) ○○ ((c == 62) ○○ (c < 0)))
+        pick {
+            (ending == yes) {
+                draft.attribute_left(output)
+                input.reconsumed()
+                stage.to_after_attribute_name()
+            }
+            (c == 61) {
+                draft.attribute_left(output)
+                stage.to_before_attribute_value()
+            }
+            (kinds.upper(c) == yes) {
+                name_added(draft, str.from_code(c + 32))
+            }
+            (c == 0) {
+                output.error("unexpected-null-character")
+                name_added(draft, letters.REPLACEMENT)
+            }
+            (((c == 34) ○○ (c == 39)) ○○ (c == 60)) {
+                output.error("unexpected-character-in-attribute-name")
+                name_added(draft, input.letter)
+            }
+            {
+                name_added(draft, input.letter)
+            }
+        }
+        out none
+    }
+
+    skill after_attribute_name(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (kinds.blank(c) == yes) {
+                out none
+            }
+            (c == 47) {
+                stage.to_self_closing_start_tag()
+            }
+            (c == 61) {
+                stage.to_before_attribute_value()
+            }
+            (c == 62) {
+                stage.to_data()
+                @tag = draft.finished()
+                output.emitted(tag)
+            }
+            (c < 0) {
+                output.error("eof-in-tag")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                draft.attribute_started("")
+                input.reconsumed()
+                stage.to_attribute_name()
+            }
+        }
+        out none
+    }
+
+    skill before_attribute_value(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (kinds.blank(c) == yes) {
+                out none
+            }
+            (c == 34) {
+                stage.to_attribute_value_double_quoted()
+            }
+            (c == 39) {
+                stage.to_attribute_value_single_quoted()
+            }
+            (c == 62) {
+                output.error("missing-attribute-value")
+                stage.to_data()
+                @tag = draft.finished()
+                output.emitted(tag)
+            }
+            {
+                input.reconsumed()
+                stage.to_attribute_value_unquoted()
+            }
+        }
+        out none
+    }
+
+    skill value_quoted(quote, back, input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == quote) {
+                stage.to_after_attribute_value_quoted()
+            }
+            (c == 38) {
+                draft.returning = back
+                stage.to_character_reference()
+            }
+            (c == 0) {
+                output.error("unexpected-null-character")
+                value_added(draft, letters.REPLACEMENT)
+            }
+            (c < 0) {
+                output.error("eof-in-tag")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                value_added(draft, input.letter)
+            }
+        }
+        out none
+    }
+
+    skill attribute_value_double_quoted(input, stage, draft, output) {
+        value_quoted(34, Automaton.State.ATTRIBUTE_VALUE_DOUBLE_QUOTED, input, stage, draft, output)
+        out none
+    }
+
+    skill attribute_value_single_quoted(input, stage, draft, output) {
+        value_quoted(39, Automaton.State.ATTRIBUTE_VALUE_SINGLE_QUOTED, input, stage, draft, output)
+        out none
+    }
+
+    skill attribute_value_unquoted(input, stage, draft, output) {
+        @c = input.consumed(output)
+        @odd = ((((c == 34) ○○ (c == 39)) ○○ (c == 60)) ○○ ((c == 61) ○○ (c == 96)))
+        pick {
+            (kinds.blank(c) == yes) {
+                stage.to_before_attribute_name()
+            }
+            (c == 38) {
+                draft.returning = Automaton.State.ATTRIBUTE_VALUE_UNQUOTED
+                stage.to_character_reference()
+            }
+            (c == 62) {
+                stage.to_data()
+                @tag = draft.finished()
+                output.emitted(tag)
+            }
+            (c == 0) {
+                output.error("unexpected-null-character")
+                value_added(draft, letters.REPLACEMENT)
+            }
+            (odd == yes) {
+                output.error("unexpected-character-in-unquoted-attribute-value")
+                value_added(draft, input.letter)
+            }
+            (c < 0) {
+                output.error("eof-in-tag")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                value_added(draft, input.letter)
+            }
+        }
+        out none
+    }
+
+    skill after_attribute_value_quoted(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (kinds.blank(c) == yes) {
+                stage.to_before_attribute_name()
+            }
+            (c == 47) {
+                stage.to_self_closing_start_tag()
+            }
+            (c == 62) {
+                stage.to_data()
+                @tag = draft.finished()
+                output.emitted(tag)
+            }
+            (c < 0) {
+                output.error("eof-in-tag")
+                output.ended()
+                stage.to_end()
+            }
+            {
+                output.error("missing-whitespace-between-attributes")
+                input.reconsumed()
+                stage.to_before_attribute_name()
+            }
+        }
+        out none
+    }
+}

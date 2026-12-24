@@ -1,0 +1,192 @@
+-- listing — токены строками в записи html5lib-tests (tokenizer/README.md):
+-- ["StartTag", "a", {"b": "c"}, true], ["Character", "…"], ["DOCTYPE", имя, public,
+-- system, correctness]… Одна запись для своих токенов и для ожидаемых из JSON —
+-- сравниваются строки. Знаки подряд в ожидаемом склеиваются (как велит README);
+-- doubleEscaped — строки ожидаемого ещё раз разэкранируются (\uHHHH → знак).
+--
+-- Listing — хозяин:
+--     ours(tokens) -> группа строк (без END_OF_FILE)
+--     expected(items, doubled) -> группа строк из json.Value (массив токенов)
+--     unescaped(words) -> words, где \uHHHH (и пары суррогатов) — знаки
+--     quoted(words) -> "words" с \ и " под экраном
+-- Внутри: line_of(item) -> строка своего токена; line_from(value, doubled) ->
+--     строка ожидаемого; plain(value, doubled) -> строка JSON как текст
+
+use core.str
+use core.num
+use core.group
+use craft.protocols.data.json
+use craft.protocols.data.json.text
+use registry.libraries.languages.markup.html.token
+
+Listing = Box {
+    texts = Text {}
+
+    skill quoted(words) {
+        @slashed = str.replaced(words, "\\", "\\\\")
+        @marked = str.replaced(slashed, "\"", "\\\"")
+        out "\"{marked}\""
+    }
+
+    skill unescaped(words) {
+        @parts = str.split(words, "\\u")
+        @made = group.get(parts, 0)
+        @high = -1
+        drum (group.count(parts) - 1) {
+            @part = group.get(parts, beat + 1)
+            @digits = str.slice(part, 0, 4)
+            @rest = str.slice(part, 4, str.bytes(part))
+            @point = num.from_hex(digits)
+            @paired = ((high >= 0) ○ ((point >= 56320) ○ (point <= 57343)))
+            (paired == yes) {
+                @lone = str.from_code(high)
+                made = str.without_suffix(made, lone)
+                point = 65536 + (high - 55296) * 1024 + (point - 56320)
+            }
+            @letter = str.from_code(point)
+            made = "{made}{letter}{rest}"
+            high = -1
+            @upper_half = ((point >= 55296) ○ (point <= 56319))
+            ((upper_half == yes) ○ (str.bytes(rest) == 0)) {
+                high = point
+            }
+        }
+        out made
+    }
+
+    skill line_of(item) {
+        @name = quoted(item.name)
+        @data = quoted(item.data)
+        pick {
+            (item.kind == token.Kind.DOCTYPE) {
+                @named = "null"
+                (item.has_name == yes) {
+                    named = name
+                }
+                @public = "null"
+                (item.has_public == yes) {
+                    public = quoted(item.public_id)
+                }
+                @system = "null"
+                (item.has_system == yes) {
+                    system = quoted(item.system_id)
+                }
+                @correct = "true"
+                (item.force_quirks == yes) {
+                    correct = "false"
+                }
+                out "[\"DOCTYPE\", {named}, {public}, {system}, {correct}]"
+            }
+            (item.kind == token.Kind.START_TAG) {
+                @pairs = []
+                drum (item.attributes) {
+                    @one = group.get(item.attributes, beat)
+                    @key = quoted(one.name)
+                    @value = quoted(one.value)
+                    pairs = group.add(pairs, "{key}: {value}")
+                }
+                @listed = str.join(pairs, ", ")
+                @tail = ""
+                (item.self_closing == yes) {
+                    tail = ", true"
+                }
+                out "[\"StartTag\", {name}, \{{listed}\}{tail}]"
+            }
+            (item.kind == token.Kind.END_TAG) {
+                out "[\"EndTag\", {name}]"
+            }
+            (item.kind == token.Kind.COMMENT) {
+                out "[\"Comment\", {data}]"
+            }
+            (item.kind == token.Kind.PROCESSING_INSTRUCTION) {
+                @target = quoted(item.target)
+                out "[\"ProcessingInstruction\", {target}, {data}]"
+            }
+        }
+        out "[\"Character\", {data}]"
+    }
+
+    skill ours(tokens) {
+        @lines = []
+        drum (tokens) {
+            @item = group.get(tokens, beat)
+            ((item.kind == token.Kind.END_OF_FILE) == no) {
+                lines = group.add(lines, line_of(item))
+            }
+        }
+        out lines
+    }
+
+    skill plain(value, doubled) {
+        @plain_text = texts.utf8(value.string)
+        (doubled == yes) {
+            out unescaped(plain_text)
+        }
+        out plain_text
+    }
+
+    skill line_from(value, doubled) {
+        @parts = []
+        drum (value.items) {
+            @part = group.get(value.items, beat)
+            @shown = "null"
+            pick {
+                (part.kind == json.JsonKind.STRING) {
+                    shown = quoted(plain(part, doubled))
+                }
+                (part.kind == json.JsonKind.ANSWER) {
+                    shown = "false"
+                    (part.answer == yes) {
+                        shown = "true"
+                    }
+                }
+                (part.kind == json.JsonKind.OBJECT) {
+                    @pairs = []
+                    drum (part.members) {
+                        @member = group.get(part.members, beat)
+                        @key = quoted(texts.utf8(member.name))
+                        @inner = member.value
+                        @value_text = quoted(plain(inner, doubled))
+                        pairs = group.add(pairs, "{key}: {value_text}")
+                    }
+                    @listed = str.join(pairs, ", ")
+                    shown = "\{{listed}\}"
+                }
+            }
+            parts = group.add(parts, shown)
+        }
+        @joined = str.join(parts, ", ")
+        out "[{joined}]"
+    }
+
+    skill expected(items, doubled) {
+        @lines = []
+        @pending = ""
+        @waiting = no
+        drum (items) {
+            @value = group.get(items, beat)
+            @head = group.get(value.items, 0)
+            @kind = texts.utf8(head.string)
+            (kind == "Character") {
+                @piece = group.get(value.items, 1)
+                @more = plain(piece, doubled)
+                pending = "{pending}{more}"
+                waiting = yes
+            }
+            ((kind == "Character") == no) {
+                (waiting == yes) {
+                    @glued = quoted(pending)
+                    lines = group.add(lines, "[\"Character\", {glued}]")
+                    pending = ""
+                    waiting = no
+                }
+                lines = group.add(lines, line_from(value, doubled))
+            }
+        }
+        (waiting == yes) {
+            @glued = quoted(pending)
+            lines = group.add(lines, "[\"Character\", {glued}]")
+        }
+        out lines
+    }
+}

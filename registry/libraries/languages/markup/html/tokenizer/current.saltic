@@ -1,0 +1,124 @@
+-- current — то, что токенизатор строит сейчас (WHATWG HTML 13.2.5): текущий токен
+-- (тег, комментарий, DOCTYPE, инструкция обработки), текущий атрибут, временный
+-- буфер (temporary buffer), код ссылки (character reference code) и состояние
+-- возврата (return state). Атрибут попадает в тег, когда начат следующий или тег
+-- отдан; повтор имени (duplicate-attribute) проверяется при выходе из
+-- Attribute name state и в тег не попадает.
+--
+-- Current { item, attribute, open, buffer, code, returning, foreign } — токен, атрибут,
+--     начат ли атрибут, буфер, код ссылки, состояние возврата (Automaton.State),
+--     «adjusted current node» не из HTML (ставит построение дерева; CDATA — только тогда)
+--     started(kind) — новый токен вида kind, поля пустые
+--     attribute_started(name) — новый атрибут с именем name и пустым значением
+--     attribute_left(output) — выход из Attribute name state: повтор — ошибка
+--     finished() -> токен с атрибутами — отдать (у Box один хозяин: item — уже новый)
+--     in_attribute() -> yes, если ссылка читается внутри значения атрибута
+--     flushed(output) — «flush code points consumed as a character reference»
+--     returned(stage) — «switch to the return state»: событие машины по returning
+-- Внутри: kept() — атрибут в тег
+
+use core.str
+use core.group
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.tokenizer.automaton
+
+Current = Box {
+    item = Token {},
+    attribute = token.Attribute {},
+    open = no,
+    buffer = "",
+    code = 0,
+    returning = Automaton.State.DATA,
+    foreign = no
+
+    skill started(kind) {
+        item = Token {
+            kind = kind
+        }
+        attribute = token.Attribute {}
+        open = no
+        out none
+    }
+
+    skill kept() {
+        (open == no) {
+            out none
+        }
+        @done = attribute
+        attribute = token.Attribute {}
+        open = no
+        (done.dropped == no) {
+            @kept_list = group.add(item.attributes, done)
+            item.attributes = kept_list
+        }
+        out none
+    }
+
+    skill attribute_started(name) {
+        kept()
+        attribute = token.Attribute {
+            name = name
+        }
+        open = yes
+        out none
+    }
+
+    skill attribute_left(output) {
+        @others = item.attributes
+        drum (others) {
+            @other = group.get(others, beat)
+            (other.name == attribute.name) {
+                attribute.dropped = yes
+            }
+        }
+        (attribute.dropped == yes) {
+            output.error("duplicate-attribute")
+        }
+        out none
+    }
+
+    skill finished() {
+        kept()
+        @made = item
+        item = Token {}
+        out made
+    }
+
+    skill in_attribute() {
+        @double = (returning == Automaton.State.ATTRIBUTE_VALUE_DOUBLE_QUOTED)
+        @single = (returning == Automaton.State.ATTRIBUTE_VALUE_SINGLE_QUOTED)
+        @bare = (returning == Automaton.State.ATTRIBUTE_VALUE_UNQUOTED)
+        out ((double ○○ single) ○○ bare)
+    }
+
+    skill flushed(output) {
+        (in_attribute() == yes) {
+            @valued = str.concat(attribute.value, buffer)
+            attribute.value = valued
+            out none
+        }
+        output.character(buffer)
+        out none
+    }
+
+    skill returned(stage) {
+        pick {
+            (returning == Automaton.State.DATA) {
+                stage.to_data()
+            }
+            (returning == Automaton.State.RCDATA) {
+                stage.to_rcdata()
+            }
+            (returning == Automaton.State.ATTRIBUTE_VALUE_DOUBLE_QUOTED) {
+                stage.to_attribute_value_double_quoted()
+            }
+            (returning == Automaton.State.ATTRIBUTE_VALUE_SINGLE_QUOTED) {
+                stage.to_attribute_value_single_quoted()
+            }
+            (returning == Automaton.State.ATTRIBUTE_VALUE_UNQUOTED) {
+                stage.to_attribute_value_unquoted()
+            }
+        }
+        out none
+    }
+}

@@ -1,0 +1,82 @@
+-- emitter — выход токенизатора (WHATWG HTML 13.2.5, «emit»): готовые токены и
+-- ошибки разбора по порядку. Знаки подряд копятся и уходят одним токеном CHARACTER
+-- перед любым другим токеном (как склеивает html5lib-tests). Ошибки эмиссии — здесь:
+-- end-tag-with-attributes, end-tag-with-trailing-solidus. Помнит имя последнего
+-- открывающего тега — для «appropriate end tag token».
+--
+-- Emitter { tokens, errors, pieces, last_start, started } — токены, коды ошибок,
+--     знаки в ожидании, имя последнего открывающего тега, был ли он
+--     character(text) — знак (или несколько) в текст
+--     emitted(item) — токен на выход (сначала накопленный текст)
+--     ended() — текст и END_OF_FILE
+--     error(code) — ошибка разбора с кодом спецификации
+--     appropriate(item) -> yes, если item — подходящий закрывающий тег
+-- Внутри: poured() — накопленные знаки одним токеном
+
+use core.str
+use core.group
+use registry.libraries.languages.markup.html.token
+
+Emitter = Box {
+    tokens = [],
+    errors = [],
+    pieces = [],
+    last_start = "",
+    started = no
+
+    skill character(text) {
+        pieces = group.add(pieces, text)
+        out none
+    }
+
+    skill poured() {
+        (group.count(pieces) == 0) {
+            out none
+        }
+        @joined = str.join(pieces, "")
+        pieces = []
+        tokens = group.add(tokens, Token {
+            kind = token.Kind.CHARACTER,
+            data = joined
+        })
+        out none
+    }
+
+    skill error(code) {
+        errors = group.add(errors, code)
+        out none
+    }
+
+    skill emitted(item) {
+        poured()
+        (item.kind == token.Kind.START_TAG) {
+            last_start = item.name
+            started = yes
+        }
+        (item.kind == token.Kind.END_TAG) {
+            (group.count(item.attributes) > 0) {
+                error("end-tag-with-attributes")
+            }
+            (item.self_closing == yes) {
+                error("end-tag-with-trailing-solidus")
+            }
+        }
+        tokens = group.add(tokens, item)
+        out none
+    }
+
+    skill ended() {
+        poured()
+        tokens = group.add(tokens, Token {
+            kind = token.Kind.END_OF_FILE
+        })
+        out none
+    }
+
+    skill appropriate(item) {
+        (started == no) {
+            out no
+        }
+        out (item.name == last_start)
+    }
+}

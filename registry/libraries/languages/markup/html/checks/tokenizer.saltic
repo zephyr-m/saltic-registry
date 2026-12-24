@@ -1,0 +1,107 @@
+-- tokenizer — свои проверки токенизатора HTML без html5lib-tests: по группе на
+-- каждую часть машины (текст, теги и атрибуты, комментарии, DOCTYPE, ссылки, сырой
+-- текст и сценарий, CDATA, инструкции обработки, ошибки потока) и случаи из примеров
+-- спецификации («I'm &notit; I tell you»). Ожидания — по WHATWG HTML 13.2.5, руками;
+-- токены — в записи html5lib-tests (conformance/listing).
+--
+-- Checks { parser, lines } — Html и Listing:
+--     shown(text) -> токены строкой; errors_of(text) -> коды ошибок через пробел
+--     raw(text, state, last) -> токены, если начать в state («RCDATA», «RAWTEXT»,
+--         «script», «PLAINTEXT», «CDATA») с последним открывающим тегом last
+-- program() -> none; TestsFailed
+
+use core.str
+use craft.mantis
+use registry.libraries.languages.markup.html
+use registry.libraries.languages.markup.html.conformance.listing
+
+Checks = Box {
+    parser = Html {},
+    lines = Listing {}
+
+    skill shown(text) {
+        @done = parser.tokenized(text)
+        @listed = lines.ours(done.tokens)
+        out str.join(listed, " ")
+    }
+
+    skill errors_of(text) {
+        @done = parser.tokenized(text)
+        out str.join(done.errors, " ")
+    }
+
+    skill raw(text, state, last) {
+        @machine_now = parser.tokenizer()
+        machine_now.loaded(text)
+        @stage = machine_now.stage
+        pick {
+            (state == "RCDATA") {
+                stage.to_rcdata()
+            }
+            (state == "RAWTEXT") {
+                stage.to_rawtext()
+            }
+            (state == "script") {
+                stage.to_script_data()
+            }
+            (state == "PLAINTEXT") {
+                stage.to_plaintext()
+            }
+            (state == "CDATA") {
+                stage.to_cdata_section()
+            }
+        }
+        @emitter_now = machine_now.output
+        emitter_now.last_start = last
+        emitter_now.started = yes
+        @done = machine_now.run()
+        @listed = lines.ours(done.tokens)
+        out str.join(listed, " ")
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @kit = Checks {}
+    exam.equal("текст", kit.shown("привет, мир"), "[\"Character\", \"привет, мир\"]")
+    exam.equal("пусто", kit.shown(""), "")
+    exam.equal("CR LF → LF", kit.shown("a\r\nb\rc"), "[\"Character\", \"a\nb\nc\"]")
+    exam.equal("тег и атрибуты", kit.shown("<A Href=x data-Y='1' z=\"2\" w>"), "[\"StartTag\", \"a\", \{\"href\": \"x\", \"data-y\": \"1\", \"z\": \"2\", \"w\": \"\"\}]")
+    exam.equal("самозакрытый", kit.shown("<br/>"), "[\"StartTag\", \"br\", \{\}, true]")
+    exam.equal("закрывающий", kit.shown("</P >"), "[\"EndTag\", \"p\"]")
+    exam.equal("повтор атрибута", kit.shown("<a b=1 b=2>"), "[\"StartTag\", \"a\", \{\"b\": \"1\"\}]")
+    exam.equal("повтор атрибута: ошибка", kit.errors_of("<a b=1 b=2>"), "duplicate-attribute")
+    @null = str.from_code(0)
+    exam.equal("NULL в тексте", kit.errors_of("a{null}b"), "unexpected-null-character")
+    exam.equal("< без имени", kit.shown("1 < 2"), "[\"Character\", \"1 < 2\"]")
+    exam.equal("< без имени: ошибка", kit.errors_of("1 < 2"), "invalid-first-character-of-tag-name")
+    exam.equal("EOF в теге", kit.shown("<div class=a"), "")
+    exam.equal("EOF в теге: ошибка", kit.errors_of("<div class=a"), "eof-in-tag")
+    exam.equal("комментарий", kit.shown("<!-- a -- b -->"), "[\"Comment\", \" a -- b \"]")
+    exam.equal("пустой комментарий", kit.errors_of("<!-->"), "abrupt-closing-of-empty-comment")
+    exam.equal("вложенный комментарий", kit.errors_of("<!-- <!-- -->"), "nested-comment")
+    exam.equal("ложный комментарий", kit.shown("<!x>"), "[\"Comment\", \"x\"]")
+    exam.equal("DOCTYPE", kit.shown("<!doctype HTML>"), "[\"DOCTYPE\", \"html\", null, null, true]")
+    exam.equal("DOCTYPE с идентификаторами", kit.shown("<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\" 'x.dtd'>"), "[\"DOCTYPE\", \"html\", \"-//W3C//DTD HTML 4.01//EN\", \"x.dtd\", true]")
+    exam.equal("DOCTYPE без имени", kit.shown("<!DOCTYPE>"), "[\"DOCTYPE\", null, null, null, false]")
+    exam.equal("ссылки", kit.shown("&amp;&lt;&#65;&#x42;&#X63;&notin;"), "[\"Character\", \"&<ABc∉\"]")
+    exam.equal("ссылка без ;", kit.shown("I'm &notit; I tell you"), "[\"Character\", \"I'm ¬it; I tell you\"]")
+    exam.equal("ссылка без ;: ошибка", kit.errors_of("I'm &notit; I tell you"), "missing-semicolon-after-character-reference")
+    exam.equal("ссылка без ; в атрибуте", kit.shown("<a href='?a=1&notit=2'>"), "[\"StartTag\", \"a\", \{\"href\": \"?a=1&notit=2\"\}]")
+    exam.equal("неизвестная ссылка", kit.errors_of("&zzz;"), "unknown-named-character-reference")
+    exam.equal("C1 в числовой", kit.shown("&#128;"), "[\"Character\", \"€\"]")
+    exam.equal("ноль в числовой", kit.errors_of("&#0;"), "null-character-reference")
+    exam.equal("за Unicode", kit.errors_of("&#x110000;"), "character-reference-outside-unicode-range")
+    exam.equal("RCDATA", kit.raw("a<b>&amp;</x></title>", "RCDATA", "title"), "[\"Character\", \"a<b>&</x>\"] [\"EndTag\", \"title\"]")
+    exam.equal("RAWTEXT без ссылок", kit.raw("&amp;</style>", "RAWTEXT", "style"), "[\"Character\", \"&amp;\"] [\"EndTag\", \"style\"]")
+    exam.equal("сценарий <!--<script>", kit.raw("<!--<script></script>--></script>", "script", "script"), "[\"Character\", \"<!--<script></script>-->\"] [\"EndTag\", \"script\"]")
+    exam.equal("PLAINTEXT", kit.raw("</plaintext>", "PLAINTEXT", "plaintext"), "[\"Character\", \"</plaintext>\"]")
+    exam.equal("CDATA", kit.raw("a]]b]]>c", "CDATA", ""), "[\"Character\", \"a]]bc\"]")
+    exam.equal("CDATA в HTML", kit.shown("<![CDATA[x]]>"), "[\"Comment\", \"[CDATA[x]]\"]")
+    exam.equal("инструкция обработки", kit.shown("<?php echo 1 ?>"), "[\"ProcessingInstruction\", \"php\", \"echo 1 \"]")
+    exam.equal("инструкция xml — комментарий", kit.shown("<?xml version?>"), "[\"Comment\", \"?xml version?\"]")
+    @control = str.from_code(1)
+    @nonchar = str.from_code(64976)
+    exam.equal("ошибка потока", kit.errors_of("a{control}b{nonchar}"), "control-character-in-input-stream noncharacter-in-input-stream")
+    out exam.done()
+}

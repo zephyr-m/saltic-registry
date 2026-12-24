@@ -1,0 +1,124 @@
+-- single — один тест html5lib-tests токенизатора в одном начальном состоянии
+-- (запускает conformance отдельным процессом: зависший или упавший тест не роняет
+-- прогон). Тест — JSON-объект в файле (его пишет conformance): input, output,
+-- errors, lastStartTag, doubleEscaped. Печатает одну строку:
+--   PASS — токены и коды ошибок по порядку совпали;
+--   ERRORS <ждали> · <вышло> — токены верны, ошибки нет (позиции не сравниваются);
+--   FAIL <ждали> · <вышло> — токены не те.
+--
+-- program(path, state) — path — файл теста, state — «Data state», «RCDATA state»…
+-- Conformer — хозяин: initial(tokenizer, state) — начальное состояние событием машины;
+--     codes(test) -> ожидаемые коды ошибок; tokens_of(test, doubled) -> строки
+--     ожидаемых токенов; field(test, name) -> json.Lookup
+
+use io
+use io.file
+use core.str
+use core.group
+use craft.protocols.data.json
+use craft.protocols.data.json.reader
+use craft.protocols.data.json.value
+use craft.protocols.data.json.text
+use registry.libraries.languages.markup.html
+use registry.libraries.languages.markup.html.conformance.listing
+
+Conformer = Box {
+    values = Value {},
+    texts = Text {}
+
+    skill field(test, name) {
+        out values.get(test, name)
+    }
+
+    skill initial(tokenizer, state) {
+        @stage = tokenizer.stage
+        pick {
+            (state == "PLAINTEXT state") {
+                stage.to_plaintext()
+            }
+            (state == "RCDATA state") {
+                stage.to_rcdata()
+            }
+            (state == "RAWTEXT state") {
+                stage.to_rawtext()
+            }
+            (state == "Script data state") {
+                stage.to_script_data()
+            }
+            (state == "CDATA section state") {
+                stage.to_cdata_section()
+            }
+        }
+        out none
+    }
+
+    skill codes(test) {
+        @found = field(test, "errors")
+        @codes_seen = []
+        (found.found == no) {
+            out codes_seen
+        }
+        @errors = found.value
+        drum (errors.items) {
+            @one = group.get(errors.items, beat)
+            @code = field(one, "code")
+            @code_value = code.value
+            codes_seen = group.add(codes_seen, texts.utf8(code_value.string))
+        }
+        out codes_seen
+    }
+}
+
+program(path, state) {
+    @judge = Conformer {}
+    @reading = Reader {}
+    @lines = Listing {}
+    @source = file.read(path)
+    @parsed = reading.parse(source)
+    (parsed.ok == no) {
+        io.show("FAIL тест не JSON: {parsed.message}")
+        out none
+    }
+    @test = parsed.value
+    @doubled = no
+    @double_field = judge.field(test, "doubleEscaped")
+    (double_field.found == yes) {
+        @double_value = double_field.value
+        doubled = double_value.answer
+    }
+    @input_field = judge.field(test, "input")
+    @input_value = input_field.value
+    @input = lines.plain(input_value, doubled)
+    @parser = Html {}
+    @machine_now = parser.tokenizer()
+    machine_now.loaded(input)
+    judge.initial(machine_now, state)
+    @last_field = judge.field(test, "lastStartTag")
+    (last_field.found == yes) {
+        @last_value = last_field.value
+        @emitter_now = machine_now.output
+        @texts_now = Text {}
+        emitter_now.last_start = texts_now.utf8(last_value.string)
+        emitter_now.started = yes
+    }
+    @done = machine_now.run()
+    @output_field = judge.field(test, "output")
+    @output_value = output_field.value
+    @wanted = lines.expected(output_value.items, doubled)
+    @got = lines.ours(done.tokens)
+    @wanted_text = str.join(wanted, ", ")
+    @got_text = str.join(got, ", ")
+    (wanted == got) {
+        @codes_wanted = judge.codes(test)
+        (codes_wanted == done.errors) {
+            io.show("PASS")
+            out none
+        }
+        @codes_text = str.join(codes_wanted, ", ")
+        @errors_text = str.join(done.errors, ", ")
+        io.show("ERRORS [{codes_text}] · [{errors_text}]")
+        out none
+    }
+    io.show("FAIL [{wanted_text}] · [{got_text}]")
+    out none
+}

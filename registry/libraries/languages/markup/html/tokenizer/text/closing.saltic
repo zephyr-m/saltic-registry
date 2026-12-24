@@ -1,0 +1,179 @@
+-- closing — закрывающий тег внутри сырого текста (WHATWG HTML 13.2.5.9–13.2.5.17):
+-- RCDATA, RAWTEXT и Script data — less-than sign, end tag open, end tag name.
+-- Тег закрывает текст, только если он «appropriate end tag token» (имя — как у
+-- последнего открывающего); иначе «</», временный буфер и знак уходят текстом.
+--
+-- Closing — у состояний (input, stage, draft, output): Stream, Automaton, Current,
+--     Emitter
+--     rcdata_less_than_sign / rcdata_end_tag_open / rcdata_end_tag_name,
+--     rawtext_… и script_data_… — те же три состояния у RAWTEXT и Script data
+--     named_end(c, input, stage, draft, output) -> yes, если знак c разобран общими
+--         пунктами всех «end tag name» (пробел, «/», «>» у подходящего тега, буквы);
+--         no — «anything else» делает само состояние (его берёт и escaped)
+
+use core.str
+use registry.libraries.languages.markup.html.token
+use registry.libraries.languages.markup.html.tokenizer.letters
+
+Closing = Box {
+    kinds = Letters {}
+
+    skill named_end(c, input, stage, draft, output) {
+        @fits = output.appropriate(draft.item)
+        @blank = kinds.blank(c)
+        pick {
+            ((blank == yes) ○ (fits == yes)) {
+                stage.to_before_attribute_name()
+                out yes
+            }
+            ((c == 47) ○ (fits == yes)) {
+                stage.to_self_closing_start_tag()
+                out yes
+            }
+            ((c == 62) ○ (fits == yes)) {
+                stage.to_data()
+                @tag = draft.finished()
+                output.emitted(tag)
+                out yes
+            }
+        }
+        @upper = kinds.upper(c)
+        @lower = kinds.lower(c)
+        ((upper == no) ○ (lower == no)) {
+            out no
+        }
+        @small = input.letter
+        (upper == yes) {
+            small = str.from_code(c + 32)
+        }
+        @named = str.concat(draft.item.name, small)
+        draft.item.name = named
+        @buffered = str.concat(draft.buffer, input.letter)
+        draft.buffer = buffered
+        out yes
+    }
+
+    skill rcdata_less_than_sign(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (c == 47) {
+            draft.buffer = ""
+            stage.to_rcdata_end_tag_open()
+            out none
+        }
+        output.character("<")
+        input.reconsumed()
+        stage.to_rcdata()
+        out none
+    }
+
+    skill rcdata_end_tag_open(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (kinds.alpha(c) == yes) {
+            draft.started(token.Kind.END_TAG)
+            input.reconsumed()
+            stage.to_rcdata_end_tag_name()
+            out none
+        }
+        output.character("</")
+        input.reconsumed()
+        stage.to_rcdata()
+        out none
+    }
+
+    skill rcdata_end_tag_name(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (named_end(c, input, stage, draft, output) == yes) {
+            out none
+        }
+        output.character("</")
+        output.character(draft.buffer)
+        input.reconsumed()
+        stage.to_rcdata()
+        out none
+    }
+
+    skill rawtext_less_than_sign(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (c == 47) {
+            draft.buffer = ""
+            stage.to_rawtext_end_tag_open()
+            out none
+        }
+        output.character("<")
+        input.reconsumed()
+        stage.to_rawtext()
+        out none
+    }
+
+    skill rawtext_end_tag_open(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (kinds.alpha(c) == yes) {
+            draft.started(token.Kind.END_TAG)
+            input.reconsumed()
+            stage.to_rawtext_end_tag_name()
+            out none
+        }
+        output.character("</")
+        input.reconsumed()
+        stage.to_rawtext()
+        out none
+    }
+
+    skill rawtext_end_tag_name(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (named_end(c, input, stage, draft, output) == yes) {
+            out none
+        }
+        output.character("</")
+        output.character(draft.buffer)
+        input.reconsumed()
+        stage.to_rawtext()
+        out none
+    }
+
+    skill script_data_less_than_sign(input, stage, draft, output) {
+        @c = input.consumed(output)
+        pick {
+            (c == 47) {
+                draft.buffer = ""
+                stage.to_script_data_end_tag_open()
+            }
+            (c == 33) {
+                stage.to_script_data_escape_start()
+                output.character("<!")
+            }
+            {
+                output.character("<")
+                input.reconsumed()
+                stage.to_script_data()
+            }
+        }
+        out none
+    }
+
+    skill script_data_end_tag_open(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (kinds.alpha(c) == yes) {
+            draft.started(token.Kind.END_TAG)
+            input.reconsumed()
+            stage.to_script_data_end_tag_name()
+            out none
+        }
+        output.character("</")
+        input.reconsumed()
+        stage.to_script_data()
+        out none
+    }
+
+    skill script_data_end_tag_name(input, stage, draft, output) {
+        @c = input.consumed(output)
+        (named_end(c, input, stage, draft, output) == yes) {
+            out none
+        }
+        output.character("</")
+        output.character(draft.buffer)
+        input.reconsumed()
+        stage.to_script_data()
+        out none
+    }
+}

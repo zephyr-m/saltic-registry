@@ -1,0 +1,155 @@
+-- stream — входной поток токенизатора (WHATWG HTML 13.2.3.5 и 13.2.5): текст после
+-- нормализации переводов строк (CR LF и одинокий CR → LF), «следующий» и «текущий»
+-- знак, повторное потребление (reconsume) и взгляд вперёд. Текст — UTF-8; одинокий
+-- суррогат приходит трёхбайтовым (WTF-8) и узнаётся как суррогат.
+-- Ошибки входного потока (surrogate-in-input-stream, noncharacter-in-input-stream,
+-- control-character-in-input-stream) отдаются один раз — когда знак впервые потреблён
+-- или увиден взглядом вперёд как следующий знак (html5lib-tests: «<!\u000B» — сразу,
+-- «<!doc\u0080» — когда потреблён).
+--
+-- Stream { source, at, start, code, letter, again, checked } — текст; байт после
+--     текущего знака; байт его начала; его код (EOF — -1); он сам строкой; «отдать его
+--     снова»; до какого байта ошибки потока уже отданы
+--     loaded(text) — новый текст, место — начало
+--     consumed(output) -> код следующего знака (EOF — -1); ошибки потока — в output
+--     reconsumed() — следующий consumed отдаст текущий знак ещё раз
+--     ahead(word, folded, output) -> yes, если следующие знаки — word (folded — без
+--         регистра ASCII, word строчными); тогда они потреблены, текущий — последний
+--     cursor() -> байт следующего знака; octet(index) -> байт или -1 за краем
+--     fault(c) -> код ошибки потока для знака c или ""; width(lead) -> байт в знаке
+--     checked_at(place, size, output) — ошибка потока знака с place, если ещё не отдана
+
+use core.str
+
+Stream = Box {
+    source = "",
+    at = 0,
+    start = 0,
+    code = 0,
+    letter = "",
+    again = no,
+    checked = 0
+
+    skill loaded(text) {
+        @paired = str.replaced(text, "\r\n", "\n")
+        source = str.replaced(paired, "\r", "\n")
+        at = 0
+        start = 0
+        code = 0
+        letter = ""
+        again = no
+        checked = 0
+        out none
+    }
+
+    skill octet(index) {
+        (index >= str.bytes(source)) {
+            out -1
+        }
+        out str.byte(source, index)
+    }
+
+    skill width(lead) {
+        pick {
+            (lead >= 240) {
+                out 4
+            }
+            (lead >= 224) {
+                out 3
+            }
+            (lead >= 192) {
+                out 2
+            }
+        }
+        out 1
+    }
+
+    skill cursor() {
+        (again == yes) {
+            out start
+        }
+        out at
+    }
+
+    skill reconsumed() {
+        again = yes
+        out none
+    }
+
+    skill consumed(output) {
+        (again == yes) {
+            again = no
+            out code
+        }
+        start = at
+        @lead = octet(at)
+        (lead < 0) {
+            code = -1
+            letter = ""
+            out code
+        }
+        @size = width(lead)
+        at = at + size
+        letter = str.slice(source, start, at)
+        code = str.code_of(letter)
+        checked_at(start, size, output)
+        out code
+    }
+
+    skill fault(c) {
+        ((c >= 55296) ○ (c <= 57343)) {
+            out "surrogate-in-input-stream"
+        }
+        @plane = c % 65536
+        (((c >= 64976) ○ (c <= 65007)) ○○ (plane >= 65534)) {
+            out "noncharacter-in-input-stream"
+        }
+        @low = (c >= 1) ○ (c <= 31)
+        @spaced = (((c == 9) ○○ (c == 10)) ○○ ((c == 12) ○○ (c == 13)))
+        ((low == yes) ○ (spaced == no)) {
+            out "control-character-in-input-stream"
+        }
+        ((c >= 127) ○ (c <= 159)) {
+            out "control-character-in-input-stream"
+        }
+        out ""
+    }
+
+    skill checked_at(place, size, output) {
+        (place < checked) {
+            out none
+        }
+        checked = place + size
+        @seen = str.slice(source, place, place + size)
+        @problem = fault(str.code_of(seen))
+        (str.bytes(problem) > 0) {
+            output.error(problem)
+        }
+        out none
+    }
+
+    skill ahead(word, folded, output) {
+        @from = cursor()
+        @size = str.bytes(word)
+        drum (size) {
+            @seen = octet(from + beat)
+            @lead = seen
+            @wanted = str.byte(word, beat)
+            (((folded == yes) ○ (seen >= 65)) ○ (seen <= 90)) {
+                seen = seen + 32
+            }
+            ((seen == wanted) == no) {
+                (((beat == 0) ○ (lead >= 0)) == yes) {
+                    checked_at(from, width(lead), output)
+                }
+                out no
+            }
+        }
+        at = from + size
+        start = at - 1
+        code = str.byte(source, start)
+        letter = str.slice(source, start, at)
+        again = no
+        out yes
+    }
+}
