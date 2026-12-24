@@ -1,0 +1,400 @@
+-- rules — правила переноса строк UAX #14 §6 (Unicode 18, редакция 57) по порядку:
+-- первое сработавшее решает, как в спецификации («otherwise» перед каждым). LB1 —
+-- resolved, LB4–LB9 — по исходным классам точек (hard), LB9 и LB10 собирают единицы
+-- (gathered: база и её CM / ZWJ — одна единица с классом базы), LB11–LB31 — по
+-- единицам. За краем текста (sot, eot) kind даёт XX: после LB1 его в тексте нет.
+--
+-- Rules { raw, owners, kinds, marks, codes } — классы точек после LB1, единица каждой
+--     точки; классы, черты и коды единиц (код — базы, для [◌] LB28a)
+--     decided(props) -> группа Opportunity — после каждой точки; props — группа
+--     [Class, черты, код] по точкам
+--     resolved(kind, traits) -> класс после LB1 (AI, SG, XX → AL; SA → CM у Mn и Mc,
+--     иначе AL; CJ → NS)
+--     gathered(props) — raw, owners и единицы (LB9, LB10)
+--     hard(at) -> решение LB4–LB9 между точками at и at + 1 или none
+--     framed / quoted / numeric / lettered(left, right) -> решение LB11–LB18 /
+--     LB19–LB22 / LB23–LB27 / LB28–LB31 между единицами или none (lettered — всегда)
+--     kind(at) -> класс единицы; marked(at, bit) -> yes, если у единицы черта bit
+--     spaces_before(at) / numbers_before(at) -> первая единица не SP / не SY и не IS,
+--     идя назад от at (-1 — sot)
+
+use core.num
+use core.group
+use registry.libraries.text.split.linebreak.class
+use registry.libraries.text.split.linebreak.opportunity
+
+Rules = Box {
+    raw = [],
+    owners = [],
+    kinds = [],
+    marks = [],
+    codes = []
+
+    skill resolved(kind, traits) {
+        ((kind == Class.AI) ○○ (kind == Class.SG) ○○ (kind == Class.XX)) {
+            out Class.AL
+        }
+        (kind == Class.SA) {
+            (num.and(traits, class.MARK) > 0) {
+                out Class.CM
+            }
+            out Class.AL
+        }
+        (kind == Class.CJ) {
+            out Class.NS
+        }
+        out kind
+    }
+
+    skill gathered(props) {
+        raw = []
+        owners = []
+        kinds = []
+        marks = []
+        codes = []
+        @base = Class.XX
+        drum (props) {
+            @prop = group.get(props, beat)
+            @here = resolved(group.get(prop, 0), group.get(prop, 1))
+            raw = group.add(raw, here)
+            @joining = (here == Class.CM) ○○ (here == Class.ZWJ)
+            @breaking = [Class.BK, Class.CR, Class.LF, Class.NL, Class.SP, Class.ZW]
+            @carried = (beat > 0) ○ (group.contains(breaking, base) == no)
+            ((joining ○ carried) == no) {
+                base = here
+                @alone = here
+                @traits = group.get(prop, 1)
+                (joining == yes) {
+                    alone = Class.AL
+                    traits = 0
+                }
+                kinds = group.add(kinds, alone)
+                marks = group.add(marks, traits)
+                codes = group.add(codes, group.get(prop, 2))
+            }
+            owners = group.add(owners, group.count(kinds) - 1)
+        }
+        out none
+    }
+
+    skill decided(props) {
+        gathered(props)
+        @made = []
+        @size = group.count(props)
+        drum (size) {
+            @at = beat
+            @found = Opportunity.MANDATORY
+            (at < size - 1) {
+                found = hard(at)
+                (found == none) {
+                    @left = group.get(owners, at)
+                    @right = left + 1
+                    found = framed(left, right)
+                    (found == none) {
+                        found = quoted(left, right)
+                    }
+                    (found == none) {
+                        found = numeric(left, right)
+                    }
+                    (found == none) {
+                        found = lettered(left, right)
+                    }
+                }
+            }
+            made = group.add(made, found)
+        }
+        out made
+    }
+
+    skill hard(at) {
+        @left = group.get(raw, at)
+        @right = group.get(raw, at + 1)
+        (left == Class.BK) {
+            out Opportunity.MANDATORY
+        }
+        ((left == Class.CR) ○ (right == Class.LF)) {
+            out Opportunity.PROHIBITED
+        }
+        ((left == Class.CR) ○○ (left == Class.LF) ○○ (left == Class.NL)) {
+            out Opportunity.MANDATORY
+        }
+        (group.contains([Class.BK, Class.CR, Class.LF, Class.NL, Class.SP, Class.ZW], right) == yes) {
+            out Opportunity.PROHIBITED
+        }
+        @back = at
+        always {
+            (((back > 0) ○ (group.get(raw, back) == Class.SP)) == no) {
+                leave
+            }
+            back = back - 1
+        }
+        (group.get(raw, back) == Class.ZW) {
+            out Opportunity.ALLOWED
+        }
+        (left == Class.ZWJ) {
+            out Opportunity.PROHIBITED
+        }
+        (group.get(owners, at) == group.get(owners, at + 1)) {
+            out Opportunity.PROHIBITED
+        }
+        out none
+    }
+
+    skill kind(at) {
+        ((at < 0) ○○ (at >= group.count(kinds))) {
+            out Class.XX
+        }
+        out group.get(kinds, at)
+    }
+
+    skill marked(at, bit) {
+        ((at < 0) ○○ (at >= group.count(kinds))) {
+            out no
+        }
+        out (num.and(group.get(marks, at), bit) > 0)
+    }
+
+    skill spaces_before(at) {
+        @back = at
+        always {
+            (((back >= 0) ○ (kind(back) == Class.SP)) == no) {
+                leave
+            }
+            back = back - 1
+        }
+        out back
+    }
+
+    skill numbers_before(at) {
+        @back = at
+        always {
+            @numeric = (kind(back) == Class.SY) ○○ (kind(back) == Class.IS)
+            (((back >= 0) ○ numeric) == no) {
+                leave
+            }
+            back = back - 1
+        }
+        out back
+    }
+
+    skill framed(left, right) {
+        @before = kind(left)
+        @after = kind(right)
+        ((before == Class.WJ) ○○ (after == Class.WJ) ○○ (before == Class.GL)) {
+            out Opportunity.PROHIBITED
+        }
+        @spaced = group.contains([Class.SP, Class.HY, Class.HH], before)
+        ((after == Class.GL) ○ (spaced == no)) {
+            out Opportunity.PROHIBITED
+        }
+        (group.contains([Class.CL, Class.CP, Class.EX, Class.SY], after) == yes) {
+            out Opportunity.PROHIBITED
+        }
+        @opened = spaces_before(left)
+        @first = kind(opened)
+        (first == Class.OP) {
+            out Opportunity.PROHIBITED
+        }
+        @starts = [Class.XX, Class.BK, Class.CR, Class.LF, Class.NL, Class.OP, Class.QU, Class.GL, Class.SP, Class.ZW]
+        @initial = (first == Class.QU) ○ marked(opened, class.INITIAL)
+        (initial ○ group.contains(starts, kind(opened - 1))) {
+            out Opportunity.PROHIBITED
+        }
+        @ends = [Class.SP, Class.GL, Class.WJ, Class.CL, Class.QU, Class.CP, Class.EX, Class.IS, Class.SY, Class.BK, Class.CR, Class.LF, Class.NL, Class.ZW, Class.XX]
+        @final = (after == Class.QU) ○ marked(right, class.FINAL)
+        (final ○ group.contains(ends, kind(right + 1))) {
+            out Opportunity.PROHIBITED
+        }
+        ((before == Class.SP) ○ (after == Class.IS) ○ (kind(right + 1) == Class.NU)) {
+            out Opportunity.ALLOWED
+        }
+        (after == Class.IS) {
+            out Opportunity.PROHIBITED
+        }
+        @closing = (first == Class.CL) ○○ (first == Class.CP)
+        ((after == Class.NS) ○ closing) {
+            out Opportunity.PROHIBITED
+        }
+        ((after == Class.B2) ○ (first == Class.B2)) {
+            out Opportunity.PROHIBITED
+        }
+        (before == Class.SP) {
+            out Opportunity.ALLOWED
+        }
+        out none
+    }
+
+    skill quoted(left, right) {
+        @before = kind(left)
+        @after = kind(right)
+        ((after == Class.QU) ○ (marked(right, class.INITIAL) == no)) {
+            out Opportunity.PROHIBITED
+        }
+        ((before == Class.QU) ○ (marked(left, class.FINAL) == no)) {
+            out Opportunity.PROHIBITED
+        }
+        (after == Class.QU) {
+            ((marked(left, class.EAST_ASIAN) == no) ○○ (marked(right + 1, class.EAST_ASIAN) == no)) {
+                out Opportunity.PROHIBITED
+            }
+        }
+        (before == Class.QU) {
+            ((marked(right, class.EAST_ASIAN) == no) ○○ (marked(left - 1, class.EAST_ASIAN) == no)) {
+                out Opportunity.PROHIBITED
+            }
+        }
+        ((before == Class.CB) ○○ (after == Class.CB)) {
+            out Opportunity.ALLOWED
+        }
+        @hyphen = (before == Class.HY) ○○ (before == Class.HH)
+        @letter = (after == Class.AL) ○○ (after == Class.HL)
+        @openers = [Class.XX, Class.BK, Class.CR, Class.LF, Class.NL, Class.SP, Class.ZW, Class.CB, Class.GL]
+        (hyphen ○ letter ○ group.contains(openers, kind(left - 1))) {
+            out Opportunity.PROHIBITED
+        }
+        (group.contains([Class.BA, Class.HH, Class.HY, Class.NS], after) == yes) {
+            out Opportunity.PROHIBITED
+        }
+        (before == Class.BB) {
+            out Opportunity.PROHIBITED
+        }
+        (hyphen ○ (kind(left - 1) == Class.HL) ○ ((after == Class.HL) == no)) {
+            out Opportunity.PROHIBITED
+        }
+        ((before == Class.SY) ○ (after == Class.HL)) {
+            out Opportunity.PROHIBITED
+        }
+        (after == Class.IN) {
+            out Opportunity.PROHIBITED
+        }
+        out none
+    }
+
+    skill numeric(left, right) {
+        @before = kind(left)
+        @after = kind(right)
+        @letters = [Class.AL, Class.HL]
+        @pictures = [Class.ID, Class.EB, Class.EM]
+        @affixes = [Class.PR, Class.PO]
+        @prior = group.contains(letters, before)
+        @next = group.contains(letters, after)
+        ((prior ○ (after == Class.NU)) ○○ ((before == Class.NU) ○ next)) {
+            out Opportunity.PROHIBITED
+        }
+        ((before == Class.PR) ○ group.contains(pictures, after)) {
+            out Opportunity.PROHIBITED
+        }
+        (group.contains(pictures, before) ○ (after == Class.PO)) {
+            out Opportunity.PROHIBITED
+        }
+        (group.contains(affixes, before) ○ next) {
+            out Opportunity.PROHIBITED
+        }
+        (prior ○ group.contains(affixes, after)) {
+            out Opportunity.PROHIBITED
+        }
+        (group.contains(affixes, after) == yes) {
+            @closing = (before == Class.CL) ○○ (before == Class.CP)
+            (closing ○ (kind(numbers_before(left - 1)) == Class.NU)) {
+                out Opportunity.PROHIBITED
+            }
+            (kind(numbers_before(left)) == Class.NU) {
+                out Opportunity.PROHIBITED
+            }
+        }
+        (group.contains(affixes, before) == yes) {
+            @third = kind(right + 1)
+            @opened = (after == Class.OP) ○ (third == Class.NU)
+            @dotted = (after == Class.OP) ○ (third == Class.IS) ○ (kind(right + 2) == Class.NU)
+            (opened ○○ dotted ○○ (after == Class.NU)) {
+                out Opportunity.PROHIBITED
+            }
+        }
+        (after == Class.NU) {
+            ((before == Class.HY) ○○ (before == Class.IS)) {
+                out Opportunity.PROHIBITED
+            }
+            (kind(numbers_before(left)) == Class.NU) {
+                out Opportunity.PROHIBITED
+            }
+        }
+        @jamo = [Class.JL, Class.JV, Class.JT, Class.H2, Class.H3]
+        ((before == Class.JL) ○ group.contains([Class.JL, Class.JV, Class.H2, Class.H3], after)) {
+            out Opportunity.PROHIBITED
+        }
+        @vowel = (before == Class.JV) ○○ (before == Class.H2)
+        (vowel ○ ((after == Class.JV) ○○ (after == Class.JT))) {
+            out Opportunity.PROHIBITED
+        }
+        @trailing = (before == Class.JT) ○○ (before == Class.H3)
+        (trailing ○ (after == Class.JT)) {
+            out Opportunity.PROHIBITED
+        }
+        (group.contains(jamo, before) ○ (after == Class.PO)) {
+            out Opportunity.PROHIBITED
+        }
+        ((before == Class.PR) ○ group.contains(jamo, after)) {
+            out Opportunity.PROHIBITED
+        }
+        out none
+    }
+
+    skill lettered(left, right) {
+        @before = kind(left)
+        @after = kind(right)
+        @letters = [Class.AL, Class.HL]
+        @next = group.contains(letters, after)
+        (group.contains(letters, before) ○ next) {
+            out Opportunity.PROHIBITED
+        }
+        @circled = (group.get(codes, right) == class.DOTTED_CIRCLE)
+        @based = (after == Class.AK) ○○ circled ○○ (after == Class.AS)
+        @prior_circled = (group.get(codes, left) == class.DOTTED_CIRCLE)
+        @prior_based = (before == Class.AK) ○○ prior_circled ○○ (before == Class.AS)
+        ((before == Class.AP) ○ based) {
+            out Opportunity.PROHIBITED
+        }
+        (prior_based ○ ((after == Class.VF) ○○ (after == Class.VI))) {
+            out Opportunity.PROHIBITED
+        }
+        @third = left - 1
+        @third_circled = (third >= 0) ○ (group.get(codes, third) == class.DOTTED_CIRCLE)
+        @third_based = (kind(third) == Class.AK) ○○ third_circled ○○ (kind(third) == Class.AS)
+        @closing = (after == Class.AK) ○○ circled
+        ((before == Class.VI) ○ third_based ○ closing) {
+            out Opportunity.PROHIBITED
+        }
+        (prior_based ○ based ○ (kind(right + 1) == Class.VF)) {
+            out Opportunity.PROHIBITED
+        }
+        ((before == Class.IS) ○ next) {
+            out Opportunity.PROHIBITED
+        }
+        @alnum = [Class.AL, Class.HL, Class.NU]
+        @narrow_open = (after == Class.OP) ○ (marked(right, class.EAST_ASIAN) == no)
+        (group.contains(alnum, before) ○ narrow_open) {
+            out Opportunity.PROHIBITED
+        }
+        @narrow_close = (before == Class.CP) ○ (marked(left, class.EAST_ASIAN) == no)
+        (narrow_close ○ group.contains(alnum, after)) {
+            out Opportunity.PROHIBITED
+        }
+        ((before == Class.RI) ○ (after == Class.RI)) {
+            @back = left
+            always {
+                (((back >= 0) ○ (kind(back) == Class.RI)) == no) {
+                    leave
+                }
+                back = back - 1
+            }
+            (((left - back) % 2) == 1) {
+                out Opportunity.PROHIBITED
+            }
+        }
+        @pictured = (before == Class.EB) ○○ marked(left, class.PICTOGRAPHIC_UNASSIGNED)
+        ((after == Class.EM) ○ pictured) {
+            out Opportunity.PROHIBITED
+        }
+        out Opportunity.ALLOWED
+    }
+}

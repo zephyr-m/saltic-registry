@@ -1,0 +1,217 @@
+-- neutral — нейтральные и изоляторы UAX #9 §3.3.5: пары скобок (BD16) и N0, потом
+-- N1 и N2. Работает на типах одной изолирующей последовательности подряд; скобки
+-- ищутся по кодам (у судьи без кодов — пустая группа, пар нет). EN и AN в N0 и N1 —
+-- как R. Канонически равные скобки: U+2329 — U+3008, U+232A — U+3009.
+--
+-- Neutral {} — хозяин:
+--     neutralized(types, before, codes, level, sos, eos) -> типы после N0–N2; before —
+--     типы до W1 (для NSM за скобкой), level — уровень последовательности
+--     pairs(types, codes) -> [[открывающая, закрывающая]] по порядку открывающих (BD16)
+--     bracket_of(code) -> [парная, открывающая ли] или [] (BidiBrackets)
+--     canonical(code) -> скобка вместо канонически равной
+--     strong(kind) -> Class.L, Class.R (и у EN, AN) или Class.ON у прочих
+--     brackets(types, before, codes, side, sos) -> типы после N0
+-- DEPTH — 63 места стека BD16
+
+use core.group
+use registry.libraries.text.order.bidi.class
+use registry.libraries.text.order.bidi.generated.table
+
+DEPTH = 63
+
+Neutral = Box {
+    skill canonical(code) {
+        (code == 9001) {
+            out 12296
+        }
+        (code == 9002) {
+            out 12297
+        }
+        out code
+    }
+
+    skill bracket_of(code) {
+        @low = 0
+        @high = group.count(table.BRACKETS) - 1
+        always {
+            (low > high) {
+                out []
+            }
+            @middle = (low + high) / 2
+            @row = group.get(table.BRACKETS, middle)
+            @found = group.get(row, 0)
+            (found == code) {
+                out [group.get(row, 1), group.get(row, 2)]
+            }
+            (found < code) {
+                low = middle + 1
+            }
+            (found > code) {
+                high = middle - 1
+            }
+        }
+    }
+
+    skill strong(kind) {
+        (kind == Class.L) {
+            out Class.L
+        }
+        ((kind == Class.R) ○○ (kind == Class.EN) ○○ (kind == Class.AN)) {
+            out Class.R
+        }
+        out Class.ON
+    }
+
+    skill pairs(types, codes) {
+        @made = []
+        @stack = []
+        drum (codes) {
+            @at = beat
+            @paired = []
+            (group.get(types, at) == Class.ON) {
+                paired = bracket_of(group.get(codes, at))
+            }
+            (group.count(paired) > 0) {
+                (group.get(paired, 1) == yes) {
+                    (group.count(stack) >= DEPTH) {
+                        out []
+                    }
+                    stack = group.add(stack, [canonical(group.get(paired, 0)), at])
+                }
+                (group.get(paired, 1) == no) {
+                    @closing = canonical(group.get(codes, at))
+                    @depth = group.count(stack)
+                    @found = -1
+                    drum (depth) {
+                        @index = depth - 1 - beat
+                        @entry = group.get(stack, index)
+                        ((found < 0) ○ (group.get(entry, 0) == closing)) {
+                            found = index
+                        }
+                    }
+                    (found >= 0) {
+                        @entry = group.get(stack, found)
+                        made = group.add(made, [group.get(entry, 1), at])
+                        stack = group.slice(stack, 0, found)
+                    }
+                }
+            }
+        }
+        @sorted = []
+        drum (made) {
+            @pair = group.get(made, beat)
+            @place = group.count(sorted)
+            drum (group.count(sorted)) {
+                @index = group.count(sorted) - 1 - beat
+                (group.get(group.get(sorted, index), 0) > group.get(pair, 0)) {
+                    place = index
+                }
+            }
+            @head = group.slice(sorted, 0, place)
+            @tail = group.slice(sorted, place, group.count(sorted))
+            sorted = group.concat(group.add(head, pair), tail)
+        }
+        out sorted
+    }
+
+    skill brackets(types, before, codes, side, sos) {
+        @made = types
+        @found = pairs(types, codes)
+        drum (found) {
+            @pair = group.get(found, beat)
+            @open = group.get(pair, 0)
+            @close = group.get(pair, 1)
+            @matching = no
+            @opposite = no
+            drum (close - open - 1) {
+                @inner = strong(group.get(made, open + 1 + beat))
+                (inner == side) {
+                    matching = yes
+                }
+                ((inner == Class.ON) == no) {
+                    opposite = opposite ○○ ((inner == side) == no)
+                }
+            }
+            @chosen = Class.ON
+            (matching == yes) {
+                chosen = side
+            }
+            ((matching == no) ○ (opposite == yes)) {
+                @context = sos
+                @back = open - 1
+                always {
+                    (back < 0) {
+                        leave
+                    }
+                    @seen = strong(group.get(made, back))
+                    ((seen == Class.ON) == no) {
+                        context = seen
+                        leave
+                    }
+                    back = back - 1
+                }
+                chosen = side
+                ((context == side) == no) {
+                    chosen = context
+                }
+            }
+            ((chosen == Class.ON) == no) {
+                made = group.replaced(made, open, chosen)
+                made = group.replaced(made, close, chosen)
+                drum (2) {
+                    @at = open
+                    (beat == 1) {
+                        at = close
+                    }
+                    drum (group.count(made) - at - 1) {
+                        @next = at + 1 + beat
+                        ((group.get(before, next) == Class.NSM) == no) {
+                            leave
+                        }
+                        made = group.replaced(made, next, chosen)
+                    }
+                }
+            }
+        }
+        out made
+    }
+
+    skill neutralized(types, before, codes, level, sos, eos) {
+        @side = Class.L
+        ((level % 2) == 1) {
+            side = Class.R
+        }
+        @made = types
+        (group.count(codes) > 0) {
+            made = brackets(made, before, codes, side, sos)
+        }
+        @size = group.count(made)
+        @run_start = -1
+        drum (size + 1) {
+            @at = beat
+            @unresolved = (at < size) ○ group.contains(class.NEUTRALS, group.get(made, at))
+            ((unresolved == yes) ○ (run_start < 0)) {
+                run_start = at
+            }
+            ((unresolved == no) ○ (run_start >= 0)) {
+                @leading = sos
+                (run_start > 0) {
+                    leading = strong(group.get(made, run_start - 1))
+                }
+                @trailing = eos
+                (at < size) {
+                    trailing = strong(group.get(made, at))
+                }
+                @chosen = side
+                (leading == trailing) {
+                    chosen = leading
+                }
+                drum (at - run_start) {
+                    made = group.replaced(made, run_start + beat, chosen)
+                }
+                run_start = -1
+            }
+        }
+        out made
+    }
+}

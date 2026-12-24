@@ -1,0 +1,182 @@
+-- explicit — уровень абзаца и явные уровни UAX #9: парные PDI изолятов (BD9),
+-- первая сильная буква (P2, P3; и для FSI в X5c), стек направлений X1–X8 с пределом
+-- MAX_DEPTH. Всё — по одному абзацу; классы — группа class.Class по точкам.
+--
+-- Explicit {} — хозяин:
+--     partners(classes) -> группа: у изолятора — место его PDI, у PDI — место
+--     изолятора, у прочих и без пары — -1 (BD9)
+--     first_strong(classes, partners, from, to) -> 1, если первая сильная буква в
+--     [from, to) — R или AL, иначе 0; изоляты с парой перепрыгивает, без пары —
+--     до конца (P2, P3)
+--     embedded(classes, partners, base) -> [уровни, типы] — X1–X8: уровень каждой
+--     точки и тип после переопределения (RLO, LRO); у B — base (X8)
+--     raised(level, odd) -> меньший нечётный (odd) или чётный уровень выше level
+-- MAX_DEPTH — 125 (BD2)
+
+use core.group
+use registry.libraries.text.order.bidi.class
+
+MAX_DEPTH = 125
+
+Explicit = Box {
+    skill partners(classes) {
+        @made = []
+        drum (classes) {
+            made = group.add(made, -1)
+        }
+        @open = []
+        drum (classes) {
+            @kind = group.get(classes, beat)
+            (group.contains(class.ISOLATES, kind) == yes) {
+                open = group.add(open, beat)
+            }
+            @depth = group.count(open)
+            ((kind == Class.PDI) ○ (depth > 0)) {
+                @opener = group.get(open, depth - 1)
+                open = group.slice(open, 0, depth - 1)
+                made = group.replaced(made, opener, beat)
+                made = group.replaced(made, beat, opener)
+            }
+        }
+        out made
+    }
+
+    skill first_strong(classes, partners, from, to) {
+        @at = from
+        always {
+            (at >= to) {
+                out 0
+            }
+            @kind = group.get(classes, at)
+            (kind == Class.L) {
+                out 0
+            }
+            ((kind == Class.R) ○○ (kind == Class.AL)) {
+                out 1
+            }
+            (group.contains(class.ISOLATES, kind) == yes) {
+                @partner = group.get(partners, at)
+                (partner < 0) {
+                    out 0
+                }
+                at = partner
+            }
+            at = at + 1
+        }
+    }
+
+    skill raised(level, odd) {
+        @even_now = ((level % 2) == 0)
+        (odd == even_now) {
+            out level + 1
+        }
+        out level + 2
+    }
+
+    skill embedded(classes, partners, base) {
+        @stack = [[base, Class.ON, no]]
+        @overflow_isolates = 0
+        @overflow_embeddings = 0
+        @valid_isolates = 0
+        @levels = []
+        @types = []
+        @size = group.count(classes)
+        drum (classes) {
+            @at = beat
+            @kind = group.get(classes, at)
+            @top = group.get(stack, group.count(stack) - 1)
+            @level = group.get(top, 0)
+            @override = group.get(top, 1)
+            @placed = level
+            @made = kind
+            @overflowed = (overflow_isolates > 0) ○○ (overflow_embeddings > 0)
+            (group.contains(class.EMBEDDINGS, kind) == yes) {
+                @odd = (kind == Class.RLE) ○○ (kind == Class.RLO)
+                @next = raised(level, odd)
+                @valid = (next <= MAX_DEPTH) ○ (overflowed == no)
+                (valid == yes) {
+                    @status = Class.ON
+                    (kind == Class.RLO) {
+                        status = Class.R
+                    }
+                    (kind == Class.LRO) {
+                        status = Class.L
+                    }
+                    stack = group.add(stack, [next, status, no])
+                }
+                ((valid == no) ○ (overflow_isolates == 0)) {
+                    overflow_embeddings = overflow_embeddings + 1
+                }
+            }
+            (group.contains(class.ISOLATES, kind) == yes) {
+                ((override == Class.ON) == no) {
+                    made = override
+                }
+                @odd = (kind == Class.RLI)
+                (kind == Class.FSI) {
+                    @end = group.get(partners, at)
+                    (end < 0) {
+                        end = size
+                    }
+                    odd = (first_strong(classes, partners, at + 1, end) == 1)
+                }
+                @next = raised(level, odd)
+                @valid = (next <= MAX_DEPTH) ○ (overflowed == no)
+                (valid == yes) {
+                    valid_isolates = valid_isolates + 1
+                    stack = group.add(stack, [next, Class.ON, yes])
+                }
+                (valid == no) {
+                    overflow_isolates = overflow_isolates + 1
+                }
+            }
+            (kind == Class.PDI) {
+                @inside_overflow = (overflow_isolates > 0)
+                (inside_overflow == yes) {
+                    overflow_isolates = overflow_isolates - 1
+                }
+                ((inside_overflow == no) ○ (valid_isolates > 0)) {
+                    overflow_embeddings = 0
+                    always {
+                        @last = group.get(stack, group.count(stack) - 1)
+                        (group.get(last, 2) == yes) {
+                            leave
+                        }
+                        stack = group.slice(stack, 0, group.count(stack) - 1)
+                    }
+                    stack = group.slice(stack, 0, group.count(stack) - 1)
+                    valid_isolates = valid_isolates - 1
+                }
+                @after = group.get(stack, group.count(stack) - 1)
+                placed = group.get(after, 0)
+                @turned = group.get(after, 1)
+                ((turned == Class.ON) == no) {
+                    made = turned
+                }
+            }
+            (kind == Class.PDF) {
+                @isolated = group.get(top, 2)
+                @poppable = (isolated == no) ○ (group.count(stack) >= 2)
+                (overflow_isolates == 0) {
+                    (overflow_embeddings > 0) {
+                        overflow_embeddings = overflow_embeddings - 1
+                    }
+                    ((overflowed == no) ○ poppable) {
+                        stack = group.slice(stack, 0, group.count(stack) - 1)
+                    }
+                }
+            }
+            (kind == Class.B) {
+                placed = base
+            }
+            @plain = ((group.contains(class.EMBEDDINGS, kind) ○○ group.contains(class.ISOLATES, kind)) == no)
+            @formatting = (kind == Class.PDI) ○○ (kind == Class.PDF) ○○ (kind == Class.B) ○○ (kind == Class.BN)
+            (plain ○ (formatting == no) ○ ((override == Class.ON) == no)) {
+                made = override
+            }
+            levels = group.add(levels, placed)
+            types = group.add(types, made)
+        }
+        out [levels, types]
+    }
+}

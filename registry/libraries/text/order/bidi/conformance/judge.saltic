@@ -1,0 +1,143 @@
+-- judge — строки судей UAX #9 из UCD: BidiTest.txt (классы именами, уровни и порядок
+-- — строками @Levels и @Reorder над группой случаев, направления — битами: 1 — AUTO,
+-- 2 — LTR, 4 — RTL) и BidiCharacterTest.txt (коды; направление 0 — LTR, 1 — RTL,
+-- 2 — AUTO; уровень абзаца; уровни; порядок). Весь абзац — одна строка (L1, L2 по
+-- всей длине), как велят оба файла.
+--
+-- Judge { ordering } — хозяин:
+--     class_named(name) -> Class по короткому имени; UnknownClass
+--     classes_of(text) -> группа Class из «L LRE R»
+--     shown_levels(levels) / shown_order(order) -> «x 1 0» / «1 0»
+--     verdict(classes, codes, flow, base, levels, order) -> "" — согласен с судьёй,
+--     иначе «уровень …; уровни …; порядок …» — что вышло; base — ждём уровень абзаца
+--     (-1 — не сверять), levels и order — ожидаемое строкой
+--     character(line) -> verdict строки BidiCharacterTest или none у комментария
+--     normal(text) -> слова через один пробел
+-- NAMES — [имя, Class]
+
+use core.str
+use core.num
+use core.group
+use registry.libraries.text.order.bidi
+use registry.libraries.text.order.bidi.class
+use registry.libraries.text.order.bidi.direction
+
+NAMES = [
+    ["L", Class.L],
+    ["R", Class.R],
+    ["AL", Class.AL],
+    ["EN", Class.EN],
+    ["ES", Class.ES],
+    ["ET", Class.ET],
+    ["AN", Class.AN],
+    ["CS", Class.CS],
+    ["NSM", Class.NSM],
+    ["BN", Class.BN],
+    ["B", Class.B],
+    ["S", Class.S],
+    ["WS", Class.WS],
+    ["ON", Class.ON],
+    ["LRE", Class.LRE],
+    ["LRO", Class.LRO],
+    ["RLE", Class.RLE],
+    ["RLO", Class.RLO],
+    ["PDF", Class.PDF],
+    ["LRI", Class.LRI],
+    ["RLI", Class.RLI],
+    ["FSI", Class.FSI],
+    ["PDI", Class.PDI]
+]
+
+Judge = Box {
+    ordering = Bidi {}
+
+    skill class_named(name) {
+        drum (NAMES) {
+            @pair = group.get(NAMES, beat)
+            (group.get(pair, 0) == name) {
+                out group.get(pair, 1)
+            }
+        }
+        out error.UnknownClass
+    }
+
+    skill classes_of(text) {
+        @names = str.spaced(text)
+        @made = []
+        drum (names) {
+            made = group.add(made, class_named(group.get(names, beat)))
+        }
+        out made
+    }
+
+    skill normal(text) {
+        out str.join(str.spaced(text), " ")
+    }
+
+    skill shown_levels(levels) {
+        @parts = []
+        drum (levels) {
+            @level = group.get(levels, beat)
+            @part = "x"
+            (level >= 0) {
+                part = num.text(level)
+            }
+            parts = group.add(parts, part)
+        }
+        out str.join(parts, " ")
+    }
+
+    skill shown_order(order) {
+        @parts = []
+        drum (order) {
+            parts = group.add(parts, num.text(group.get(order, beat)))
+        }
+        out str.join(parts, " ")
+    }
+
+    skill verdict(classes, codes, flow, base, levels, order) {
+        @resolution = ordering.classified(classes, codes, flow)
+        @size = group.count(classes)
+        @lined = ordering.line_levels(resolution, 0, size)
+        @placed = ordering.visual_order(resolution, 0, size)
+        @got_levels = shown_levels(lined)
+        @got_order = shown_order(placed)
+        @got_base = -1
+        (group.count(resolution.paragraphs) > 0) {
+            got_base = group.get(group.get(resolution.paragraphs, 0), 2)
+        }
+        @agreed = (got_levels == normal(levels)) ○ (got_order == normal(order))
+        @based = (base < 0) ○○ (base == got_base)
+        (agreed ○ based) {
+            out ""
+        }
+        out "уровень {got_base}; уровни {got_levels}; порядок {got_order}"
+    }
+
+    skill character(line) {
+        @fields = str.split(line, ";")
+        @useful = (str.starts_with(line, "#") == no) ○ (group.count(fields) >= 5)
+        (useful == no) {
+            out none
+        }
+        @points = str.spaced(group.get(fields, 0))
+        @codes = []
+        drum (points) {
+            codes = group.add(codes, num.from_hex(group.get(points, beat)))
+        }
+        @classes = []
+        drum (codes) {
+            classes = group.add(classes, ordering.class_of(group.get(codes, beat)))
+        }
+        @asked = str.trimmed(group.get(fields, 1))
+        @flow = Direction.AUTO
+        (asked == "0") {
+            flow = Direction.LTR
+        }
+        (asked == "1") {
+            flow = Direction.RTL
+        }
+        @base = num.from_text(str.trimmed(group.get(fields, 2)))
+        out verdict(classes, codes, flow, base, group.get(fields, 3), group.get(fields, 4))
+    }
+}

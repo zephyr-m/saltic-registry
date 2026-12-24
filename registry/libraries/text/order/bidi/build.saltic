@@ -1,0 +1,207 @@
+-- build — делает generated/table.saltic из базы символов Юникода (UCD):
+-- extracted/DerivedBidiClass.txt (вместе со строками «@missing» — значения по
+-- умолчанию у пустых мест), BidiBrackets.txt, BidiMirroring.txt
+-- (https://www.unicode.org/Public/<версия>/ucd/). Запуск — из корня реестра, вручную,
+-- когда выходит новая версия Юникода:
+--     saltic …/bidi/build.saltic build; ./build <папка UCD> <выход>
+-- Таблица — данные Юникода, не код: руками её не правят, только этим сборщиком.
+-- Новое значение Bidi_Class, которого нет в Class, сборщик пишет как есть — таблица
+-- не соберётся, пока его не добавят в Class.
+--
+-- program(folder, output) — прочитать UCD из folder, записать output
+-- Builder { names, classes } — хозяин: имена классов в порядке встречи; буфер по
+--     байту на точку — номер имени
+--     entries(path, missing) -> группа [первая, последняя, значение] строк файла
+--     (значение — всё после первой «;»);
+--     missing — строки «# @missing:» вместо обычных
+--     short(name) -> короткое имя класса по длинному (PropertyValueAliases)
+--     filled(entries) — разнести отрезки по буферу
+--     rows() -> строки RANGES; pairs(path, kind) -> строки BRACKETS или MIRRORS
+--     version(path) -> «18.0.0» из первой строки файла
+-- TOP — 0x10FFFF; LONG — [длинное имя, короткое] у Bidi_Class
+
+use io
+use io.file
+use core.str
+use core.num
+use core.group
+use core.bytes
+use registry.libraries.text.order.bidi.class
+
+TOP = 1114111
+LONG = [
+    ["Left_To_Right", "L"],
+    ["Right_To_Left", "R"],
+    ["Arabic_Letter", "AL"],
+    ["European_Number", "EN"],
+    ["European_Separator", "ES"],
+    ["European_Terminator", "ET"],
+    ["Arabic_Number", "AN"],
+    ["Common_Separator", "CS"],
+    ["Nonspacing_Mark", "NSM"],
+    ["Boundary_Neutral", "BN"],
+    ["Paragraph_Separator", "B"],
+    ["Segment_Separator", "S"],
+    ["White_Space", "WS"],
+    ["Other_Neutral", "ON"],
+    ["Left_To_Right_Embedding", "LRE"],
+    ["Left_To_Right_Override", "LRO"],
+    ["Right_To_Left_Embedding", "RLE"],
+    ["Right_To_Left_Override", "RLO"],
+    ["Pop_Directional_Format", "PDF"],
+    ["Left_To_Right_Isolate", "LRI"],
+    ["Right_To_Left_Isolate", "RLI"],
+    ["First_Strong_Isolate", "FSI"],
+    ["Pop_Directional_Isolate", "PDI"]
+]
+
+Builder = Box {
+    names = [],
+    classes = bytes.new(0)
+
+    skill entries(path, missing) {
+        @written = file.read(path)
+        @lines = str.lines(written)
+        @made = []
+        drum (lines) {
+            @line = group.get(lines, beat)
+            @marked = str.starts_with(line, "# @missing:")
+            @useful = line
+            (marked == yes) {
+                useful = str.without_prefix(line, "# @missing:")
+            }
+            @cut = str.find(useful, "#", 0)
+            (cut >= 0) {
+                useful = str.slice(useful, 0, cut)
+            }
+            @fields = str.split(useful, ";")
+            @counted = (group.count(fields) >= 2) ○ (marked == missing)
+            (counted == yes) {
+                @span = str.trimmed(group.get(fields, 0))
+                @semicolon = str.find(useful, ";", 0)
+                @value = str.trimmed(str.slice(useful, semicolon + 1, str.bytes(useful)))
+                @dots = str.find(span, "..", 0)
+                @first = 0
+                @last = 0
+                (dots < 0) {
+                    first = num.from_hex(span)
+                    last = first
+                }
+                (dots >= 0) {
+                    first = num.from_hex(str.slice(span, 0, dots))
+                    last = num.from_hex(str.slice(span, dots + 2, str.bytes(span)))
+                }
+                made = group.add(made, [first, last, value])
+            }
+        }
+        out made
+    }
+
+    skill short(name) {
+        drum (LONG) {
+            @pair = group.get(LONG, beat)
+            (group.get(pair, 0) == name) {
+                out group.get(pair, 1)
+            }
+        }
+        out name
+    }
+
+    skill filled(found) {
+        drum (found) {
+            @entry = group.get(found, beat)
+            @name = short(group.get(entry, 2))
+            @index = -1
+            drum (names) {
+                (group.get(names, beat) == name) {
+                    index = beat
+                }
+            }
+            (index < 0) {
+                index = group.count(names)
+                names = group.add(names, name)
+            }
+            @first = group.get(entry, 0)
+            drum (group.get(entry, 1) - first + 1) {
+                bytes.set(classes, first + beat, index)
+            }
+        }
+        out none
+    }
+
+    skill rows() {
+        @made = []
+        @start = 0
+        @kind = bytes.get(classes, 0)
+        drum (TOP + 2) {
+            @code = beat
+            @here = -1
+            (code <= TOP) {
+                here = bytes.get(classes, code)
+            }
+            ((here == kind) == no) {
+                @name = group.get(names, kind)
+                @last = code - 1
+                made = group.add(made, "    [{start}, {last}, Class.{name}]")
+                start = code
+                kind = here
+            }
+        }
+        out made
+    }
+
+    skill pairs(path, kind) {
+        @found = entries(path, no)
+        @made = []
+        drum (found) {
+            @entry = group.get(found, beat)
+            @first = group.get(entry, 0)
+            @value = group.get(entry, 2)
+            @parts = str.split(value, ";")
+            @other = num.from_hex(str.trimmed(group.get(parts, 0)))
+            (kind == "mirror") {
+                made = group.add(made, "    [{first}, {other}]")
+            }
+            (kind == "bracket") {
+                @opening = "no"
+                (str.trimmed(group.get(parts, 1)) == "o") {
+                    opening = "yes"
+                }
+                made = group.add(made, "    [{first}, {other}, {opening}]")
+            }
+        }
+        out made
+    }
+
+    skill version(path) {
+        @written = file.read(path)
+        @lines = str.lines(written)
+        @first = group.get(lines, 0)
+        @dash = str.find(first, "-", 0)
+        @dot = str.last_find(first, ".txt")
+        out str.slice(first, dash + 1, dot)
+    }
+}
+
+program(folder, output) {
+    @builder = Builder {
+        names = ["L"],
+        classes = bytes.new(TOP + 1)
+    }
+    @derived = "{folder}/extracted/DerivedBidiClass.txt"
+    builder.filled(builder.entries(derived, yes))
+    builder.filled(builder.entries(derived, no))
+    @made = builder.rows()
+    @brackets = builder.pairs("{folder}/BidiBrackets.txt", "bracket")
+    @mirrors = builder.pairs("{folder}/BidiMirroring.txt", "mirror")
+    @edition = builder.version(derived)
+    @ranges = str.join(made, ",\n")
+    @paired = str.join(brackets, ",\n")
+    @mirrored = str.join(mirrors, ",\n")
+    @count = group.count(made)
+    @head = "-- generated/table — СГЕНЕРИРОВАНО bidi/build.saltic из базы символов Юникода\n-- {edition} (DerivedBidiClass, BidiBrackets, BidiMirroring); руками не править.\n-- VERSION — версия Юникода; RANGES — [первая, последняя, класс] по возрастанию, без\n-- дыр от 0 до 10FFFF; BRACKETS — [скобка, парная, открывающая ли] (BD14, BD15);\n-- MIRRORS — [точка, зеркальная] (Bidi_Mirroring_Glyph, L4). Обе — по возрастанию.\n\nuse registry.libraries.text.order.bidi.class\n\nVERSION = \"{edition}\"\n\nRANGES = [\n"
+    file.write(output, "{head}{ranges}\n]\n\nBRACKETS = [\n{paired}\n]\n\nMIRRORS = [\n{mirrored}\n]\n")
+    @pairs_count = group.count(brackets)
+    io.show("build: Юникод {edition}, {count} отрезков, скобок {pairs_count} → {output}")
+    out none
+}

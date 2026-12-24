@@ -1,0 +1,215 @@
+-- build — делает generated/table.saltic из базы символов Юникода (UCD): LineBreak.txt,
+-- EastAsianWidth.txt, extracted/DerivedGeneralCategory.txt, emoji/emoji-data.txt
+-- (https://www.unicode.org/Public/<версия>/ucd/). Запуск — из корня реестра, вручную,
+-- когда выходит новая версия Юникода:
+--     saltic …/linebreak/build.saltic build; ./build <папка UCD> <выход>
+-- Таблица — данные Юникода, не код: руками её не правят, только этим сборщиком.
+-- Каждой точке 0…10FFFF — класс и черты (class.saltic); подряд идущие точки с теми
+-- же классом и чертами — один отрезок. Новое значение Line_Break, которого нет в
+-- Class, сборщик пишет как есть — таблица не соберётся, пока его не добавят в Class.
+--
+-- program(folder, output) — прочитать UCD из folder, записать output
+-- Builder { names, classes, traits } — хозяин: имена классов в порядке встречи;
+--     буферы по байту на точку: номер имени и черты
+--     entries(path) -> группа [первая, последняя, значение] строк файла
+--     line_classes(path) / widths(path) / categories(path) / pictographs(path) —
+--     разнести файл по буферам
+--     marked(first, last, bit) — бит черты на отрезке
+--     rows() -> строки таблицы; version(path) -> «18.0.0» из первой строки файла
+-- TOP — 0x10FFFF; UNASSIGNED / PICTOGRAPHIC — временные биты сборщика (Cn и
+--     Extended_Pictographic по отдельности)
+
+use io
+use io.file
+use core.str
+use core.num
+use core.group
+use core.bytes
+use registry.libraries.text.split.linebreak.class
+
+TOP = 1114111
+UNASSIGNED = 32
+PICTOGRAPHIC = 64
+
+Builder = Box {
+    names = [],
+    classes = bytes.new(0),
+    traits = bytes.new(0)
+
+    skill entries(path) {
+        @written = file.read(path)
+        @lines = str.lines(written)
+        @made = []
+        drum (lines) {
+            @line = group.get(lines, beat)
+            @cut = str.find(line, "#", 0)
+            @useful = line
+            (cut >= 0) {
+                useful = str.slice(line, 0, cut)
+            }
+            @fields = str.split(useful, ";")
+            (group.count(fields) >= 2) {
+                @span = str.trimmed(group.get(fields, 0))
+                @value = str.trimmed(group.get(fields, 1))
+                @dots = str.find(span, "..", 0)
+                @first = 0
+                @last = 0
+                (dots < 0) {
+                    first = num.from_hex(span)
+                    last = first
+                }
+                (dots >= 0) {
+                    first = num.from_hex(str.slice(span, 0, dots))
+                    last = num.from_hex(str.slice(span, dots + 2, str.bytes(span)))
+                }
+                made = group.add(made, [first, last, value])
+            }
+        }
+        out made
+    }
+
+    skill marked(first, last, bit) {
+        drum (last - first + 1) {
+            @code = first + beat
+            @had = bytes.get(traits, code)
+            bytes.set(traits, code, num.or(had, bit))
+        }
+        out none
+    }
+
+    skill line_classes(path) {
+        @found = entries(path)
+        drum (found) {
+            @entry = group.get(found, beat)
+            @name = group.get(entry, 2)
+            @index = -1
+            drum (names) {
+                (group.get(names, beat) == name) {
+                    index = beat
+                }
+            }
+            (index < 0) {
+                index = group.count(names)
+                names = group.add(names, name)
+            }
+            @first = group.get(entry, 0)
+            drum (group.get(entry, 1) - first + 1) {
+                bytes.set(classes, first + beat, index)
+            }
+        }
+        out none
+    }
+
+    skill widths(path) {
+        @found = entries(path)
+        drum (found) {
+            @entry = group.get(found, beat)
+            @width = group.get(entry, 2)
+            ((width == "F") ○○ (width == "W") ○○ (width == "H")) {
+                marked(group.get(entry, 0), group.get(entry, 1), class.EAST_ASIAN)
+            }
+        }
+        out none
+    }
+
+    skill categories(path) {
+        @found = entries(path)
+        drum (found) {
+            @entry = group.get(found, beat)
+            @category = group.get(entry, 2)
+            @bit = 0
+            (category == "Pi") {
+                bit = class.INITIAL
+            }
+            (category == "Pf") {
+                bit = class.FINAL
+            }
+            ((category == "Mn") ○○ (category == "Mc")) {
+                bit = class.MARK
+            }
+            (category == "Cn") {
+                bit = UNASSIGNED
+            }
+            (bit > 0) {
+                marked(group.get(entry, 0), group.get(entry, 1), bit)
+            }
+        }
+        out none
+    }
+
+    skill pictographs(path) {
+        @found = entries(path)
+        drum (found) {
+            @entry = group.get(found, beat)
+            (group.get(entry, 2) == "Extended_Pictographic") {
+                marked(group.get(entry, 0), group.get(entry, 1), PICTOGRAPHIC)
+            }
+        }
+        out none
+    }
+
+    skill rows() {
+        @made = []
+        @start = 0
+        @kind = bytes.get(classes, 0)
+        @marks = 0
+        drum (TOP + 2) {
+            @code = beat
+            @here_kind = -1
+            @here_marks = -1
+            (code <= TOP) {
+                here_kind = bytes.get(classes, code)
+                @raw = bytes.get(traits, code)
+                here_marks = num.and(raw, 15)
+                @lost = (num.and(raw, UNASSIGNED) > 0) ○ (num.and(raw, PICTOGRAPHIC) > 0)
+                (lost == yes) {
+                    here_marks = here_marks + class.PICTOGRAPHIC_UNASSIGNED
+                }
+            }
+            (code == 0) {
+                kind = here_kind
+                marks = here_marks
+            }
+            @same = (here_kind == kind) ○ (here_marks == marks)
+            (same == no) {
+                @name = group.get(names, kind)
+                @last = code - 1
+                made = group.add(made, "    [{start}, {last}, Class.{name}, {marks}]")
+                start = code
+                kind = here_kind
+                marks = here_marks
+            }
+        }
+        out made
+    }
+
+    skill version(path) {
+        @written = file.read(path)
+        @lines = str.lines(written)
+        @first = group.get(lines, 0)
+        @dash = str.find(first, "-", 0)
+        @dot = str.last_find(first, ".txt")
+        out str.slice(first, dash + 1, dot)
+    }
+}
+
+program(folder, output) {
+    @builder = Builder {
+        names = ["XX"],
+        classes = bytes.new(TOP + 1),
+        traits = bytes.new(TOP + 1)
+    }
+    @breaking = "{folder}/LineBreak.txt"
+    builder.line_classes(breaking)
+    builder.widths("{folder}/EastAsianWidth.txt")
+    builder.categories("{folder}/extracted/DerivedGeneralCategory.txt")
+    builder.pictographs("{folder}/emoji/emoji-data.txt")
+    @made = builder.rows()
+    @edition = builder.version(breaking)
+    @body = str.join(made, ",\n")
+    @count = group.count(made)
+    @head = "-- generated/table — СГЕНЕРИРОВАНО linebreak/build.saltic из базы символов\n-- Юникода {edition} (LineBreak, EastAsianWidth, DerivedGeneralCategory, emoji-data);\n-- руками не править.\n-- VERSION — версия Юникода; RANGES — [первая, последняя, класс, черты] по возрастанию,\n-- без дыр от 0 до 10FFFF; черты — биты class.saltic.\n\nuse registry.libraries.text.split.linebreak.class\n\nVERSION = \"{edition}\"\n\nRANGES = [\n"
+    file.write(output, "{head}{body}\n]\n")
+    io.show("build: Юникод {edition}, {count} отрезков → {output}")
+    out none
+}

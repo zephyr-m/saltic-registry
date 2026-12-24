@@ -1,0 +1,102 @@
+-- conformance — прогон судей UAX #9 целиком: BidiTest.txt и BidiCharacterTest.txt из
+-- UCD той же версии Юникода, что и таблица (https://www.unicode.org/Public/<версия>/ucd/).
+-- Не проверка реестра: нужны скачанные файлы. Итог по каждому файлу — случаев, прошло,
+-- упало, %; провалы — в FAILED: строка судьи (у BidiTest — с направлением) и под ней —
+-- что вышло. Случай BidiTest — пара «строка и направление из битов».
+--
+-- program(folder) — folder — папка UCD; упало хоть что-то — ConformanceFailed
+-- Tally { total, lost, failed } — хозяин: случаев, упало, строки провалов;
+--     counted(line, got) — учесть случай;
+--     shown(name) — итог файла на экран
+-- FAILED — файл провалов; FLOWS — [бит, Direction, имя]
+
+use io
+use io.file
+use core.str
+use core.num
+use core.group
+use registry.libraries.text.order.bidi.direction
+use registry.libraries.text.order.bidi.conformance.judge
+
+FAILED = ".cache/bidi-failed.txt"
+FLOWS = [
+    [1, Direction.AUTO, "auto"],
+    [2, Direction.LTR, "ltr"],
+    [4, Direction.RTL, "rtl"]
+]
+
+Tally = Box {
+    total = 0,
+    lost = 0,
+    failed = []
+
+    skill counted(line, got) {
+        total = total + 1
+        ((got == "") == no) {
+            lost = lost + 1
+            failed = group.add(failed, line)
+            failed = group.add(failed, "  вышло: {got}")
+        }
+        out none
+    }
+
+    skill shown(name) {
+        @passed = total - lost
+        @share = 0
+        (total > 0) {
+            share = passed * 100 / total
+        }
+        io.show("{name}: случаев {total}, прошло {passed}, упало {lost}, {share}%")
+        out none
+    }
+}
+
+program(folder) {
+    @judging = Judge {}
+    @plain = Tally {}
+    @levels = ""
+    @order = ""
+    @written = file.read("{folder}/BidiTest.txt")
+    @lines = str.lines(written)
+    drum (lines) {
+        @line = group.get(lines, beat)
+        (str.starts_with(line, "@Levels:") == yes) {
+            levels = str.without_prefix(line, "@Levels:")
+        }
+        (str.starts_with(line, "@Reorder:") == yes) {
+            order = str.without_prefix(line, "@Reorder:")
+        }
+        @fields = str.split(line, ";")
+        @data = (group.count(fields) == 2) ○ (str.starts_with(line, "#") == no)
+        (data == yes) {
+            @classes = judging.classes_of(group.get(fields, 0))
+            @bits = num.from_hex(str.trimmed(group.get(fields, 1)))
+            drum (FLOWS) {
+                @flow = group.get(FLOWS, beat)
+                (num.and(bits, group.get(flow, 0)) > 0) {
+                    @got = judging.verdict(classes, [], group.get(flow, 1), -1, levels, order)
+                    @named = group.get(flow, 2)
+                    plain.counted("{line} [{named}] уровни {levels} порядок {order}", got)
+                }
+            }
+        }
+    }
+    @coded = Tally {}
+    @character_text = file.read("{folder}/BidiCharacterTest.txt")
+    @character_lines = str.lines(character_text)
+    drum (character_lines) {
+        @line = group.get(character_lines, beat)
+        @got = judging.character(line)
+        ((got == none) == no) {
+            coded.counted(line, got)
+        }
+    }
+    plain.shown("BidiTest")
+    coded.shown("BidiCharacterTest")
+    file.write(FAILED, str.join(group.concat(plain.failed, coded.failed), "\n"))
+    ((plain.lost + coded.lost) > 0) {
+        io.show("провалы — {FAILED}")
+        out error.ConformanceFailed
+    }
+    out none
+}

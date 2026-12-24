@@ -1,0 +1,83 @@
+-- resolve — уровни одного абзаца по UAX #9 §3.3: P2–P3, X1–X10, W1–W7, N0–N2,
+-- I1–I2 (без L1 — это строка, reorder). Точки, убранные X9, получают уровень -1
+-- («x» судьи).
+--
+-- Resolve { embedding, sequencing, weakening, neutralizing } — хозяин:
+--     paragraph(classes, codes, flow) -> [уровень абзаца, уровни точек]; classes —
+--     группа Class абзаца (B — только последней), codes — коды тех же точек (для
+--     скобок N0) или [], flow — Direction
+--     implicit(kind, level) -> уровень после I1, I2
+-- Дети: explicit (BD9, P2–P3, X1–X8), runs (BD13, X10), weak (W1–W7), neutral (N0–N2)
+
+use core.group
+use registry.libraries.text.order.bidi.class
+use registry.libraries.text.order.bidi.direction
+use registry.libraries.text.order.bidi.resolve.explicit
+use registry.libraries.text.order.bidi.resolve.runs
+use registry.libraries.text.order.bidi.resolve.weak
+use registry.libraries.text.order.bidi.resolve.neutral
+
+Resolve = Box {
+    embedding = Explicit {},
+    sequencing = Runs {},
+    weakening = Weak {},
+    neutralizing = Neutral {}
+
+    skill implicit(kind, level) {
+        @even = ((level % 2) == 0)
+        @numeric = (kind == Class.EN) ○○ (kind == Class.AN)
+        ((even ○ (kind == Class.R)) == yes) {
+            out level + 1
+        }
+        ((even ○ numeric) == yes) {
+            out level + 2
+        }
+        @raised = (kind == Class.L) ○○ numeric
+        (((even == no) ○ raised) == yes) {
+            out level + 1
+        }
+        out level
+    }
+
+    skill paragraph(classes, codes, flow) {
+        @size = group.count(classes)
+        @partners = embedding.partners(classes)
+        @base = 0
+        (flow == Direction.RTL) {
+            base = 1
+        }
+        (flow == Direction.AUTO) {
+            base = embedding.first_strong(classes, partners, 0, size)
+        }
+        @found = embedding.embedded(classes, partners, base)
+        @levels = group.get(found, 0)
+        @types = group.get(found, 1)
+        @made = levels
+        @sequences = sequencing.isolating(classes, levels, partners, base)
+        drum (sequences) {
+            @sequence = group.get(sequences, beat)
+            @places = sequence.places
+            @local = []
+            @local_codes = []
+            drum (places) {
+                @place = group.get(places, beat)
+                local = group.add(local, group.get(types, place))
+                (group.count(codes) > 0) {
+                    local_codes = group.add(local_codes, group.get(codes, place))
+                }
+            }
+            @settled = weakening.weakened(local, sequence.sos)
+            settled = neutralizing.neutralized(settled, local, local_codes, sequence.level, sequence.sos, sequence.eos)
+            drum (places) {
+                @place = group.get(places, beat)
+                made = group.replaced(made, place, implicit(group.get(settled, beat), sequence.level))
+            }
+        }
+        drum (classes) {
+            (group.contains(class.REMOVED, group.get(classes, beat)) == yes) {
+                made = group.replaced(made, beat, -1)
+            }
+        }
+        out [base, made]
+    }
+}
