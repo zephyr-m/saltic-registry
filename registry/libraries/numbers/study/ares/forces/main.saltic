@@ -1,0 +1,220 @@
+-- forces — силы одного мгновения: тяжесть, ветер, связи и касания складываются
+-- в push и twist каждого зерна за один обход. Песок, камень и стебель идут одной дорогой.
+-- Касание бьёт в точку посреди перекрытия: сила и её момент берутся с одного
+-- плеча, поэтому момент импульса мира (движение + вращение) хранится точно.
+--
+-- Forces { room, turner, touch, air } — touch — закон касаний; air — вязкость воздуха:
+--     зерно чувствует силу air · r^(N−1) · (wind − speed) — тянется к скорости воздуха
+--     (0.0 — пустота, воздуха нет)
+--     gather(grains, bonds, gravity, wind, step) — заново собрать push и twist;
+--         step — шаг времени, на который тянутся пружины касаний (0.0 — не тянуть)
+-- Внутри: weigh — тяжесть и воздух; stretch — связи; press — касания (каждая пара
+--     один раз: ищет подвижное зерно, неподвижные только лежат в клетках — пара двух
+--     неподвижных не считается); glued — сдвиг, изгиб и кручение склеенной
+--     связи (bond.glued, Potyondy и Cundall, 2004) и её разрыв по нагрузке;
+--     paired(grains, first, second, step) -> память
+--     касания [first, сдвиг, поворот] для touching правого зерна, [] — касания нет
+
+use core.fraction
+use core.group
+use space
+use space.rotor
+use forces.nearby
+use forces.touch
+
+Forces = Box {
+    room = Space {},
+    turner = Rotor {},
+    touch = Touch {},
+    air = 0.0
+
+    skill gather(grains, bonds, gravity, wind, step) {
+        weigh(grains, gravity, wind)
+        stretch(grains, bonds, step)
+        press(grains, step)
+        out none
+    }
+
+    skill weigh(grains, gravity, wind) {
+        @planes = 0
+        (group.count(grains) > 0) {
+            @first = group.get(grains, 0)
+            planes = turner.planes(group.count(first.place))
+        }
+        drum (grains) {
+            @one = group.get(grains, beat)
+            @weight = room.scaled(gravity, one.mass)
+            ((air > 0.0) ○ (one.held == no)) {
+                @still = room.zero(group.count(one.place))
+                (group.count(wind) > 0) {
+                    still = wind
+                }
+                @size = 0.0 + one.radius
+                @section = 1.0
+                drum (group.count(one.place) - 1) {
+                    section = section * size
+                }
+                weight = room.moved(weight, room.minus(still, one.speed), air * section)
+            }
+            one.push = weight
+            one.twist = room.zero(planes)
+        }
+        out none
+    }
+
+    skill stretch(grains, bonds, step) {
+        drum (bonds) {
+            @tied = group.get(bonds, beat)
+            (tied.whole == yes) {
+                @left = group.get(grains, tied.left)
+                @right = group.get(grains, tied.right)
+                @offset = room.minus(right.place, left.place)
+                @along = room.unit(offset)
+                @rate = 0.0 + room.dot(room.minus(right.speed, left.speed), along)
+                @force = 0.0 + tied.pull([room.length(offset), rate])
+                left.push = room.moved(left.push, along, force)
+                right.push = room.moved(right.push, along, -force)
+                ((tied.glued == yes) ○ (tied.whole == yes)) {
+                    glued(left, right, tied, step, force)
+                }
+            }
+        }
+        out none
+    }
+
+    skill glued(left, right, tied, step, pull) {
+        @offset = room.minus(right.place, left.place)
+        @distance = 0.0 + room.length(offset)
+        @normal = room.unit(offset)
+        @left_size = 0.0 + left.radius
+        @right_size = 0.0 + right.radius
+        @left_arm = room.scaled(normal, distance * left_size / (left_size + right_size))
+        @right_arm = room.moved(left_arm, offset, -1.0)
+        @left_point = room.plus(left.speed, turner.swept(left_arm, left.turn))
+        @right_point = room.plus(right.speed, turner.swept(right_arm, right.turn))
+        @drift = room.minus(right_point, left_point)
+        @rate = 0.0 + room.dot(drift, normal)
+        @side = room.moved(drift, normal, -rate)
+        @span = 0.0 + step
+        @hard = 0.0 + tied.stiffness
+        @soft = 0.0 + tied.damping
+        @cement = 0.0 + tied.reach
+        @slide = room.moved(room.onto(tied.slide, normal), side, span)
+        @sliding = room.minus(right.speed, left.speed)
+        @glide = room.moved(sliding, normal, -1.0 * room.dot(sliding, normal))
+        @shear = room.moved(room.scaled(slide, -hard), glide, -soft / 2.0)
+        @left_mass = 0.0 + left.mass
+        @right_mass = 0.0 + right.mass
+        @shared = left_mass * right_mass / (left_mass + right_mass)
+        @left_inertia = 0.0 + left.inertia()
+        @right_inertia = 0.0 + right.inertia()
+        @lazy = left_inertia * right_inertia / (left_inertia + right_inertia)
+        @ratio = soft / (2.0 * fraction.sqrt(hard * shared))
+        @calming = 2.0 * ratio * fraction.sqrt(tied.bending() * lazy)
+        @spin = room.minus(right.turn, left.turn)
+        @bending = turner.hinged(normal, spin)
+        @twisting = room.minus(spin, bending)
+        @was_bent = turner.hinged(normal, tied.bent)
+        @was_twisted = room.minus(tied.twisted, turner.hinged(normal, tied.twisted))
+        @bent = room.moved(was_bent, bending, span)
+        @twisted = room.moved(was_twisted, twisting, span)
+        @bend_moment = room.scaled(bent, -1.0 * tied.bending())
+        @twist_moment = room.scaled(twisted, -1.0 * tied.twisting())
+        @moment = room.moved(room.plus(bend_moment, twist_moment), spin, -calming)
+        right.push = room.plus(right.push, shear)
+        left.push = room.minus(left.push, shear)
+        right.twist = room.plus(right.twist, room.plus(turner.wedge(right_arm, shear), moment))
+        left.twist = room.minus(left.twist, room.plus(turner.wedge(left_arm, shear), moment))
+        tied.slide = slide
+        tied.bent = bent
+        tied.twisted = twisted
+        @tension = 0.0 + pull
+        (tension < 0.0) {
+            tension = 0.0
+        }
+        @pulled = tension + 4.0 * room.length(bend_moment) / cement
+        @sheared = room.length(shear) + 2.0 * room.length(twist_moment) / cement
+        (sheared > pulled) {
+            pulled = sheared
+        }
+        tied.cracked([pulled])
+        out none
+    }
+
+    skill press(grains, step) {
+        @widest = 0.0
+        drum (grains) {
+            @one = group.get(grains, beat)
+            (one.radius > widest) {
+                widest = 0.0 + one.radius
+            }
+        }
+        @near = Nearby {
+            size = widest * 2.0 + 0.000001
+        }
+        drum (grains) {
+            @still = group.get(grains, beat)
+            ((still.alive == yes) ○ (still.held == yes)) {
+                near.put(beat, still.place)
+            }
+        }
+        drum (grains) {
+            @number = beat
+            @right = group.get(grains, number)
+            ((right.alive == yes) ○ (right.held == no)) {
+                @others = near.around(right.place)
+                @kept = []
+                drum (others) {
+                    @held = paired(grains, group.get(others, beat), number, step)
+                    (group.count(held) > 0) {
+                        kept = group.add(kept, held)
+                    }
+                }
+                right.touching = kept
+                near.put(number, right.place)
+            }
+        }
+        out none
+    }
+
+    skill paired(grains, first, second, step) {
+        @left = group.get(grains, first)
+        @right = group.get(grains, second)
+        @offset = room.minus(right.place, left.place)
+        @reach = 0.0 + left.radius + right.radius
+        (room.dot(offset, offset) < reach * reach) {
+            @depth = reach - room.length(offset)
+            @normal = room.unit(offset)
+            @left_arm = room.scaled(normal, left.radius - depth / 2.0)
+            @right_arm = room.scaled(normal, depth / 2.0 - right.radius)
+            @left_point = room.plus(left.speed, turner.swept(left_arm, left.turn))
+            @right_point = room.plus(right.speed, turner.swept(right_arm, right.turn))
+            @slide = []
+            @roll = []
+            drum (right.touching) {
+                @was = group.get(right.touching, beat)
+                (group.get(was, 0) == first) {
+                    slide = group.get(was, 1)
+                    roll = group.get(was, 2)
+                }
+            }
+            @felt = touch.push(normal, room.minus(right_point, left_point), depth, slide, step)
+            @force = group.get(felt, 0)
+            right.push = room.plus(right.push, force)
+            left.push = room.minus(left.push, force)
+            right.twist = room.plus(right.twist, turner.wedge(right_arm, force))
+            left.twist = room.minus(left.twist, turner.wedge(left_arm, force))
+            @left_size = 0.0 + left.radius
+            @right_size = 0.0 + right.radius
+            @product = left_size * right_size
+            @lever = product / reach
+            @spin = turner.swept(normal, room.minus(right.turn, left.turn))
+            @rolling = touch.rolled(normal, spin, group.get(felt, 2), lever, roll, step)
+            @couple = turner.wedge(normal, group.get(rolling, 0))
+            right.twist = room.plus(right.twist, couple)
+            left.twist = room.minus(left.twist, couple)
+            out [first, group.get(felt, 1), group.get(rolling, 1)]
+        }
+        out []
+    }
+}

@@ -1,0 +1,360 @@
+-- reality — разрыв с реальностью (sim-to-real gap): эталонная сцена против
+-- настоящего опыта. Первая сцена — обрушение столба песка у глухой стены,
+-- плоский канал: Lube, Huppert, Sparks, Freundt, Phys. Rev. E 72, 041301 (2005),
+-- серия B. Мир — двумерный (диски), песок полидисперсный (радиус ±10 %), пол и
+-- стена — неподвижные зёрна, ворота — зёрна, которые умирают в миг старта.
+-- Ход — метроном: тик TICK, внутри тика — подшаги STEP; конец — когда самое
+-- быстрое зерно медленнее CALM (или вышел срок).
+--
+-- Reality { radius, density, touch, recording, world } — песок сцены; touch — закон
+--     касаний; world — мир последнего столба
+--     column(aspect, across) -> [a, δd / di, h∞ / di, t] — столб across зёрен в
+--         ширину и высотой около aspect · ширина: настоящее a = hi / di (после
+--         осадки за воротами), прирост дальности, высота кучи у стены, время в секундах
+--     runout(a) / height(a) -> δd / di и h∞ / di по Lube 2005 (серия B, формулы 3, 4,
+--         6, 7); между 1,8 и 2,8 формулы нет — ValueOutsideRange
+--     missed(actual, expected) -> относительная ошибка, доля (0.1 — 10 %)
+-- Внутри: scene(aspect, across) — пол, стена, ворота и песок; poured — песок за
+--     ворота; shot — кадр записи; fastest — скорость самого быстрого зерна песка;
+--     front — кончик сплошного языка (зерно за пустой клеткой шириной в зерно —
+--     отлетевшее, не считается); top(reach) — верх песка не дальше reach от
+--     стены (reach — одно зерно: hi до старта и h∞ после — одной меркой)
+-- Запись (recording = yes): с мига старта каждые FRAME секунд — кадр песка: x, y
+--     и угол поворота каждого зерна (угол копится по подшагам из turn); filmed() -> JSON
+--     записи для просмотра (места — в UNIT метра, угол — в тысячных радиана)
+-- tick() — один тик метронома (подшаги advance; при записи — углы и кадры)
+-- TICK — тик метронома, STEP — подшаг; FRAME — кадр записи; CALM — «стоит»;
+--     SETTLE — предел осадки
+
+use core.fraction
+use core.group
+use core.num
+use space
+use matter.grain
+use matter.thing
+use forces
+use forces.touch
+use adapter.exponent
+use ares
+use craft.protocols.data.json.value
+use craft.protocols.data.json.writer
+
+TICK = 0.05
+STEP = 0.0001
+CALM = 0.005
+SETTLE = 0.6
+FRAME = 0.01
+UNIT = 0.0001
+GRAVITY = 9.81
+SPREAD = 0.2
+
+Reality = Box {
+    room = Space {},
+    dice = Thing {},
+    powers = exponent.Powers {},
+    maker = Value {},
+    world = Ares {},
+    radius = 0.005,
+    density = 2600.0,
+    touch = Touch {
+        stiffness = 500000.0,
+        damping = 97.0,
+        friction = 0.5,
+        shear = 143000.0,
+        grab = 97.0,
+        rolling = 0.1
+    },
+    gate = [],
+    sand = 0,
+    width = 0.0,
+    recording = no,
+    angles = [],
+    film = [],
+    fixed = none,
+    sizes = none,
+    outcome = [],
+    filming = no
+
+    skill scene(aspect, across) {
+        @pitch = radius * 2.0 * (1.0 + SPREAD / 2.0)
+        width = pitch * fraction.from(across)
+        @rise = 0.0 + fraction.sqrt(3.0) / 2.0 * pitch
+        @rows = num.round_school(aspect * width / rise)
+        @tall = rise * fraction.from(rows) + pitch * 2.0
+        @long = width * (2.5 + 2.0 * aspect)
+        @wide = radius * 2.0
+        @mass = density * fraction.PI * radius * radius
+        drum (num.ceil(long / wide)) {
+            world.born(Grain {
+                place = [radius + wide * fraction.from(beat), 0.0 - radius],
+                mass = mass,
+                radius = radius,
+                held = yes
+            })
+        }
+        @stack = num.ceil(tall * 1.5 / wide)
+        drum (stack) {
+            world.born(Grain {
+                place = [0.0 - radius, radius + wide * fraction.from(beat)],
+                mass = mass,
+                radius = radius,
+                held = yes
+            })
+        }
+        gate = []
+        drum (num.ceil(tall / wide)) {
+            @door = world.born(Grain {
+                place = [width + radius, radius + wide * fraction.from(beat)],
+                mass = mass,
+                radius = radius,
+                held = yes
+            })
+            gate = group.add(gate, door)
+        }
+        sand = group.count(world.grains)
+        poured(across, rows, pitch, rise)
+        out none
+    }
+
+    skill poured(across, rows, pitch, rise) {
+        drum (rows) {
+            @row = beat
+            @shift = 0.0
+            @count = across
+            (row % 2 == 1) {
+                shift = pitch / 2.0
+                count = across - 1
+            }
+            drum (count) {
+                @luck = 0.0 + dice.luck([beat, row], 0)
+                @size = radius * (1.0 - SPREAD / 2.0 + SPREAD * luck)
+                world.born(Grain {
+                    place = [pitch / 2.0 + shift + pitch * fraction.from(beat), pitch / 2.0 + rise * fraction.from(row)],
+                    mass = density * fraction.PI * size * size,
+                    radius = size
+                })
+            }
+        }
+        out none
+    }
+
+    skill fastest() {
+        @most = 0.0
+        drum (group.count(world.grains) - sand) {
+            @one = group.get(world.grains, sand + beat)
+            @speed = 0.0 + room.length(one.speed)
+            (speed > most) {
+                most = speed
+            }
+        }
+        out most
+    }
+
+    skill front() {
+        @cells = []
+        @wide = radius * 2.0 * (1.0 + SPREAD / 2.0)
+        @reach = 0.0
+        drum (group.count(world.grains) - sand) {
+            @one = group.get(world.grains, sand + beat)
+            @cell = num.floor(room.part(one.place, 0) / wide)
+            (cell >= 0) {
+                @missing = cell + 1 - group.count(cells)
+                (missing > 0) {
+                    drum (missing) {
+                        cells = group.add(cells, 0.0)
+                    }
+                }
+                @far = 0.0 + room.part(one.place, 0) + one.radius
+                (far > room.part(cells, cell)) {
+                    cells = group.replaced(cells, cell, far)
+                }
+            }
+        }
+        @going = yes
+        drum (cells) {
+            @end = 0.0 + room.part(cells, beat)
+            ((going == yes) ○ (end > 0.0)) {
+                reach = end
+            }
+            ((end > 0.0) == no) {
+                going = no
+            }
+        }
+        out reach
+    }
+
+    skill top(reach) {
+        @most = 0.0
+        @wide = 0.0 + reach
+        drum (group.count(world.grains) - sand) {
+            @one = group.get(world.grains, sand + beat)
+            @high = 0.0 + room.part(one.place, 1) + one.radius
+            ((room.part(one.place, 0) < wide) ○ (high > most)) {
+                most = high
+            }
+        }
+        out most
+    }
+
+    skill column(aspect, across) {
+        world = Ares {
+            gravity = [0.0, 0.0 - GRAVITY],
+            laws = Forces {
+                touch = Touch {
+                    stiffness = touch.stiffness,
+                    damping = touch.damping,
+                    friction = touch.friction,
+                    shear = touch.shear,
+                    grab = touch.grab,
+                    rolling = touch.rolling
+                }
+            }
+        }
+        scene(aspect, across)
+        film = []
+        angles = []
+        filming = no
+        @waited = 0.0
+        world.run(0, STEP)
+        @settling = yes
+        drum (num.ceil(SETTLE / TICK)) {
+            (settling == yes) {
+                tick()
+                waited = waited + TICK
+                ((waited > TICK * 2.0) ○ (fastest() < CALM)) {
+                    settling = no
+                }
+            }
+        }
+        @pitch = radius * 2.0 * (1.0 + SPREAD / 2.0)
+        @start = 0.0 + top(pitch)
+        @real = start / width
+        drum (gate) {
+            world.dies(group.get(gate, beat))
+        }
+        filming = recording
+        @began = 0.0 + world.time
+        @limit = 3.0 * 3.3 * fraction.sqrt(start / GRAVITY) + 1.0
+        @moving = yes
+        drum (num.ceil(limit / TICK)) {
+            (moving == yes) {
+                tick()
+                ((0.0 + world.time - began > TICK * 4.0) ○ (fastest() < CALM)) {
+                    moving = no
+                }
+            }
+        }
+        @spread = (front() - width) / width
+        @height = top(pitch) / width
+        @spent = 0.0 + world.time - began
+        outcome = [real, spread, height, spent]
+        out outcome
+    }
+
+    skill tick() {
+        @steps = num.round_school(FRAME / STEP)
+        @sand_count = group.count(world.grains) - sand
+        (filming == yes) {
+            (group.count(film) == 0) {
+                @still = []
+                drum (sand) {
+                    @one = group.get(world.grains, beat)
+                    ((one.alive == yes) ○ (one.held == yes)) {
+                        still = group.add(still, maker.number(num.round_school(room.part(one.place, 0) / UNIT)))
+                        still = group.add(still, maker.number(num.round_school(room.part(one.place, 1) / UNIT)))
+                    }
+                }
+                fixed = maker.array(still)
+                @made = []
+                drum (sand_count) {
+                    @bead = group.get(world.grains, sand + beat)
+                    made = group.add(made, maker.number(num.round_school(bead.radius / UNIT)))
+                    angles = group.add(angles, 0.0)
+                }
+                sizes = maker.array(made)
+                shot()
+            }
+        }
+        drum (num.round_school(TICK / FRAME)) {
+            drum (steps) {
+                world.advance(STEP)
+                (filming == yes) {
+                    drum (sand_count) {
+                        @turning = group.get(world.grains, sand + beat)
+                        @angle = 0.0 + room.part(angles, beat) + room.part(turning.turn, 0) * STEP
+                        angles = group.replaced(angles, beat, angle)
+                    }
+                }
+            }
+            (filming == yes) {
+                shot()
+            }
+        }
+        out none
+    }
+
+    skill shot() {
+        @parts = []
+        drum (group.count(world.grains) - sand) {
+            @one = group.get(world.grains, sand + beat)
+            parts = group.add(parts, maker.number(num.round_school(room.part(one.place, 0) / UNIT)))
+            parts = group.add(parts, maker.number(num.round_school(room.part(one.place, 1) / UNIT)))
+            parts = group.add(parts, maker.number(num.round_school(room.part(angles, beat) * 1000.0)))
+        }
+        film = group.add(film, maker.array(parts))
+        out none
+    }
+
+    skill filmed() {
+        @a = 0.0 + group.get(outcome, 0)
+        @spread = 0.0 + group.get(outcome, 1)
+        @pile = 0.0 + group.get(outcome, 2)
+        @far = runout(a) rescue |err| {
+            0.0 - 1.0
+        }
+        @high = 0.0 + height(a)
+        @fields = [
+            maker.field("a", maker.number_value("{a}")),
+            maker.field("di", maker.number_value("{width}")),
+            maker.field("spread", maker.number_value("{spread}")),
+            maker.field("height", maker.number_value("{pile}")),
+            maker.field("spread_law", maker.number_value("{far}")),
+            maker.field("height_law", maker.number_value("{high}")),
+            maker.field("unit", maker.number_value("{UNIT}")),
+            maker.field("frame", maker.number_value("{FRAME}")),
+            maker.field("fixed_radius", maker.number_value("{radius}")),
+            maker.field("fixed", fixed),
+            maker.field("radii", sizes),
+            maker.field("frames", maker.array(film))
+        ]
+        @pen = Writer {}
+        out pen.encode(maker.object(fields))
+    }
+
+    skill runout(a) {
+        @ratio = 0.0 + a
+        (ratio < 1.8) {
+            out 1.6 * ratio
+        }
+        (ratio > 2.8) {
+            out 2.2 * powers.raised(ratio, 2.0 / 3.0)
+        }
+        out error.ValueOutsideRange
+    }
+
+    skill height(a) {
+        @ratio = 0.0 + a
+        ((ratio > 1.15) == no) {
+            out ratio
+        }
+        out powers.raised(ratio, 0.4)
+    }
+
+    skill missed(actual, expected) {
+        @gap = (0.0 + actual - expected) / expected
+        (gap < 0.0) {
+            out 0.0 - gap
+        }
+        out gap
+    }
+}

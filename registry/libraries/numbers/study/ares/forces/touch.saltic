@@ -1,0 +1,76 @@
+-- touch — касание двух зёрен (метод дискретных элементов, Cundall и Strack, 1979):
+-- перекрытие отталкивает пружиной, сближение гасится; вбок — пружина сдвига
+-- с пределом Кулона friction · нажим (дальше — скольжение); качению мешает
+-- пружина качения с пределом rolling · R* · нажим (Ai и др., 2011, модель C).
+-- Пружины помнят своё растяжение, пока касание живо: память — у зерна (touching).
+-- Одна формула в любом N.
+--
+-- Touch { room, stiffness, damping, friction, shear, grab, rolling } — закон для пары
+--     damping — гасит сближение; shear — жёсткость сдвига; grab — гасит сдвиг
+--     rolling — доля сопротивления качению (0.0 — нет)
+--     push(normal, drift, squeeze, slide, step) -> [сила на правое зерно, новый
+--         сдвиг пружины, нажим]: normal — единичная от левого к правому, drift —
+--         скорость правого относительно левого в точке касания, squeeze —
+--         перекрытие, slide — сдвиг пружины с прошлого шага
+--     rolled(normal, spin, press, reach, roll, step) -> [момент на правое зерно
+--         вектором m (бивектор — normal∧m), новый поворот пружины]: spin —
+--         normal⌋(вращение правого − вращение левого), reach — R* = r₁·r₂ / (r₁ + r₂)
+--     stored(squeeze) -> энергия сжатия
+
+use core.group
+use space
+
+Touch = Box {
+    room = Space {},
+    stiffness = 10000.0,
+    damping = 5.0,
+    friction = 0.5,
+    shear = 2857.0,
+    grab = 50.0,
+    rolling = 0.0
+
+    skill push(normal, drift, squeeze, slide, step) {
+        @depth = 0.0 + squeeze
+        @span = 0.0 + step
+        @rate = 0.0 + room.dot(drift, normal)
+        @press = depth * stiffness - rate * damping
+        @size = group.count(normal)
+        (press < 0.0) {
+            out [room.zero(size), room.zero(size), 0.0]
+        }
+        @side = room.moved(drift, normal, -rate)
+        @spring = room.moved(room.onto(slide, normal), side, span)
+        @hold = room.moved(room.scaled(spring, -shear), side, -grab)
+        @strength = 0.0 + room.length(hold)
+        @limit = press * friction
+        (strength > limit) {
+            hold = room.scaled(hold, limit / strength)
+            spring = room.scaled(hold, -1.0 / shear)
+        }
+        out [room.moved(hold, normal, press), spring, press]
+    }
+
+    skill rolled(normal, spin, press, reach, roll, step) {
+        @span = 0.0 + step
+        @size = group.count(normal)
+        @lever = 0.0 + reach
+        @stiff = 2.25 * stiffness * rolling * rolling * lever * lever
+        (stiff < space.TINY) {
+            out [room.zero(size), room.zero(size)]
+        }
+        @spring = room.moved(room.onto(roll, normal), spin, span)
+        @torque = room.scaled(spring, -stiff)
+        @strength = 0.0 + room.length(torque)
+        @limit = 0.0 + rolling * lever * press
+        (strength > limit) {
+            torque = room.scaled(torque, limit / strength)
+            spring = room.scaled(torque, -1.0 / stiff)
+        }
+        out [torque, spring]
+    }
+
+    skill stored(squeeze) {
+        @depth = 0.0 + squeeze
+        out depth * depth * stiffness / 2.0
+    }
+}
