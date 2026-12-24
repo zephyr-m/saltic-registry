@@ -1,0 +1,182 @@
+-- ares — мир Ареса: одна модель данных, один шаг времени, один язык связей и касаний
+-- на всё — камень, песок, стебель. Шаг — скоростной Верле (симплектический:
+-- энергия не уплывает). Игра берёт крупный шаг, кино — мелкий; код один.
+--
+-- Ares { grains, bonds, laws, gravity, wind, time }
+--     laws — силы мира (laws.touch — закон касаний); gravity — ускорение, группа длины N; wind — сила ветра на каждое зерно
+--     born(grain) -> номер нового зерна; dies(number) — зерно и его связи уходят
+--     tie(bond) -> номер связи
+--     reveal(thing, middle, reach) -> сколько зёрен родилось: места вещи не дальше
+--         reach от middle; соседи связываются по правилу материала
+--     advance(step) — один шаг; run(count, step) — count шагов
+--     repeats(other) — стать копией мира other в этом мгновении: ветка, другое
+--         будущее из того же настоящего
+-- Внутри: joined — связать соседей по решётке; was_before — место родилось раньше
+--     этого раза; kick(span) — разогнать зёрна накопленной силой
+
+use core.dict
+use core.fraction
+use core.group
+use registry.libraries.numbers.study.ares.space
+use registry.libraries.numbers.study.ares.matter.grain
+use registry.libraries.numbers.study.ares.matter.bond
+use registry.libraries.numbers.study.ares.forces
+use registry.libraries.numbers.study.ares.forces.touch
+
+Ares = Box {
+    room = Space {},
+    grains = [],
+    bonds = [],
+    laws = Forces {},
+    gravity = [0.0, 0.0, -9.81],
+    wind = [],
+    time = 0.0
+
+    skill born(fresh_one) {
+        fresh_one.push = room.zero(group.count(fresh_one.place))
+        grains = group.add(grains, fresh_one)
+        out group.count(grains) - 1
+    }
+
+    skill dies(number) {
+        @one = group.get(grains, number)
+        one.alive = no
+        drum (bonds) {
+            @tied = group.get(bonds, beat)
+            ((tied.left == number) ○○ (tied.right == number)) {
+                tied.whole = no
+            }
+        }
+        out none
+    }
+
+    skill tie(fresh_bond) {
+        bonds = group.add(bonds, fresh_bond)
+        out group.count(bonds) - 1
+    }
+
+    skill joined(thing, spot, number) {
+        @other = thing.shifted(spot, group.get(thing.links(), number), -1)
+        @hold = 0.0 + thing.strength(other, number)
+        ((hold > 0.0) ○ (dict.has(thing.born, thing.key(other)) == yes)) {
+            @left = dict.get(thing.born, thing.key(other))
+            @right = dict.get(thing.born, thing.key(spot))
+            tie(Bond {
+                left = left,
+                right = right,
+                rest = room.length(room.minus(thing.place(spot), thing.place(other))),
+                stiffness = thing.matter.stiffness,
+                damping = thing.matter.damping,
+                strength = hold
+            })
+        }
+        out none
+    }
+
+    skill reveal(thing, middle, reach) {
+        @fresh = []
+        @last = group.count(thing.count) - 1
+        drum (thing.size()) {
+            @spot = thing.spot(beat)
+            @place = thing.place(spot)
+            @far = 0.0 + room.length(room.minus(place, middle))
+            ((far > reach) == no) {
+                @name = thing.key(spot)
+                (dict.has(thing.born, name) == no) {
+                    @wide = thing.matter.radius * 2.0
+                    @mass = 0.0 + thing.matter.density
+                    drum (spot) {
+                        mass = mass * wide
+                    }
+                    @rooted = no
+                    ((thing.anchored == yes) ○ (group.get(spot, last) == 0)) {
+                        rooted = yes
+                    }
+                    @place_in_world = born(Grain {
+                        place = place,
+                        speed = room.zero(group.count(place)),
+                        mass = mass,
+                        radius = thing.matter.radius,
+                        held = rooted
+                    })
+                    dict.set(thing.born, name, place_in_world)
+                    fresh = group.add(fresh, spot)
+                }
+            }
+        }
+        drum (fresh) {
+            @spot_3 = group.get(fresh, beat)
+            @steps = thing.links()
+            drum (steps) {
+                @number = beat
+                joined(thing, spot_3, number)
+                @next = thing.shifted(spot_3, group.get(steps, number), 1)
+                (was_before(thing, fresh, next) == yes) {
+                    joined(thing, next, number)
+                }
+            }
+        }
+        out group.count(fresh)
+    }
+
+    skill was_before(thing, fresh, spot) {
+        (dict.has(thing.born, thing.key(spot)) == no) {
+            out no
+        }
+        out group.contains(fresh, spot) == no
+    }
+
+    skill advance(step) {
+        @half = step / 2.0
+        kick(half)
+        drum (grains) {
+            @one = group.get(grains, beat)
+            ((one.alive == yes) ○ (one.held == no)) {
+                one.place = room.moved(one.place, one.speed, step)
+            }
+        }
+        laws.gather(grains, bonds, gravity, wind)
+        kick(half)
+        time = time + step
+        out none
+    }
+
+    skill kick(span) {
+        drum (grains) {
+            @one = group.get(grains, beat)
+            ((one.alive == yes) ○ (one.held == no)) {
+                one.speed = room.moved(one.speed, one.push, span / one.mass)
+            }
+        }
+        out none
+    }
+
+    skill run(count, step) {
+        laws.gather(grains, bonds, gravity, wind)
+        drum (count) {
+            advance(step)
+        }
+        out none
+    }
+
+    skill repeats(other) {
+        laws.touch.stiffness = other.laws.touch.stiffness
+        laws.touch.damping = other.laws.touch.damping
+        laws.touch.friction = other.laws.touch.friction
+        laws.touch.grab = other.laws.touch.grab
+        gravity = other.gravity
+        wind = other.wind
+        time = other.time
+        grains = []
+        bonds = []
+        drum (other.grains) {
+            @one = group.get(other.grains, beat)
+            grains = group.add(grains, one.copied())
+        }
+        drum (other.bonds) {
+            @tied = group.get(other.bonds, beat)
+            bonds = group.add(bonds, tied.copied())
+        }
+        out none
+    }
+}
