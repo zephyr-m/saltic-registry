@@ -19,6 +19,11 @@
 -- predicate(index, inverted) -> Predicate P0…P7 (7 — PT); NoSuchPredicate
 -- guard_bits(predicate) -> поле сторожа 15:12: номер, +8 — «наоборот» (@!P)
 -- register_bits(place) -> номер регистра; у пары номер чётный — Unaligned
+-- Registers { highest } — счёт занятых: highest — наибольший номер регистра в командах
+-- width(place) -> 1 или 2 (пара); noted(place, count) — регистры place…place + count − 1
+--     заняты (RZ и не регистры не в счёт); allotted() -> регистров на нить для QMD: на sm_86
+--     наибольший R + 1 и RESERVED (2 — счётчик команд, NAK sm70.rs hw_reserved_gprs), не
+--     меньше LEAST (4, NAK api.rs), кратно GRANULE (8 — шаг выделения, NAK ir.rs max_warps_per_sm)
 -- RZ, PT — номера нуля и «да»; WORD — 2^32
 
 ABSENT = 0
@@ -30,6 +35,9 @@ PT = 7
 BANKS = 18
 BANK_BYTES = 65536
 WORD = 4294967296
+RESERVED = 2
+LEAST = 4
+GRANULE = 8
 
 Place = Box {
     kind = 0,
@@ -50,6 +58,8 @@ Predicate = Box {
 }
 
 Registers = Box {
+    highest = -1
+
     skill register(index) {
         ((index < 0) ○○ (index > RZ)) {
             out error.NoSuchRegister
@@ -64,13 +74,13 @@ Registers = Box {
         ((value < 0 - WORD / 2) ○○ (value >= WORD)) {
             out error.WideField
         }
-        @bits = value
-        (bits < 0) {
-            bits = bits + WORD
+        @coded = value
+        (coded < 0) {
+            coded = coded + WORD
         }
         out Place {
             kind = IMMEDIATE,
-            value = bits
+            value = coded
         }
     }
 
@@ -99,6 +109,31 @@ Registers = Box {
             index = index,
             inverted = inverted
         }
+    }
+
+    skill width(place) {
+        (place.wide == yes) {
+            out 2
+        }
+        out 1
+    }
+
+    skill noted(place, count) {
+        ((place.kind == REGISTER) ○ (place.index < RZ)) {
+            @top = place.index + count - 1
+            (top > highest) {
+                highest = top
+            }
+        }
+        out none
+    }
+
+    skill allotted() {
+        @wanted = highest + 1 + RESERVED
+        (wanted < LEAST) {
+            wanted = LEAST
+        }
+        out (wanted + GRANULE - 1) / GRANULE * GRANULE
     }
 
     skill guard_bits(predicate) {

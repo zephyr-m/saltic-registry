@@ -1,0 +1,112 @@
+-- nvidia_gpu/linux/channel — канал команд к вычислительному движку: группа каналов
+-- KEPLER_CHANNEL_GROUP_A (cla06c.h, движок GRAPHICS; адресное пространство и
+-- подконтекст — устройства по умолчанию), канал AMPERE_CHANNEL_GPFIFO_A (clc56f.h,
+-- параметры — alloc_channel.h NV_CHANNEL_ALLOC_PARAMS, 368 байт), на нём объект
+-- AMPERE_COMPUTE_B (clc7c0.h); NVA06C_CTRL_CMD_GPFIFO_SCHEDULE (ctrla06c.h) пускает
+-- группу, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN (ctrlc36f.h) даёт жетон звонка.
+-- Кольцо и USERD — одна память карты: записи кольца по 8 байт с нуля, USERD — за
+-- ними (GPPut — +0x8c, Nvc56fControl). Порядок вызовов — как у tinygrad ops_nv.py.
+-- Отправка: слова порции — в рабочую память, запись — в кольцо, GPPut, барьер,
+-- жетон — в окно звонка usermode + 0x90 (clc361.h NVC361_NOTIFY_CHANNEL_PENDING).
+--
+-- Lane { notifier, ring, work, tsg, gpfifo, compute, token, put, serial } — канал: serial —
+--     номер последнего запуска; ring и work — memory.Buffer (кольцо с USERD; рабочая: порция, семафор,
+--     константы, QMD, ядро — места PUSH_AT, SEMAPHORE_AT, CONSTANTS_AT, QMD_AT, CODE_AT)
+-- channel_open(node) -> Lane в node.channel; RmRefused
+-- submit(node, words) — порция из рабочей памяти (PUSH_AT) на исполнение; PushFull
+-- ENTRIES — записей кольца; WORK_BYTES — рабочей памяти
+
+use core.device
+use core.mem
+use core.usize
+use core.u32
+use core.address
+use core.group
+use core.cpu
+use linux.rm
+use linux.memory
+use ampere.push
+
+ENTRIES = 1024
+RING_BYTES = 16384
+USERD_AT = 8192
+GP_PUT = 140
+DOORBELL = 144
+WORK_BYTES = 65536
+PUSH_AT = 0
+PUSH_BYTES = 1024
+SEMAPHORE_AT = 1024
+CONSTANTS_AT = 2048
+QMD_AT = 4096
+CODE_AT = 8192
+NOTIFIER_BYTES = 4096
+CHANNEL_GROUP = 41068
+GROUP_BYTES = 20
+ENGINE_GRAPHICS = 1
+GPFIFO_A = 50543
+GPFIFO_BYTES = 368
+SCHEDULE = 2691432705
+SCHEDULE_BYTES = 3
+SUBMIT_TOKEN = 3278831880
+NO_TOKEN = 4294967295
+
+Lane = Box {
+    notifier = 0,
+    ring = memory.Buffer {},
+    work = memory.Buffer {},
+    tsg = 0,
+    gpfifo = 0,
+    compute = 0,
+    token = 0,
+    put = 0,
+    serial = 0
+}
+
+Channel = Box {
+    rm_ops = Rm {},
+    memory_ops = Memory {}
+
+    skill channel_open(node) {
+        @lane = Lane {
+            notifier = memory_ops.notifier(node, NOTIFIER_BYTES),
+            ring = memory_ops.local(node, RING_BYTES),
+            work = memory_ops.local(node, WORK_BYTES)
+        }
+        @at = rm.PARAMS_AT
+        device.args_clean(node.args, at, GROUP_BYTES)
+        device.args_put32(node.args, at + 12, ENGINE_GRAPHICS)
+        lane.tsg = rm_ops.alloc(node, node.device, CHANNEL_GROUP, GROUP_BYTES)
+        device.args_clean(node.args, at, GPFIFO_BYTES)
+        device.args_put32(node.args, at, lane.notifier)
+        device.args_put32(node.args, at + 4, lane.ring.handle)
+        device.args_put64(node.args, at + 8, lane.ring.at)
+        device.args_put32(node.args, at + 16, ENTRIES)
+        device.args_put32(node.args, at + 32, lane.ring.handle)
+        device.args_put64(node.args, at + 64, USERD_AT)
+        lane.gpfifo = rm_ops.alloc(node, lane.tsg, GPFIFO_A, GPFIFO_BYTES)
+        lane.compute = rm_ops.alloc(node, lane.gpfifo, push.COMPUTE_B, 0)
+        device.args_clean(node.args, at, 4)
+        device.args_put32(node.args, at, 1)
+        rm_ops.control(node, lane.tsg, SCHEDULE, SCHEDULE_BYTES)
+        device.args_put32(node.args, at, NO_TOKEN)
+        rm_ops.control(node, lane.gpfifo, SUBMIT_TOKEN, 4)
+        lane.token = device.args_take32(node.args, at)
+        node.channel = lane
+        out lane
+    }
+
+    skill submit(node, words) {
+        (group.count(words) * 4 > PUSH_BYTES) {
+            out error.PushFull
+        }
+        @lane = node.channel
+        @push_ops = Push {}
+        memory_ops.store_words(lane.work, PUSH_AT, words)
+        @entry = push_ops.entry(lane.work.at + PUSH_AT, group.count(words))
+        memory_ops.store_words(lane.ring, lane.put * 8, entry)
+        lane.put = (lane.put + 1) % ENTRIES
+        memory_ops.store_words(lane.ring, USERD_AT + GP_PUT, [lane.put])
+        cpu.fence()
+        out mem.store32(address.from(node.usermode), usize.from(DOORBELL), u32.from(lane.token))
+    }
+}

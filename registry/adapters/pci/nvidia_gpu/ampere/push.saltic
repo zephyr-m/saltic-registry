@@ -1,0 +1,61 @@
+-- nvidia_gpu/ampere/push — слова порции команд (pushbuffer) канала GPFIFO Ampere и
+-- запись о порции в кольце. Метод — шапка и значения: шапка «подряд» (SEC_OP
+-- INC_METHOD, биты 31:29 = 1), число значений 28:16, подканал 15:13, номер метода / 4
+-- 11:0 (open-gpu-kernel-modules clc56f.h NVC56F_DMA_*). Подканал 0 — сам канал
+-- (семафор NVC56F_SEM_*), 1 — вычислительный класс AMPERE_COMPUTE_B (clc7c0.h).
+-- Порядок запуска — как у Mesa NAK hw_runner.rs: SET_OBJECT, окна разделяемой и
+-- локальной памяти, INVALIDATE_SKED_CACHES, SEND_PCAS_A (адрес QMD / 256),
+-- SEND_SIGNALING_PCAS2_B (INVALIDATE_COPY_SCHEDULE); потом семафор канала с
+-- RELEASE_WFI — значение ляжет, когда ядро кончилось.
+--
+-- method(subchannel, method, values) -> слова: шапка и значения
+-- dispatch(qmd, semaphore, payload) -> слова порции: запуск по QMD и семафор (32 бита)
+-- entry(push, count) -> [слово 0, слово 1] записи кольца: адрес порции, count слов,
+--     LEVEL_SUBROUTINE (NVC56F_GP_ENTRY*)
+-- COMPUTE_B — класс 0xC7C0; SUBCHANNEL — подканал вычислений
+
+use core.group
+
+COMPUTE_B = 51136
+SUBCHANNEL = 1
+HOST = 0
+INCREMENT = 536870912
+COUNT_STEP = 65536
+SUBCHANNEL_STEP = 8192
+SET_OBJECT = 0
+INVALIDATE_SKED_CACHES = 664
+SHARED_WINDOW = 672
+SEND_PCAS_A = 692
+SEND_SIGNALING_PCAS2_B = 704
+LOCAL_WINDOW = 1968
+SEM_ADDR_LO = 92
+INVALIDATE_COPY_SCHEDULE = 3
+SEM_RELEASE_WFI = 1048577
+SHARED_BASE = 4261412864
+LOCAL_BASE = 4278190080
+WORD = 4294967296
+LENGTH_STEP = 1024
+SUBROUTINE = 512
+
+Push = Box {
+    skill method(subchannel, method, values) {
+        @header = INCREMENT + group.count(values) * COUNT_STEP + subchannel * SUBCHANNEL_STEP + method / 4
+        out group.concat([header], values)
+    }
+
+    skill dispatch(qmd, semaphore, payload) {
+        @made = method(SUBCHANNEL, SET_OBJECT, [COMPUTE_B])
+        made = group.concat(made, method(SUBCHANNEL, SHARED_WINDOW, [0, SHARED_BASE]))
+        made = group.concat(made, method(SUBCHANNEL, LOCAL_WINDOW, [0, LOCAL_BASE]))
+        made = group.concat(made, method(SUBCHANNEL, INVALIDATE_SKED_CACHES, [0]))
+        made = group.concat(made, method(SUBCHANNEL, SEND_PCAS_A, [qmd / 256]))
+        made = group.concat(made, method(SUBCHANNEL, SEND_SIGNALING_PCAS2_B, [INVALIDATE_COPY_SCHEDULE]))
+        @release = [semaphore % WORD, semaphore / WORD, payload, 0, SEM_RELEASE_WFI]
+        out group.concat(made, method(HOST, SEM_ADDR_LO, release))
+    }
+
+    skill entry(push, count) {
+        @high = push / WORD % 256
+        out [push % WORD, high + count * LENGTH_STEP + SUBROUTINE]
+    }
+}

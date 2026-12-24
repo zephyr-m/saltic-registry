@@ -1,0 +1,102 @@
+-- nvidia_gpu/linux/memory — память для видеокарты у RM: своя память карты
+-- (NV01_MEMORY_LOCAL_USER, cl0040.h), сплошная, страницы 4 КБ, видна процессору
+-- через окно BAR1 с write-combine (map_cpu, NVOS33_FLAGS_CACHING_TYPE_WRITECOMBINED) и
+-- видеокарте — в адресах virtmem (map_gpu); и системная некэшируемая
+-- (NV01_MEMORY_SYSTEM, cl003e.h) — для уведомителя ошибок канала, без отображений.
+-- Параметры — NV_MEMORY_ALLOCATION_PARAMS (nvos.h, 128 байт; атрибуты NVOS32_ATTR*,
+-- флаги NVOS32_ALLOC_FLAGS* — тот же набор, что у tinygrad ops_nv.py).
+--
+-- Buffer { handle, at, view, size } — память: handle — объект RM, at — адрес видеокарты,
+--     view — адрес у процессора
+-- local(node, wanted) -> Buffer (байты — целыми страницами); RmRefused
+-- notifier(node, size) -> ручка системной памяти; RmRefused
+-- store_words(buffer, at, words) — слова по 32 бита с байта at; store_bytes(buffer, at,
+--     data) — core.bytes с байта at; load_word(buffer, at) -> слово
+
+use core.device
+use core.mem
+use core.num
+use core.usize
+use core.u32
+use core.u8
+use core.bytes
+use core.address
+use core.group
+use linux.rm
+
+PAGE = 4096
+LOCAL_USER = 64
+SYSTEM = 62
+ALLOCATION_BYTES = 128
+TYPE_IMAGE = 0
+TYPE_NOTIFIER = 13
+LOCAL_FLAGS = 114945
+SYSTEM_FLAGS = 49409
+CONTIGUOUS = 268435456
+LOCATION_PCI = 33554432
+CACHEABLE_NO_ZBC = 5
+UNCACHED_NO_ZBC = 9
+FORMAT = 6
+WRITE_COMBINED = 16777216
+
+Buffer = Box {
+    handle = 0,
+    at = 0,
+    view = 0,
+    size = 0
+}
+
+Memory = Box {
+    rm_ops = Rm {}
+
+    skill allocation(node, type, flags, attr, attr2, size) {
+        @at = rm.PARAMS_AT
+        device.args_clean(node.args, at, ALLOCATION_BYTES)
+        device.args_put32(node.args, at, node.root)
+        device.args_put32(node.args, at + 4, type)
+        device.args_put32(node.args, at + 8, flags)
+        device.args_put32(node.args, at + 24, attr)
+        device.args_put32(node.args, at + 28, attr2)
+        device.args_put32(node.args, at + 32, FORMAT)
+        device.args_put64(node.args, at + 64, size)
+        device.args_put64(node.args, at + 72, PAGE)
+        device.args_put64(node.args, at + 88, size - 1)
+        out ALLOCATION_BYTES
+    }
+
+    skill local(node, wanted) {
+        @pages = (wanted + PAGE - 1) / PAGE
+        @size = pages * PAGE
+        @made = allocation(node, TYPE_IMAGE, LOCAL_FLAGS, CONTIGUOUS, CACHEABLE_NO_ZBC, size)
+        @handle = rm_ops.alloc(node, node.device, LOCAL_USER, made)
+        out Buffer {
+            handle = handle,
+            at = rm_ops.map_gpu(node, handle, size),
+            view = rm_ops.map_cpu(node, handle, size, WRITE_COMBINED),
+            size = size
+        }
+    }
+
+    skill notifier(node, size) {
+        @made = allocation(node, TYPE_NOTIFIER, SYSTEM_FLAGS, LOCATION_PCI, UNCACHED_NO_ZBC, size)
+        out rm_ops.alloc(node, node.device, SYSTEM, made)
+    }
+
+    skill store_words(buffer, at, words) {
+        drum (words) {
+            mem.store32(address.from(buffer.view), usize.from(at + beat * 4), u32.from(group.get(words, beat)))
+        }
+        out none
+    }
+
+    skill store_bytes(buffer, at, data) {
+        drum (bytes.count(data)) {
+            mem.store8(address.from(buffer.view), usize.from(at + beat), u8.from(bytes.get(data, beat)))
+        }
+        out none
+    }
+
+    skill load_word(buffer, at) {
+        out num.from(mem.load32(address.from(buffer.view), usize.from(at)))
+    }
+}

@@ -1,0 +1,65 @@
+-- hardware/kernel — проверка железа (не страж: нужна своя карта): ядро «номер нити в
+-- буфер» (машина nvidia_ampere через adapter/nvidia_ampere) исполняется на видеокарте
+-- NVIDIA Ampere (RTX 2050) драйвером nvidia_gpu: 64 нити пишут свой номер в буфер
+-- карты, процессор сверяет все места. Нет карты или модуля NVIDIA — честный пропуск.
+-- Собирать из папки пакета (пакет-проект: свои пути — от его корня).
+--
+-- Probe — painted(view, value) — залить процессором; matching(view) -> сколько мест
+--     равны своему номеру
+-- program() -> none; TestsFailed
+
+use io
+use core.mem
+use core.num
+use core.usize
+use core.u32
+use core.address
+use craft.mantis
+use nvidia_gpu
+use adapter.nvidia_ampere
+
+THREADS = 64
+DIRT = 3735928559
+WORD = 4294967296
+
+Probe = Box {
+    skill painted(view, value) {
+        drum (THREADS) {
+            mem.store32(address.from(view), usize.from(beat * 4), u32.from(value))
+        }
+        out none
+    }
+
+    skill matching(view) {
+        @count = 0
+        drum (THREADS) {
+            (num.from(mem.load32(address.from(view), usize.from(beat * 4))) == beat) {
+                count = count + 1
+            }
+        }
+        out count
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @probe = Probe {}
+    @kernels = nvidia_ampere.Kernels {}
+    @gpu_ops = nvidia_gpu.NvidiaGpu {}
+    @gpu = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoNvidiaGpu) {
+            out io.show("пропущено: нет видеокарты NVIDIA (нет /dev/nvidiactl или карты в списке модуля)")
+        }
+        out err
+    }
+    @built = kernels.thread_ids()
+    exam.equal("регистров на нить — 8 (R0…R3 + 2, кратно 8)", built.registers, 8)
+    @target = gpu_ops.buffer(gpu, THREADS * 4)
+    probe.painted(target.view, DIRT)
+    exam.equal("до ядра — ни одного номера", probe.matching(target.view), 0)
+    gpu_ops.launch(gpu, built, [1, 1, 1], [THREADS, 1, 1], [target.at % WORD, target.at / WORD])
+    exam.confirms("ядро кончилось за срок", gpu_ops.finished(gpu))
+    exam.equal("все 64 места — номер своей нити", probe.matching(target.view), THREADS)
+    gpu_ops.gpu_close(gpu)
+    out exam.done()
+}

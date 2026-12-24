@@ -1,0 +1,77 @@
+-- hardware/add — проверка железа (не страж: нужна своя карта): ядро «сложить два
+-- массива» c[i] = a[i] + b[i] (целые 32 бита; машина nvidia_ampere через
+-- adapter/nvidia_ampere) — 4 группы по 64 нити на видеокарте NVIDIA Ampere драйвером
+-- nvidia_gpu; процессор сверяет все 256 мест. Нет карты — честный пропуск.
+-- Собирать из папки пакета (пакет-проект).
+--
+-- Probe — filled(view, start, step) — места start + i × step; word_at(view, index) -> слово;
+--     halves(at) -> [младшие, старшие] 32 бита адреса
+-- program() -> none; TestsFailed
+
+use io
+use core.group
+use core.mem
+use core.num
+use core.usize
+use core.u32
+use core.address
+use craft.mantis
+use nvidia_gpu
+use adapter.nvidia_ampere
+
+BLOCK = 64
+GROUPS = 4
+COUNT = 256
+WORD = 4294967296
+DIRT = 3735928559
+
+Probe = Box {
+    skill filled(view, start, step) {
+        drum (COUNT) {
+            mem.store32(address.from(view), usize.from(beat * 4), u32.from(start + beat * step))
+        }
+        out none
+    }
+
+    skill word_at(view, index) {
+        out num.from(mem.load32(address.from(view), usize.from(index * 4)))
+    }
+
+    skill halves(at) {
+        out [at % WORD, at / WORD]
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @probe = Probe {}
+    @kernels = nvidia_ampere.Kernels {}
+    @gpu_ops = nvidia_gpu.NvidiaGpu {}
+    @gpu = gpu_ops.gpu_open(0) rescue |err| {
+        (err == error.NoNvidiaGpu) {
+            out io.show("пропущено: нет видеокарты NVIDIA (нет /dev/nvidiactl или карты в списке модуля)")
+        }
+        out err
+    }
+    @built = kernels.added(BLOCK)
+    exam.equal("регистров на нить — 16 (R0…R9 + 2, кратно 8)", built.registers, 16)
+    @left = gpu_ops.buffer(gpu, COUNT * 4)
+    @right = gpu_ops.buffer(gpu, COUNT * 4)
+    @sum = gpu_ops.buffer(gpu, COUNT * 4)
+    probe.filled(left.view, 1, 3)
+    probe.filled(right.view, 1000000, 7)
+    probe.filled(sum.view, DIRT, 0)
+    @params = group.concat(group.concat(probe.halves(left.at), probe.halves(right.at)), probe.halves(sum.at))
+    gpu_ops.launch(gpu, built, [GROUPS, 1, 1], [BLOCK, 1, 1], params)
+    exam.confirms("ядро кончилось за срок", gpu_ops.finished(gpu))
+    @matched = 0
+    drum (COUNT) {
+        (probe.word_at(sum.view, beat) == 1 + beat * 3 + 1000000 + beat * 7) {
+            matched = matched + 1
+        }
+    }
+    exam.equal("все 256 сумм сошлись с процессором", matched, COUNT)
+    exam.equal("c[255] = 256 + 765 + 1 001 785", probe.word_at(sum.view, 255), 1002551)
+    gpu_ops.gpu_close(gpu)
+    out exam.done()
+}

@@ -1,0 +1,116 @@
+-- adapter/nvidia_ampere — переходник к машине nvidia_ampere (закон 28): только здесь
+-- пакет берёт машину (tarantul.nvidia_ampere, витрина). Переводит её в своё: ядро
+-- машины (Kernel — слова, байты, регистры) становится Program драйвера. Здесь же
+-- сложены ядра проверок железа (hardware/): других потребителей машины в пакете нет.
+-- Параметры ядра — с nvidia_gpu.PARAMS_AT (банк констант 0): адреса — по два слова.
+--
+-- Kernels — хозяин ядер:
+--     thread_ids() -> Program «номер нити в буфер»: buffer[TID.X] = TID.X; параметр —
+--         адрес буфера (слова 0, 1)
+--     added(block) -> Program «c[i] = a[i] + b[i]», i = CTAID.X × block + TID.X, целые 32
+--         бита; параметры — адреса a, b, c (слова 0…5)
+--     translated(kernel) -> Program из ядра машины (code и registers)
+
+use core.group
+use tarantul.nvidia_ampere
+use nvidia_gpu
+
+Kernels = Box {
+    skill translated(kernel) {
+        out nvidia_gpu.Program {
+            code = kernel.code,
+            registers = kernel.registers
+        }
+    }
+
+    skill thread_ids() {
+        @asm = nvidia_ampere.Assembler {}
+        @plain = asm.timing()
+        @slow = asm.timing()
+        slow.written = 0
+        @settle = asm.timing()
+        settle.stall = 5
+        @waiting = asm.timing()
+        waiting.stall = 4
+        waiting.waits = 1
+        @ending = asm.timing()
+        ending.stall = 5
+        ending.yielding = yes
+        @still = asm.timing()
+        still.stall = 0
+        @lane = asm.register(0)
+        lane.signed = no
+        @four = asm.immediate_value(4)
+        four.signed = no
+        @pointer = asm.register(2)
+        pointer.wide = yes
+        @steps = []
+        steps = group.add(steps, asm.special_read(asm.register(0), nvidia_ampere.TID_X, slow))
+        steps = group.add(steps, asm.operation(nvidia_ampere.MOV, asm.register(2), [asm.constant(0, nvidia_gpu.PARAMS_AT)], plain))
+        steps = group.add(steps, asm.operation(nvidia_ampere.MOV, asm.register(3), [asm.constant(0, nvidia_gpu.PARAMS_AT + 4)], settle))
+        steps = group.add(steps, asm.operation(nvidia_ampere.IMAD_WIDE, pointer, [lane, four, pointer], waiting))
+        steps = group.add(steps, asm.access(nvidia_ampere.STG, nvidia_ampere.B32, asm.register(0), pointer, plain))
+        steps = group.add(steps, asm.flow_op(nvidia_ampere.EXIT, 0, ending))
+        steps = group.add(steps, asm.flow_op(nvidia_ampere.BRA, -1, still))
+        out translated(asm.kernel(steps))
+    }
+
+    skill added(block) {
+        @asm = nvidia_ampere.Assembler {}
+        @steady = asm.timing()
+        steady.stall = 8
+        @first = asm.timing()
+        first.written = 0
+        @second = asm.timing()
+        second.written = 1
+        @indexed = asm.timing()
+        indexed.stall = 8
+        indexed.waits = 3
+        @load_a = asm.timing()
+        load_a.written = 2
+        @load_b = asm.timing()
+        load_b.written = 3
+        @summed = asm.timing()
+        summed.stall = 8
+        summed.waits = 12
+        @ending = asm.timing()
+        ending.stall = 5
+        ending.yielding = yes
+        @still = asm.timing()
+        still.stall = 0
+        @thread = asm.register(0)
+        thread.signed = no
+        @group_index = asm.register(1)
+        group_index.signed = no
+        @width = asm.immediate_value(block)
+        width.signed = no
+        @four = asm.immediate_value(4)
+        four.signed = no
+        @a = asm.register(2)
+        a.wide = yes
+        @b = asm.register(4)
+        b.wide = yes
+        @c = asm.register(6)
+        c.wide = yes
+        @x = asm.register(8)
+        @y = asm.register(9)
+        @steps = []
+        steps = group.add(steps, asm.special_read(asm.register(0), nvidia_ampere.TID_X, first))
+        steps = group.add(steps, asm.special_read(asm.register(1), nvidia_ampere.CTAID_X, second))
+        drum (6) {
+            @place = nvidia_gpu.PARAMS_AT + beat * 4
+            steps = group.add(steps, asm.operation(nvidia_ampere.MOV, asm.register(2 + beat), [asm.constant(0, place)], steady))
+        }
+        steps = group.add(steps, asm.operation(nvidia_ampere.IMAD, thread, [group_index, width, thread], indexed))
+        steps = group.add(steps, asm.operation(nvidia_ampere.IMAD_WIDE, a, [thread, four, a], steady))
+        steps = group.add(steps, asm.operation(nvidia_ampere.IMAD_WIDE, b, [thread, four, b], steady))
+        steps = group.add(steps, asm.operation(nvidia_ampere.IMAD_WIDE, c, [thread, four, c], steady))
+        steps = group.add(steps, asm.access(nvidia_ampere.LDG, nvidia_ampere.B32, x, a, load_a))
+        steps = group.add(steps, asm.access(nvidia_ampere.LDG, nvidia_ampere.B32, y, b, load_b))
+        steps = group.add(steps, asm.operation(nvidia_ampere.IADD3, x, [x, y, asm.register(nvidia_ampere.RZ)], summed))
+        steps = group.add(steps, asm.access(nvidia_ampere.STG, nvidia_ampere.B32, x, c, steady))
+        steps = group.add(steps, asm.flow_op(nvidia_ampere.EXIT, 0, ending))
+        steps = group.add(steps, asm.flow_op(nvidia_ampere.BRA, -1, still))
+        out translated(asm.kernel(steps))
+    }
+}

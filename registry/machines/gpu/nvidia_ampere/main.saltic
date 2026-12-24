@@ -1,28 +1,32 @@
 -- nvidia_ampere — машина «ядро SM» видеокарты NVIDIA Ampere (SM 8.6: GA102…GA107,
--- RTX 2050 / 30xx): свой ассемблер ядер, без PTX и закрытых библиотек. Что такое
--- ядро SM: в видеокарте мультипроцессоры (SM), каждый ведёт группы по 32 нити
--- (warp); у нити свои регистры R0…R254 по 32 бита (RZ — ноль) и предикаты
--- P0…P6 (PT — «да»). Драйвер запускает сетку групп (CTA), каждая нить исполняет
--- ядро — программу из команд по 128 бит — и узнаёт, кто она, из особых
--- регистров (SR_TID, SR_CTAID). Порядок команд ядро держит само (order: такты и
--- барьеры). Машина о драйвере не знает: драйвер берёт слова ядра и кладёт их в
--- память видеокарты. Источник кодировок — открытый Mesa NAK (sm70_encode.rs;
--- ссылки в шапках детей). Программа ядра — команды подряд по четыре слова, младшее
--- первым; в память ложится байтами младший вперёд (NAK encode_sm70_shader — Vec<u32>).
+-- RTX 2050 / 30xx): свой ассемблер ядер, без PTX и закрытых библиотек. В SM группы по
+-- 32 нити (warp); у нити регистры R0…R254 по 32 бита (RZ — ноль) и предикаты P0…P6
+-- (PT — «да»); нить узнаёт, кто она, из особых регистров (SR_TID, SR_CTAID). Ядро —
+-- команды по 128 бит (четыре слова, младшее первым), порядок держит само (такты и
+-- барьеры). Машина о драйвере не знает: драйвер берёт ядро байтами. Кодировки — Mesa
+-- NAK (sm70_encode.rs; ссылки в шапках детей). Витрина отдаёт всё, что нужно снаружи.
 --
 -- Assembler — лицо машины:
 --     register(index) / immediate_value(value) / constant(bank, offset) -> места
---         registers.Place (пара — place.wide = yes); predicate(index, inverted) -> Predicate
---     guarded(predicate) — сторож следующих команд (@P0; predicate(7, no) — снова без условия)
+--         (пара — place.wide = yes); predicate(index, inverted) -> предикат
+--     guarded(predicate) — сторож следующих команд (@P0; predicate(PT, no) — снова без условия)
 --     operation(opcode, dst, sources, timing) -> слова MOV, IADD3, IMAD, IMAD_WIDE, FFMA,
---         FADD, FMUL (math); compare(relation, dst, sources, timing) -> слова ISETP
---     access(opcode, type, place, address, timing) -> слова LDG / STG (memory)
---     special_read(dst, index, timing) -> слова S2R (special.TID_X …)
+--         FADD, FMUL; compare(relation, dst, sources, timing) -> слова ISETP
+--     access(opcode, type, place, address, timing) -> слова LDG / STG
+--     special_read(dst, index, timing) -> слова S2R (TID_X …)
 --     flow_op(opcode, steps, timing) -> слова EXIT, BRA (на steps команд от следующей), NOP
---     assembled(steps) -> слова программы; kernel_bytes(words) -> core.bytes (encoding)
--- Поле управления (timing) — order.Timing: stall, yielding, written, read, waits, reuse
+--     timing() -> новое поле управления order.Timing: stall, yielding, written, read, waits,
+--         reuse (по умолчанию stall 1, барьеров нет — NO_BARRIER)
+--     kernel(steps) -> Kernel { words, code, registers }: слова команд подряд, они же
+--         байтами (core.bits.laid_bytes) и регистров на нить для QMD (registers.allotted —
+--         по местам, что прошли через этот Assembler)
+-- Коды: MOV, IADD3, IMAD, IMAD_WIDE, FFMA, FADD, FMUL, ISETP, LDG, STG, S2R, EXIT, BRA, NOP;
+--     отношения LESS … GREATER_EQUAL; типы памяти U8, S8, U16, S16, B32, B64, B128; особые
+--     регистры LANE_ID, TID_X…Z, CTAID_X…Z; RZ, PT; NO_BARRIER
 
-use registry.machines.gpu.encoding
+use core.bits
+use core.group
+use core.bytes
 use registry.machines.gpu.nvidia_ampere.registers
 use registry.machines.gpu.nvidia_ampere.instruction
 use registry.machines.gpu.nvidia_ampere.order
@@ -31,13 +35,57 @@ use registry.machines.gpu.nvidia_ampere.memory
 use registry.machines.gpu.nvidia_ampere.special
 use registry.machines.gpu.nvidia_ampere.flow
 
+MOV = instruction.MOV
+IADD3 = instruction.IADD3
+IMAD = instruction.IMAD
+IMAD_WIDE = instruction.IMAD_WIDE
+FFMA = instruction.FFMA
+FADD = instruction.FADD
+FMUL = instruction.FMUL
+ISETP = instruction.ISETP
+LDG = instruction.LDG
+STG = instruction.STG
+S2R = instruction.S2R
+EXIT = instruction.EXIT
+BRA = instruction.BRA
+NOP = instruction.NOP
+LESS = math.LESS
+EQUAL = math.EQUAL
+LESS_EQUAL = math.LESS_EQUAL
+GREATER = math.GREATER
+NOT_EQUAL = math.NOT_EQUAL
+GREATER_EQUAL = math.GREATER_EQUAL
+U8 = memory.U8
+S8 = memory.S8
+U16 = memory.U16
+S16 = memory.S16
+B32 = memory.B32
+B64 = memory.B64
+B128 = memory.B128
+LANE_ID = special.LANE_ID
+TID_X = special.TID_X
+TID_Y = special.TID_Y
+TID_Z = special.TID_Z
+CTAID_X = special.CTAID_X
+CTAID_Y = special.CTAID_Y
+CTAID_Z = special.CTAID_Z
+RZ = registers.RZ
+PT = registers.PT
+NO_BARRIER = order.NO_BARRIER
+QUAD = 4
+
+Kernel = Box {
+    words = [],
+    code = bytes.new(0),
+    registers = 0
+}
+
 Assembler = Box {
     registers_ops = Registers {},
     math_ops = Math {},
     memory_ops = Memory {},
     special_ops = Special {},
-    flow_ops = Flow {},
-    encoding_ops = Encoding {}
+    flow_ops = Flow {}
 
     skill register(index) {
         out registers_ops.register(index)
@@ -56,39 +104,64 @@ Assembler = Box {
     }
 
     skill guarded(predicate) {
-        @bits = registers_ops.guard_bits(predicate)
-        math_ops.guard = bits
-        memory_ops.guard = bits
-        special_ops.guard = bits
-        flow_ops.guard = bits
+        @field = registers_ops.guard_bits(predicate)
+        math_ops.guard = field
+        memory_ops.guard = field
+        special_ops.guard = field
+        flow_ops.guard = field
         out none
     }
 
     skill operation(opcode, dst, sources, timing) {
-        out math_ops.operation(opcode, dst, sources, timing)
+        @made = math_ops.operation(opcode, dst, sources, timing)
+        registers_ops.noted(dst, registers_ops.width(dst))
+        drum (sources) {
+            @source = group.get(sources, beat)
+            registers_ops.noted(source, registers_ops.width(source))
+        }
+        out made
     }
 
     skill compare(relation, dst, sources, timing) {
-        out math_ops.compare(relation, dst, sources, timing)
+        @made = math_ops.compare(relation, dst, sources, timing)
+        drum (sources) {
+            @source = group.get(sources, beat)
+            registers_ops.noted(source, registers_ops.width(source))
+        }
+        out made
     }
 
     skill access(opcode, type, place, address, timing) {
-        out memory_ops.access(opcode, type, place, address, timing)
+        @made = memory_ops.access(opcode, type, place, address, timing)
+        @count = registers_ops.width(place)
+        (type == memory.B128) {
+            count = QUAD
+        }
+        registers_ops.noted(place, count)
+        registers_ops.noted(address, registers_ops.width(address))
+        out made
     }
 
     skill special_read(dst, index, timing) {
-        out special_ops.special_read(dst, index, timing)
+        @made = special_ops.special_read(dst, index, timing)
+        registers_ops.noted(dst, 1)
+        out made
     }
 
     skill flow_op(opcode, steps, timing) {
         out flow_ops.flow_op(opcode, steps, timing)
     }
 
-    skill assembled(steps) {
-        out encoding_ops.assembled(steps)
+    skill timing() {
+        out order.Timing {}
     }
 
-    skill kernel_bytes(words) {
-        out encoding_ops.kernel_bytes(words)
+    skill kernel(steps) {
+        @words = bits.joined_words(steps)
+        out Kernel {
+            words = words,
+            code = bits.laid_bytes(words),
+            registers = registers_ops.allotted()
+        }
     }
 }

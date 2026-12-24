@@ -1,0 +1,96 @@
+-- nvidia_gpu/linux/access — лицо доступа к видеокарте NVIDIA под Linux: поверх
+-- открытого модуля ядра NVIDIA (RM API через /dev/nvidiactl и /dev/nvidia<N>), как
+-- intel_gpu/linux поверх i915. Общий вход пишет use nvidia_gpu.access, архитектор под
+-- цель Linux берёт этот файл (ребёнок платформы). Запуск ядра: код — в рабочую память
+-- канала (CODE_AT; за ним 4 КБ запаса — предвыборка команд, как у tinygrad), параметры —
+-- в банк констант 0 с нуля (c[0x0][0x0], PARAMS_AT лица; 64 слова), QMD — ampere/qmd,
+-- порция — ampere/push; конец — семафор канала с номером запуска.
+--
+-- gpu_open(base) -> rm.Node с открытым каналом (base не нужен); NoNvidiaGpu, RmRefused,
+--     File — отказ ядра
+-- buffer(gpu, size) -> memory.Buffer { handle, at, view, size }; RmRefused
+-- launch(gpu, kernel, grid, block, params) — ядро (Program лица: code — core.bytes,
+--     registers — регистров на нить для QMD) на сетку grid групп по block
+--     нитей ([x, y, z]); params — слова банка констант; KernelTooLarge, TooManyParams
+-- finished(gpu) -> yes — последний запуск кончился; no — не успел за WAIT_STEPS мс
+-- gpu_close(gpu) — освободить клиента RM (все объекты разом) и закрыть дескрипторы
+
+use core.group
+use core.bytes
+use core.time
+use core.descriptor
+use linux.rm
+use linux.card
+use linux.memory
+use linux.channel
+use ampere.qmd
+use ampere.push
+
+CODE_ROOM = 53248
+CONSTANT_WORDS = 64
+CONSTANT_BYTES = 256
+WAIT_STEPS = 2000
+
+Access = Box {
+    rm_ops = Rm {},
+    card_ops = Card {},
+    memory_ops = Memory {},
+    channel_ops = Channel {},
+    qmd_ops = Qmd {},
+    push_ops = Push {}
+
+    skill gpu_open(base) {
+        @node = rm_ops.session_open()
+        card_ops.card_open(node)
+        channel_ops.channel_open(node)
+        out node
+    }
+
+    skill buffer(gpu, size) {
+        out memory_ops.local(gpu, size)
+    }
+
+    skill launch(gpu, kernel, grid, block, params) {
+        (bytes.count(kernel.code) > CODE_ROOM) {
+            out error.KernelTooLarge
+        }
+        (group.count(params) > CONSTANT_WORDS) {
+            out error.TooManyParams
+        }
+        @lane = gpu.channel
+        @work = lane.work
+        memory_ops.store_bytes(work, channel.CODE_AT, kernel.code)
+        @constants = params
+        drum (CONSTANT_WORDS - group.count(params)) {
+            constants = group.add(constants, 0)
+        }
+        memory_ops.store_words(work, channel.CONSTANTS_AT, constants)
+        @described = qmd_ops.qmd_words(work.at + channel.CODE_AT, work.at + channel.CONSTANTS_AT, CONSTANT_BYTES, grid, block, kernel.registers)
+        memory_ops.store_words(work, channel.QMD_AT, described)
+        lane.serial = lane.serial + 1
+        memory_ops.store_words(work, channel.SEMAPHORE_AT, [0])
+        @words = push_ops.dispatch(work.at + channel.QMD_AT, work.at + channel.SEMAPHORE_AT, lane.serial)
+        out channel_ops.submit(gpu, words)
+    }
+
+    skill finished(gpu) {
+        @lane = gpu.channel
+        drum (WAIT_STEPS) {
+            (memory_ops.load_word(lane.work, channel.SEMAPHORE_AT) == lane.serial) {
+                out yes
+            }
+            time.sleep(1)
+        }
+        out no
+    }
+
+    skill gpu_close(gpu) {
+        rm_ops.free(gpu, gpu.root)
+        drum (gpu.fds) {
+            descriptor.close(group.get(gpu.fds, beat))
+        }
+        descriptor.close(gpu.ctl)
+        descriptor.close(gpu.page)
+        out none
+    }
+}

@@ -1,0 +1,73 @@
+-- nvidia_gpu/linux/card — найти видеокарту NVIDIA и завести у RM её объекты.
+-- Список карт — NV_ESC_CARD_INFO на /dev/nvidiactl (nv-ioctl.h nv_ioctl_card_info_t,
+-- 72 байта: valid, pci_info — vendor 12, device 14, gpu_id 16, minor_number 56); своя —
+-- первая годная с vendor NVIDIA. Номер экземпляра — NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2
+-- (ctrl0000gpu.h). Объекты: NV01_DEVICE_0 (cl0080.h, vaMode OPTIONAL_MULTIPLE — у
+-- устройства своё адресное пространство по умолчанию), NV20_SUBDEVICE_0 (cl2080.h),
+-- NV01_MEMORY_VIRTUAL на всё пространство (cl0070.h) — сюда map_gpu кладёт память,
+-- TURING_USERMODE_A (clc461.h) — окно звонка: NVC361_NOTIFY_CHANNEL_PENDING (0x90).
+--
+-- card_open(node) — заполнить node: minor, device_id, device, subdevice, virtmem,
+--     usermode (адрес окна звонка у процессора); NoNvidiaGpu — карты нет; RmRefused
+-- found(node) -> [gpu_id, minor, device_id] первой карты NVIDIA; NoNvidiaGpu
+-- VENDOR — 0x10de; CARDS — сколько мест в списке; USERMODE_BYTES — окно звонка
+
+use core.group
+use core.device
+use linux.rm
+
+VENDOR = 4318
+CARDS = 8
+CARD_BYTES = 72
+ESC_CARD_INFO = 200
+ID_INFO_V2 = 517
+DEVICE_0 = 128
+SUBDEVICE_0 = 8320
+MEMORY_VIRTUAL = 112
+USERMODE_A = 50273
+USERMODE_BYTES = 65536
+DEVICE_BYTES = 56
+VIRTUAL_BYTES = 24
+VIRTUAL_LIMIT = 562949953421311
+
+Card = Box {
+    rm_ops = Rm {}
+
+    skill found(node) {
+        device.args_clean(node.args, rm.CARDS_AT, CARDS * CARD_BYTES)
+        @request = rm.IOWR + CARDS * CARD_BYTES * rm.SIZE_STEP + rm.MAGIC + ESC_CARD_INFO
+        device.control(node.ctl, request, node.args + rm.CARDS_AT)
+        drum (CARDS) {
+            @at = rm.CARDS_AT + beat * CARD_BYTES
+            @valid = device.args_take32(node.args, at) % 256
+            @ids = device.args_take32(node.args, at + 12)
+            ((valid == 1) ○ (ids % 65536 == VENDOR)) {
+                out [device.args_take32(node.args, at + 16), device.args_take32(node.args, at + 56), ids / 65536]
+            }
+        }
+        out error.NoNvidiaGpu
+    }
+
+    skill card_open(node) {
+        @card = found(node)
+        node.minor = group.get(card, 1)
+        node.device_id = group.get(card, 2)
+        rm_ops.device_fd(node)
+        device.args_clean(node.args, rm.PARAMS_AT, 32)
+        device.args_put32(node.args, rm.PARAMS_AT, group.get(card, 0))
+        rm_ops.control(node, node.root, ID_INFO_V2, 32)
+        @instance = device.args_take32(node.args, rm.PARAMS_AT + 8)
+        device.args_clean(node.args, rm.PARAMS_AT, DEVICE_BYTES)
+        device.args_put32(node.args, rm.PARAMS_AT, instance)
+        device.args_put32(node.args, rm.PARAMS_AT + 4, node.root)
+        node.device = rm_ops.alloc(node, node.root, DEVICE_0, DEVICE_BYTES)
+        device.args_clean(node.args, rm.PARAMS_AT, 4)
+        node.subdevice = rm_ops.alloc(node, node.device, SUBDEVICE_0, 4)
+        device.args_clean(node.args, rm.PARAMS_AT, VIRTUAL_BYTES)
+        device.args_put64(node.args, rm.PARAMS_AT + 8, VIRTUAL_LIMIT)
+        node.virtmem = rm_ops.alloc(node, node.device, MEMORY_VIRTUAL, VIRTUAL_BYTES)
+        @usermode = rm_ops.alloc(node, node.subdevice, USERMODE_A, 0)
+        node.usermode = rm_ops.map_cpu(node, usermode, USERMODE_BYTES, 0)
+        out none
+    }
+}
