@@ -1,14 +1,25 @@
 -- bond — связь двух зёрен: сцепление правилом, а не геометрией. Тянет к длине
 -- покоя rest, гасит дрожь и рвётся, когда растяжение тянет сильнее strength.
+-- Склеенная связь (glued) — parallel bond (Potyondy и Cundall, 2004): цемент
+-- радиусом reach держит ещё сдвиг, изгиб и кручение; пружины сдвига и поворота
+-- помнят себя (slide, bent, twisted), их считает forces. Не склеенная — нить: только тянет.
 --
--- Bond { left, right, rest, stiffness, damping, strength, whole }
+-- Bond { left, right, rest, stiffness, damping, strength, whole, glued, reach, slide, bent, twisted }
 --     left, right — номера зёрен в мире; whole — no: связь порвана
+--     reach — радиус цемента; slide — сдвиг (вектор); bent / twisted — поворот
+--         изгибом (площадки с осью связи) и кручением (площадки поперёк), бивекторы
 --     state — [расстояние сейчас, скорость, с которой оно растёт] (группой: дробное
 --         в навык Box из группы не передать, теряется тип)
 --     pull(state) -> сила вдоль связи (плюс — стягивает); сама рвётся
---     stored(state) -> энергия пружины; copied() -> такая же отдельная связь
+--     bending() / twisting() -> жёсткость цемента на изгиб и кручение: круглое
+--         сечение, сдвиг жёсткий, как растяжение — stiffness · reach² / 4 и / 2
+--     cracked(stress) — порваться, если нагрузка [stress] (растяжение + изгиб или
+--         сдвиг + кручение, в силе) больше strength
+--     stored(state) -> энергия пружин; copied() -> такая же отдельная связь
+-- Внутри: squared(parts) -> сумма квадратов
 
 use core.group
+use core.fraction
 
 Bond = Box {
     left = 0,
@@ -17,7 +28,12 @@ Bond = Box {
     stiffness = 1000.0,
     damping = 0.0,
     strength = 1000000000.0,
-    whole = yes
+    whole = yes,
+    glued = no,
+    reach = 0.0,
+    slide = [],
+    bent = [],
+    twisted = []
 
     skill pull(state) {
         @stretch = 0.0 + group.get(state, 0) - rest
@@ -29,12 +45,42 @@ Bond = Box {
         out stretch * stiffness + rate * damping
     }
 
+    skill bending() {
+        out stiffness * reach * reach / 4.0
+    }
+
+    skill twisting() {
+        out stiffness * reach * reach / 2.0
+    }
+
+    skill cracked(stress) {
+        @load = 0.0 + group.get(stress, 0)
+        (load > strength) {
+            whole = no
+        }
+        out none
+    }
+
+    skill squared(parts) {
+        @total = 0.0
+        drum (parts) {
+            @part = 0.0 + group.get(parts, beat)
+            total = total + part * part
+        }
+        out total
+    }
+
     skill stored(state) {
         (whole == no) {
             out 0.0
         }
         @stretch = 0.0 + group.get(state, 0) - rest
-        out stretch * stretch * stiffness / 2.0
+        @energy = stretch * stretch * stiffness / 2.0
+        @kept = 0.0 + squared(slide)
+        energy = energy + kept * stiffness / 2.0
+        @bending_part = 0.0 + squared(bent)
+        @twisting_part = 0.0 + squared(twisted)
+        out energy + bending_part * bending() / 2.0 + twisting_part * twisting() / 2.0
     }
 
     skill copied() {
@@ -45,7 +91,12 @@ Bond = Box {
             stiffness = stiffness,
             damping = damping,
             strength = strength,
-            whole = whole
+            whole = whole,
+            glued = glued,
+            reach = reach,
+            slide = slide,
+            bent = bent,
+            twisted = twisted
         }
     }
 }

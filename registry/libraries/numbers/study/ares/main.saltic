@@ -3,28 +3,31 @@
 -- энергия не уплывает). Игра берёт крупный шаг, кино — мелкий; код один.
 --
 -- Ares { grains, bonds, laws, gravity, wind, time }
---     laws — силы мира (laws.touch — закон касаний); gravity — ускорение, группа длины N; wind — сила ветра на каждое зерно
---     born(grain) -> номер нового зерна; dies(number) — зерно и его связи уходят
---     tie(bond) -> номер связи
+--     laws — силы мира (laws.touch — касания, laws.air — воздух); gravity — ускорение,
+--         группа длины N; wind — скорость воздуха (пусто — тихий воздух)
+--     born(grain) -> номер нового зерна (пустые speed и turn — нули); dies(number) — зерно и его связи уходят
+--     tie(bond) -> номер связи (память склеенной — нули)
 --     reveal(thing, middle, reach) -> сколько зёрен родилось: места вещи не дальше
 --         reach от middle; соседи связываются по правилу материала
 --     advance(step) — один шаг; run(count, step) — count шагов
 --     repeats(other) — стать копией мира other в этом мгновении: ветка, другое
 --         будущее из того же настоящего
 -- Внутри: joined — связать соседей по решётке; was_before — место родилось раньше
---     этого раза; kick(span) — разогнать зёрна накопленной силой
+--     этого раза; kick(span) — разогнать и закрутить зёрна накопленными силой и моментом
 
 use core.dict
 use core.fraction
 use core.group
-use registry.libraries.numbers.study.ares.space
-use registry.libraries.numbers.study.ares.matter.grain
-use registry.libraries.numbers.study.ares.matter.bond
-use registry.libraries.numbers.study.ares.forces
-use registry.libraries.numbers.study.ares.forces.touch
+use space
+use space.rotor
+use matter.grain
+use matter.bond
+use forces
+use forces.touch
 
 Ares = Box {
     room = Space {},
+    turner = Rotor {},
     grains = [],
     bonds = [],
     laws = Forces {},
@@ -33,7 +36,15 @@ Ares = Box {
     time = 0.0
 
     skill born(fresh_one) {
-        fresh_one.push = room.zero(group.count(fresh_one.place))
+        @size = group.count(fresh_one.place)
+        fresh_one.push = room.zero(size)
+        fresh_one.twist = room.zero(turner.planes(size))
+        (group.count(fresh_one.speed) == 0) {
+            fresh_one.speed = room.zero(size)
+        }
+        (group.count(fresh_one.turn) == 0) {
+            fresh_one.turn = room.zero(turner.planes(size))
+        }
         grains = group.add(grains, fresh_one)
         out group.count(grains) - 1
     }
@@ -51,6 +62,11 @@ Ares = Box {
     }
 
     skill tie(fresh_bond) {
+        @first = group.get(grains, fresh_bond.left)
+        @size = group.count(first.place)
+        fresh_bond.slide = room.zero(size)
+        fresh_bond.bent = room.zero(turner.planes(size))
+        fresh_bond.twisted = room.zero(turner.planes(size))
         bonds = group.add(bonds, fresh_bond)
         out group.count(bonds) - 1
     }
@@ -67,7 +83,9 @@ Ares = Box {
                 rest = room.length(room.minus(thing.place(spot), thing.place(other))),
                 stiffness = thing.matter.stiffness,
                 damping = thing.matter.damping,
-                strength = hold
+                strength = hold,
+                glued = thing.matter.glued,
+                reach = thing.matter.radius
             })
         }
         out none
@@ -135,7 +153,7 @@ Ares = Box {
                 one.place = room.moved(one.place, one.speed, step)
             }
         }
-        laws.gather(grains, bonds, gravity, wind)
+        laws.gather(grains, bonds, gravity, wind, step)
         kick(half)
         time = time + step
         out none
@@ -146,13 +164,14 @@ Ares = Box {
             @one = group.get(grains, beat)
             ((one.alive == yes) ○ (one.held == no)) {
                 one.speed = room.moved(one.speed, one.push, span / one.mass)
+                one.turn = room.moved(one.turn, one.twist, span / one.inertia())
             }
         }
         out none
     }
 
     skill run(count, step) {
-        laws.gather(grains, bonds, gravity, wind)
+        laws.gather(grains, bonds, gravity, wind, 0.0)
         drum (count) {
             advance(step)
         }
@@ -163,7 +182,10 @@ Ares = Box {
         laws.touch.stiffness = other.laws.touch.stiffness
         laws.touch.damping = other.laws.touch.damping
         laws.touch.friction = other.laws.touch.friction
+        laws.touch.shear = other.laws.touch.shear
         laws.touch.grab = other.laws.touch.grab
+        laws.touch.rolling = other.laws.touch.rolling
+        laws.air = other.laws.air
         gravity = other.gravity
         wind = other.wind
         time = other.time
