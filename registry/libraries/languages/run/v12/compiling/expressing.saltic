@@ -6,7 +6,8 @@
 -- тело докомпилирует stating; вызов — this, f, аргументы, CALL (у o.f() this —
 -- o); new — NEW. get / set в литерале — ACCESSOR; регулярка /…/ — образец и флаги
 -- строками и REGEXP (новый объект при каждом вычислении, ES5 §7.8.5); шаблон ES2015 — куски
--- строк и подстановки через STRINGIFY и ADD (§12.2.9); неверный образец или
+-- строк и подстановки через STRINGIFY и ADD (§12.2.9), у шаблона с тегом — объект шаблона (template_object:
+-- массив готовых строк и raw, оба FREEZE; §13.2.8.3); неверный образец или
 -- флаги — BadSyntax при компиляции (ранняя ошибка §16; разбор — regexp.instance, решение автора 24.12.2026).
 --
 -- Expressing { kinds, js, weaving, strict, problem, literal_check } — datum.Values, numeric.Numbers,
@@ -23,6 +24,7 @@
 
 use core.str
 use core.group
+use syntax.node
 use compiling.opcode
 use compiling.bytecode
 use matter.datum
@@ -128,6 +130,42 @@ Expressing = Box {
                 text_constant(code, body_strand)
                 text_constant(code, flags_strand)
                 out simple(code, opcode.Op.REGEXP)
+            }
+            (kind == "template_object") {
+                @raws = []
+                @carriage = str.from_byte(13)
+                @pair = str.concat(carriage, "\n")
+                drum (tree.items) {
+                    @piece = child(tree, beat)
+                    @written = piece.text
+                    @tail = 1
+                    (str.ends_with(written, "$\{") == yes) {
+                        tail = 2
+                    }
+                    @inner = str.slice(written, 1, str.bytes(written) - tail)
+                    @joined = str.replaced(inner, pair, "\n")
+                    @plain = str.replaced(joined, carriage, "\n")
+                    @raw_strand = weaving.woven(plain)
+                    @raw_piece = node.Node {
+                        kind = "string",
+                        units = raw_strand.units
+                    }
+                    raws = group.add(raws, raw_piece)
+                }
+                @cooked = node.Node {
+                    kind = "array",
+                    items = tree.items
+                }
+                @raw_list = node.Node {
+                    kind = "array",
+                    items = raws
+                }
+                listing(code, cooked)
+                text_constant(code, weaving.woven("raw"))
+                listing(code, raw_list)
+                simple(code, opcode.Op.FREEZE)
+                simple(code, opcode.Op.DEFINE)
+                out simple(code, opcode.Op.FREEZE)
             }
             (kind == "template") {
                 @first = child(tree, 0)
