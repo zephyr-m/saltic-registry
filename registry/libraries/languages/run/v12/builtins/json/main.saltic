@@ -1,0 +1,113 @@
+-- json — объект JSON V12 (ES5.1 §15.12, шаг 10д): JSON.parse — текст разбирает
+-- craft json (один способ разбора JSON в языке), значения собираются в комнате:
+-- объекты (прототип Object.prototype, позднее имя перекрывает раннее),
+-- массивы, строки (кодовые точки → UTF-16), числа (StringNumericLiteral);
+-- не JSON — SyntaxError; reviver-функция и текст-объект — пока Unsupported с
+-- причиной (нужен вызов JS). JSON.stringify — ребёнок writing.
+--
+-- Jsons { kinds, weaving, problem, reading, writing } — datum.Values,
+--     strand.Strands, причина отказа, craft json Reader, writing.Writing
+--     json_called(room, name, args, shape, array_shape) -> datum.Value
+-- Внутри: parsed(room, args, shape, array_shape); made_value(room, item, shape,
+--     array_shape) -> значение комнаты; strand_of(text) -> Strand из кодовых точек
+
+use core.group
+use matter.datum
+use matter.strand
+use builtins.array.arraylike
+use builtins.json.writing
+use craft.protocols.data.json
+use craft.protocols.data.json.reader
+
+Jsons = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    problem = "",
+    reading = Reader {},
+    writing = Writing {}
+
+    skill json_called(room, name, args, shape, array_shape) {
+        (name == "JSON.parse") {
+            out parsed(room, args, shape, array_shape)
+        }
+        (name == "JSON.stringify") {
+            @made = writing.stringified(room, args) rescue |err| {
+                problem = writing.problem
+                out err
+            }
+            out made
+        }
+        problem = "нет родной функции {name}"
+        out error.Unsupported
+    }
+
+    skill strand_of(text) {
+        @units = []
+        drum (text.units) {
+            @point = group.get(text.units, beat)
+            @pieces = weaving.units_of(point)
+            units = group.concat(units, pieces)
+        }
+        out strand.Strand {
+            units = units
+        }
+    }
+
+    skill made_value(room, item, shape, array_shape) {
+        (item.kind == json.JsonKind.NULL) {
+            out kinds.null_of()
+        }
+        (item.kind == json.JsonKind.ANSWER) {
+            out kinds.truth_of(item.answer)
+        }
+        (item.kind == json.JsonKind.NUMBER) {
+            @digits = weaving.woven(item.number)
+            out kinds.figure_of(weaving.numeral(digits))
+        }
+        (item.kind == json.JsonKind.STRING) {
+            out kinds.words_of(strand_of(item.string))
+        }
+        (item.kind == json.JsonKind.ARRAY) {
+            @like = ArrayLike {}
+            @made = like.array_made(room, array_shape)
+            drum (item.items) {
+                @element = group.get(item.items, beat)
+                @value = made_value(room, element, shape, array_shape)
+                room.put(made, like.slot_key(beat), value)
+            }
+            like.span_put(room, made, group.count(item.items))
+            out kinds.handle_of(made)
+        }
+        @made = room.created(shape)
+        drum (item.members) {
+            @member = group.get(item.members, beat)
+            @key = strand_of(member.name)
+            @value = made_value(room, member.value, shape, array_shape)
+            room.put(made, key, value)
+        }
+        out kinds.handle_of(made)
+    }
+
+    skill parsed(room, args, shape, array_shape) {
+        @reviver = kinds.argument_at(args, 1)
+        (reviver.kind == datum.Kind.OBJECT) {
+            ((room.callable_of(reviver.handle) == -1) == no) {
+                problem = "JSON.parse: reviver-функция — нужен вызов JS, ещё не сделано"
+                out error.Unsupported
+            }
+        }
+        @given = kinds.argument_at(args, 0)
+        (given.kind == datum.Kind.OBJECT) {
+            problem = "JSON.parse: текст — объект, его ToString здесь ещё не сделан"
+            out error.Unsupported
+        }
+        @words = kinds.as_words(given)
+        @text = weaving.unwoven(words)
+        @read = reading.parse(text)
+        (read.ok == no) {
+            problem = "JSON.parse: {read.message} (знак {read.index})"
+            out error.SyntaxError
+        }
+        out made_value(room, read.value, shape, array_shape)
+    }
+}
