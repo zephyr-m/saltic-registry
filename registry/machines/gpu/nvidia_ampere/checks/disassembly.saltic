@@ -1,0 +1,147 @@
+-- disassembly — независимый судья слов: nvdisasm (NVIDIA, из CUDA; только для
+-- сверки, в код машины не попадает) читает слова ассемблера SM 8.6 и печатает
+-- команды; текст каждой должен совпасть с тем, что ассемблер хотел сложить. Те
+-- же команды, что в checks/words (там слова сложены руками по полям Mesa NAK),
+-- плюс ядро «номер нити в буфер» целиком. Поле управления (такты, барьеры)
+-- nvdisasm не печатает — его судит живая карта. nvdisasm ищется по PATH; нет его —
+-- «пропущено: причина», проверка зелёная (достать: NIXPKGS_ALLOW_UNFREE=1 nix
+-- shell --impure nixpkgs#cudaPackages.cuda_nvdisasm).
+--
+-- Judge { cases, words } — что ассемблер сложил: cases — ожидаемый текст по командам,
+--     words — все слова подряд; heard(expected, made) — добавить команду (слова одной
+--     или нескольких команд и их тексты); spoken(tool, path) -> строки nvdisasm
+--     без адресов и «;»
+-- program() -> none; TestsFailed
+
+use io
+use io.file
+use core.str
+use core.group
+use core.process
+use craft.mantis
+use registry.machines.gpu.encoding
+use registry.machines.gpu.nvidia_ampere
+use registry.machines.gpu.nvidia_ampere.registers
+use registry.machines.gpu.nvidia_ampere.instruction
+use registry.machines.gpu.nvidia_ampere.order
+use registry.machines.gpu.nvidia_ampere.math
+use registry.machines.gpu.nvidia_ampere.memory
+use registry.machines.gpu.nvidia_ampere.special
+
+TOOL = "nvdisasm"
+
+Judge = Box {
+    cases = [],
+    words = []
+
+    skill heard(expected, made) {
+        cases = group.concat(cases, expected)
+        words = group.concat(words, made)
+        out none
+    }
+
+    skill spoken(tool, path) {
+        @told = process.capture([tool, "-b", "SM86", "--print-raw", path], "", [])
+        ((told.code == 0) == no) {
+            out error.DisassemblerFailed
+        }
+        @made = []
+        @rows = str.lines(told.output)
+        drum (rows) {
+            @row = group.get(rows, beat)
+            @mark = str.find(row, "*/", 0)
+            (mark >= 0) {
+                @rest = str.slice(row, mark + 2, str.bytes(row))
+                @plain = str.trimmed(str.replaced(rest, ";", ""))
+                made = group.add(made, plain)
+            }
+        }
+        out made
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @tool = process.locate(TOOL) rescue |err| {
+        io.show("пропущено: нет {TOOL} по PATH — судья слов SM 8.6 не позван")
+        out none
+    }
+    @judge = Judge {}
+    @coder = Encoding {}
+    @gpu = nvidia_ampere.Assembler {}
+    @plain = order.Timing {}
+    @r0 = gpu.register(0)
+    @r1 = gpu.register(1)
+    @r2 = gpu.register(2)
+    @r3 = gpu.register(3)
+    @r4 = gpu.register(4)
+    @r5 = gpu.register(5)
+    @zero = gpu.register(registers.RZ)
+    @minus = gpu.register(1)
+    minus.negative = yes
+    @sized = gpu.register(1)
+    sized.absolute = yes
+    @flipped = gpu.register(2)
+    flipped.negative = yes
+    @clamped = gpu.register(4)
+    clamped.saturated = yes
+    @unsigned = gpu.register(5)
+    unsigned.signed = no
+    @bound = gpu.immediate_value(64)
+    bound.signed = no
+    @lane = gpu.register(0)
+    lane.signed = no
+    @four = gpu.immediate_value(4)
+    four.signed = no
+    @pointer = gpu.register(2)
+    pointer.wide = yes
+    @shifted = gpu.register(2)
+    shifted.wide = yes
+    shifted.offset = 16
+    @back = gpu.register(2)
+    back.wide = yes
+    back.offset = -4
+    @one = gpu.immediate_value(1065353216)
+    @p0 = gpu.predicate(0, no)
+    judge.heard(["MOV R1, c[0x0][0x28]"], gpu.operation(instruction.MOV, r1, [gpu.constant(0, 40)], plain))
+    judge.heard(["EXIT"], gpu.flow_op(instruction.EXIT, 0, plain))
+    judge.heard(["BRA 0x20"], gpu.flow_op(instruction.BRA, -1, plain))
+    judge.heard(["BRA 0x60"], gpu.flow_op(instruction.BRA, 2, plain))
+    judge.heard(["NOP"], gpu.flow_op(instruction.NOP, 0, plain))
+    judge.heard(["S2R R0, SR_TID.X"], gpu.special_read(r0, special.TID_X, plain))
+    judge.heard(["S2R R3, SR_CTAID.X"], gpu.special_read(r3, special.CTAID_X, plain))
+    judge.heard(["S2R R4, SR_LANEID"], gpu.special_read(r4, special.LANE_ID, plain))
+    judge.heard(["IADD3 R0, R0, 0x1, RZ"], gpu.operation(instruction.IADD3, r0, [r0, gpu.immediate_value(1), zero], plain))
+    judge.heard(["IADD3 R4, R2, -R1, R3"], gpu.operation(instruction.IADD3, r4, [r2, minus, r3], plain))
+    judge.heard(["ISETP.GE.AND P0, PT, R0, c[0x0][0x170], PT"], gpu.compare(math.GREATER_EQUAL, p0, [r0, gpu.constant(0, 368)], plain))
+    judge.heard(["ISETP.LT.U32.AND P1, PT, R5, 0x40, PT"], gpu.compare(math.LESS, gpu.predicate(1, no), [unsigned, bound], plain))
+    judge.heard(["IMAD R5, R0, R1, R2"], gpu.operation(instruction.IMAD, r5, [r0, r1, r2], plain))
+    judge.heard(["IMAD.WIDE.U32 R2, R0, 0x4, R2"], gpu.operation(instruction.IMAD_WIDE, pointer, [lane, four, pointer], plain))
+    judge.heard(["FFMA R4, R1, R2, R3"], gpu.operation(instruction.FFMA, r4, [r1, r2, r3], plain))
+    judge.heard(["FFMA R4, |R1|, -R2, R3"], gpu.operation(instruction.FFMA, r4, [sized, flipped, r3], plain))
+    judge.heard(["FADD R4, R1, 1"], gpu.operation(instruction.FADD, r4, [r1, one], plain))
+    judge.heard(["FADD R4, -R1, R2"], gpu.operation(instruction.FADD, r4, [minus, r2], plain))
+    judge.heard(["FMUL.SAT R4, R1, R2"], gpu.operation(instruction.FMUL, clamped, [r1, r2], plain))
+    judge.heard(["MOV R0, 0x2a"], gpu.operation(instruction.MOV, r0, [gpu.immediate_value(42)], plain))
+    judge.heard(["MOV R0, 0xffffffff"], gpu.operation(instruction.MOV, r0, [gpu.immediate_value(-1)], plain))
+    judge.heard(["LDG.E.STRONG.GPU R5, [R2.64+URZ+0x10]"], gpu.access(instruction.LDG, memory.B32, r5, shifted, plain))
+    judge.heard(["LDG.E.U8.STRONG.GPU R5, [R2.64+URZ+-0x4]"], gpu.access(instruction.LDG, memory.U8, r5, back, plain))
+    judge.heard(["STG.E.STRONG.GPU [R2.64+URZ], R0"], gpu.access(instruction.STG, memory.B32, r0, pointer, plain))
+    gpu.guarded(p0)
+    judge.heard(["@P0 EXIT"], gpu.flow_op(instruction.EXIT, 0, plain))
+    gpu.guarded(gpu.predicate(0, yes))
+    judge.heard(["@!P0 EXIT"], gpu.flow_op(instruction.EXIT, 0, plain))
+    gpu.guarded(gpu.predicate(registers.PT, no))
+    @kernel = [gpu.special_read(r0, special.TID_X, plain), gpu.operation(instruction.MOV, r2, [gpu.constant(0, 352)], plain), gpu.operation(instruction.MOV, r3, [gpu.constant(0, 356)], plain), gpu.operation(instruction.IMAD_WIDE, pointer, [lane, four, pointer], plain), gpu.access(instruction.STG, memory.B32, r0, pointer, plain), gpu.flow_op(instruction.EXIT, 0, plain), gpu.flow_op(instruction.BRA, -1, plain)]
+    judge.heard(["S2R R0, SR_TID.X", "MOV R2, c[0x0][0x160]", "MOV R3, c[0x0][0x164]", "IMAD.WIDE.U32 R2, R0, 0x4, R2", "STG.E.STRONG.GPU [R2.64+URZ], R0", "EXIT", "BRA 0x200"], gpu.assembled(kernel))
+    @path = exam.scratch("nvidia_ampere-disassembly.bin")
+    file.write_bytes(path, coder.kernel_bytes(judge.words))
+    @said = judge.spoken(tool, path)
+    exam.equal("nvdisasm прочёл все команды", group.count(said), group.count(judge.cases))
+    drum (judge.cases) {
+        @expected = group.get(judge.cases, beat)
+        @heard_text = group.get(said, beat) rescue |err| { "" }
+        exam.equal("{TOOL}: {expected}", heard_text, expected)
+    }
+    out exam.done()
+}
