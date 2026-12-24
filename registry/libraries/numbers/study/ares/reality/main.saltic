@@ -1,0 +1,181 @@
+-- reality — разрыв с реальностью (sim-to-real gap): эталонная сцена против
+-- настоящего опыта. Первая сцена — столб песка (ребёнок column) против Lube 2005,
+-- серия B. Один прогон — одна случайная попытка: каждый столб считается ансамблем
+-- засевов (разный разброс радиусов), сверяется среднее, рядом — разброс.
+--
+-- Reality { scene } — scene — сцена столба (reality.column)
+--     ensemble(aspect, across, seeds) -> [a, δd / di, σ, h∞ / di, σ, попытки] — среднее
+--         и выборочное отклонение по засевам 1 … seeds; попытки — [a, δd / di, h∞ / di]
+--         каждого засева; записывается (scene.recording) только последний засев
+--     gap(rows) -> [разрыв, наименьший, наибольший, σ] в процентах: разрыв — среднее
+--         относительных ошибок дальности и высоты средних ансамбля (rows — итоги
+--         ensemble) против формул; наименьший / наибольший / σ — того же разрыва,
+--         посчитанного по каждому засеву отдельно (разброс одной попытки)
+--     runout(a) / height(a) -> δd / di и h∞ / di по Lube 2005 (серия B, формулы 3, 4,
+--         6, 7); между 1,8 и 2,8 формулы нет — ValueOutsideRange
+--     missed(actual, expected) -> относительная ошибка, доля (0.1 — 10 %)
+--     filmed(row) -> JSON записи последнего засева с итогом ансамбля row, попытками
+--         (tries: [a, δd / di, h∞ / di, t] каждого засева) и формулами
+-- Внутри: deviation(values, mean) -> выборочное отклонение; seeded(rows, index) ->
+--     разрыв одного засева в процентах
+
+use core.fraction
+use core.group
+use reality.column
+use adapter.exponent
+use craft.protocols.data.json.value
+
+Reality = Box {
+    scene = Column {},
+    powers = exponent.Powers {},
+    maker = Value {}
+
+    skill ensemble(aspect, across, seeds) {
+        @tries = []
+        @recording = scene.recording
+        drum (seeds) {
+            scene.recording = no
+            (beat == seeds - 1) {
+                scene.recording = recording
+            }
+            @row = scene.collapsed(0.0 + aspect, across, beat + 1)
+            tries = group.add(tries, row)
+        }
+        scene.recording = recording
+        @count = fraction.from(seeds)
+        @a = 0.0
+        @spread = 0.0
+        @pile = 0.0
+        @spreads = []
+        @piles = []
+        drum (tries) {
+            @one = group.get(tries, beat)
+            a = a + group.get(one, 0) / count
+            spread = spread + group.get(one, 1) / count
+            pile = pile + group.get(one, 2) / count
+            spreads = group.add(spreads, 0.0 + group.get(one, 1))
+            piles = group.add(piles, 0.0 + group.get(one, 2))
+        }
+        out [a, spread, deviation(spreads, spread), pile, deviation(piles, pile), tries]
+    }
+
+    skill deviation(values, mean) {
+        @middle = 0.0 + mean
+        @total = 0.0
+        drum (values) {
+            @off = 0.0 + group.get(values, beat) - middle
+            total = total + off * off
+        }
+        @size = group.count(values)
+        (size < 2) {
+            out 0.0
+        }
+        out fraction.sqrt(total / fraction.from(size - 1))
+    }
+
+    skill gap(rows) {
+        @total = 0.0
+        @count = 0
+        drum (rows) {
+            @row = group.get(rows, beat)
+            @a = 0.0 + group.get(row, 0)
+            total = total + missed(group.get(row, 1), runout(a)) + missed(group.get(row, 3), height(a))
+            count = count + 2
+        }
+        @mean = 100.0 * total / fraction.from(count)
+        @first = group.get(rows, 0)
+        @tries = group.count(group.get(first, 5))
+        @gaps = []
+        drum (tries) {
+            gaps = group.add(gaps, 0.0 + seeded(rows, beat))
+        }
+        @lowest = 0.0 + group.get(gaps, 0)
+        @highest = lowest
+        @middle = 0.0
+        drum (gaps) {
+            @one = 0.0 + group.get(gaps, beat)
+            middle = middle + one / fraction.from(tries)
+            (one < lowest) {
+                lowest = one
+            }
+            (one > highest) {
+                highest = one
+            }
+        }
+        out [mean, lowest, highest, deviation(gaps, middle)]
+    }
+
+    skill seeded(rows, index) {
+        @total = 0.0
+        @count = 0
+        drum (rows) {
+            @row = group.get(rows, beat)
+            @one = group.get(group.get(row, 5), index)
+            @a = 0.0 + group.get(one, 0)
+            total = total + missed(group.get(one, 1), runout(a)) + missed(group.get(one, 2), height(a))
+            count = count + 2
+        }
+        out 100.0 * total / fraction.from(count)
+    }
+
+    skill filmed(row) {
+        @a = 0.0 + group.get(row, 0)
+        @far = runout(a) rescue |err| {
+            0.0 - 1.0
+        }
+        @high = 0.0 + height(a)
+        @spread = 0.0 + group.get(row, 1)
+        @spread_sd = 0.0 + group.get(row, 2)
+        @pile = 0.0 + group.get(row, 3)
+        @pile_sd = 0.0 + group.get(row, 4)
+        @attempts = []
+        @tries = group.get(row, 5)
+        drum (tries) {
+            @one = group.get(tries, beat)
+            @parts = []
+            drum (one) {
+                @number = 0.0 + group.get(one, beat)
+                parts = group.add(parts, maker.number_value("{number}"))
+            }
+            attempts = group.add(attempts, maker.array(parts))
+        }
+        @members = [
+            maker.field("spread_law", maker.number_value("{far}")),
+            maker.field("height_law", maker.number_value("{high}")),
+            maker.field("mean_a", maker.number_value("{a}")),
+            maker.field("mean_spread", maker.number_value("{spread}")),
+            maker.field("spread_sd", maker.number_value("{spread_sd}")),
+            maker.field("mean_height", maker.number_value("{pile}")),
+            maker.field("height_sd", maker.number_value("{pile_sd}")),
+            maker.field("tries", maker.array(attempts))
+        ]
+        out scene.filmed(members)
+    }
+
+    skill runout(a) {
+        @ratio = 0.0 + a
+        (ratio < 1.8) {
+            out 1.6 * ratio
+        }
+        (ratio > 2.8) {
+            out 2.2 * powers.raised(ratio, 2.0 / 3.0)
+        }
+        out error.ValueOutsideRange
+    }
+
+    skill height(a) {
+        @ratio = 0.0 + a
+        ((ratio > 1.15) == no) {
+            out ratio
+        }
+        out powers.raised(ratio, 0.4)
+    }
+
+    skill missed(actual, expected) {
+        @gap = (0.0 + actual - expected) / expected
+        (gap < 0.0) {
+            out 0.0 - gap
+        }
+        out gap
+    }
+}

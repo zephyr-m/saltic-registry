@@ -1,28 +1,23 @@
--- reality — разрыв с реальностью (sim-to-real gap): эталонная сцена против
--- настоящего опыта. Первая сцена — обрушение столба песка у глухой стены,
--- плоский канал: Lube, Huppert, Sparks, Freundt, Phys. Rev. E 72, 041301 (2005),
--- серия B. Мир — двумерный (диски), песок полидисперсный (радиус ±10 %), пол и
--- стена — неподвижные зёрна, ворота — зёрна, которые умирают в миг старта.
--- Ход — метроном: тик TICK, внутри тика — подшаги STEP; конец — когда самое
--- быстрое зерно медленнее CALM (или вышел срок).
+-- column — сцена «столб песка» для reality: плоский канал Lube, Huppert, Sparks,
+-- Freundt, Phys. Rev. E 72, 041301 (2005), серия B. Мир — двумерный (диски), песок
+-- полидисперсный (радиус ±10 %, разброс — от засева seed), пол и стена — неподвижные
+-- зёрна, ворота — зёрна, которые умирают в миг старта. Ход — метроном: тик TICK,
+-- внутри тика — подшаги STEP; конец — когда самое быстрое зерно медленнее CALM.
 --
--- Reality { radius, density, touch, recording, world } — песок сцены; touch — закон
+-- Column { radius, density, touch, recording, world } — песок сцены; touch — закон
 --     касаний; world — мир последнего столба
---     column(aspect, across) -> [a, δd / di, h∞ / di, t] — столб across зёрен в
---         ширину и высотой около aspect · ширина: настоящее a = hi / di (после
+--     collapsed(aspect, across, seed) -> [a, δd / di, h∞ / di, t] — столб across
+--         зёрен в ширину и высотой около aspect · ширина: настоящее a = hi / di (после
 --         осадки за воротами), прирост дальности, высота кучи у стены, время в секундах
---     runout(a) / height(a) -> δd / di и h∞ / di по Lube 2005 (серия B, формулы 3, 4,
---         6, 7); между 1,8 и 2,8 формулы нет — ValueOutsideRange
---     missed(actual, expected) -> относительная ошибка, доля (0.1 — 10 %)
+--     filmed(members) -> JSON записи последнего столба (места — в UNIT метра, угол —
+--         в тысячных радиана) с добавочными полями members (json.Member)
+-- Запись (recording = yes): с мига старта каждые FRAME секунд — кадр песка: x, y и
+--     угол поворота зерна (угол копится по подшагам из turn)
 -- Внутри: scene(aspect, across) — пол, стена, ворота и песок; poured — песок за
---     ворота; shot — кадр записи; fastest — скорость самого быстрого зерна песка;
---     front — кончик сплошного языка (зерно за пустой клеткой шириной в зерно —
---     отлетевшее, не считается); top(reach) — верх песка не дальше reach от
---     стены (reach — одно зерно: hi до старта и h∞ после — одной меркой)
--- Запись (recording = yes): с мига старта каждые FRAME секунд — кадр песка: x, y
---     и угол поворота каждого зерна (угол копится по подшагам из turn); filmed() -> JSON
---     записи для просмотра (места — в UNIT метра, угол — в тысячных радиана)
--- tick() — один тик метронома (подшаги advance; при записи — углы и кадры)
+--     ворота; tick() — тик метронома; shot — кадр записи; fastest — скорость самого
+--     быстрого зерна песка; front — кончик сплошного языка (зерно за пустой клеткой
+--     шириной в зерно — отлетевшее, не считается); top(reach) — верх песка не дальше
+--     reach от стены (одно зерно: hi до старта и h∞ после — одной меркой)
 -- TICK — тик метронома, STEP — подшаг; FRAME — кадр записи; CALM — «стоит»;
 --     SETTLE — предел осадки
 
@@ -34,7 +29,6 @@ use matter.grain
 use matter.thing
 use forces
 use forces.touch
-use adapter.exponent
 use ares
 use craft.protocols.data.json.value
 use craft.protocols.data.json.writer
@@ -48,10 +42,9 @@ UNIT = 0.0001
 GRAVITY = 9.81
 SPREAD = 0.2
 
-Reality = Box {
+Column = Box {
     room = Space {},
     dice = Thing {},
-    powers = exponent.Powers {},
     maker = Value {},
     world = Ares {},
     radius = 0.005,
@@ -196,7 +189,10 @@ Reality = Box {
         out most
     }
 
-    skill column(aspect, across) {
+    skill collapsed(aspect, across, seed) {
+        dice = Thing {
+            seed = seed
+        }
         world = Ares {
             gravity = [0.0, 0.0 - GRAVITY],
             laws = Forces {
@@ -305,21 +301,15 @@ Reality = Box {
         out none
     }
 
-    skill filmed() {
+    skill filmed(members) {
         @a = 0.0 + group.get(outcome, 0)
         @spread = 0.0 + group.get(outcome, 1)
         @pile = 0.0 + group.get(outcome, 2)
-        @far = runout(a) rescue |err| {
-            0.0 - 1.0
-        }
-        @high = 0.0 + height(a)
         @fields = [
             maker.field("a", maker.number_value("{a}")),
             maker.field("di", maker.number_value("{width}")),
             maker.field("spread", maker.number_value("{spread}")),
             maker.field("height", maker.number_value("{pile}")),
-            maker.field("spread_law", maker.number_value("{far}")),
-            maker.field("height_law", maker.number_value("{high}")),
             maker.field("unit", maker.number_value("{UNIT}")),
             maker.field("frame", maker.number_value("{FRAME}")),
             maker.field("fixed_radius", maker.number_value("{radius}")),
@@ -328,33 +318,6 @@ Reality = Box {
             maker.field("frames", maker.array(film))
         ]
         @pen = Writer {}
-        out pen.encode(maker.object(fields))
-    }
-
-    skill runout(a) {
-        @ratio = 0.0 + a
-        (ratio < 1.8) {
-            out 1.6 * ratio
-        }
-        (ratio > 2.8) {
-            out 2.2 * powers.raised(ratio, 2.0 / 3.0)
-        }
-        out error.ValueOutsideRange
-    }
-
-    skill height(a) {
-        @ratio = 0.0 + a
-        ((ratio > 1.15) == no) {
-            out ratio
-        }
-        out powers.raised(ratio, 0.4)
-    }
-
-    skill missed(actual, expected) {
-        @gap = (0.0 + actual - expected) / expected
-        (gap < 0.0) {
-            out 0.0 - gap
-        }
-        out gap
+        out pen.encode(maker.object(group.concat(fields, members)))
     }
 }
