@@ -1,0 +1,112 @@
+-- cmap — коды Юникода в номера букв: таблица cmap OpenType (ребёнок ttf, вынесено
+-- 24.12.2026, решение автора ZEP-320: формат 12 для кодов выше FFFF — эмодзи и
+-- редкие письменности). Из подтаблиц берётся формат 12 (Windows 3/10 или Unicode 0/*),
+-- если он есть, иначе формат 4 (Windows 3/1 или Unicode 0/*). Читает числа файла у Ttf.
+--
+-- Cmap {} — хозяин:
+--     unicode_map(data) -> смещение выбранной подтаблицы; NoUnicodeMap (нет ни 12, ни 4)
+--     glyph_of(font, code) -> номер буквы (0 — «нет такой») по подтаблице font.cmap
+--     segmented(font, code) / grouped(font, code) -> то же по формату 4 / 12
+--     chosen(data, format) -> смещение подтаблицы этого формата или -1
+
+use registry.libraries.graphics.write.fonts.ttf
+
+Cmap = Box {
+    skill chosen(data, format) {
+        @reading = Ttf {}
+        @cmap = reading.ttf_table(data, "cmap")
+        @count = reading.u16(data, cmap + 2)
+        drum (count) {
+            @record = cmap + 4 + beat * 8
+            @platform = reading.u16(data, record)
+            @encoding = reading.u16(data, record + 2)
+            @at = cmap + reading.u32(data, record + 4)
+            @windows = (platform == 3) ○ ((encoding == 1) ○○ (encoding == 10))
+            @unicode = (platform == 0)
+            @suits = (reading.u16(data, at) == format)
+            ((windows ○○ unicode) ○ suits) {
+                out at
+            }
+        }
+        out -1
+    }
+
+    skill unicode_map(data) {
+        @wide = chosen(data, 12)
+        (wide >= 0) {
+            out wide
+        }
+        @narrow = chosen(data, 4)
+        (narrow >= 0) {
+            out narrow
+        }
+        out error.NoUnicodeMap
+    }
+
+    skill glyph_of(font, code) {
+        @reading = Ttf {}
+        (reading.u16(font.data, font.cmap) == 12) {
+            out grouped(font, code)
+        }
+        out segmented(font, code)
+    }
+
+    skill segmented(font, code) {
+        @reading = Ttf {}
+        @data = font.data
+        @at = font.cmap
+        @segments = reading.u16(data, at + 6) / 2
+        @ends = at + 14
+        @starts = ends + segments * 2 + 2
+        @deltas = starts + segments * 2
+        @ranges = deltas + segments * 2
+        drum (segments) {
+            @end = reading.u16(data, ends + beat * 2)
+            (code <= end) {
+                @start = reading.u16(data, starts + beat * 2)
+                (code < start) {
+                    out 0
+                }
+                @delta = reading.i16(data, deltas + beat * 2)
+                @range_at = ranges + beat * 2
+                @range = reading.u16(data, range_at)
+                (range == 0) {
+                    out (code + delta + 65536) % 65536
+                }
+                @glyph = reading.u16(data, range_at + range + (code - start) * 2)
+                (glyph == 0) {
+                    out 0
+                }
+                out (glyph + delta + 65536) % 65536
+            }
+        }
+        out 0
+    }
+
+    skill grouped(font, code) {
+        @reading = Ttf {}
+        @data = font.data
+        @at = font.cmap
+        @low = 0
+        @high = reading.u32(data, at + 12) - 1
+        always {
+            (low > high) {
+                out 0
+            }
+            @middle = (low + high) / 2
+            @group_at = at + 16 + middle * 12
+            @first = reading.u32(data, group_at)
+            @last = reading.u32(data, group_at + 4)
+            (code < first) {
+                high = middle - 1
+            }
+            (code > last) {
+                low = middle + 1
+            }
+            @inside = (code >= first) ○ (code <= last)
+            (inside == yes) {
+                out reading.u32(data, group_at + 8) + code - first
+            }
+        }
+    }
+}

@@ -1,20 +1,22 @@
--- ttf — разбор шрифта TrueType (docs/ideas/os/FONTS.md, решение автора 11.11.2026):
--- таблицы head, maxp, hhea, hmtx и cmap (формат 4). Числа в файле — big-endian.
--- Контуры букв (loca, glyf) — ребёнок ttf/outlines (вынесено 08.12.2026: Ttf
--- дорос до 15 навыков).
+-- ttf — разбор шрифта OpenType (docs/ideas/os/FONTS.md, решение автора 11.11.2026):
+-- таблицы head, maxp, hhea, hmtx, cmap. Числа в файле — big-endian. Открывается любой
+-- OpenType (решение автора 24.12.2026, ZEP-320): loca и glyf необязательны — без них
+-- шрифт годен для раскладки, а контуров нет (outlined = no). Рисуем по-прежнему только
+-- контуры TrueType. Дети: ttf/outlines (loca, glyf; вынесено 08.12.2026), ttf/cmap
+-- (коды в номера букв, форматы 4 и 12; 24.12.2026).
 --
 -- Source { data, memory, raw } — откуда читать байты файла: буфер core.bytes
 --     (from_bytes, Linux) или память (from_memory: адрес числом, как его даёт
 --     core.address; Acer — файл, который прошивка прочла в страницы, без копии)
--- Font { data, units, glyphs, ascent, descent, gap, long_loca, metrics, loca,
---     glyf, hmtx, cmap } — data — Source всего файла, остальное — смещения
---     таблиц и числа из них
--- ttf_open(source) -> Font; NotTrueType (нет нужной таблицы), NoUnicodeMap (нет
---     cmap формата 4)
+-- Font { data, units, glyphs, ascent, descent, gap, long_loca, outlined, metrics,
+--     loca, glyf, hmtx, cmap } — data — Source всего файла, outlined — есть ли контуры
+--     TrueType (loca и glyf; без них -1), остальное — смещения таблиц и числа из них
+-- ttf_open(source) -> Font; NotTrueType (нет head, maxp, hhea, hmtx или cmap),
+--     NoUnicodeMap (нет cmap формата 12 или 4)
 -- ttf_glyph_of(font, code) -> номер буквы для кода Unicode (0 — «нет такой»)
 -- advance(font, glyph) -> ширина буквы в единицах шрифта
--- Внутри: u8, u16, i16, u32 — числа файла; ttf_table(data, tag) -> смещение;
---     unicode_map(data) -> смещение cmap формата 4
+-- Внутри: u8, u16, i16, u32 — числа файла; ttf_table(data, tag) -> смещение или
+--     NotTrueType; table_at(data, tag) -> смещение или -1 (таблицы может не быть)
 
 use core.str
 use core.bytes
@@ -22,6 +24,7 @@ use core.num
 use core.mem
 use core.usize
 use core.address
+use registry.libraries.graphics.write.fonts.ttf.cmap
 
 Source = Box {
     data = bytes.new(0),
@@ -37,6 +40,7 @@ Font = Box {
     descent = 0,
     gap = 0,
     long_loca = no,
+    outlined = yes,
     metrics = 0,
     loca = 0,
     glyf = 0,
@@ -81,7 +85,7 @@ Ttf = Box {
         out u16(data, at) * 65536 + u16(data, at + 2)
     }
 
-    skill ttf_table(data, tag) {
+    skill table_at(data, tag) {
         @count = u16(data, 4)
         drum (count) {
             @record = 12 + beat * 16
@@ -93,35 +97,24 @@ Ttf = Box {
                 out u32(data, record + 8)
             }
         }
-        out error.NotTrueType
+        out -1
     }
 
-    skill unicode_map(data) {
-        @cmap = ttf_table(data, "cmap")
-        @count = u16(data, cmap + 2)
-        drum (count) {
-            @record = cmap + 4 + beat * 8
-            @platform = u16(data, record)
-            @encoding = u16(data, record + 2)
-            @at = cmap + u32(data, record + 4)
-            @windows = (platform == 3)
-            @unicode = (platform == 0)
-            (windows == yes) {
-                (encoding == 1) { (u16(data, at) == 4) {
-                    out at
-                } }
-            }
-            (unicode == yes) { (u16(data, at) == 4) {
-                out at
-            } }
+    skill ttf_table(data, tag) {
+        @at = table_at(data, tag)
+        (at < 0) {
+            out error.NotTrueType
         }
-        out error.NoUnicodeMap
+        out at
     }
 
     skill ttf_open(data) {
         @head = ttf_table(data, "head")
         @maxp = ttf_table(data, "maxp")
         @hhea = ttf_table(data, "hhea")
+        @loca = table_at(data, "loca")
+        @glyf = table_at(data, "glyf")
+        @maps = Cmap {}
         out Font {
             data = data,
             units = u16(data, head + 18),
@@ -131,42 +124,17 @@ Ttf = Box {
             gap = i16(data, hhea + 8),
             long_loca = (i16(data, head + 50) == 1),
             metrics = u16(data, hhea + 34),
-            loca = ttf_table(data, "loca"),
-            glyf = ttf_table(data, "glyf"),
+            outlined = (loca >= 0) ○ (glyf >= 0),
+            loca = loca,
+            glyf = glyf,
             hmtx = ttf_table(data, "hmtx"),
-            cmap = unicode_map(data)
+            cmap = maps.unicode_map(data)
         }
     }
 
     skill ttf_glyph_of(font, code) {
-        @data = font.data
-        @at = font.cmap
-        @segments = u16(data, at + 6) / 2
-        @ends = at + 14
-        @starts = ends + segments * 2 + 2
-        @deltas = starts + segments * 2
-        @ranges = deltas + segments * 2
-        drum (segments) {
-            @end = u16(data, ends + beat * 2)
-            (code <= end) {
-                @start = u16(data, starts + beat * 2)
-                (code < start) {
-                    out 0
-                }
-                @delta = i16(data, deltas + beat * 2)
-                @range_at = ranges + beat * 2
-                @range = u16(data, range_at)
-                (range == 0) {
-                    out (code + delta + 65536) % 65536
-                }
-                @glyph = u16(data, range_at + range + (code - start) * 2)
-                (glyph == 0) {
-                    out 0
-                }
-                out (glyph + delta + 65536) % 65536
-            }
-        }
-        out 0
+        @maps = Cmap {}
+        out maps.glyph_of(font, code)
     }
 
     skill advance(font, glyph) {

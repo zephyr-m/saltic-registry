@@ -1,0 +1,115 @@
+-- ucd — файлы базы символов Юникода (UCD, UAX #44 §4.2): строки «первая..последняя ;
+-- значение # комментарий» в отрезки и поиск отрезка по коду в готовой таблице. Файл
+-- читает вызывающий (сборщик таблиц пакета) — сам пакет io не берёт, поиск годен на
+-- всех целях. Таблицы лежат у каждого пакета в его generated/ (решение автора
+-- 24.12.2026, ZEP-320).
+--
+-- Ucd {} — хозяин:
+--     entries(text, missing) -> группа [первая, последняя, значение] по строкам text;
+--     значение — всё после первой «;» без краевых пробелов (поля через «;» —
+--     вызывающему); missing — yes: только строки «# @missing:» (значения по умолчанию),
+--     no: только обычные
+--     span(text) -> [первая, последняя] из «0590..05FF» или «0041»; NotHexDigit
+--     version(text) -> «18.0.0» из первой строки «# LineBreak-18.0.0.txt»
+--     found(ranges, code) -> место отрезка [первая, последняя, …], где лежит code, или
+--     -1; ranges — по возрастанию, без пересечений
+--     keyed(rows, code) -> место строки [code, …] или -1; rows — по возрастанию кода
+-- MISSING — начало строки значения по умолчанию
+
+use core.str
+use core.num
+use core.group
+
+MISSING = "# @missing:"
+
+Ucd = Box {
+    skill span(text) {
+        @dots = str.find(text, "..", 0)
+        (dots < 0) {
+            @single = num.from_hex(text)
+            out [single, single]
+        }
+        @first = num.from_hex(str.slice(text, 0, dots))
+        @last = num.from_hex(str.slice(text, dots + 2, str.bytes(text)))
+        out [first, last]
+    }
+
+    skill entries(text, missing) {
+        @lines = str.lines(text)
+        @made = []
+        drum (lines) {
+            @line = group.get(lines, beat)
+            @marked = str.starts_with(line, MISSING)
+            @useful = line
+            (marked == yes) {
+                useful = str.without_prefix(line, MISSING)
+            }
+            @cut = str.find(useful, "#", 0)
+            (cut >= 0) {
+                useful = str.slice(useful, 0, cut)
+            }
+            @semicolon = str.find(useful, ";", 0)
+            @counted = (semicolon > 0) ○ (marked == missing)
+            (counted == yes) {
+                @range = span(str.trimmed(str.slice(useful, 0, semicolon)))
+                @value = str.trimmed(str.slice(useful, semicolon + 1, str.bytes(useful)))
+                made = group.add(made, [group.get(range, 0), group.get(range, 1), value])
+            }
+        }
+        out made
+    }
+
+    skill version(text) {
+        @lines = str.lines(text)
+        @first = group.get(lines, 0)
+        @dash = str.last_find(first, "-")
+        @dot = str.last_find(first, ".txt")
+        out str.slice(first, dash + 1, dot)
+    }
+
+    skill found(ranges, code) {
+        @low = 0
+        @high = group.count(ranges) - 1
+        always {
+            (low > high) {
+                out -1
+            }
+            @middle = (low + high) / 2
+            @range = group.get(ranges, middle)
+            @first = group.get(range, 0)
+            @last = group.get(range, 1)
+            @inside = (code >= first) ○ (code <= last)
+            (inside == yes) {
+                out middle
+            }
+            (code < first) {
+                high = middle - 1
+            }
+            (code > last) {
+                low = middle + 1
+            }
+        }
+    }
+
+    skill keyed(rows, code) {
+        @low = 0
+        @high = group.count(rows) - 1
+        always {
+            (low > high) {
+                out -1
+            }
+            @middle = (low + high) / 2
+            @row = group.get(rows, middle)
+            @key = group.get(row, 0)
+            (key == code) {
+                out middle
+            }
+            (key < code) {
+                low = middle + 1
+            }
+            (key > code) {
+                high = middle - 1
+            }
+        }
+    }
+}

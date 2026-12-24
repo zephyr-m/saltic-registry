@@ -1,23 +1,23 @@
 -- build — делает generated/table.saltic из базы символов Юникода (UCD):
 -- extracted/DerivedBidiClass.txt (вместе со строками «@missing» — значения по
 -- умолчанию у пустых мест), BidiBrackets.txt, BidiMirroring.txt
--- (https://www.unicode.org/Public/<версия>/ucd/). Запуск — из корня реестра, вручную,
+-- (https://www.unicode.org/Public/<версия>/ucd/). Запуск — из папки пакета, вручную,
 -- когда выходит новая версия Юникода:
---     saltic …/bidi/build.saltic build; ./build <папка UCD> <выход>
+--     saltic build.saltic build; ./build <папка UCD> generated/table.saltic
 -- Таблица — данные Юникода, не код: руками её не правят, только этим сборщиком.
 -- Новое значение Bidi_Class, которого нет в Class, сборщик пишет как есть — таблица
 -- не соберётся, пока его не добавят в Class.
 --
 -- program(folder, output) — прочитать UCD из folder, записать output
--- Builder { names, classes } — хозяин: имена классов в порядке встречи; буфер по
+-- Builder { names, classes, database } — хозяин: имена классов в порядке встречи; буфер по
 --     байту на точку — номер имени
---     entries(path, missing) -> группа [первая, последняя, значение] строк файла
---     (значение — всё после первой «;»);
+--     file_entries(path, missing) -> группа [первая, последняя, значение] строк файла
+--     (adapter/ucd: значение — всё после первой «;»);
 --     missing — строки «# @missing:» вместо обычных
 --     short(name) -> короткое имя класса по длинному (PropertyValueAliases)
 --     filled(entries) — разнести отрезки по буферу
 --     rows() -> строки RANGES; pairs(path, kind) -> строки BRACKETS или MIRRORS
---     version(path) -> «18.0.0» из первой строки файла
+--     версия Юникода — adapter/ucd по первой строке файла
 -- TOP — 0x10FFFF; LONG — [длинное имя, короткое] у Bidi_Class
 
 use io
@@ -26,7 +26,8 @@ use core.str
 use core.num
 use core.group
 use core.bytes
-use registry.libraries.text.order.bidi.class
+use class
+use adapter.ucd
 
 TOP = 1114111
 LONG = [
@@ -57,44 +58,12 @@ LONG = [
 
 Builder = Box {
     names = [],
-    classes = bytes.new(0)
+    classes = bytes.new(0),
+    database = ucd.Database {}
 
-    skill entries(path, missing) {
+    skill file_entries(path, missing) {
         @written = file.read(path)
-        @lines = str.lines(written)
-        @made = []
-        drum (lines) {
-            @line = group.get(lines, beat)
-            @marked = str.starts_with(line, "# @missing:")
-            @useful = line
-            (marked == yes) {
-                useful = str.without_prefix(line, "# @missing:")
-            }
-            @cut = str.find(useful, "#", 0)
-            (cut >= 0) {
-                useful = str.slice(useful, 0, cut)
-            }
-            @fields = str.split(useful, ";")
-            @counted = (group.count(fields) >= 2) ○ (marked == missing)
-            (counted == yes) {
-                @span = str.trimmed(group.get(fields, 0))
-                @semicolon = str.find(useful, ";", 0)
-                @value = str.trimmed(str.slice(useful, semicolon + 1, str.bytes(useful)))
-                @dots = str.find(span, "..", 0)
-                @first = 0
-                @last = 0
-                (dots < 0) {
-                    first = num.from_hex(span)
-                    last = first
-                }
-                (dots >= 0) {
-                    first = num.from_hex(str.slice(span, 0, dots))
-                    last = num.from_hex(str.slice(span, dots + 2, str.bytes(span)))
-                }
-                made = group.add(made, [first, last, value])
-            }
-        }
-        out made
+        out database.entries(written, missing)
     }
 
     skill short(name) {
@@ -151,7 +120,7 @@ Builder = Box {
     }
 
     skill pairs(path, kind) {
-        @found = entries(path, no)
+        @found = file_entries(path, no)
         @made = []
         drum (found) {
             @entry = group.get(found, beat)
@@ -172,15 +141,6 @@ Builder = Box {
         }
         out made
     }
-
-    skill version(path) {
-        @written = file.read(path)
-        @lines = str.lines(written)
-        @first = group.get(lines, 0)
-        @dash = str.find(first, "-", 0)
-        @dot = str.last_find(first, ".txt")
-        out str.slice(first, dash + 1, dot)
-    }
 }
 
 program(folder, output) {
@@ -189,17 +149,18 @@ program(folder, output) {
         classes = bytes.new(TOP + 1)
     }
     @derived = "{folder}/extracted/DerivedBidiClass.txt"
-    builder.filled(builder.entries(derived, yes))
-    builder.filled(builder.entries(derived, no))
+    builder.filled(builder.file_entries(derived, yes))
+    builder.filled(builder.file_entries(derived, no))
     @made = builder.rows()
     @brackets = builder.pairs("{folder}/BidiBrackets.txt", "bracket")
     @mirrors = builder.pairs("{folder}/BidiMirroring.txt", "mirror")
-    @edition = builder.version(derived)
+    @reader = ucd.Database {}
+    @edition = reader.version(file.read(derived))
     @ranges = str.join(made, ",\n")
     @paired = str.join(brackets, ",\n")
     @mirrored = str.join(mirrors, ",\n")
     @count = group.count(made)
-    @head = "-- generated/table — СГЕНЕРИРОВАНО bidi/build.saltic из базы символов Юникода\n-- {edition} (DerivedBidiClass, BidiBrackets, BidiMirroring); руками не править.\n-- VERSION — версия Юникода; RANGES — [первая, последняя, класс] по возрастанию, без\n-- дыр от 0 до 10FFFF; BRACKETS — [скобка, парная, открывающая ли] (BD14, BD15);\n-- MIRRORS — [точка, зеркальная] (Bidi_Mirroring_Glyph, L4). Обе — по возрастанию.\n\nuse registry.libraries.text.order.bidi.class\n\nVERSION = \"{edition}\"\n\nRANGES = [\n"
+    @head = "-- generated/table — СГЕНЕРИРОВАНО bidi/build.saltic из базы символов Юникода\n-- {edition} (DerivedBidiClass, BidiBrackets, BidiMirroring); руками не править.\n-- VERSION — версия Юникода; RANGES — [первая, последняя, класс] по возрастанию, без\n-- дыр от 0 до 10FFFF; BRACKETS — [скобка, парная, открывающая ли] (BD14, BD15);\n-- MIRRORS — [точка, зеркальная] (Bidi_Mirroring_Glyph, L4). Обе — по возрастанию.\n\nuse class\n\nVERSION = \"{edition}\"\n\nRANGES = [\n"
     file.write(output, "{head}{ranges}\n]\n\nBRACKETS = [\n{paired}\n]\n\nMIRRORS = [\n{mirrored}\n]\n")
     @pairs_count = group.count(brackets)
     io.show("build: Юникод {edition}, {count} отрезков, скобок {pairs_count} → {output}")

@@ -20,7 +20,10 @@
 TTF читается и рисуется:
 
 - `ttf` (библиотека реестра fonts) — разбор таблиц `head`, `maxp`, `hhea`, `hmtx`,
-  `cmap` (формат 4), `loca` и `glyf`, составные буквы (Й, ё у Inter);
+  `cmap` (форматы 12 и 4 — с 24.12.2026 и коды выше FFFF), `loca` и `glyf`, составные
+  буквы (Й, ё у Inter); открывается любой OpenType: без `loca` и `glyf` (контуры CFF)
+  шрифт годен для раскладки, а `outline` отвечает `NoTrueTypeOutlines` (решение автора
+  24.12.2026, ZEP-320) — рисуем по-прежнему только контуры TrueType;
 - `raster` (fonts) — растеризатор: контуры квадратичными кривыми →
   заливка с гладкими краями;
 - шрифты в репозитории: Inter (обычный и жирный) и JetBrains Mono
@@ -52,6 +55,8 @@ UTF-8 режет `core.str.letters`, код буквы даёт `raster.code_of`
   файла (`u8`, `u16`, `i16`, `u32`), `ttf_open`, `ttf_glyph_of`, `advance`;
   `ttf/outlines.saltic` — Outlines: таблицы `loca` и `glyf`, `outline(font, glyph)`
   (простая буква — флаги и приращения точек, составная — части со сдвигом);
+  `ttf/cmap.saltic` — Cmap: подтаблица cmap (формат 12, если есть, иначе 4) и
+  `glyph_of(font, code)`; у Ttf — `table_at` (таблицы может не быть);
 - `raster/main.saltic` — Raster: `raster_render`, `raster_lcd` (LCD-фильтр
   FILTER), `raster_filled`, `line_image`, `code_of`;
 - `raster/scale.saltic` — Scale: доли пикселя (`FINE`, `STEPS`), `Glyph`, `Image`,

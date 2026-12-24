@@ -1,21 +1,21 @@
 -- build — делает generated/table.saltic из базы символов Юникода (UCD): LineBreak.txt,
 -- EastAsianWidth.txt, extracted/DerivedGeneralCategory.txt, emoji/emoji-data.txt
--- (https://www.unicode.org/Public/<версия>/ucd/). Запуск — из корня реестра, вручную,
+-- (https://www.unicode.org/Public/<версия>/ucd/). Запуск — из папки пакета, вручную,
 -- когда выходит новая версия Юникода:
---     saltic …/linebreak/build.saltic build; ./build <папка UCD> <выход>
+--     saltic build.saltic build; ./build <папка UCD> generated/table.saltic
 -- Таблица — данные Юникода, не код: руками её не правят, только этим сборщиком.
 -- Каждой точке 0…10FFFF — класс и черты (class.saltic); подряд идущие точки с теми
 -- же классом и чертами — один отрезок. Новое значение Line_Break, которого нет в
 -- Class, сборщик пишет как есть — таблица не соберётся, пока его не добавят в Class.
 --
 -- program(folder, output) — прочитать UCD из folder, записать output
--- Builder { names, classes, traits } — хозяин: имена классов в порядке встречи;
+-- Builder { names, classes, traits, database } — хозяин: имена классов в порядке встречи;
 --     буферы по байту на точку: номер имени и черты
---     entries(path) -> группа [первая, последняя, значение] строк файла
+--     file_entries(path) -> группа [первая, последняя, значение] строк файла (adapter/ucd)
 --     line_classes(path) / widths(path) / categories(path) / pictographs(path) —
 --     разнести файл по буферам
 --     marked(first, last, bit) — бит черты на отрезке
---     rows() -> строки таблицы; version(path) -> «18.0.0» из первой строки файла
+--     rows() -> строки таблицы; версия Юникода — adapter/ucd по первой строке
 -- TOP — 0x10FFFF; UNASSIGNED / PICTOGRAPHIC — временные биты сборщика (Cn и
 --     Extended_Pictographic по отдельности)
 
@@ -25,7 +25,8 @@ use core.str
 use core.num
 use core.group
 use core.bytes
-use registry.libraries.text.split.linebreak.class
+use class
+use adapter.ucd
 
 TOP = 1114111
 UNASSIGNED = 32
@@ -34,38 +35,12 @@ PICTOGRAPHIC = 64
 Builder = Box {
     names = [],
     classes = bytes.new(0),
-    traits = bytes.new(0)
+    traits = bytes.new(0),
+    database = ucd.Database {}
 
-    skill entries(path) {
+    skill file_entries(path) {
         @written = file.read(path)
-        @lines = str.lines(written)
-        @made = []
-        drum (lines) {
-            @line = group.get(lines, beat)
-            @cut = str.find(line, "#", 0)
-            @useful = line
-            (cut >= 0) {
-                useful = str.slice(line, 0, cut)
-            }
-            @fields = str.split(useful, ";")
-            (group.count(fields) >= 2) {
-                @span = str.trimmed(group.get(fields, 0))
-                @value = str.trimmed(group.get(fields, 1))
-                @dots = str.find(span, "..", 0)
-                @first = 0
-                @last = 0
-                (dots < 0) {
-                    first = num.from_hex(span)
-                    last = first
-                }
-                (dots >= 0) {
-                    first = num.from_hex(str.slice(span, 0, dots))
-                    last = num.from_hex(str.slice(span, dots + 2, str.bytes(span)))
-                }
-                made = group.add(made, [first, last, value])
-            }
-        }
-        out made
+        out database.entries(written, no)
     }
 
     skill marked(first, last, bit) {
@@ -78,7 +53,7 @@ Builder = Box {
     }
 
     skill line_classes(path) {
-        @found = entries(path)
+        @found = file_entries(path)
         drum (found) {
             @entry = group.get(found, beat)
             @name = group.get(entry, 2)
@@ -101,7 +76,7 @@ Builder = Box {
     }
 
     skill widths(path) {
-        @found = entries(path)
+        @found = file_entries(path)
         drum (found) {
             @entry = group.get(found, beat)
             @width = group.get(entry, 2)
@@ -113,7 +88,7 @@ Builder = Box {
     }
 
     skill categories(path) {
-        @found = entries(path)
+        @found = file_entries(path)
         drum (found) {
             @entry = group.get(found, beat)
             @category = group.get(entry, 2)
@@ -138,7 +113,7 @@ Builder = Box {
     }
 
     skill pictographs(path) {
-        @found = entries(path)
+        @found = file_entries(path)
         drum (found) {
             @entry = group.get(found, beat)
             (group.get(entry, 2) == "Extended_Pictographic") {
@@ -182,15 +157,6 @@ Builder = Box {
         }
         out made
     }
-
-    skill version(path) {
-        @written = file.read(path)
-        @lines = str.lines(written)
-        @first = group.get(lines, 0)
-        @dash = str.find(first, "-", 0)
-        @dot = str.last_find(first, ".txt")
-        out str.slice(first, dash + 1, dot)
-    }
 }
 
 program(folder, output) {
@@ -205,10 +171,11 @@ program(folder, output) {
     builder.categories("{folder}/extracted/DerivedGeneralCategory.txt")
     builder.pictographs("{folder}/emoji/emoji-data.txt")
     @made = builder.rows()
-    @edition = builder.version(breaking)
+    @reader = ucd.Database {}
+    @edition = reader.version(file.read(breaking))
     @body = str.join(made, ",\n")
     @count = group.count(made)
-    @head = "-- generated/table — СГЕНЕРИРОВАНО linebreak/build.saltic из базы символов\n-- Юникода {edition} (LineBreak, EastAsianWidth, DerivedGeneralCategory, emoji-data);\n-- руками не править.\n-- VERSION — версия Юникода; RANGES — [первая, последняя, класс, черты] по возрастанию,\n-- без дыр от 0 до 10FFFF; черты — биты class.saltic.\n\nuse registry.libraries.text.split.linebreak.class\n\nVERSION = \"{edition}\"\n\nRANGES = [\n"
+    @head = "-- generated/table — СГЕНЕРИРОВАНО linebreak/build.saltic из базы символов\n-- Юникода {edition} (LineBreak, EastAsianWidth, DerivedGeneralCategory, emoji-data);\n-- руками не править.\n-- VERSION — версия Юникода; RANGES — [первая, последняя, класс, черты] по возрастанию,\n-- без дыр от 0 до 10FFFF; черты — биты class.saltic.\n\nuse class\n\nVERSION = \"{edition}\"\n\nRANGES = [\n"
     file.write(output, "{head}{body}\n]\n")
     io.show("build: Юникод {edition}, {count} отрезков → {output}")
     out none
