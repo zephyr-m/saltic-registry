@@ -1,14 +1,14 @@
 -- matchers — сопоставитель регулярных выражений V12 с откатом (как libregexp
 -- QuickJS): исполняет instructions.RegexProgram по единицам UTF-16, семантика —
--- ES5.1 §15.10.2. Откат — явный стек (цепочка Retreat, не рекурсия): точка выбора
+-- ES5.1 §15.10.2. Откат — явный стек (группа Retreat и depth, как стек Registers; не рекурсия): точка выбора
 -- хранит команду, позицию, захваты и счётчики повторов; группы неизменяемы, так
 -- что откат — просто взять сохранённые. Просмотр вперёд кладёт метку: тело дошло
 -- до конца — точки выбора над меткой снимаются (атомарность), (?= — дальше с
 -- захватами тела, (?! — неудача; тело не нашлось — (?! идёт дальше с прежними.
 --
 -- RetreatKind — CHOICE (точка выбора), AHEAD и AHEAD_NOT (метки (?= и (?!)
--- Retreat { kind, pc, pos, caps, marks, below } — звено стека откатов
--- Matchers { sets, top, pc, pos, captures, counters } — charsets.Charsets; идущая
+-- Retreat { kind, pc, pos, caps, marks } — точка стека откатов
+-- Matchers { sets, retreats, depth, pc, pos, captures, counters } — charsets.Charsets; идущая
 --     попытка: вершина стека откатов, команда, позиция, захваты, счётчики повторов
 --     matched_at(compiled, units, at) -> группа 2 × (groups + 1) чисел: начало и
 --         конец каждого захвата (нулевой — всё совпадение), -1 — нет значения;
@@ -38,13 +38,13 @@ Retreat = Box {
     pc = 0,
     pos = 0,
     caps = [],
-    marks = [],
-    below = none
+    marks = []
 }
 
 Matchers = Box {
     sets = Charsets {},
-    top = none,
+    retreats = [],
+    depth = 0,
     pc = 0,
     pos = 0,
     captures = [],
@@ -71,28 +71,32 @@ Matchers = Box {
     }
 
     skill retreat_pushed(kind, target) {
-        @below = top
-        top = Retreat {
+        @frame = Retreat {
             kind = kind,
             pc = target,
             pos = pos,
             caps = captures,
-            marks = counters,
-            below = below
+            marks = counters
         }
+        (depth < group.count(retreats)) {
+            retreats = group.replaced(retreats, depth, frame)
+        }
+        (depth >= group.count(retreats)) {
+            retreats = group.add(retreats, frame)
+        }
+        depth = depth + 1
         out none
     }
 
     skill marker_popped() {
         always {
-            (top == none) {
+            (depth == 0) {
                 out Retreat {}
             }
-            (top) |frame| {
-                top = frame.below
-                ((frame.kind == RetreatKind.CHOICE) == no) {
-                    out frame
-                }
+            depth = depth - 1
+            @frame = group.get(retreats, depth)
+            ((frame.kind == RetreatKind.CHOICE) == no) {
+                out frame
             }
         }
         out Retreat {}
@@ -264,18 +268,17 @@ Matchers = Box {
 
     skill retreated() {
         always {
-            (top == none) {
+            (depth == 0) {
                 out no
             }
-            (top) |frame| {
-                top = frame.below
-                ((frame.kind == RetreatKind.AHEAD) == no) {
-                    pc = frame.pc
-                    pos = frame.pos
-                    captures = frame.caps
-                    counters = frame.marks
-                    out yes
-                }
+            depth = depth - 1
+            @frame = group.get(retreats, depth)
+            ((frame.kind == RetreatKind.AHEAD) == no) {
+                pc = frame.pc
+                pos = frame.pos
+                captures = frame.caps
+                counters = frame.marks
+                out yes
             }
         }
         out no
@@ -286,7 +289,7 @@ Matchers = Box {
         pos = at
         captures = filled(compiled.groups * 2 + 2, -1)
         counters = filled(group.count(compiled.loops) * 2, 0)
-        top = none
+        depth = 0
         always {
             @step = group.get(compiled.steps, pc)
             (step.op == instructions.RegexOp.MATCH) {
