@@ -1,0 +1,128 @@
+-- cursor — поток токенов разбора CSS (CSS Syntax 3, редакция 2025, §5.3 «Token
+-- Streams»): tokens, index, marked indexes и действия над ними под именами
+-- спецификации. Элементы — component.Component: токены токенизатора (сохранёнными)
+-- или готовые функции и блоки. За краем — всегда <EOF-token> на месте конца текста.
+-- Поток помнит точки входа после фильтра — по ним отдаётся исходный текст
+-- («original text» объявлений, §5.3).
+--
+-- Cursor { tokenizer, items, index, marks, letters, ending } — токенизатор; компоненты;
+--     место следующего; стек отметок; точки входа строками; компонент EOF
+--     normalize(text, unicode_ranges_allowed) — «normalize into a token stream» из текста
+--     next() -> next token; empty() -> yes, если next token — EOF
+--     consumed() -> «consume a token»: next token, место — дальше
+--     discard() — «discard a token»: дальше, если поток не пуст
+--     mark() / restore_mark() / discard_mark() — отметки §5.3
+--     discard_whitespace() — пробельные токены подряд
+--     segment(start, end) -> исходный текст точек start…end − 1
+--     left() -> сколько осталось и EOF — предел циклов «process»
+
+use core.str
+use core.group
+use registry.libraries.languages.style.css.token
+use registry.libraries.languages.style.css.component
+use registry.libraries.languages.style.css.tokenizer
+
+Cursor = Box {
+    tokenizer = Tokenizer {},
+    items = [],
+    index = 0,
+    marks = [],
+    letters = [],
+    ending = Component {}
+
+    skill normalize(text, unicode_ranges_allowed) {
+        @made = tokenizer.tokenize(text, unicode_ranges_allowed)
+        @stream = tokenizer.input
+        letters = stream.letters
+        @wrapped = []
+        drum (made) {
+            @one = group.get(made, beat)
+            @preserved = Component {
+                token = one,
+                start = one.start,
+                end = one.end
+            }
+            wrapped = group.add(wrapped, preserved)
+        }
+        items = wrapped
+        index = 0
+        marks = []
+        @size = group.count(letters)
+        ending = Component {
+            token = Token {
+                start = size,
+                end = size
+            },
+            start = size,
+            end = size
+        }
+        out none
+    }
+
+    skill next() {
+        (index >= group.count(items)) {
+            out ending
+        }
+        out group.get(items, index)
+    }
+
+    skill empty() {
+        @upcoming = next()
+        out upcoming.is(token.Kind.END_OF_FILE)
+    }
+
+    skill consumed() {
+        @seen = next()
+        index = index + 1
+        out seen
+    }
+
+    skill discard() {
+        (empty() == no) {
+            index = index + 1
+        }
+        out none
+    }
+
+    skill mark() {
+        marks = group.add(marks, index)
+        out none
+    }
+
+    skill restore_mark() {
+        @last = group.count(marks) - 1
+        index = group.get(marks, last)
+        marks = group.slice(marks, 0, last)
+        out none
+    }
+
+    skill discard_mark() {
+        @last = group.count(marks) - 1
+        marks = group.slice(marks, 0, last)
+        out none
+    }
+
+    skill discard_whitespace() {
+        always {
+            @upcoming = next()
+            (upcoming.is(token.Kind.WHITESPACE) == no) {
+                leave
+            }
+            discard()
+        }
+        out none
+    }
+
+    skill segment(start, end) {
+        @piece = group.slice(letters, start, end)
+        out str.join(piece, "")
+    }
+
+    skill left() {
+        @remaining = group.count(items) - index
+        (remaining < 0) {
+            out 1
+        }
+        out remaining + 1
+    }
+}

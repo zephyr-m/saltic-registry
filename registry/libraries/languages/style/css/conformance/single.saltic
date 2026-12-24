@@ -1,0 +1,135 @@
+-- single — один случай css-parsing-tests (его запускает conformance отдельным
+-- процессом: зависший или упавший случай не роняет прогон). Случай — JSON-объект в
+-- файле (его пишет conformance): file — имя файла тестов (по нему — точка входа),
+-- input — строка CSS, output — ожидаемое. Точки входа редакции 2025: rule_list —
+-- parse a stylesheet's contents (бывший list of rules), declaration_list — parse a
+-- list of declarations (ED), blocks_contents — parse a block's contents (TR).
+-- Печатает одну строку:
+--   PASS — вышло то же, что ждали (в записи conformance/listing);
+--   FAIL <ждали> · <вышло>.
+--
+-- program(path) — path — файл случая
+-- Conformer { lines, reader } — Listing и Css:
+--     outcome(suite, input) -> строка своего результата для точки входа файла suite
+--     reason(name) -> запись ["error", …] для ошибки Saltic разбора (EmptyInput →
+--         "empty", InvalidSyntax → "invalid", ExtraInput → "extra-input")
+--     single_rule / single_declaration / single_value(input) -> строка или запись
+--         ошибки — для one_rule, one_declaration, one_component_value
+
+use io
+use io.file
+use core.str
+use core.group
+use craft.protocols.data.json.reader
+use craft.protocols.data.json.value
+use craft.protocols.data.json.text
+use registry.libraries.languages.style.css
+use registry.libraries.languages.style.css.conformance.listing
+
+Conformer = Box {
+    lines = Listing {},
+    reader = Css {}
+
+    skill reason(name) {
+        pick {
+            (name == "EmptyInput") {
+                out "[\"error\", \"empty\"]"
+            }
+            (name == "ExtraInput") {
+                out "[\"error\", \"extra-input\"]"
+            }
+            (name == "InvalidSyntax") {
+                out "[\"error\", \"invalid\"]"
+            }
+        }
+        out "[\"error\", \"{name}\"]"
+    }
+
+    skill single_rule(input) {
+        @made = reader.parse_rule(input) rescue |err| {
+            out reason("{err}")
+        }
+        out lines.construct_line(made)
+    }
+
+    skill single_declaration(input) {
+        @made = reader.parse_declaration(input) rescue |err| {
+            out reason("{err}")
+        }
+        out lines.construct_line(made)
+    }
+
+    skill single_value(input) {
+        @made = reader.parse_component_value(input) rescue |err| {
+            out reason("{err}")
+        }
+        @shown = lines.component_lines(made)
+        out str.join(shown, ", ")
+    }
+
+    skill outcome(suite, input) {
+        pick {
+            (suite == "component_value_list.json") {
+                @values_made = reader.parse_list_of_component_values(input)
+                out lines.component_list(values_made)
+            }
+            (suite == "one_component_value.json") {
+                out single_value(input)
+            }
+            (suite == "declaration_list.json") {
+                @declared = reader.parse_list_of_declarations(input)
+                out lines.construct_list(declared)
+            }
+            (suite == "one_declaration.json") {
+                out single_declaration(input)
+            }
+            (suite == "rule_list.json") {
+                @listed = reader.parse_stylesheets_contents(input)
+                out lines.construct_list(listed)
+            }
+            (suite == "one_rule.json") {
+                out single_rule(input)
+            }
+            (suite == "stylesheet.json") {
+                @sheet = reader.parse_stylesheet(input)
+                out lines.construct_list(sheet)
+            }
+            (suite == "blocks_contents.json") {
+                @contents = reader.parse_blocks_contents(input)
+                out lines.construct_list(contents)
+            }
+        }
+        out "нет точки входа для {suite}"
+    }
+}
+
+program(path) {
+    @judge = Conformer {}
+    @reading = Reader {}
+    @values_now = Value {}
+    @texts_now = Text {}
+    @source = file.read(path)
+    @parsed = reading.parse(source)
+    (parsed.ok == no) {
+        io.show("FAIL случай не JSON: {parsed.message}")
+        out none
+    }
+    @test_case = parsed.value
+    @file_field = values_now.get(test_case, "file")
+    @file_value = file_field.value
+    @file_name = texts_now.utf8(file_value.string)
+    @input_field = values_now.get(test_case, "input")
+    @input_value = input_field.value
+    @input = texts_now.utf8(input_value.string)
+    @output_field = values_now.get(test_case, "output")
+    @output_value = output_field.value
+    @lines_now = judge.lines
+    @wanted = lines_now.expected(output_value)
+    @got = judge.outcome(file_name, input)
+    (wanted == got) {
+        io.show("PASS")
+        out none
+    }
+    io.show("FAIL {wanted} · {got}")
+    out none
+}

@@ -1,0 +1,239 @@
+-- conformance — прогон css-parsing-tests (мерило Servo cssparser и tinycss2). Не
+-- проверка реестра: нужен скачанный набор (git clone --depth 1
+-- https://github.com/SimonSapin/css-parsing-tests); запуск — из корня реестра. Каждый
+-- файл синтаксиса — JSON-массив пар «вход, ожидаемое»; каждая пара пишется в CASE и
+-- гоняется отдельным процессом single (timeout LIMIT секунд). Случаи, которые ждут
+-- поведения другой редакции CSS Syntax (не 2025), перечислены в OTHER с причиной —
+-- их провал идёт графой «другая редакция», а не «упало»; прошедший случай из OTHER —
+-- «лишняя запись» (вычеркни). Итог — таблица по файлам: случаев, прошло, упало,
+-- другая редакция, завис, % своей редакции; провалы — в FAILED. Файлы не синтаксиса
+-- (цвета, An+B) и вход из байтов — строкой «отложено».
+--
+-- program(root, single, filter) — root — папка css-parsing-tests, single — собранный
+--     conformance/single, filter — часть имени файла («» — все)
+-- Tally — хозяин: counted(name, kind) — плюс один (PASS, FAIL, OTHER, TIMEOUT);
+--     shown() — таблица; pairs_of(path) -> группа json.Value файла (вход, ожидаемое
+--     подряд); case_of(name, input, output) -> json.Value случая для single;
+--     known_from(path) — список OTHER; reason_for(key) -> причина или «»
+-- SYNTAX — файлы синтаксиса; LATER — отложенные (по префиксу имени), LATER_WHY —
+--     почему; LIMIT — секунд на случай; CASE — файл текущего случая; FAILED — список
+--     провалов; OTHER — список случаев другой редакции (файл, вход JSON, причина)
+
+use io
+use io.file
+use core.str
+use core.group
+use core.process
+use craft.protocols.data.json.reader
+use craft.protocols.data.json.value
+use craft.protocols.data.json.writer
+use craft.protocols.data.json.text
+
+SYNTAX = ["component_value_list.json", "one_component_value.json", "declaration_list.json", "one_declaration.json", "rule_list.json", "one_rule.json", "stylesheet.json", "blocks_contents.json"]
+LATER = ["stylesheet_bytes", "color", "An+B", "urange"]
+LATER_WHY = ["вход из байтов и кодировки (§3.2) — не этот этап", "цвета (CSS Color) — не синтаксис", "An+B (§6) — микросинтаксис, не этот этап", "unicode-range — не синтаксис"]
+LIMIT = "10"
+CASE = ".cache/css-case.json"
+FAILED = ".cache/css-failed.txt"
+OTHER = "registry/libraries/languages/style/css/conformance/other_editions.txt"
+
+Tally = Box {
+    names = [],
+    rows = [],
+    known_keys = [],
+    known_reasons = [],
+    values = Value {},
+    texts = Text {}
+
+    skill counted(name, kind) {
+        @at = -1
+        drum (names) {
+            (group.get(names, beat) == name) {
+                at = beat
+            }
+        }
+        (at < 0) {
+            names = group.add(names, name)
+            rows = group.add(rows, [0, 0, 0, 0])
+            at = group.count(names) - 1
+        }
+        @row = group.get(rows, at)
+        @slot = 1
+        pick {
+            (kind == "PASS") {
+                slot = 0
+            }
+            (kind == "OTHER") {
+                slot = 2
+            }
+            (kind == "TIMEOUT") {
+                slot = 3
+            }
+        }
+        @before = group.get(row, slot)
+        row = group.replaced(row, slot, before + 1)
+        rows = group.replaced(rows, at, row)
+        out none
+    }
+
+    skill shown() {
+        @totals = [0, 0, 0, 0]
+        io.show("файл · случаев · прошло · упало · другая редакция · завис · % своей редакции")
+        drum (names) {
+            @row = group.get(rows, beat)
+            @name = group.get(names, beat)
+            @passed = group.get(row, 0)
+            @failed = group.get(row, 1)
+            @other = group.get(row, 2)
+            @hung = group.get(row, 3)
+            @tried = passed + failed + other + hung
+            @own = tried - other
+            @share = 100
+            (own > 0) {
+                share = passed * 100 / own
+            }
+            io.show("{name} · {tried} · {passed} · {failed} · {other} · {hung} · {share}%")
+            drum (4) {
+                @sum = group.get(totals, beat) + group.get(row, beat)
+                totals = group.replaced(totals, beat, sum)
+            }
+        }
+        @passed_all = group.get(totals, 0)
+        @failed_all = group.get(totals, 1)
+        @other_all = group.get(totals, 2)
+        @hung_all = group.get(totals, 3)
+        @tried_all = passed_all + failed_all + other_all + hung_all
+        @own_all = tried_all - other_all
+        @share_all = 0
+        (own_all > 0) {
+            share_all = passed_all * 100 / own_all
+        }
+        io.show("ИТОГО синтаксис: случаев {tried_all}, прошло {passed_all}, упало {failed_all}, другая редакция {other_all}, завис {hung_all} — {share_all}% своей редакции")
+        out none
+    }
+
+    skill pairs_of(path) {
+        @reading = Reader {}
+        @source = file.read(path)
+        @parsed = reading.parse(source)
+        (parsed.ok == no) {
+            io.show("{path}: не JSON — {parsed.message}")
+            out []
+        }
+        @list = parsed.value
+        out list.items
+    }
+
+    skill case_of(name, input, output) {
+        @named = values.string(name)
+        @members = [values.field("file", named), values.field("input", input), values.field("output", output)]
+        out values.object(members)
+    }
+
+    skill known_from(path) {
+        @source = file.read(path)
+        @lines = str.filled_lines(source)
+        drum (lines) {
+            @line = group.get(lines, beat)
+            @parts = str.split(line, "\t")
+            @commented = str.starts_with(line, "#")
+            ((commented == no) ○ (group.count(parts) == 3)) {
+                @suite = group.get(parts, 0)
+                @input = group.get(parts, 1)
+                @reason = group.get(parts, 2)
+                known_keys = group.add(known_keys, "{suite}\t{input}")
+                known_reasons = group.add(known_reasons, reason)
+            }
+        }
+        out none
+    }
+
+    skill reason_for(key) {
+        drum (known_keys) {
+            (group.get(known_keys, beat) == key) {
+                out group.get(known_reasons, beat)
+            }
+        }
+        out ""
+    }
+}
+
+program(root, single, filter) {
+    @tally = Tally {}
+    @encoder = Writer {}
+    tally.known_from(OTHER)
+    @listed = file.list(root)
+    @ordered = str.in_order(listed)
+    @failures = []
+    @stale = []
+    drum (ordered) {
+        @name = group.get(ordered, beat)
+        @chosen = ((group.contains(SYNTAX, name) == yes) ○ (str.contains(name, filter) == yes))
+        @why_later = ""
+        drum (LATER) {
+            @prefix = group.get(LATER, beat)
+            (str.starts_with(name, prefix) == yes) {
+                why_later = group.get(LATER_WHY, beat)
+            }
+        }
+        (str.bytes(why_later) > 0) {
+            @pairs = tally.pairs_of("{root}/{name}")
+            @cases = group.count(pairs) / 2
+            io.show("{name} · {cases} случаев · отложено: {why_later}")
+        }
+        (chosen == yes) {
+            io.show("css-parsing-tests: читаю {name}")
+            @pairs = tally.pairs_of("{root}/{name}")
+            drum (group.count(pairs) / 2) {
+                @input = group.get(pairs, beat * 2)
+                @output = group.get(pairs, beat * 2 + 1)
+                @made = tally.case_of(name, input, output)
+                @encoded = encoder.encode(made)
+                file.write(CASE, encoded)
+                @done = process.capture(["timeout", LIMIT, single, CASE], "", [])
+                @lines = str.filled_lines(done.output)
+                @first = group.get(lines, 0) rescue |err| {
+                    ""
+                }
+                @shown_input = encoder.encode(input)
+                @other_reason = tally.reason_for("{name}\t{shown_input}")
+                @listed_other = (str.bytes(other_reason) > 0)
+                @kind = "FAIL"
+                pick {
+                    (first == "PASS") {
+                        kind = "PASS"
+                    }
+                    (done.code == 124) {
+                        kind = "TIMEOUT"
+                    }
+                    (listed_other == yes) {
+                        kind = "OTHER"
+                    }
+                }
+                ((kind == "PASS") ○ (listed_other == yes)) {
+                    stale = group.add(stale, "{name} · {shown_input}")
+                }
+                ((kind == "PASS") == no) {
+                    @why = first
+                    (str.bytes(why) == 0) {
+                        why = "упал без вывода, код {done.code}"
+                    }
+                    (kind == "OTHER") {
+                        why = "другая редакция: {other_reason} — {first}"
+                    }
+                    failures = group.add(failures, "{name} · {shown_input} — {why}")
+                }
+                tally.counted(name, kind)
+            }
+        }
+    }
+    @report = str.join(failures, "\n")
+    file.write(FAILED, report)
+    tally.shown()
+    drum (stale) {
+        @gone = group.get(stale, beat)
+        io.show("лишняя запись в {OTHER} (случай прошёл): {gone}")
+    }
+    io.show("провалы — {FAILED}")
+    out none
+}

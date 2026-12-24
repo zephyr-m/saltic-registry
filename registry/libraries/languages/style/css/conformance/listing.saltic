@@ -1,0 +1,278 @@
+-- listing — результаты разбора строкой в записи css-parsing-tests (README.rst,
+-- «Result representation»): ["ident", "a"], " ", ["number", "42", 42.0, "integer"],
+-- ["{}", …], ["qualified rule", [прелюдия], [блок]]… Одна запись для своих
+-- результатов и для ожидаемых из JSON — сравниваются строки. Число пишется
+-- core.fraction.text; ожидаемое число (запись JSON) — тем же путём: токенизатором
+-- CSS (грамматика числа JSON — часть грамматики числа CSS). Ошибки токена
+-- «eof-in-string» и «eof-in-url» — отдельной записью ["error", …] после него, как
+-- в тестах; остальные коды тесты не показывают. Блок правила тесты показывают
+-- сырыми компонентами — это его исходный текст (Construct.block_text), разобранный
+-- как list of component values; разобранное содержимое (объявления, вложенные
+-- правила) тесты не видят — его проверяет checks/parser. Список DECLARATIONS —
+-- объявлениями подряд, как в тестах blocks_contents.
+--
+-- Listing — хозяин:
+--     quoted(words) -> "words" с \ и " под экраном
+--     component_lines(item) -> группа строк одного компонента (с записью ошибки EOF)
+--     component_list(items) -> "[…]" — компоненты списком
+--     construct_line(item) -> строка конструкции (Form.INVALID — ["error", "invalid"],
+--         NESTED_DECLARATIONS — ["nested declarations", […]] — своя запись, в тестах её нет)
+--     construct_list(items) -> "[…]" — конструкции списком (DECLARATIONS — раскрыт)
+--     expected(value) -> строка ожидаемого json.Value
+--     number_text(words) -> значение числа words строкой
+--     preserved(item) -> строка сохранённого токена; problems_of(item) -> записи
+--         ошибок EOF токена
+
+use core.str
+use core.group
+use core.fraction
+use craft.protocols.data.json
+use craft.protocols.data.json.text
+use registry.libraries.languages.style.css
+use registry.libraries.languages.style.css.token
+use registry.libraries.languages.style.css.component
+use registry.libraries.languages.style.css.construct
+
+Listing = Box {
+    texts = Text {},
+    reader = Css {}
+
+    skill quoted(words) {
+        @slashed = str.replaced(words, "\\", "\\\\")
+        @marked = str.replaced(slashed, "\"", "\\\"")
+        out "\"{marked}\""
+    }
+
+    skill number_text(words) {
+        @made = reader.tokenized(words)
+        @first = group.get(made, 0)
+        out fraction.text(first.number)
+    }
+
+    skill preserved(item) {
+        @value = quoted(item.value)
+        @shown = fraction.text(item.number)
+        @flag = quoted(item.type_flag)
+        @repr = quoted(item.representation)
+        pick {
+            (item.kind == token.Kind.IDENT) {
+                out "[\"ident\", {value}]"
+            }
+            (item.kind == token.Kind.AT_KEYWORD) {
+                out "[\"at-keyword\", {value}]"
+            }
+            (item.kind == token.Kind.HASH) {
+                out "[\"hash\", {value}, {flag}]"
+            }
+            (item.kind == token.Kind.STRING) {
+                out "[\"string\", {value}]"
+            }
+            (item.kind == token.Kind.BAD_STRING) {
+                out "[\"error\", \"bad-string\"]"
+            }
+            (item.kind == token.Kind.URL) {
+                out "[\"url\", {value}]"
+            }
+            (item.kind == token.Kind.BAD_URL) {
+                out "[\"error\", \"bad-url\"]"
+            }
+            (item.kind == token.Kind.NUMBER) {
+                out "[\"number\", {repr}, {shown}, {flag}]"
+            }
+            (item.kind == token.Kind.PERCENTAGE) {
+                out "[\"percentage\", {repr}, {shown}, {flag}]"
+            }
+            (item.kind == token.Kind.DIMENSION) {
+                @unit = quoted(item.unit)
+                out "[\"dimension\", {repr}, {shown}, {flag}, {unit}]"
+            }
+            (item.kind == token.Kind.UNICODE_RANGE) {
+                @low = fraction.from(item.range_start)
+                @high = fraction.from(item.range_end)
+                @low_text = fraction.text(low)
+                @high_text = fraction.text(high)
+                out "[\"unicode-range\", {low_text}, {high_text}]"
+            }
+            (item.kind == token.Kind.WHITESPACE) {
+                out "\" \""
+            }
+            (item.kind == token.Kind.CDO) {
+                out "\"<!--\""
+            }
+            (item.kind == token.Kind.CDC) {
+                out "\"-->\""
+            }
+            (item.kind == token.Kind.COLON) {
+                out "\":\""
+            }
+            (item.kind == token.Kind.SEMICOLON) {
+                out "\";\""
+            }
+            (item.kind == token.Kind.COMMA) {
+                out "\",\""
+            }
+            (item.kind == token.Kind.RIGHT_SQUARE) {
+                out "[\"error\", \"]\"]"
+            }
+            (item.kind == token.Kind.RIGHT_PAREN) {
+                out "[\"error\", \")\"]"
+            }
+            (item.kind == token.Kind.RIGHT_CURLY) {
+                out "[\"error\", \"\}\"]"
+            }
+            (item.kind == token.Kind.LEFT_SQUARE) {
+                out "\"[\""
+            }
+            (item.kind == token.Kind.LEFT_PAREN) {
+                out "\"(\""
+            }
+            (item.kind == token.Kind.LEFT_CURLY) {
+                out "\"\{\""
+            }
+            (item.kind == token.Kind.FUNCTION) {
+                out "[\"function-token\", {value}]"
+            }
+            (item.kind == token.Kind.END_OF_FILE) {
+                out "\"EOF\""
+            }
+        }
+        out value
+    }
+
+    skill problems_of(item) {
+        @shown = []
+        drum (item.problems) {
+            @code = group.get(item.problems, beat)
+            ((code == "eof-in-string") ○○ (code == "eof-in-url")) {
+                shown = group.add(shown, "[\"error\", \"{code}\"]")
+            }
+        }
+        out shown
+    }
+
+    skill component_lines(item) {
+        @inner = item.token
+        (item.shape == component.Shape.PRESERVED) {
+            @first = preserved(inner)
+            @tail = problems_of(inner)
+            out group.concat([first], tail)
+        }
+        @parts = []
+        pick {
+            (item.shape == component.Shape.FUNCTION) {
+                @name = quoted(inner.value)
+                parts = ["\"function\"", name]
+            }
+            (inner.kind == token.Kind.LEFT_CURLY) {
+                parts = ["\"\{\}\""]
+            }
+            (inner.kind == token.Kind.LEFT_SQUARE) {
+                parts = ["\"[]\""]
+            }
+            {
+                parts = ["\"()\""]
+            }
+        }
+        drum (item.items) {
+            @one = group.get(item.items, beat)
+            @shown = component_lines(one)
+            parts = group.concat(parts, shown)
+        }
+        @joined = str.join(parts, ", ")
+        out ["[{joined}]"]
+    }
+
+    skill component_list(items) {
+        @parts = []
+        drum (items) {
+            @one = group.get(items, beat)
+            @shown = component_lines(one)
+            parts = group.concat(parts, shown)
+        }
+        @joined = str.join(parts, ", ")
+        out "[{joined}]"
+    }
+
+    skill construct_line(item) {
+        @name = quoted(item.name)
+        @prelude = component_list(item.prelude)
+        @raw = reader.parse_list_of_component_values(item.block_text)
+        @inside = component_list(raw)
+        pick {
+            (item.form == construct.Form.AT_RULE) {
+                @tail = "null"
+                (item.has_block == yes) {
+                    tail = inside
+                }
+                out "[\"at-rule\", {name}, {prelude}, {tail}]"
+            }
+            (item.form == construct.Form.QUALIFIED_RULE) {
+                out "[\"qualified rule\", {prelude}, {inside}]"
+            }
+            (item.form == construct.Form.NESTED_DECLARATIONS) {
+                @nested = construct_list(item.declarations)
+                out "[\"nested declarations\", {nested}]"
+            }
+            (item.form == construct.Form.DECLARATION) {
+                @value = component_list(item.value)
+                @important = "false"
+                (item.important == yes) {
+                    important = "true"
+                }
+                out "[\"declaration\", {name}, {value}, {important}]"
+            }
+        }
+        out "[\"error\", \"invalid\"]"
+    }
+
+    skill construct_list(items) {
+        @parts = []
+        drum (items) {
+            @one = group.get(items, beat)
+            pick {
+                (one.form == construct.Form.DECLARATIONS) {
+                    drum (one.declarations) {
+                        @declared = group.get(one.declarations, beat)
+                        @shown = construct_line(declared)
+                        parts = group.add(parts, shown)
+                    }
+                }
+                {
+                    @line = construct_line(one)
+                    parts = group.add(parts, line)
+                }
+            }
+        }
+        @joined = str.join(parts, ", ")
+        out "[{joined}]"
+    }
+
+    skill expected(value) {
+        pick {
+            (value.kind == json.JsonKind.STRING) {
+                @words = texts.utf8(value.string)
+                out quoted(words)
+            }
+            (value.kind == json.JsonKind.NUMBER) {
+                out number_text(value.number)
+            }
+            (value.kind == json.JsonKind.NULL) {
+                out "null"
+            }
+            (value.kind == json.JsonKind.ANSWER) {
+                (value.answer == yes) {
+                    out "true"
+                }
+                out "false"
+            }
+        }
+        @parts = []
+        drum (value.items) {
+            @one = group.get(value.items, beat)
+            @shown = expected(one)
+            parts = group.add(parts, shown)
+        }
+        @joined = str.join(parts, ", ")
+        out "[{joined}]"
+    }
+}

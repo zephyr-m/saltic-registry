@@ -1,0 +1,224 @@
+-- numeric — числа токенизатора CSS (CSS Syntax 3, редакция 2025): §4.3.3 «Consume a
+-- numeric token», §4.3.13 «Consume a number» (значение, флаг типа, знак). Значение — дробное core.fraction (50 значимых бит): s·(i + f·10⁻ᵈ)·10ᵗᵉ
+-- считается как целое N из цифр (до 17 цифр, дальше — только порядок) и порядок p:
+-- N·10ᵖ одним умножением или делением на точную степень десяти (до 10²¹ — без
+-- округления), так «0.079» и «+.79e-1» дают одно и то же дробное. За краем
+-- дробных — зажим: последнее дробное перед переполнением или ноль.
+--
+-- Numeric { classes, idents } — Points и Ident; input — tokenizer.stream.Stream:
+--     consume_numeric_token(input) -> Token: NUMBER, PERCENTAGE или DIMENSION
+--     consume_number(input) -> Token NUMBER: number, type_flag, sign, representation
+--         (исходная запись: number part и exponent part с «e»)
+--     interpreted(written) -> дробное: запись числа как десятичное число, со степенью
+--     digits_run(input, pieces) -> pieces и цифры, потреблённые подряд
+--     scaled(significand, power) -> significand·10^power дробным, с зажимом
+--     power_of_ten(count) -> 10^count дробным (count ≤ 21 — точно)
+-- SIGNIFICANT — сколько цифр копится в N; STEP — степень десяти за один шаг
+
+use core.str
+use core.num
+use core.group
+use core.fraction
+use registry.libraries.languages.style.css.token
+use registry.libraries.languages.style.css.tokenizer.points
+use registry.libraries.languages.style.css.tokenizer.ident
+
+SIGNIFICANT = 10000000000000000
+STEP = 21
+
+Numeric = Box {
+    classes = Points {},
+    idents = Ident {}
+
+    skill digits_run(input, pieces) {
+        @grown = pieces
+        drum (input.left()) {
+            @next = input.ahead(0)
+            (classes.digit(next) == no) {
+                leave
+            }
+            input.consumed()
+            @seen = input.current()
+            grown = group.add(grown, seen)
+        }
+        out grown
+    }
+
+    skill consume_number(input) {
+        @type_name = "integer"
+        @sign_character = ""
+        @pieces = []
+        @first = input.ahead(0)
+        ((first == points.PLUS) ○○ (first == points.HYPHEN)) {
+            input.consumed()
+            sign_character = input.current()
+            pieces = group.add(pieces, sign_character)
+        }
+        pieces = digits_run(input, pieces)
+        @dot = input.ahead(0)
+        @after_dot = input.ahead(1)
+        ((dot == points.FULL_STOP) ○ (classes.digit(after_dot) == yes)) {
+            input.consumed()
+            pieces = group.add(pieces, ".")
+            type_name = "number"
+            pieces = digits_run(input, pieces)
+        }
+        @mark = input.ahead(0)
+        @mark_sign = input.ahead(1)
+        @mark_digit = input.ahead(2)
+        @marked = ((mark == points.UPPER_E) ○○ (mark == points.LOWER_E))
+        @signed = ((mark_sign == points.PLUS) ○○ (mark_sign == points.HYPHEN))
+        @direct = (classes.digit(mark_sign) == yes)
+        @after_sign = ((signed == yes) ○ (classes.digit(mark_digit) == yes))
+        ((marked == yes) ○ ((direct == yes) ○○ (after_sign == yes))) {
+            input.consumed()
+            @letter_e = input.current()
+            pieces = group.add(pieces, letter_e)
+            (signed == yes) {
+                input.consumed()
+                @exponent_sign = input.current()
+                pieces = group.add(pieces, exponent_sign)
+            }
+            type_name = "number"
+            pieces = digits_run(input, pieces)
+        }
+        @repr = str.join(pieces, "")
+        @value = interpreted(repr)
+        out Token {
+            kind = token.Kind.NUMBER,
+            representation = repr,
+            number = value,
+            type_flag = type_name,
+            sign = sign_character
+        }
+    }
+
+    skill consume_numeric_token(input) {
+        @number_token = consume_number(input)
+        @first = input.ahead(0)
+        @second = input.ahead(1)
+        @third = input.ahead(2)
+        (classes.starts_ident(first, second, third) == yes) {
+            @unit_text = idents.consume_ident_sequence(input)
+            out Token {
+                kind = token.Kind.DIMENSION,
+                representation = number_token.representation,
+                number = number_token.number,
+                type_flag = number_token.type_flag,
+                sign = number_token.sign,
+                unit = unit_text
+            }
+        }
+        (first == points.PERCENT) {
+            input.consumed()
+            out Token {
+                kind = token.Kind.PERCENTAGE,
+                representation = number_token.representation,
+                number = number_token.number,
+                type_flag = number_token.type_flag,
+                sign = number_token.sign
+            }
+        }
+        out number_token
+    }
+
+    skill interpreted(written) {
+        @at = 0
+        @size = str.bytes(written)
+        @negative = no
+        @first = str.get(written, 0)
+        ((first == "+") ○○ (first == "-")) {
+            negative = (first == "-")
+            at = 1
+        }
+        @significand = 0
+        @power = 0
+        @fractional = no
+        @exponent = 0
+        @exponent_negative = no
+        @in_exponent = no
+        drum (size - at) {
+            @code = str.byte(written, at + beat)
+            pick {
+                (code == points.FULL_STOP) {
+                    fractional = yes
+                }
+                ((code == points.UPPER_E) ○○ (code == points.LOWER_E)) {
+                    in_exponent = yes
+                }
+                (code == points.HYPHEN) {
+                    exponent_negative = yes
+                }
+                (code == points.PLUS) {
+                    exponent_negative = no
+                }
+                (in_exponent == yes) {
+                    (exponent < 1000000) {
+                        exponent = exponent * 10 + (code - 48)
+                    }
+                }
+                (significand < SIGNIFICANT) {
+                    significand = significand * 10 + (code - 48)
+                    (fractional == yes) {
+                        power = power - 1
+                    }
+                }
+                (fractional == no) {
+                    power = power + 1
+                }
+            }
+        }
+        (exponent_negative == yes) {
+            exponent = 0 - exponent
+        }
+        @magnitude = scaled(significand, power + exponent)
+        (negative == yes) {
+            out 0.0 - magnitude
+        }
+        out magnitude
+    }
+
+    skill power_of_ten(count) {
+        @made = 1.0
+        drum (count) {
+            made = made * 10.0
+        }
+        out made
+    }
+
+    skill scaled(significand, power) {
+        (significand == 0) {
+            out 0.0
+        }
+        @made = fraction.from(significand)
+        @left = power
+        always {
+            (left == 0) {
+                leave
+            }
+            @chunk = left
+            (chunk > STEP) {
+                chunk = STEP
+            }
+            (chunk < 0 - STEP) {
+                chunk = 0 - STEP
+            }
+            (chunk > 0) {
+                @factor = power_of_ten(chunk)
+                @grown = made * factor rescue |err| {
+                    out made
+                }
+                made = grown
+            }
+            (chunk < 0) {
+                @divisor = power_of_ten(0 - chunk)
+                @shrunk = made / divisor rescue |err| {
+                    out 0.0
+                }
+                made = shrunk
+            }
+            left = left - chunk
+        }
+        out made
+    }
+}

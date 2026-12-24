@@ -1,0 +1,210 @@
+-- parser — свои проверки разбора CSS без css-parsing-tests (редакция 2025): каждая
+-- точка входа §5.4, вложенные правила (& b, @media внутри правила, объявления после
+-- вложенного правила — nested declarations rule), «a:hover {…}» внутри блока как
+-- правило, custom property и его original text, подделка под custom property,
+-- дескриптор unicode-range, ошибки синтаксиса точек входа. Ожидания — руками.
+--
+-- Checks { reader, lines } — Css и Listing; text — строка CSS. Своя короткая запись
+-- дерева (тесты css-parsing-tests его не видят): Q(прелюдия){…} — qualified rule,
+-- @имя(прелюдия){…} или @имя(прелюдия); — at-rule, имя=значение[!] — объявление,
+-- N{…} — nested declarations rule, D{…} — список объявлений, × — INVALID:
+--     sheet / blocks / declared(text) -> дерево parse a stylesheet, parse a block's
+--         contents, parse a list of declarations
+--     single_rule / single_declaration / single_value(text) -> дерево (значение —
+--         в записи conformance/listing) или имя ошибки Saltic
+--     original_of(text) -> original text объявления
+--     values_of(text) -> компоненты в записи listing; commas(text) -> группы через « | »
+--     plain(items) -> компоненты коротко, как в тексте; tree(item) / trees(items) ->
+--         конструкция / конструкции своей записью
+-- program() -> none; TestsFailed
+
+use core.str
+use core.group
+use craft.mantis
+use registry.libraries.languages.style.css
+use registry.libraries.languages.style.css.token
+use registry.libraries.languages.style.css.component
+use registry.libraries.languages.style.css.construct
+use registry.libraries.languages.style.css.conformance.listing
+
+Checks = Box {
+    reader = Css {},
+    lines = Listing {}
+
+    skill plain(items) {
+        @parts = []
+        drum (items) {
+            @one = group.get(items, beat)
+            @inner = one.token
+            @written = inner.value
+            pick {
+                (one.shape == component.Shape.FUNCTION) {
+                    @inside = plain(one.items)
+                    written = "{inner.value}({inside})"
+                }
+                (one.shape == component.Shape.BLOCK) {
+                    @inside = plain(one.items)
+                    written = "\{{inside}\}"
+                }
+                (inner.kind == token.Kind.WHITESPACE) {
+                    written = " "
+                }
+                (inner.kind == token.Kind.COLON) {
+                    written = ":"
+                }
+                (inner.kind == token.Kind.COMMA) {
+                    written = ","
+                }
+                (inner.kind == token.Kind.RIGHT_CURLY) {
+                    written = "\}"
+                }
+                (inner.kind == token.Kind.NUMBER) {
+                    written = inner.representation
+                }
+                (inner.kind == token.Kind.UNICODE_RANGE) {
+                    written = "U+{inner.range_start}-{inner.range_end}"
+                }
+            }
+            parts = group.add(parts, written)
+        }
+        out str.join(parts, "")
+    }
+
+    skill trees(items) {
+        @parts = []
+        drum (items) {
+            @one = group.get(items, beat)
+            @shown = tree(one)
+            parts = group.add(parts, shown)
+        }
+        out str.join(parts, ", ")
+    }
+
+    skill tree(item) {
+        @prelude = plain(item.prelude)
+        @declared = trees(item.declarations)
+        @children = trees(item.child_rules)
+        pick {
+            (item.form == construct.Form.QUALIFIED_RULE) {
+                @both = [declared, children]
+                @filled = group.without(both, "")
+                @inside = str.join(filled, ", ")
+                out "Q({prelude})\{{inside}\}"
+            }
+            (item.form == construct.Form.AT_RULE) {
+                (item.has_block == no) {
+                    out "@{item.name}({prelude});"
+                }
+                out "@{item.name}({prelude})\{{children}\}"
+            }
+            (item.form == construct.Form.DECLARATION) {
+                @value = plain(item.value)
+                @mark = ""
+                (item.important == yes) {
+                    mark = "!"
+                }
+                out "{item.name}={value}{mark}"
+            }
+            (item.form == construct.Form.NESTED_DECLARATIONS) {
+                out "N\{{declared}\}"
+            }
+            (item.form == construct.Form.DECLARATIONS) {
+                out "D\{{declared}\}"
+            }
+        }
+        out "×"
+    }
+
+    skill sheet(text) {
+        @made = reader.parse_stylesheet(text)
+        out trees(made)
+    }
+
+    skill blocks(text) {
+        @made = reader.parse_blocks_contents(text)
+        out trees(made)
+    }
+
+    skill declared(text) {
+        @made = reader.parse_list_of_declarations(text)
+        out trees(made)
+    }
+
+    skill single_rule(text) {
+        @made = reader.parse_rule(text) rescue |err| {
+            out "{err}"
+        }
+        out tree(made)
+    }
+
+    skill single_declaration(text) {
+        @made = reader.parse_declaration(text) rescue |err| {
+            out "{err}"
+        }
+        out tree(made)
+    }
+
+    skill original_of(text) {
+        @made = reader.parse_declaration(text)
+        out made.original_text
+    }
+
+    skill single_value(text) {
+        @made = reader.parse_component_value(text) rescue |err| {
+            out "{err}"
+        }
+        @shown = lines.component_lines(made)
+        out str.join(shown, ", ")
+    }
+
+    skill values_of(text) {
+        @made = reader.parse_list_of_component_values(text)
+        out lines.component_list(made)
+    }
+
+    skill commas(text) {
+        @made = reader.parse_comma_separated_list_of_component_values(text)
+        @parts = []
+        drum (made) {
+            @one = group.get(made, beat)
+            @line = lines.component_list(one)
+            parts = group.add(parts, line)
+        }
+        out str.join(parts, " | ")
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @kit = Checks {}
+    exam.equal("вложенное правило &", kit.sheet("a \{ color: red; & b \{ color: blue \} \}"), "Q(a )\{color=red, Q(& b )\{color=blue\}\}")
+    exam.equal("@media внутри правила", kit.sheet("a \{ color: red; @media print \{ color: blue \} \}"), "Q(a )\{color=red, @media( print )\{D\{color=blue\}\}\}")
+    exam.equal("объявления после вложенного правила", kit.sheet("a \{ b: 1; & c \{\} d: 2 \}"), "Q(a )\{b=1, Q(& c )\{\}, N\{d=2\}\}")
+    exam.equal("div:hover внутри блока — правило", kit.sheet("a \{ div:hover \{ x: y \} \}"), "Q(a )\{Q(div:hover )\{x=y\}\}")
+    exam.equal("правило без закрывающей скобки", kit.sheet("a \{ b: c"), "Q(a )\{b=c\}")
+    exam.equal("stylesheet: CDO и CDC пропущены", kit.sheet("<!-- a\{\} -->"), "Q(a)\{\}")
+    exam.equal("закрывающая скобка верхнего уровня — в прелюдии", kit.sheet("\} a \{\}"), "Q(\} a )\{\}")
+    exam.equal("подделка под custom property", kit.sheet("--x:hover \{ a: b \} c \{\}"), "×, Q(c )\{\}")
+    exam.equal("правило без блока", kit.sheet("a b"), "×")
+    exam.equal("at-правила", kit.sheet("@import 'x'; @page \{ margin: 0 \}"), "@import( x);, @page( )\{D\{margin=0\}\}")
+    exam.equal("block's contents: порядок сохранён", kit.blocks("a:b; c \{d:e\} f:g"), "D\{a=b\}, Q(c )\{d=e\}, D\{f=g\}")
+    exam.equal("block's contents: блок рядом с другим — не объявление", kit.blocks("x: a \{\}; y: z"), "Q(x: a )\{\}, D\{y=z\}")
+    exam.equal("list of declarations: at-правила отброшены", kit.declared("a:b; @x \{\}; c:d !IMPORTANT"), "a=b, c=d!")
+    exam.equal("list of declarations: не объявление", kit.declared("1px; a:b"), "×, a=b")
+    exam.equal("custom property: блок в значении", kit.single_declaration("--x: \{ b \} c"), "--x=\{ b \} c")
+    exam.equal("custom property: original text", kit.original_of("--x:  a  /* c */ b  "), "a  /* c */ b")
+    exam.equal("unicode-range — заново с «unicode ranges allowed»", kit.single_declaration("unicode-range: U+0-7F, u+4??"), "unicode-range=U+0-127, U+1024-1279")
+    exam.equal("rule: пусто", kit.single_rule(" /**/ "), "EmptyInput")
+    exam.equal("rule: без блока", kit.single_rule("a"), "InvalidSyntax")
+    exam.equal("rule: лишнее", kit.single_rule("a\{\} b\{\}"), "ExtraInput")
+    exam.equal("rule: at-правило", kit.single_rule("  @x;  "), "@x();")
+    exam.equal("declaration", kit.single_declaration("  a : b  "), "a=b")
+    exam.equal("declaration: лишнее после «;»", kit.single_declaration("a: b;"), "ExtraInput")
+    exam.equal("declaration: без двоеточия", kit.single_declaration("a b"), "InvalidSyntax")
+    exam.equal("declaration: пусто", kit.single_declaration(" "), "EmptyInput")
+    exam.equal("component value", kit.single_value("  (a) "), "[\"()\", [\"ident\", \"a\"]]")
+    exam.equal("component value: лишнее", kit.single_value("a b"), "ExtraInput")
+    exam.equal("функции и лишняя скобка", kit.values_of("f(g(1)) \}"), "[[\"function\", \"f\", [\"function\", \"g\", [\"number\", \"1\", 1.0, \"integer\"]]], \" \", [\"error\", \"\}\"]]")
+    exam.equal("comma-separated", kit.commas("a, b c,,d"), "[[\"ident\", \"a\"]] | [\" \", [\"ident\", \"b\"], \" \", [\"ident\", \"c\"]] | [] | [[\"ident\", \"d\"]]")
+    out exam.done()
+}

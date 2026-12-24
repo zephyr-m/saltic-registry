@@ -1,0 +1,210 @@
+-- ident — имена и url токенизатора CSS (CSS Syntax 3, редакция 2025): §4.3.4
+-- «Consume an ident-like token», §4.3.6 «Consume a url token», §4.3.7 «Consume an
+-- escaped code point», §4.3.12 «Consume an ident sequence», §4.3.15 «Consume the
+-- remnants of a bad url». Каждый навык — один алгоритм спецификации, пункты в том
+-- же порядке. «ASCII case-insensitive» для «url» — str.lower: он трогает только
+-- латиницу и кириллицу, а кириллица в «url» не превратится.
+--
+-- Ident { classes } — у всех навыков input — tokenizer.stream.Stream:
+--     consume_ident_like_token(input) -> Token: IDENT, FUNCTION, URL или BAD_URL
+--     consume_url_token(input) -> Token: URL или BAD_URL («url(» уже потреблён)
+--     consume_escaped_code_point(input) -> код точки («\» уже потреблён)
+--     consume_ident_sequence(input) -> строка
+--     consume_remnants_of_bad_url(input) — до «)» или EOF
+--     whitespace_run(input) — «consume as much whitespace as possible»
+--     bad_url(input, code) -> Token BAD_URL: ошибка code и остатки плохого url
+
+use core.str
+use core.num
+use core.group
+use registry.libraries.languages.style.css.token
+use registry.libraries.languages.style.css.tokenizer.points
+
+Ident = Box {
+    classes = Points {}
+
+    skill whitespace_run(input) {
+        always {
+            @next = input.ahead(0)
+            (classes.whitespace(next) == no) {
+                leave
+            }
+            input.consumed()
+        }
+        out none
+    }
+
+    skill consume_escaped_code_point(input) {
+        @c = input.consumed()
+        (classes.hex(c) == yes) {
+            @digits = input.current()
+            drum (5) {
+                @next = input.ahead(0)
+                (classes.hex(next) == no) {
+                    leave
+                }
+                input.consumed()
+                @more = input.current()
+                digits = "{digits}{more}"
+            }
+            @after = input.ahead(0)
+            (classes.whitespace(after) == yes) {
+                input.consumed()
+            }
+            @number = num.from_hex(digits)
+            @surrogate = ((number >= 55296) ○ (number <= 57343))
+            (((number == 0) ○○ (surrogate == yes)) ○○ (number > points.MAXIMUM)) {
+                out points.REPLACEMENT
+            }
+            out number
+        }
+        (c == points.EOF) {
+            input.erred("eof-in-escape")
+            out points.REPLACEMENT
+        }
+        out c
+    }
+
+    skill consume_ident_sequence(input) {
+        @pieces = []
+        drum (input.left()) {
+            @c = input.consumed()
+            @next = input.ahead(0)
+            pick {
+                (classes.ident(c) == yes) {
+                    @seen = input.current()
+                    pieces = group.add(pieces, seen)
+                }
+                (classes.valid_escape(c, next) == yes) {
+                    @escaped = consume_escaped_code_point(input)
+                    @written = str.from_code(escaped)
+                    pieces = group.add(pieces, written)
+                }
+                {
+                    input.reconsumed()
+                    leave
+                }
+            }
+        }
+        out str.join(pieces, "")
+    }
+
+    skill consume_ident_like_token(input) {
+        @string = consume_ident_sequence(input)
+        @lowered = str.lower(string)
+        @opened = (input.ahead(0) == points.LEFT_PAREN)
+        ((lowered == "url") ○ (opened == yes)) {
+            input.consumed()
+            always {
+                @one = input.ahead(0)
+                @two = input.ahead(1)
+                @doubled = ((classes.whitespace(one) == yes) ○ (classes.whitespace(two) == yes))
+                (doubled == no) {
+                    leave
+                }
+                input.consumed()
+            }
+            @first = input.ahead(0)
+            @second = input.ahead(1)
+            @quote_first = ((first == points.QUOTATION) ○○ (first == points.APOSTROPHE))
+            @quote_second = ((second == points.QUOTATION) ○○ (second == points.APOSTROPHE))
+            @spaced_quote = ((classes.whitespace(first) == yes) ○ (quote_second == yes))
+            ((quote_first == yes) ○○ (spaced_quote == yes)) {
+                out Token {
+                    kind = token.Kind.FUNCTION,
+                    value = string
+                }
+            }
+            out consume_url_token(input)
+        }
+        (opened == yes) {
+            input.consumed()
+            out Token {
+                kind = token.Kind.FUNCTION,
+                value = string
+            }
+        }
+        out Token {
+            kind = token.Kind.IDENT,
+            value = string
+        }
+    }
+
+    skill bad_url(input, code) {
+        (str.bytes(code) > 0) {
+            input.erred(code)
+        }
+        consume_remnants_of_bad_url(input)
+        out Token {
+            kind = token.Kind.BAD_URL
+        }
+    }
+
+    skill consume_url_token(input) {
+        @pieces = []
+        whitespace_run(input)
+        drum (input.left()) {
+            @c = input.consumed()
+            @next = input.ahead(0)
+            @quoted = (((c == points.QUOTATION) ○○ (c == points.APOSTROPHE)) ○○ (c == points.LEFT_PAREN))
+            pick {
+                (c == points.RIGHT_PAREN) {
+                    leave
+                }
+                (c == points.EOF) {
+                    input.erred("eof-in-url")
+                    leave
+                }
+                (classes.whitespace(c) == yes) {
+                    whitespace_run(input)
+                    @after = input.ahead(0)
+                    @closed = ((after == points.RIGHT_PAREN) ○○ (after == points.EOF))
+                    (closed == no) {
+                        out bad_url(input, "")
+                    }
+                    input.consumed()
+                    (after == points.EOF) {
+                        input.erred("eof-in-url")
+                    }
+                    leave
+                }
+                ((quoted == yes) ○○ (classes.non_printable(c) == yes)) {
+                    out bad_url(input, "bad-url")
+                }
+                (c == points.REVERSE_SOLIDUS) {
+                    (classes.valid_escape(c, next) == no) {
+                        out bad_url(input, "bad-url")
+                    }
+                    @escaped = consume_escaped_code_point(input)
+                    @written = str.from_code(escaped)
+                    pieces = group.add(pieces, written)
+                }
+                {
+                    @seen = input.current()
+                    pieces = group.add(pieces, seen)
+                }
+            }
+        }
+        @value_text = str.join(pieces, "")
+        out Token {
+            kind = token.Kind.URL,
+            value = value_text
+        }
+    }
+
+    skill consume_remnants_of_bad_url(input) {
+        always {
+            @c = input.consumed()
+            @next = input.ahead(0)
+            pick {
+                ((c == points.RIGHT_PAREN) ○○ (c == points.EOF)) {
+                    leave
+                }
+                (classes.valid_escape(c, next) == yes) {
+                    consume_escaped_code_point(input)
+                }
+            }
+        }
+        out none
+    }
+}

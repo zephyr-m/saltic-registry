@@ -1,0 +1,106 @@
+-- stream — входной поток токенизатора CSS (CSS Syntax 3, редакция 2025, §3.3, §4.2):
+-- точки после фильтра (CR, FF и CR LF → LF; NULL и суррогаты → U+FFFD), «следующая» и
+-- «текущая» точка, повторное потребление (reconsume) и взгляд вперёд. Текст —
+-- UTF-8; одинокий суррогат приходит трёхбайтовым (WTF-8) и узнаётся по коду.
+-- Ошибки разбора токенизатора копятся здесь до конца токена: Tokenizer отдаёт их
+-- токену (token.Token.problems).
+--
+-- Stream { codes, letters, at, problems } — коды точек и они же строками; место
+--     следующей точки; ошибки текущего токена
+--     loaded(text) — новый текст через фильтр §3.3, место — начало
+--     consumed() -> код следующей точки (EOF — -1), место — дальше
+--     reconsumed() — следующий consumed отдаст текущую точку ещё раз
+--     ahead(offset) -> код точки offset после следующей (0 — следующая, -1 —
+--         текущая); за краем — EOF
+--     current() -> текущая точка строкой; left() -> сколько точек осталось и EOF —
+--         предел циклов «repeatedly consume» (каждый оборот потребляет точку)
+--     place() -> место следующей точки (не дальше конца) — для мест токенов
+--     erred(code) — ошибка разбора с кодом; taken() -> накопленные коды, их больше нет
+
+use core.str
+use core.group
+use registry.libraries.languages.style.css.tokenizer.points
+
+Stream = Box {
+    codes = [],
+    letters = [],
+    at = 0,
+    problems = []
+
+    skill loaded(text) {
+        @paired = str.replaced(text, "\r\n", "\n")
+        @returned = str.replaced(paired, "\r", "\n")
+        @form_feed = str.from_code(12)
+        @fed = str.replaced(returned, form_feed, "\n")
+        @split = str.letters(fed)
+        @filtered_codes = []
+        @filtered_letters = []
+        @replacement = str.from_code(points.REPLACEMENT)
+        drum (split) {
+            @one = group.get(split, beat)
+            @code = str.code_of(one)
+            @surrogate = ((code >= 55296) ○ (code <= 57343))
+            ((code == 0) ○○ (surrogate == yes)) {
+                code = points.REPLACEMENT
+                one = replacement
+            }
+            filtered_codes = group.add(filtered_codes, code)
+            filtered_letters = group.add(filtered_letters, one)
+        }
+        codes = filtered_codes
+        letters = filtered_letters
+        at = 0
+        problems = []
+        out none
+    }
+
+    skill ahead(offset) {
+        @place = at + offset
+        ((place < 0) ○○ (place >= group.count(codes))) {
+            out points.EOF
+        }
+        out group.get(codes, place)
+    }
+
+    skill consumed() {
+        @code = ahead(0)
+        at = at + 1
+        out code
+    }
+
+    skill reconsumed() {
+        at = at - 1
+        out none
+    }
+
+    skill current() {
+        out group.get(letters, at - 1)
+    }
+
+    skill place() {
+        @count = group.count(codes)
+        (at > count) {
+            out count
+        }
+        out at
+    }
+
+    skill left() {
+        @remaining = group.count(codes) - at
+        (remaining < 0) {
+            out 1
+        }
+        out remaining + 1
+    }
+
+    skill erred(code) {
+        problems = group.add(problems, code)
+        out none
+    }
+
+    skill taken() {
+        @seen = problems
+        problems = []
+        out seen
+    }
+}

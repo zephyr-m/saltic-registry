@@ -1,0 +1,77 @@
+-- ranges — unicode-range токенизатора CSS (CSS Syntax 3, редакция 2025): §4.3.11
+-- «Check if three code points would start a unicode-range» и §4.3.14 «Consume a
+-- unicode-range token». Такой токен рождается только при «unicode ranges allowed»
+-- — когда разбор заново токенизирует значение дескриптора unicode-range (§5.5.11).
+--
+-- Ranges { classes } — Points; input — tokenizer.stream.Stream:
+--     starts_unicode_range(first, second, third) -> yes, если начнут unicode-range
+--     consume_unicode_range_token(input) -> Token UNICODE_RANGE: range_start,
+--         range_end («U+» — следующие)
+--     hex_run(input, digits, limit) -> digits и hex-цифры подряд, всего не больше limit
+
+use core.str
+use core.num
+use registry.libraries.languages.style.css.token
+use registry.libraries.languages.style.css.tokenizer.points
+
+Ranges = Box {
+    classes = Points {}
+
+    skill starts_unicode_range(first, second, third) {
+        @u_letter = ((first == points.UPPER_U) ○○ (first == points.LOWER_U))
+        @digit_or_mark = ((third == points.QUESTION) ○○ (classes.hex(third) == yes))
+        out (((u_letter == yes) ○ (second == points.PLUS)) ○ (digit_or_mark == yes))
+    }
+
+    skill hex_run(input, digits, limit) {
+        @grown = digits
+        drum (limit) {
+            @next = input.ahead(0)
+            ((classes.hex(next) == no) ○○ (str.bytes(grown) >= limit)) {
+                leave
+            }
+            input.consumed()
+            @seen = input.current()
+            grown = "{grown}{seen}"
+        }
+        out grown
+    }
+
+    skill consume_unicode_range_token(input) {
+        input.consumed()
+        input.consumed()
+        @first_segment = hex_run(input, "", 6)
+        drum (6) {
+            @next = input.ahead(0)
+            ((next == points.QUESTION) ○ (str.bytes(first_segment) < 6)) {
+                input.consumed()
+                first_segment = "{first_segment}?"
+            }
+        }
+        (str.contains(first_segment, "?") == yes) {
+            @low = str.replaced(first_segment, "?", "0")
+            @high = str.replaced(first_segment, "?", "F")
+            @low_point = num.from_hex(low)
+            @high_point = num.from_hex(high)
+            out Token {
+                kind = token.Kind.UNICODE_RANGE,
+                range_start = low_point,
+                range_end = high_point
+            }
+        }
+        @start_of_range = num.from_hex(first_segment)
+        @end_of_range = start_of_range
+        @dash = input.ahead(0)
+        @after = input.ahead(1)
+        ((dash == points.HYPHEN) ○ (classes.hex(after) == yes)) {
+            input.consumed()
+            @second_segment = hex_run(input, "", 6)
+            end_of_range = num.from_hex(second_segment)
+        }
+        out Token {
+            kind = token.Kind.UNICODE_RANGE,
+            range_start = start_of_range,
+            range_end = end_of_range
+        }
+    }
+}

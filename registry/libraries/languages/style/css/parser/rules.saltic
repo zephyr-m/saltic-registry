@@ -1,0 +1,283 @@
+-- rules — правила разбора CSS (CSS Syntax 3, редакция 2025): §5.5.1 «Consume a
+-- stylesheet's contents», §5.5.2 «Consume an at-rule», §5.5.3 «Consume a qualified
+-- rule», §5.5.4 «Consume a block», §5.5.5 «Consume a block's contents» — вложенные
+-- правила, объявления и правила вперемешку, nested declarations rule. Пункты
+-- «process» в том же порядке. Проверок «valid in the current context» на уровне
+-- синтаксиса нет — годно всё, поэтому «invalid rule error» не возникает. Где
+-- спецификация отбрасывает конструкцию («return nothing»), в списке — Form.INVALID
+-- (в содержимом блока — среди объявлений, список объявлений он не создаёт).
+-- Дефект спецификации: §5.5.5 на EOF и «}» отдаёт rules, теряя последние decls —
+-- здесь они дописываются (иначе «a { color: red }» без объявлений; так у браузеров).
+--
+-- Rules { declarations, values } — parser.declarations и parser.values; input —
+--     parser.cursor.Cursor; nested — флаг nested §5.5; stop — вид стоп-токена или
+--     END_OF_FILE, если его нет:
+--     consume_stylesheets_contents(input) -> группа Construct
+--     consume_at_rule(input, nested) -> Construct AT_RULE (at-keyword — следующий)
+--     consume_qualified_rule(input, stop, nested) -> Construct QUALIFIED_RULE или INVALID
+--     consume_block(input) -> Opened: содержимое блока и его исходный текст
+--     consume_blocks_contents(input) -> группа Construct: правила и DECLARATIONS
+--     flushed(found, decls) -> found и decls: списком DECLARATIONS, если в decls есть
+--         объявление, иначе — отметки INVALID поодиночке
+--     custom_lookalike(prelude) -> yes, если прелюдия — «--имя:» (custom property)
+--     settled(prelude, opened) -> QUALIFIED_RULE: declarations и child_rules по §5.5.3
+-- Opened { contents, text } — что отдаёт consume_block
+
+use core.str
+use core.group
+use registry.libraries.languages.style.css.token
+use registry.libraries.languages.style.css.construct
+use registry.libraries.languages.style.css.parser.declarations
+use registry.libraries.languages.style.css.parser.values
+
+Opened = Box {
+    contents = [],
+    text = ""
+}
+
+Rules = Box {
+    declarations = Declarations {},
+    values = Values {}
+
+    skill consume_stylesheets_contents(input) {
+        @found = []
+        drum (input.left()) {
+            @next = input.next()
+            (next.is(token.Kind.END_OF_FILE) == yes) {
+                leave
+            }
+            @markup = ((next.is(token.Kind.CDO) == yes) ○○ (next.is(token.Kind.CDC) == yes))
+            @dropped = ((next.is(token.Kind.WHITESPACE) == yes) ○○ (markup == yes))
+            pick {
+                (dropped == yes) {
+                    input.discard()
+                }
+                (next.is(token.Kind.AT_KEYWORD) == yes) {
+                    @rule = consume_at_rule(input, no)
+                    found = group.add(found, rule)
+                }
+                {
+                    @rule = consume_qualified_rule(input, token.Kind.END_OF_FILE, no)
+                    found = group.add(found, rule)
+                }
+            }
+        }
+        out found
+    }
+
+    skill consume_at_rule(input, nested) {
+        @keyword = input.consumed()
+        @keyword_token = keyword.token
+        @prelude = []
+        @children = []
+        @text = ""
+        @has_block = no
+        drum (input.left()) {
+            @next = input.next()
+            @ended = ((next.is(token.Kind.SEMICOLON) == yes) ○○ (next.is(token.Kind.END_OF_FILE) == yes))
+            @closing = next.is(token.Kind.RIGHT_CURLY)
+            pick {
+                (ended == yes) {
+                    input.discard()
+                    leave
+                }
+                ((closing == yes) ○ (nested == yes)) {
+                    leave
+                }
+                (closing == yes) {
+                    @stray = input.consumed()
+                    prelude = group.add(prelude, stray)
+                }
+                (next.is(token.Kind.LEFT_CURLY) == yes) {
+                    @opened = consume_block(input)
+                    children = opened.contents
+                    text = opened.text
+                    has_block = yes
+                    leave
+                }
+                {
+                    @one = values.consume_component_value(input)
+                    prelude = group.add(prelude, one)
+                }
+            }
+        }
+        out Construct {
+            form = construct.Form.AT_RULE,
+            name = keyword_token.value,
+            prelude = prelude,
+            has_block = has_block,
+            child_rules = children,
+            block_text = text
+        }
+    }
+
+    skill custom_lookalike(prelude) {
+        @seen = []
+        drum (prelude) {
+            @one = group.get(prelude, beat)
+            ((one.is(token.Kind.WHITESPACE) == no) ○ (group.count(seen) < 2)) {
+                seen = group.add(seen, one)
+            }
+        }
+        (group.count(seen) < 2) {
+            out no
+        }
+        @first = group.get(seen, 0)
+        @second = group.get(seen, 1)
+        @first_token = first.token
+        @dashed = ((first.is(token.Kind.IDENT) == yes) ○ (str.starts_with(first_token.value, "--") == yes))
+        out ((dashed == yes) ○ (second.is(token.Kind.COLON) == yes))
+    }
+
+    skill settled(prelude, opened) {
+        @contents = opened.contents
+        @rest = contents
+        @own = []
+        (group.count(contents) > 0) {
+            @head = group.get(contents, 0)
+            (head.form == construct.Form.DECLARATIONS) {
+                own = head.declarations
+                rest = group.slice(contents, 1, group.count(contents))
+            }
+        }
+        @children = []
+        drum (rest) {
+            @child = group.get(rest, beat)
+            (child.form == construct.Form.DECLARATIONS) {
+                child = Construct {
+                    form = construct.Form.NESTED_DECLARATIONS,
+                    declarations = child.declarations
+                }
+            }
+            children = group.add(children, child)
+        }
+        out Construct {
+            form = construct.Form.QUALIFIED_RULE,
+            prelude = prelude,
+            has_block = yes,
+            declarations = own,
+            child_rules = children,
+            block_text = opened.text
+        }
+    }
+
+    skill consume_qualified_rule(input, stop, nested) {
+        @prelude = []
+        drum (input.left()) {
+            @next = input.next()
+            @closing = next.is(token.Kind.RIGHT_CURLY)
+            pick {
+                ((next.is(token.Kind.END_OF_FILE) == yes) ○○ (next.is(stop) == yes)) {
+                    leave
+                }
+                ((closing == yes) ○ (nested == yes)) {
+                    leave
+                }
+                (closing == yes) {
+                    @stray = input.consumed()
+                    prelude = group.add(prelude, stray)
+                }
+                (next.is(token.Kind.LEFT_CURLY) == yes) {
+                    (custom_lookalike(prelude) == yes) {
+                        pick {
+                            (nested == yes) {
+                                declarations.consume_remnants_of_bad_declaration(input, yes)
+                            }
+                            {
+                                consume_block(input)
+                            }
+                        }
+                        leave
+                    }
+                    @opened = consume_block(input)
+                    out settled(prelude, opened)
+                }
+                {
+                    @one = values.consume_component_value(input)
+                    prelude = group.add(prelude, one)
+                }
+            }
+        }
+        out Construct {}
+    }
+
+    skill consume_block(input) {
+        @opener = input.next()
+        input.discard()
+        @contents = consume_blocks_contents(input)
+        @closer = input.next()
+        @text = input.segment(opener.end, closer.start)
+        input.discard()
+        out Opened {
+            contents = contents,
+            text = text
+        }
+    }
+
+    skill flushed(found, decls) {
+        @real = no
+        drum (decls) {
+            @one = group.get(decls, beat)
+            (one.form == construct.Form.DECLARATION) {
+                real = yes
+            }
+        }
+        (real == yes) {
+            @listed = Construct {
+                form = construct.Form.DECLARATIONS,
+                declarations = decls
+            }
+            out group.add(found, listed)
+        }
+        out group.concat(found, decls)
+    }
+
+    skill consume_blocks_contents(input) {
+        @found = []
+        @decls = []
+        drum (input.left()) {
+            @next = input.next()
+            @ended = ((next.is(token.Kind.END_OF_FILE) == yes) ○○ (next.is(token.Kind.RIGHT_CURLY) == yes))
+            (ended == yes) {
+                leave
+            }
+            @quiet = ((next.is(token.Kind.WHITESPACE) == yes) ○○ (next.is(token.Kind.SEMICOLON) == yes))
+            pick {
+                (quiet == yes) {
+                    input.discard()
+                }
+                (next.is(token.Kind.AT_KEYWORD) == yes) {
+                    found = flushed(found, decls)
+                    decls = []
+                    @rule = consume_at_rule(input, yes)
+                    found = group.add(found, rule)
+                }
+                {
+                    input.mark()
+                    @declared = declarations.consume_declaration(input, yes)
+                    pick {
+                        (declared.form == construct.Form.DECLARATION) {
+                            decls = group.add(decls, declared)
+                            input.discard_mark()
+                        }
+                        {
+                            input.restore_mark()
+                            @rule = consume_qualified_rule(input, token.Kind.SEMICOLON, yes)
+                            pick {
+                                (rule.form == construct.Form.INVALID) {
+                                    decls = group.add(decls, rule)
+                                }
+                                {
+                                    found = flushed(found, decls)
+                                    decls = []
+                                    found = group.add(found, rule)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out flushed(found, decls)
+    }
+}

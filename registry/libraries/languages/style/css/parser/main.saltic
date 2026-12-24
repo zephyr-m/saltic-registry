@@ -1,0 +1,162 @@
+-- parser — разбор CSS по CSS Syntax 3 (редакция 2025, §5; где ED drafts.csswg.org
+-- расходится с TR — по ED): точки входа §5.4 — здесь, алгоритмы §5.5 один в один —
+-- у детей с теми же именами: правила и блоки — rules, объявления — declarations,
+-- компоненты — values, поток токенов (§5.3) — cursor. Вход — текст: «normalize into
+-- a token stream» — фильтр §3.3 и токенизатор. «Return a syntax error» — ошибка
+-- Saltic с причиной: EmptyInput (на входе только пробелы и комментарии),
+-- InvalidSyntax (конструкция отброшена), ExtraInput (после неё что-то осталось).
+--
+-- Parser { rules, declarations, values }; text — строка CSS:
+--     parse_stylesheet(text) -> группа construct.Construct (§5.4.3)
+--     parse_stylesheets_contents(text) -> группа Construct (§5.4.4)
+--     parse_list_of_declarations(text) -> группа Construct DECLARATION (§5.4.5 ED;
+--         at-правила потребляются и отбрасываются)
+--     parse_blocks_contents(text) -> группа Construct: правила и DECLARATIONS (§5.4.5
+--         TR; в ED её убрали как точку входа — нужна грамматикам §7 и мерилу)
+--     parse_rule(text) -> Construct (§5.4.6); EmptyInput, InvalidSyntax, ExtraInput
+--     parse_declaration(text) -> Construct (§5.4.7 ED); EmptyInput, InvalidSyntax,
+--         ExtraInput
+--     parse_component_value(text) -> component.Component (§5.4.8); EmptyInput,
+--         ExtraInput
+--     parse_list_of_component_values(text) -> группа Component (§5.4.9)
+--     parse_comma_separated_list_of_component_values(text) -> группа групп
+--         Component (§5.4.10)
+--     normalized(text) -> parser.cursor.Cursor над токенами текста
+-- Нет: «parse something according to a CSS grammar» (§5.4.1–5.4.2) — грамматик
+-- свойств в этом этапе нет; входа из байтов (§3.2, кодировки) — текст уже UTF-8
+
+use core.group
+use registry.libraries.languages.style.css.token
+use registry.libraries.languages.style.css.construct
+use registry.libraries.languages.style.css.parser.cursor
+use registry.libraries.languages.style.css.parser.rules
+use registry.libraries.languages.style.css.parser.declarations
+use registry.libraries.languages.style.css.parser.values
+
+Parser = Box {
+    rules = Rules {},
+    declarations = Declarations {},
+    values = Values {}
+
+    skill normalized(text) {
+        @input = Cursor {}
+        input.normalize(text, no)
+        out input
+    }
+
+    skill parse_stylesheet(text) {
+        @input = normalized(text)
+        out rules.consume_stylesheets_contents(input)
+    }
+
+    skill parse_stylesheets_contents(text) {
+        @input = normalized(text)
+        out rules.consume_stylesheets_contents(input)
+    }
+
+    skill parse_list_of_declarations(text) {
+        @input = normalized(text)
+        @decls = []
+        drum (input.left()) {
+            input.discard_whitespace()
+            (input.empty() == yes) {
+                leave
+            }
+            @next = input.next()
+            pick {
+                (next.is(token.Kind.SEMICOLON) == yes) {
+                    input.discard()
+                }
+                (next.is(token.Kind.AT_KEYWORD) == yes) {
+                    rules.consume_at_rule(input, no)
+                }
+                {
+                    @declared = declarations.consume_declaration(input, no)
+                    decls = group.add(decls, declared)
+                }
+            }
+        }
+        out decls
+    }
+
+    skill parse_blocks_contents(text) {
+        @input = normalized(text)
+        out rules.consume_blocks_contents(input)
+    }
+
+    skill parse_rule(text) {
+        @input = normalized(text)
+        input.discard_whitespace()
+        (input.empty() == yes) {
+            out error.EmptyInput
+        }
+        @next = input.next()
+        @made = Construct {}
+        pick {
+            (next.is(token.Kind.AT_KEYWORD) == yes) {
+                made = rules.consume_at_rule(input, no)
+            }
+            {
+                made = rules.consume_qualified_rule(input, token.Kind.END_OF_FILE, no)
+            }
+        }
+        (made.form == construct.Form.INVALID) {
+            out error.InvalidSyntax
+        }
+        input.discard_whitespace()
+        (input.empty() == no) {
+            out error.ExtraInput
+        }
+        out made
+    }
+
+    skill parse_declaration(text) {
+        @input = normalized(text)
+        input.discard_whitespace()
+        (input.empty() == yes) {
+            out error.EmptyInput
+        }
+        @made = declarations.consume_declaration(input, no)
+        (made.form == construct.Form.INVALID) {
+            out error.InvalidSyntax
+        }
+        input.discard_whitespace()
+        (input.empty() == no) {
+            out error.ExtraInput
+        }
+        out made
+    }
+
+    skill parse_component_value(text) {
+        @input = normalized(text)
+        input.discard_whitespace()
+        (input.empty() == yes) {
+            out error.EmptyInput
+        }
+        @value = values.consume_component_value(input)
+        input.discard_whitespace()
+        (input.empty() == no) {
+            out error.ExtraInput
+        }
+        out value
+    }
+
+    skill parse_list_of_component_values(text) {
+        @input = normalized(text)
+        out values.consume_list_of_component_values(input, token.Kind.END_OF_FILE, no)
+    }
+
+    skill parse_comma_separated_list_of_component_values(text) {
+        @input = normalized(text)
+        @groups = []
+        drum (input.left()) {
+            (input.empty() == yes) {
+                leave
+            }
+            @one = values.consume_list_of_component_values(input, token.Kind.COMMA, no)
+            groups = group.add(groups, one)
+            input.discard()
+        }
+        out groups
+    }
+}

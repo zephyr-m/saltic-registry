@@ -1,0 +1,183 @@
+-- declarations — объявления разбора CSS (CSS Syntax 3, редакция 2025): §5.5.6
+-- «Consume a declaration» с «consume the remnants of a bad declaration» и §5.5.11
+-- «Consume the value of a unicode-range descriptor». Пункты в том же порядке.
+-- «ASCII case-insensitive» для «important» и «unicode-range» — str.lower (он трогает
+-- только латиницу и кириллицу: «İmportant» не совпадёт). Custom property — имя с
+-- «--» (css-variables: <dashed-ident>). «Valid in the current context» на уровне
+-- синтаксиса — всё.
+--
+-- Declarations { values } — parser.values.Values; input — parser.cursor.Cursor;
+--     nested — флаг nested §5.5:
+--     consume_declaration(input, nested) -> Construct DECLARATION или INVALID
+--     consume_remnants_of_bad_declaration(input, nested) — до «;» или EOF (с ними),
+--         при nested — до «}» (без него)
+--     consume_value_of_unicode_range_descriptor(text) -> группа Component: text
+--         заново через токенизатор с «unicode ranges allowed»
+-- Внутри: bang_places(value) -> места «!» и «important» среди последних двух
+--     не-пробельных или []; trimmed(value) -> value без пробельных токенов в конце;
+--     spanned(input, value) -> исходный текст компонентов value; braced(value) ->
+--     yes, если {}-блок верхнего уровня стоит рядом с другим не-пробельным
+
+use core.str
+use core.group
+use registry.libraries.languages.style.css.token
+use registry.libraries.languages.style.css.component
+use registry.libraries.languages.style.css.construct
+use registry.libraries.languages.style.css.parser.cursor
+use registry.libraries.languages.style.css.parser.values
+
+Declarations = Box {
+    values = Values {}
+
+    skill consume_remnants_of_bad_declaration(input, nested) {
+        drum (input.left()) {
+            @next = input.next()
+            @ended = ((next.is(token.Kind.END_OF_FILE) == yes) ○○ (next.is(token.Kind.SEMICOLON) == yes))
+            @closing = next.is(token.Kind.RIGHT_CURLY)
+            pick {
+                (ended == yes) {
+                    input.discard()
+                    leave
+                }
+                ((closing == yes) ○ (nested == yes)) {
+                    leave
+                }
+                (closing == yes) {
+                    input.discard()
+                }
+                {
+                    values.consume_component_value(input)
+                }
+            }
+        }
+        out none
+    }
+
+    skill bang_places(value) {
+        @places = []
+        drum (value) {
+            @one = group.get(value, beat)
+            (one.is(token.Kind.WHITESPACE) == no) {
+                places = group.add(places, beat)
+            }
+        }
+        @count = group.count(places)
+        (count < 2) {
+            out []
+        }
+        @bang_at = group.get(places, count - 2)
+        @word_at = group.get(places, count - 1)
+        @bang = group.get(value, bang_at)
+        @word = group.get(value, word_at)
+        @bang_token = bang.token
+        @word_token = word.token
+        @lowered = str.lower(word_token.value)
+        @banged = ((bang.is(token.Kind.DELIM) == yes) ○ (bang_token.value == "!"))
+        @worded = ((word.is(token.Kind.IDENT) == yes) ○ (lowered == "important"))
+        ((banged == yes) ○ (worded == yes)) {
+            out [bang_at, word_at]
+        }
+        out []
+    }
+
+    skill trimmed(value) {
+        @end = group.count(value)
+        drum (group.count(value)) {
+            @last = group.get(value, end - 1)
+            (last.is(token.Kind.WHITESPACE) == no) {
+                leave
+            }
+            end = end - 1
+        }
+        out group.slice(value, 0, end)
+    }
+
+    skill spanned(input, value) {
+        @count = group.count(value)
+        (count == 0) {
+            out ""
+        }
+        @first = group.get(value, 0)
+        @last = group.get(value, count - 1)
+        out input.segment(first.start, last.end)
+    }
+
+    skill braced(value) {
+        @curly = no
+        @other = 0
+        drum (value) {
+            @one = group.get(value, beat)
+            @associated = one.token
+            @block_shaped = (one.shape == component.Shape.BLOCK)
+            ((block_shaped == yes) ○ (associated.kind == token.Kind.LEFT_CURLY)) {
+                curly = yes
+            }
+            (one.is(token.Kind.WHITESPACE) == no) {
+                other = other + 1
+            }
+        }
+        out ((curly == yes) ○ (other > 1))
+    }
+
+    skill consume_value_of_unicode_range_descriptor(text) {
+        @reparsed = Cursor {}
+        reparsed.normalize(text, yes)
+        out values.consume_list_of_component_values(reparsed, token.Kind.END_OF_FILE, no)
+    }
+
+    skill consume_declaration(input, nested) {
+        @head = input.next()
+        (head.is(token.Kind.IDENT) == no) {
+            consume_remnants_of_bad_declaration(input, nested)
+            out Construct {}
+        }
+        input.discard()
+        @head_token = head.token
+        @name = head_token.value
+        @important = no
+        @original = ""
+        input.discard_whitespace()
+        @colon = input.next()
+        (colon.is(token.Kind.COLON) == no) {
+            consume_remnants_of_bad_declaration(input, nested)
+            out Construct {}
+        }
+        input.discard()
+        input.discard_whitespace()
+        @listed = values.consume_list_of_component_values(input, token.Kind.SEMICOLON, nested)
+        @value = listed
+        @places = bang_places(value)
+        (group.count(places) == 2) {
+            @kept = []
+            drum (value) {
+                ((group.contains(places, beat) == yes) == no) {
+                    @one = group.get(value, beat)
+                    kept = group.add(kept, one)
+                }
+            }
+            value = kept
+            important = yes
+        }
+        value = trimmed(value)
+        @lowered = str.lower(name)
+        pick {
+            (str.starts_with(name, "--") == yes) {
+                original = spanned(input, value)
+            }
+            (braced(value) == yes) {
+                out Construct {}
+            }
+            (lowered == "unicode-range") {
+                @source = spanned(input, listed)
+                value = consume_value_of_unicode_range_descriptor(source)
+            }
+        }
+        out Construct {
+            form = construct.Form.DECLARATION,
+            name = name,
+            value = value,
+            important = important,
+            original_text = original
+        }
+    }
+}

@@ -1,0 +1,126 @@
+-- tokenizer — свои проверки токенизатора CSS без css-parsing-tests: фильтр потока
+-- (§3.3: CR LF, FF, NULL, суррогат), экранирование (§4.3.7), каждый вид токена
+-- (§4.3.1), числа и их значения (§4.3.12–4.3.13, зажим за краем дробных), url и
+-- плохие url (§4.3.6), строки (§4.3.5), комментарии (§4.3.2) и коды ошибок
+-- токенов, места и знаки чисел, non-ASCII ident code point. Ожидания — по редакции
+-- 2025, руками; токены — в записи css-parsing-tests (conformance/listing).
+--
+-- Checks { reader, lines } — Css и Listing:
+--     shown(text) -> токены строкой через пробел (без END_OF_FILE)
+--     errors_of(text) -> коды ошибок всех токенов через пробел
+--     places(text) -> места токенов «start-end» через пробел (с END_OF_FILE)
+--     signs(text) -> знаки числовых токенов через пробел («_» — без знака)
+-- program() -> none; TestsFailed
+
+use core.str
+use core.group
+use craft.mantis
+use registry.libraries.languages.style.css
+use registry.libraries.languages.style.css.token
+use registry.libraries.languages.style.css.conformance.listing
+
+Checks = Box {
+    reader = Css {},
+    lines = Listing {}
+
+    skill shown(text) {
+        @made = reader.tokenized(text)
+        @parts = []
+        drum (made) {
+            @one = group.get(made, beat)
+            ((one.kind == token.Kind.END_OF_FILE) == no) {
+                @line = lines.preserved(one)
+                parts = group.add(parts, line)
+            }
+        }
+        out str.join(parts, " ")
+    }
+
+    skill places(text) {
+        @made = reader.tokenized(text)
+        @parts = []
+        drum (made) {
+            @one = group.get(made, beat)
+            parts = group.add(parts, "{one.start}-{one.end}")
+        }
+        out str.join(parts, " ")
+    }
+
+    skill signs(text) {
+        @made = reader.tokenized(text)
+        @parts = []
+        drum (made) {
+            @one = group.get(made, beat)
+            @numeric = (((one.kind == token.Kind.NUMBER) ○○ (one.kind == token.Kind.PERCENTAGE)) ○○ (one.kind == token.Kind.DIMENSION))
+            (numeric == yes) {
+                @shown = one.sign
+                (str.bytes(shown) == 0) {
+                    shown = "_"
+                }
+                parts = group.add(parts, shown)
+            }
+        }
+        out str.join(parts, " ")
+    }
+
+    skill errors_of(text) {
+        @made = reader.tokenized(text)
+        @codes = []
+        drum (made) {
+            @one = group.get(made, beat)
+            codes = group.concat(codes, one.problems)
+        }
+        out str.join(codes, " ")
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @kit = Checks {}
+    @null = str.from_code(0)
+    @form_feed = str.from_code(12)
+    @surrogate = str.from_code(55296)
+    exam.equal("пусто", kit.shown(""), "")
+    exam.equal("CR LF в строке", kit.shown("'a\\\r\nb'"), "[\"string\", \"ab\"]")
+    exam.equal("FF в строке", kit.shown("'a\\{form_feed}b'"), "[\"string\", \"ab\"]")
+    exam.equal("CR — перевод строки", kit.shown("'a\rb'"), "[\"error\", \"bad-string\"] \" \" [\"ident\", \"b\"] [\"string\", \"\"]")
+    exam.equal("NULL → U+FFFD", kit.shown("a{null}b"), "[\"ident\", \"a�b\"]")
+    exam.equal("суррогат → U+FFFD", kit.shown("a{surrogate}"), "[\"ident\", \"a�\"]")
+    exam.equal("экран hex и пробел", kit.shown("\\41 B"), "[\"ident\", \"AB\"]")
+    exam.equal("экран нуля", kit.shown("\\0"), "[\"ident\", \"�\"]")
+    exam.equal("экран суррогата", kit.shown("\\D800"), "[\"ident\", \"�\"]")
+    exam.equal("экран за Unicode", kit.shown("\\110000"), "[\"ident\", \"�\"]")
+    exam.equal("экран в конце", kit.shown("a\\"), "[\"ident\", \"a�\"]")
+    exam.equal("экран в конце: ошибка", kit.errors_of("a\\"), "eof-in-escape")
+    exam.equal("\\ перед переводом строки", kit.shown("\\\n"), "\"\\\\\" \" \"")
+    exam.equal("\\ перед переводом строки: ошибка", kit.errors_of("\\\n"), "invalid-escape")
+    exam.equal("ident по-русски", kit.shown("привет -x --y"), "[\"ident\", \"привет\"] \" \" [\"ident\", \"-x\"] \" \" [\"ident\", \"--y\"]")
+    exam.equal("function и at-keyword", kit.shown("rgb( @media"), "[\"function-token\", \"rgb\"] \" \" [\"at-keyword\", \"media\"]")
+    exam.equal("hash", kit.shown("#a1 #1a #-"), "[\"hash\", \"a1\", \"id\"] \" \" [\"hash\", \"1a\", \"unrestricted\"] \" \" [\"hash\", \"-\", \"unrestricted\"]")
+    exam.equal("CDO и CDC", kit.shown("<!-- -->"), "\"<!--\" \" \" \"-->\"")
+    exam.equal("знаки", kit.shown(":;,[]()\{\}"), "\":\" \";\" \",\" \"[\" [\"error\", \"]\"] \"(\" [\"error\", \")\"] \"\{\" [\"error\", \"\}\"]")
+    exam.equal("delim", kit.shown("@ # + - . < \\"), "\"@\" \" \" \"#\" \" \" \"+\" \" \" \"-\" \" \" \".\" \" \" \"<\" \" \" [\"ident\", \"�\"]")
+    exam.equal("целые", kit.shown("12 +3 -0"), "[\"number\", \"12\", 12.0, \"integer\"] \" \" [\"number\", \"+3\", 3.0, \"integer\"] \" \" [\"number\", \"-0\", 0.0, \"integer\"]")
+    exam.equal("дробные", kit.shown("1.5 .25 +.5e-1 2E3"), "[\"number\", \"1.5\", 1.5, \"number\"] \" \" [\"number\", \".25\", 0.25, \"number\"] \" \" [\"number\", \"+.5e-1\", 0.05, \"number\"] \" \" [\"number\", \"2E3\", 2000.0, \"number\"]")
+    exam.equal("e без цифр — единица", kit.shown("1e 1e+"), "[\"dimension\", \"1\", 1.0, \"integer\", \"e\"] \" \" [\"dimension\", \"1\", 1.0, \"integer\", \"e\"] \"+\"")
+    exam.equal("percentage и dimension", kit.shown("50% 2.5em -1px"), "[\"percentage\", \"50\", 50.0, \"integer\"] \" \" [\"dimension\", \"2.5\", 2.5, \"number\", \"em\"] \" \" [\"dimension\", \"-1\", -1.0, \"integer\", \"px\"]")
+    exam.equal("за краем дробных — ноль", kit.shown("1e-999"), "[\"number\", \"1e-999\", 0.0, \"number\"]")
+    @huge = kit.shown("1e999")
+    exam.confirms("за краем дробных — не падает", str.starts_with(huge, "[\"number\", \"1e999\", "))
+    exam.equal("строки", kit.shown("\"a'b\" 'c\\'d'"), "[\"string\", \"a'b\"] \" \" [\"string\", \"c'd\"]")
+    exam.equal("строка до EOF: ошибка", kit.errors_of("'abc"), "eof-in-string")
+    exam.equal("перевод строки в строке: ошибка", kit.errors_of("'a\nb'"), "newline-in-string eof-in-string")
+    exam.equal("url", kit.shown("url( a\\)b ) URL(c)"), "[\"url\", \"a)b\"] \" \" [\"url\", \"c\"]")
+    exam.equal("url в кавычках — функция", kit.shown("url( 'x')"), "[\"function-token\", \"url\"] \" \" [\"string\", \"x\"] [\"error\", \")\"]")
+    exam.equal("плохой url", kit.shown("url(a b) url(a\"b) x"), "[\"error\", \"bad-url\"] \" \" [\"error\", \"bad-url\"] \" \" [\"ident\", \"x\"]")
+    exam.equal("url до EOF: ошибка", kit.errors_of("url(a"), "eof-in-url")
+    exam.equal("комментарии", kit.shown("a/* x */b/**/c"), "[\"ident\", \"a\"] [\"ident\", \"b\"] [\"ident\", \"c\"]")
+    exam.equal("комментарий до EOF: ошибка", kit.errors_of("a /* x"), "eof-in-comment")
+    @control = str.from_code(128)
+    exam.equal("U+0080 — не ident (2025)", kit.shown("a{control}"), "[\"ident\", \"a\"] \"{control}\"")
+    exam.equal("U+00B7 и U+1F600 — ident", kit.shown("a·b 😀x"), "[\"ident\", \"a·b\"] \" \" [\"ident\", \"😀x\"]")
+    exam.equal("u+ без «unicode ranges allowed» — ident и число", kit.shown("u+1"), "[\"ident\", \"u\"] [\"number\", \"+1\", 1.0, \"integer\"]")
+    exam.equal("знаки чисел", kit.signs("+1 -2% 3px -.5e1"), "+ - _ -")
+    exam.equal("места токенов (комментарий — не часть токена)", kit.places("a /*x*/ 12px"), "0-1 1-2 7-8 8-12 12-12")
+    out exam.done()
+}

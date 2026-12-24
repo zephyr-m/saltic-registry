@@ -1,0 +1,124 @@
+-- values — значения-компоненты разбора CSS (CSS Syntax 3, редакция 2025): §5.5.7
+-- «Consume a list of component values», §5.5.8 «Consume a component value», §5.5.9
+-- «Consume a simple block», §5.5.10 «Consume a function». Пункты «process» в том же
+-- порядке; ошибки разбора §5 не копятся. Место блока и функции — от связанного
+-- токена до конца закрывающего (или до конца текста).
+--
+-- Values — у всех навыков input — parser.cursor.Cursor:
+--     consume_list_of_component_values(input, stop, nested) -> группа Component;
+--         stop — вид стоп-токена (token.Kind) или END_OF_FILE, если его нет
+--     consume_component_value(input) -> component.Component
+--     consume_simple_block(input) -> Component BLOCK («{», «[» или «(» — следующий)
+--     consume_function(input) -> Component FUNCTION (function-токен — следующий)
+--     mirror(kind) -> вид закрывающего токена для «{», «[», «(»
+--     opening(item) -> yes, если item — сохранённый «{», «[» или «(»
+
+use core.group
+use registry.libraries.languages.style.css.token
+use registry.libraries.languages.style.css.component
+
+Values = Box {
+    skill mirror(kind) {
+        pick {
+            (kind == token.Kind.LEFT_CURLY) {
+                out token.Kind.RIGHT_CURLY
+            }
+            (kind == token.Kind.LEFT_SQUARE) {
+                out token.Kind.RIGHT_SQUARE
+            }
+        }
+        out token.Kind.RIGHT_PAREN
+    }
+
+    skill opening(item) {
+        @curly = item.is(token.Kind.LEFT_CURLY)
+        @square = item.is(token.Kind.LEFT_SQUARE)
+        @paren = item.is(token.Kind.LEFT_PAREN)
+        out (((curly == yes) ○○ (square == yes)) ○○ (paren == yes))
+    }
+
+    skill consume_list_of_component_values(input, stop, nested) {
+        @gathered = []
+        drum (input.left()) {
+            @next = input.next()
+            ((next.is(token.Kind.END_OF_FILE) == yes) ○○ (next.is(stop) == yes)) {
+                leave
+            }
+            @closing = next.is(token.Kind.RIGHT_CURLY)
+            ((closing == yes) ○ (nested == yes)) {
+                leave
+            }
+            @one = Component {}
+            pick {
+                (closing == yes) {
+                    one = input.consumed()
+                }
+                {
+                    one = consume_component_value(input)
+                }
+            }
+            gathered = group.add(gathered, one)
+        }
+        out gathered
+    }
+
+    skill consume_component_value(input) {
+        @next = input.next()
+        (opening(next) == yes) {
+            out consume_simple_block(input)
+        }
+        (next.is(token.Kind.FUNCTION) == yes) {
+            out consume_function(input)
+        }
+        out input.consumed()
+    }
+
+    skill consume_simple_block(input) {
+        @opener = input.next()
+        @opener_token = opener.token
+        @ending = mirror(opener_token.kind)
+        @inside = []
+        input.discard()
+        @finish = opener.end
+        drum (input.left()) {
+            @next = input.next()
+            ((next.is(token.Kind.END_OF_FILE) == yes) ○○ (next.is(ending) == yes)) {
+                finish = next.end
+                input.discard()
+                leave
+            }
+            @one = consume_component_value(input)
+            inside = group.add(inside, one)
+        }
+        out Component {
+            shape = component.Shape.BLOCK,
+            token = opener_token,
+            items = inside,
+            start = opener.start,
+            end = finish
+        }
+    }
+
+    skill consume_function(input) {
+        @opener = input.consumed()
+        @inside = []
+        @finish = opener.end
+        drum (input.left()) {
+            @next = input.next()
+            ((next.is(token.Kind.END_OF_FILE) == yes) ○○ (next.is(token.Kind.RIGHT_PAREN) == yes)) {
+                finish = next.end
+                input.discard()
+                leave
+            }
+            @one = consume_component_value(input)
+            inside = group.add(inside, one)
+        }
+        out Component {
+            shape = component.Shape.FUNCTION,
+            token = opener.token,
+            items = inside,
+            start = opener.start,
+            end = finish
+        }
+    }
+}
