@@ -1,0 +1,188 @@
+-- regexp_engine — проверка ядра регулярных выражений V12 без JS, прямо через
+-- patterns и matchers: примеры §15.10.2 ES5.1 (порядок вариантов, жадные и
+-- ленивые повторы, сброс захватов в повторе, пустая итерация, просмотр вперёд,
+-- обратные ссылки), классы и экраны, ^ $ с multiline, \b, ignoreCase, Annex B
+-- (буквы ] и фигурные скобки, \c, \N как восьмеричная, неполные \x \u, «-» рядом с \d) и
+-- ошибки разбора (SyntaxError); случаи — из спецификации и test262.
+--
+--
+-- RegexExam { weaving, compiler, runner } — strand.Strands, Patterns, Matchers
+--     told(source, flags, subject) -> первое совпадение (searched) как у exec
+--         через запятую: «abc,a,undefined»; нет — «null»; ошибка разбора —
+--         «SyntaxError»; flags — «i», «m», «im» или ""; единицы < 32 — «<код>»
+--     told_coded(source, flags, units) -> то же, строка — единицами UTF-16
+--     told_at(source, subject, at) -> то же для matched_at
+--     problem_of(source) -> причина ошибки разбора словами (Patterns.problem)
+--     shown(found, units) -> запись захватов
+-- program() -> none; TestsFailed
+
+use core.str
+use core.group
+use craft.mantis
+use matter.strand
+use builtins.string.regexp.patterns
+use builtins.string.regexp.matchers
+
+RegexExam = Box {
+    weaving = strand.Strands {},
+    compiler = Patterns {},
+    runner = Matchers {}
+
+    skill shown(found, units) {
+        (group.count(found) == 0) {
+            out "null"
+        }
+        @parts = []
+        drum (group.count(found) / 2) {
+            @start = group.get(found, beat * 2)
+            @end = group.get(found, beat * 2 + 1)
+            @part = "undefined"
+            (start >= 0) {
+                part = ""
+                drum (end - start) {
+                    @u = group.get(units, start + beat)
+                    @piece = "<{u}>"
+                    (u >= 32) {
+                        piece = weaving.unwoven(Strand {
+                            units = [u]
+                        })
+                    }
+                    part = str.concat(part, piece)
+                }
+            }
+            parts = group.add(parts, part)
+        }
+        out str.join(parts, ",")
+    }
+
+    skill told_coded(source, flags, units) {
+        @pattern_units = weaving.woven(source)
+        @folding = str.contains(flags, "i")
+        @lines = str.contains(flags, "m")
+        @compiled = compiler.pattern_compiled(pattern_units.units, folding, lines) rescue |err| {
+            (err == error.SyntaxError) {
+                out "SyntaxError"
+            }
+            out "ошибка"
+        }
+        @found = runner.searched(compiled, units, 0)
+        out shown(found, units)
+    }
+
+    skill told(source, flags, subject) {
+        @subject_units = weaving.woven(subject)
+        out told_coded(source, flags, subject_units.units)
+    }
+
+    skill problem_of(source) {
+        @pattern_units = weaving.woven(source)
+        compiler.pattern_compiled(pattern_units.units, no, no) rescue |err| {
+            out compiler.problem
+        }
+        out ""
+    }
+
+    skill told_at(source, subject, at) {
+        @pattern_units = weaving.woven(source)
+        @compiled = compiler.pattern_compiled(pattern_units.units, no, no)
+        @subject_units = weaving.woven(subject)
+        @found = runner.matched_at(compiled, subject_units.units, at)
+        out shown(found, subject_units.units)
+    }
+}
+program() {
+    @exam = Mantis {}
+    @re = RegexExam {}
+    exam.equal("§15.10.2.3 — первый вариант", re.told("a|ab", "", "abc"), "a")
+    exam.equal("§15.10.2.3 — варианты с захватами", re.told("((a)|(ab))((c)|(bc))", "", "abc"), "abc,a,a,undefined,bc,undefined,bc")
+    exam.equal("§15.10.2.5 — жадный \{2,4\}", re.told("a[a-z]\{2,4\}", "", "abcdefghi"), "abcde")
+    exam.equal("§15.10.2.5 — ленивый \{2,4\}?", re.told("a[a-z]\{2,4\}?", "", "abcdefghi"), "abc")
+    exam.equal("§15.10.2.5 — порядок вариантов в повторе", re.told("(aa|aabaac|ba|b|c)*", "", "aabaac"), "aaba,ba")
+    exam.equal("§15.10.2.5 — сброс захватов на итерации", re.told("(z)((a+)?(b+)?(c))*", "", "zaacbbbcac"), "zaacbbbcac,z,ac,a,undefined,c")
+    exam.equal("§15.10.2.5 — пустая итерация", re.told("(a*)*", "", "b"), ",undefined")
+    exam.equal("§15.10.2.5 — пустая ссылка в повторе", re.told("(a*)b\\1+", "", "baaaac"), "b,")
+    exam.equal("§15.10.2.8 — (?= с захватом", re.told("(?=(a+))", "", "baaabac"), ",aaa")
+    exam.equal("§15.10.2.8 — (?= атомарный", re.told("(?=(a+))a*b\\1", "", "baaabac"), "aba,a")
+    exam.equal("§15.10.2.8 — (?! сбрасывает захваты", re.told("(.*?)a(?!(a+)b\\2c)\\2(.*)", "", "baaabaac"), "baaabaac,ba,undefined,abaac")
+    exam.equal("(?= под ?", re.told("(?:(?=(abc)))?a", "", "abc"), "a,undefined")
+    exam.equal("(?= под \{1,1\}", re.told("(?:(?=(abc)))\{1,1\}a", "", "abc"), "a,abc")
+    exam.equal("ленивый *?", re.told("a.*?b", "", "aXbYb"), "aXb")
+    exam.equal("жадный *", re.told("a.*b", "", "aXbYb"), "aXbYb")
+    exam.equal("+ и ?", re.told("ab+c?", "", "xabbbd"), "abbb")
+    exam.equal("\{n\} и \{n,\}", re.told("a\{2\}b\{2,\}", "", "aaabbbb"), "aabbbb")
+    exam.equal("нет совпадения", re.told("abc", "", "abd"), "null")
+    exam.equal("пустой образец", re.told("", "", "abc"), "")
+    exam.equal("пустой вариант", re.told("a|", "", "b"), "")
+    exam.equal("(?:) без захвата", re.told("(?:ab)+(c)", "", "ababc"), "ababc,c")
+    exam.equal("ссылка вперёд — пусто", re.told("\\1(a)", "", "aa"), "a,a")
+    exam.equal("ссылка на себя — пусто", re.told("(a\\1)", "", "aa"), "a,a")
+    exam.equal("точка — не конец строки", re.told(".+", "", "ab\ncd"), "ab")
+    exam.equal("класс с диапазонами", re.told("[a-cx-z]+", "", "--abzxq"), "abzx")
+    exam.equal("класс с отрицанием", re.told("[^a-c]+", "", "abcdef"), "def")
+    exam.equal("[] — ничего", re.told("a[]", "", "a"), "null")
+    exam.equal("[^] — всё", re.told("a[^]", "", "a\n"), "a<10>")
+    exam.equal("\\d \\D", re.told("\\d+\\D", "", "ab123c"), "123c")
+    exam.equal("\\s \\S", re.told("\\s+\\S", "", "a \t b"), " <9> b")
+    exam.equal("\\w \\W", re.told("\\w+\\W", "", "ab_9!"), "ab_9!")
+    exam.equal("\\d в классе", re.told("[\\dx]+", "", "a1x2b"), "1x2")
+    exam.equal("\\D в классе", re.told("[\\D]+", "", "12ab3"), "ab")
+    exam.equal("\\b — граница", re.told("\\bfoo\\b", "", "afoo foo"), "foo")
+    exam.equal("\\B — не граница", re.told("\\Boo", "", "foo"), "oo")
+    exam.equal("\\b в классе — 8", re.told_coded("[\\b]", "", [97, 8]), "<8>")
+    exam.equal("^ без multiline", re.told("^b", "", "a\nb"), "null")
+    exam.equal("^ с multiline", re.told("^b", "m", "a\nb"), "b")
+    exam.equal("$ без multiline", re.told("a$", "", "a\nb"), "null")
+    exam.equal("$ с multiline", re.told("a$", "m", "a\nb"), "a")
+    exam.equal("экраны \\f \\n \\r \\t \\v", re.told("\\t\\n", "", "x\t\ny"), "<9><10>")
+    exam.equal("\\xHH и \\uHHHH", re.told("\\x41\\u0042", "", "zAB"), "AB")
+    exam.equal("\\cJ — перевод строки", re.told("a\\cJ", "", "a\n"), "a<10>")
+    exam.equal("\\0", re.told_coded("\\0", "", [97, 0]), "<0>")
+    exam.equal("ignoreCase — буквы", re.told("abc", "i", "xAbC"), "AbC")
+    exam.equal("ignoreCase — класс", re.told("[a-z]+", "i", "ABC1"), "ABC")
+    exam.equal("ignoreCase — класс заглавных", re.told("[A-Z]+", "i", "abc1"), "abc")
+    exam.equal("ignoreCase — кириллица", re.told("привет", "i", "ПРИВЕТ"), "ПРИВЕТ")
+    exam.equal("ignoreCase — ссылка", re.told("(a)\\1", "i", "aA"), "aA,a")
+    exam.equal("ignoreCase — отрицание", re.told("[^a]", "i", "Ab"), "b")
+    exam.equal("Annex B — ] \{ \} буквы", re.told("]\{\}", "", "x]\{\}"), "]\{\}")
+    exam.equal("Annex B — \{ без повтора", re.told("a\{1", "", "a\{1"), "a\{1")
+    exam.equal("Annex B — \{, без числа", re.told("a\{,2\}", "", "a\{,2\}"), "a\{,2\}")
+    exam.equal("Annex B — \\c без буквы", re.told("\\c1", "", "\\c1"), "\\c1")
+    exam.equal("Annex B — [\\c1] в классе", re.told_coded("[\\c1]", "", [17]), "<17>")
+    exam.equal("Annex B — [\\c] — \\ и c", re.told("[\\c]+", "", "c\\"), "c\\")
+    exam.equal("Annex B — \\z — буква", re.told("\\z\\k", "", "zk"), "zk")
+    exam.equal("Annex B — \\1 без групп — восьмеричная", re.told("\\101", "", "A"), "A")
+    exam.equal("Annex B — \\10 при одной группе", re.told_coded("(a)\\10", "", [97, 8]), "a<8>,a")
+    exam.equal("Annex B — \\8 — цифра", re.told("\\8", "", "8"), "8")
+    exam.equal("Annex B — восьмеричные в классе", re.told("[\\d][\\12-\\14]\{1,\}[^\\d]", "", "line1\n\n\n\n\nline2"), "1<10><10><10><10><10>l")
+    exam.equal("Annex B — неполные \\x \\u", re.told("\\x4\\u12", "", "x4u12"), "x4u12")
+    exam.equal("Annex B — «-» рядом с \\d", re.told("[\\d-z]+", "", "a1-z"), "1-z")
+    exam.equal("Annex B — (?= под *", re.told("(?=a)*a", "", "a"), "a")
+    exam.equal("matched_at — в месте", re.told_at("b+", "abbc", 1), "bb")
+    exam.equal("matched_at — не в месте", re.told_at("b+", "abbc", 0), "null")
+    exam.equal("ошибка — незакрытая (", re.told("(a", "", ""), "SyntaxError")
+    exam.equal("ошибка — незакрытый [", re.told("[a", "", ""), "SyntaxError")
+    exam.equal("ошибка — лишняя )", re.told("a)", "", ""), "SyntaxError")
+    exam.equal("ошибка — *a", re.told("*a", "", ""), "SyntaxError")
+    exam.equal("ошибка — a**", re.told("a**", "", ""), "SyntaxError")
+    exam.equal("ошибка — ^*", re.told("^*", "", ""), "SyntaxError")
+    exam.equal("ошибка — \{1\} без атома", re.told("\{1\}", "", ""), "SyntaxError")
+    exam.equal("ошибка — \{2,1\}", re.told("0\{2,1\}", "", ""), "SyntaxError")
+    exam.equal("ошибка — \\ в конце", re.told("a\\", "", ""), "SyntaxError")
+    exam.equal("ошибка — [z-a]", re.told("[z-a]", "", ""), "SyntaxError")
+    exam.equal("ошибка — (?x", re.told("(?x)", "", ""), "SyntaxError")
+    exam.equal("причина — незакрытая (", re.problem_of("(a"), "незакрытая «(»")
+    exam.equal("причина — незакрытый [", re.problem_of("[a"), "незакрытый «[»")
+    exam.equal("причина — лишняя )", re.problem_of("a)"), "лишняя «)»")
+    exam.equal("причина — \\ в конце", re.problem_of("a\\"), "«\\» в конце образца")
+    exam.equal("причина — [z-a]", re.problem_of("[z-a]"), "диапазон наоборот в классе")
+    exam.equal("причина — \{2,1\}", re.problem_of("a\{2,1\}"), "в повторе \{n,m\} n больше m")
+    exam.equal("причина — без ошибки пусто", re.problem_of("a"), "")
+    exam.equal("ignoreCase — σ и ς к Σ", re.told("σ", "i", "ς"), "ς")
+    exam.equal("ignoreCase — ё и Ё", re.told("ё", "i", "Ё"), "Ё")
+    exam.equal("(\\2two|(one))+ — ссылка из прошлой итерации сброшена", re.told("(\\2two|(one))+", "", "oneonetwo"), "oneonetwo,two,undefined")
+    exam.equal("(?:(a)|b)* — захват сброшен на итерации", re.told("(?:(a)|b)*", "", "ab"), "ab,undefined")
+    exam.equal("(a?)\{3\}b — пустые итерации до min", re.told("(a?)\{3\}b", "", "ab"), "ab,")
+    exam.equal("^(?:a|ab)*c$ — откат в повторе", re.told("^(?:a|ab)*c$", "", "abaabc"), "abaabc")
+    exam.done()
+    out none
+}

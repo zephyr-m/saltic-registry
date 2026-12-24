@@ -1,0 +1,409 @@
+-- patterns — разбор и компиляция образца регулярного выражения V12 в один проход
+-- (ES5.1 §15.10.1 с Annex B ES2015 B.1.4, режим без /u), как libregexp QuickJS:
+-- рекурсивный спуск по грамматике сразу пишет команды instructions; переходы
+-- относительные, куски склеиваются как есть. Annex B: ] { } — буквы, «{» без
+-- правильного квантификатора — буква, просмотр вперёд можно повторять. Ошибки —
+-- SyntaxError, причина словами — в problem: незакрытые ( [, лишняя ), повтор
+-- без атома (*a, a**, ^*, {1}), {n,m} с n > m, «\» в конце, [z-a], (?x.
+-- Число групп считается до разбора (для \N — ссылка или восьмеричная).
+--
+-- Quantifier { found, least, most, greedy } — прочитанный повтор (most -1 — без края)
+-- Patterns { units, at, ignore_case, total, seen, loops, classes, problem, sets,
+--     escaping, bracketing } — образец и место в нём, флаг, групп всего и уже
+--     открыто, повторы и классы программы, причина ошибки; charsets, escapes, brackets
+--     pattern_compiled(units, ignore_case, multiline) -> instructions.RegexProgram;
+--         SyntaxError
+-- Внутри: captures_counted() -> число «(» без «?» вне классов и экранов;
+--     pattern_unit(i) -> код или -1; step_of(op, a, b) -> RegexStep; char_code(u)
+--     -> [CHAR] (при ignoreCase — Canonicalize); disjunction_code /
+--     alternative_code / term_code / atom_code() -> команды (разбор с at);
+--     quantifier_read() -> Quantifier; braces_read(from) -> [1, min, max, место за
+--     «}»] или [0]; quantified_code(code, first, count, q) -> команды повтора
+-- CAP — потолок чисел в {n,m}
+
+use core.group
+use builtins.string.regexp.instructions
+use builtins.string.regexp.charsets
+use builtins.string.regexp.escapes
+use builtins.string.regexp.brackets
+
+CAP = 4294967295
+
+Quantifier = Box {
+    found = no,
+    least = 0,
+    most = -1,
+    greedy = yes
+}
+
+Patterns = Box {
+    units = [],
+    at = 0,
+    ignore_case = no,
+    total = 0,
+    seen = 0,
+    loops = [],
+    classes = [],
+    problem = "",
+    sets = Charsets {},
+    escaping = Escapes {},
+    bracketing = Brackets {}
+
+    skill pattern_unit(i) {
+        (((i < 0) ○○ (i >= group.count(units))) == yes) {
+            out -1
+        }
+        out group.get(units, i)
+    }
+
+    skill step_of(op, a, b) {
+        out instructions.RegexStep {
+            op = op,
+            a = a,
+            b = b
+        }
+    }
+
+    skill char_code(u) {
+        @unit = u
+        (ignore_case == yes) {
+            unit = sets.canonical(u)
+        }
+        out [step_of(instructions.RegexOp.CHAR, unit, 0)]
+    }
+
+    skill captures_counted() {
+        @count = 0
+        @inside = no
+        @skip = no
+        drum (units) {
+            @c = group.get(units, beat)
+            pick {
+                (skip == yes) {
+                    skip = no
+                }
+                (c == 92) {
+                    skip = yes
+                }
+                (inside == yes) {
+                    inside = ((c == 93) == no)
+                }
+                (c == 91) {
+                    inside = yes
+                }
+                (((c == 40) ○ ((pattern_unit(beat + 1) == 63) == no)) == yes) {
+                    count = count + 1
+                }
+            }
+        }
+        out count
+    }
+
+    skill braces_read(from) {
+        @numbers = [0, -1]
+        @place = from + 1
+        drum (2) {
+            @value = -1
+            drum (group.count(units) - place) {
+                @c = pattern_unit(place)
+                (((c < 48) ○○ (c > 57)) == yes) {
+                    leave
+                }
+                (value < 0) {
+                    value = 0
+                }
+                value = value * 10 + (c - 48)
+                (value > CAP) {
+                    value = CAP
+                }
+                place = place + 1
+            }
+            @closing = (pattern_unit(place) == 125)
+            @comma = (pattern_unit(place) == 44)
+            pick {
+                (beat == 0) {
+                    (value < 0) {
+                        out [0]
+                    }
+                    numbers = [value, value]
+                    (closing == yes) {
+                        out [1, value, value, place + 1]
+                    }
+                    (comma == no) {
+                        out [0]
+                    }
+                    place = place + 1
+                }
+                (closing == no) {
+                    out [0]
+                }
+                {
+                    @least = group.get(numbers, 0)
+                    out [1, least, value, place + 1]
+                }
+            }
+        }
+        out [0]
+    }
+
+    skill quantifier_read() {
+        @c = pattern_unit(at)
+        @made = Quantifier {}
+        pick {
+            (c == 42) {
+                made.found = yes
+                at = at + 1
+            }
+            (c == 43) {
+                made.found = yes
+                made.least = 1
+                at = at + 1
+            }
+            (c == 63) {
+                made.found = yes
+                made.most = 1
+                at = at + 1
+            }
+            (c == 123) {
+                @braces = braces_read(at)
+                (group.get(braces, 0) == 1) {
+                    made.found = yes
+                    made.least = group.get(braces, 1)
+                    made.most = group.get(braces, 2)
+                    at = group.get(braces, 3)
+                }
+            }
+        }
+        (made.found == no) {
+            out made
+        }
+        @ordered = ((made.most < 0) ○○ (made.least <= made.most))
+        (ordered == no) {
+            problem = "в повторе \{n,m\} n больше m"
+            out error.SyntaxError
+        }
+        (pattern_unit(at) == 63) {
+            made.greedy = no
+            at = at + 1
+        }
+        out made
+    }
+
+    skill quantified_code(code, first, count, q) {
+        (q.most == 0) {
+            out []
+        }
+        @index = group.count(loops)
+        loops = group.add(loops, instructions.RegexLoop {
+            least = q.least,
+            most = q.most,
+            greedy = q.greedy,
+            first = first,
+            count = count
+        })
+        @size = group.count(code)
+        @made = [
+            step_of(instructions.RegexOp.LOOP_ENTER, index, 0),
+            step_of(instructions.RegexOp.LOOP_CHOOSE, index, size + 2),
+            step_of(instructions.RegexOp.LOOP_BODY, index, 0)
+        ]
+        made = group.concat(made, code)
+        out group.add(made, step_of(instructions.RegexOp.LOOP_NEXT, index, 0 - (size + 3)))
+    }
+
+    skill atom_code() {
+        @c = pattern_unit(at)
+        @repeat = (((c == 42) ○○ (c == 43)) ○○ (c == 63))
+        (c == 123) {
+            @braces = braces_read(at)
+            repeat = (group.get(braces, 0) == 1)
+        }
+        (repeat == yes) {
+            problem = "повтор без атома"
+            out error.SyntaxError
+        }
+        pick {
+            (c == 46) {
+                at = at + 1
+                out [step_of(instructions.RegexOp.ANY, 0, 0)]
+            }
+            (c == 91) {
+                @read = bracketing.bracket_read(units, at + 1, total)
+                at = read.next
+                @index = group.count(classes)
+                classes = group.add(classes, read.ranges)
+                @negated = 0
+                (read.inverted == yes) {
+                    negated = 1
+                }
+                out [step_of(instructions.RegexOp.CLASS, index, negated)]
+            }
+            (c == 92) {
+                @escape = escaping.escape_read(units, at + 1, no, total)
+                at = escape.next
+                (escape.sort == escapes.EscapeSort.REFERENCE) {
+                    out [step_of(instructions.RegexOp.BACKREF, escape.unit, 0)]
+                }
+                (escape.sort == escapes.EscapeSort.SET) {
+                    @index = group.count(classes)
+                    classes = group.add(classes, escape.ranges)
+                    out [step_of(instructions.RegexOp.CLASS, index, 0)]
+                }
+                out char_code(escape.unit)
+            }
+            (c == 40) {
+                @kind = 0
+                (pattern_unit(at + 1) == 63) {
+                    kind = pattern_unit(at + 2)
+                    @known = (((kind == 58) ○○ (kind == 61)) ○○ (kind == 33))
+                    (known == no) {
+                        problem = "неизвестная группа «(?»"
+                        out error.SyntaxError
+                    }
+                    at = at + 2
+                }
+                at = at + 1
+                @index = 0
+                (kind == 0) {
+                    seen = seen + 1
+                    index = seen
+                }
+                @body = disjunction_code()
+                ((pattern_unit(at) == 41) == no) {
+                    problem = "незакрытая «(»"
+                    out error.SyntaxError
+                }
+                at = at + 1
+                (kind == 58) {
+                    out body
+                }
+                @size = group.count(body)
+                (kind == 0) {
+                    @opened = [step_of(instructions.RegexOp.SAVE, index * 2, 0)]
+                    @inner = group.concat(opened, body)
+                    out group.add(inner, step_of(instructions.RegexOp.SAVE, index * 2 + 1, 0))
+                }
+                @negative = 0
+                (kind == 33) {
+                    negative = 1
+                }
+                @looked = [step_of(instructions.RegexOp.LOOK, size + 1, negative)]
+                @ahead = group.concat(looked, body)
+                out group.add(ahead, step_of(instructions.RegexOp.LOOK_END, 0, 0))
+            }
+        }
+        at = at + 1
+        out char_code(c)
+    }
+
+    skill term_code() {
+        @c = pattern_unit(at)
+        @next = pattern_unit(at + 1)
+        @op = instructions.RegexOp.MATCH
+        @boundary = 0
+        pick {
+            (c == 94) {
+                op = instructions.RegexOp.LINE_START
+                at = at + 1
+            }
+            (c == 36) {
+                op = instructions.RegexOp.LINE_END
+                at = at + 1
+            }
+            (((c == 92) ○ ((next == 98) ○○ (next == 66))) == yes) {
+                op = instructions.RegexOp.BOUNDARY
+                (next == 66) {
+                    boundary = 1
+                }
+                at = at + 2
+            }
+        }
+        ((op == instructions.RegexOp.MATCH) == no) {
+            @after = quantifier_read()
+            (after.found == yes) {
+                problem = "повтор утверждения"
+                out error.SyntaxError
+            }
+            out [step_of(op, 0, boundary)]
+        }
+        @first = seen + 1
+        @code = atom_code()
+        @q = quantifier_read()
+        (q.found == no) {
+            out code
+        }
+        out quantified_code(code, first, seen + 1 - first, q)
+    }
+
+    skill alternative_code() {
+        @code = []
+        drum (group.count(units) + 1) {
+            @c = pattern_unit(at)
+            ((((c < 0) ○○ (c == 124)) ○○ (c == 41)) == yes) {
+                leave
+            }
+            @term = term_code()
+            code = group.concat(code, term)
+        }
+        out code
+    }
+
+    skill disjunction_code() {
+        @alternatives = [alternative_code()]
+        drum (group.count(units) + 1) {
+            ((pattern_unit(at) == 124) == no) {
+                leave
+            }
+            at = at + 1
+            alternatives = group.add(alternatives, alternative_code())
+        }
+        @count = group.count(alternatives)
+        @code = group.get(alternatives, count - 1)
+        drum (count - 1) {
+            @alternative = group.get(alternatives, count - 2 - beat)
+            @split = [step_of(instructions.RegexOp.SPLIT_FIRST, group.count(alternative) + 1, 0)]
+            @joined = group.concat(split, alternative)
+            joined = group.add(joined, step_of(instructions.RegexOp.JUMP, group.count(code), 0))
+            code = group.concat(joined, code)
+        }
+        out code
+    }
+
+    skill pattern_compiled(source, folding, lines) {
+        units = source
+        at = 0
+        ignore_case = folding
+        seen = 0
+        loops = []
+        classes = []
+        problem = ""
+        escaping.problem = ""
+        bracketing.problem = ""
+        total = captures_counted()
+        @body = disjunction_code() rescue |err| {
+            (problem == "") {
+                problem = escaping.problem
+            }
+            (problem == "") {
+                problem = bracketing.problem
+            }
+            out err
+        }
+        (at < group.count(units)) {
+            problem = "лишняя «)»"
+            out error.SyntaxError
+        }
+        @steps = [step_of(instructions.RegexOp.SAVE, 0, 0)]
+        steps = group.concat(steps, body)
+        steps = group.add(steps, step_of(instructions.RegexOp.SAVE, 1, 0))
+        steps = group.add(steps, step_of(instructions.RegexOp.MATCH, 0, 0))
+        out instructions.RegexProgram {
+            steps = steps,
+            classes = classes,
+            loops = loops,
+            groups = total,
+            ignore_case = folding,
+            multiline = lines
+        }
+    }
+}

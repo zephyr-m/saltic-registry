@@ -1,0 +1,209 @@
+-- escapes — экраны регулярных выражений V12 после «\» (ES5.1 §15.10.2.10–.12 с
+-- Annex B ES2015 B.1.4, режим без /u): \f \n \r \t \v, \cX, \xHH, \uHHHH, \0,
+-- \d \D \s \S \w \W, \b \B (вне класса — граница, в классе \b — 8), обратная
+-- ссылка \N. Annex B: \c без буквы — «\» (c читается дальше как знак), в классе
+-- \c с цифрой или _ — тоже управляющий; неполные \x \u — буквы x u; \N больше
+-- числа групп и любое \N в классе — старая восьмеричная (до 0377), \8 \9 —
+-- цифры; прочее — сама буква (IdentityEscape). «\» в конце — SyntaxError.
+--
+-- EscapeSort — UNIT (знак unit), SET (класс ranges), REFERENCE (ссылка на
+--     захват unit), BOUNDARY (unit 0 — \b, 1 — \B)
+-- Escape { sort, unit, ranges, next } — прочитанный экран; next — место за ним
+-- Escapes { sets, problem } — charsets.Charsets; причина ошибки словами
+--     escape_read(units, at, in_class, total) -> Escape; SyntaxError
+--         (at — место за «\», total — число захватывающих групп образца)
+-- Внутри: escape_unit(units, i) -> код или -1; unit_escape(value, next) -> Escape;
+--     hex_read(units, at, count) -> число или -1; octal_read(units, at) -> Escape;
+--     control_escape(units, at, in_class) / decimal_escape(units, at, in_class,
+--     total) -> Escape
+-- NUMBER_CAP — потолок числа ссылки (больше групп всё равно не бывает)
+
+use core.group
+use builtins.string.regexp.charsets
+
+NUMBER_CAP = 1000000000
+
+EscapeSort = enum {
+    UNIT,
+    SET,
+    REFERENCE,
+    BOUNDARY
+}
+
+Escape = Box {
+    sort = EscapeSort.UNIT,
+    unit = 0,
+    ranges = [],
+    next = 0
+}
+
+Escapes = Box {
+    sets = Charsets {},
+    problem = ""
+
+    skill escape_unit(units, i) {
+        (((i < 0) ○○ (i >= group.count(units))) == yes) {
+            out -1
+        }
+        out group.get(units, i)
+    }
+
+    skill unit_escape(value, next) {
+        out Escape {
+            unit = value,
+            next = next
+        }
+    }
+
+    skill hex_read(units, at, count) {
+        @value = 0
+        drum (count) {
+            @c = escape_unit(units, at + beat)
+            @digit = -1
+            pick {
+                (((c >= 48) ○ (c <= 57)) == yes) {
+                    digit = c - 48
+                }
+                (((c >= 65) ○ (c <= 70)) == yes) {
+                    digit = c - 55
+                }
+                (((c >= 97) ○ (c <= 102)) == yes) {
+                    digit = c - 87
+                }
+            }
+            (digit < 0) {
+                out -1
+            }
+            value = value * 16 + digit
+        }
+        out value
+    }
+
+    skill octal_read(units, at) {
+        @first = escape_unit(units, at) - 48
+        @value = first
+        @next = at + 1
+        @second = escape_unit(units, next)
+        (((second >= 48) ○ (second <= 55)) == yes) {
+            value = value * 8 + (second - 48)
+            next = next + 1
+            @third = escape_unit(units, next)
+            @wide = (((third >= 48) ○ (third <= 55)) ○ (first <= 3))
+            (wide == yes) {
+                value = value * 8 + (third - 48)
+                next = next + 1
+            }
+        }
+        out unit_escape(value, next)
+    }
+
+    skill control_escape(units, at, in_class) {
+        @letter = escape_unit(units, at + 1)
+        @upper = ((letter >= 65) ○ (letter <= 90))
+        @lower = ((letter >= 97) ○ (letter <= 122))
+        @digit = ((letter >= 48) ○ (letter <= 57))
+        @classed = ((in_class == yes) ○ ((digit == yes) ○○ (letter == 95)))
+        (((upper ○○ lower) ○○ classed) == yes) {
+            out unit_escape(letter % 32, at + 2)
+        }
+        out unit_escape(92, at)
+    }
+
+    skill decimal_escape(units, at, in_class, total) {
+        @first = escape_unit(units, at)
+        @referable = ((in_class == no) ○ ((first == 48) == no))
+        (referable == yes) {
+            @value = 0
+            @next = at
+            drum (group.count(units) - at) {
+                @c = escape_unit(units, next)
+                (((c < 48) ○○ (c > 57)) == yes) {
+                    leave
+                }
+                value = value * 10 + (c - 48)
+                (value > NUMBER_CAP) {
+                    value = NUMBER_CAP
+                }
+                next = next + 1
+            }
+            (value <= total) {
+                out Escape {
+                    sort = EscapeSort.REFERENCE,
+                    unit = value,
+                    next = next
+                }
+            }
+        }
+        (first >= 56) {
+            out unit_escape(first, at + 1)
+        }
+        out octal_read(units, at)
+    }
+
+    skill escape_read(units, at, in_class, total) {
+        @c = escape_unit(units, at)
+        (c < 0) {
+            problem = "«\\» в конце образца"
+            out error.SyntaxError
+        }
+        @after = at + 1
+        pick {
+            (c == 98) {
+                (in_class == yes) {
+                    out unit_escape(8, after)
+                }
+                out Escape {
+                    sort = EscapeSort.BOUNDARY,
+                    unit = 0,
+                    next = after
+                }
+            }
+            (((c == 66) ○ (in_class == no)) == yes) {
+                out Escape {
+                    sort = EscapeSort.BOUNDARY,
+                    unit = 1,
+                    next = after
+                }
+            }
+            ((((c == 100) ○○ (c == 68)) ○○ (((c == 115) ○○ (c == 83)) ○○ ((c == 119) ○○ (c == 87)))) == yes) {
+                out Escape {
+                    sort = EscapeSort.SET,
+                    ranges = sets.escape_ranges(c),
+                    next = after
+                }
+            }
+            (c == 102) {
+                out unit_escape(12, after)
+            }
+            (c == 110) {
+                out unit_escape(10, after)
+            }
+            (c == 114) {
+                out unit_escape(13, after)
+            }
+            (c == 116) {
+                out unit_escape(9, after)
+            }
+            (c == 118) {
+                out unit_escape(11, after)
+            }
+            (c == 99) {
+                out control_escape(units, at, in_class)
+            }
+            (((c == 120) ○○ (c == 117)) == yes) {
+                @count = 2
+                (c == 117) {
+                    count = 4
+                }
+                @value = hex_read(units, after, count)
+                (value >= 0) {
+                    out unit_escape(value, after + count)
+                }
+            }
+            (((c >= 48) ○ (c <= 57)) == yes) {
+                out decimal_escape(units, at, in_class, total)
+            }
+        }
+        out unit_escape(c, after)
+    }
+}

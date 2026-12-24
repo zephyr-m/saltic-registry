@@ -1,0 +1,145 @@
+-- charsets — наборы знаков регулярных выражений V12 (ES5.1 §15.10.2.8, .12):
+-- класс — группа чисел, пары «от, до» включительно (единицы UTF-16); \d \s \w
+-- и их отрицания, концы строк, знаки слова для \b, Canonicalize при ignoreCase.
+-- Регистр — StringMethods.case_unit (одна таблица регистров на V12).
+--
+-- Charsets { cases } — string_methods.StringMethods
+--     canonical(u) -> Canonicalize: верхний регистр одной единицы; если исходная
+--         ≥ 128, а итог < 128 — исходная
+--     ranges_have(ranges, u) -> yes, если u в парах
+--     class_has(ranges, u, ignore_case) -> yes, если в классе есть знак с тем же
+--         Canonicalize, что у u (проверяются u, его верхний и нижний регистр)
+--     escape_ranges(letter) -> пары \d \D \s \S \w \W (letter — код буквы)
+--     inverted(ranges) -> дополнение до 0…65535 (пары по возрастанию)
+--     line_end(u) -> yes для 10, 13, 8232, 8233; word_unit(u) -> yes для [0-9A-Za-z_]
+-- Внутри: blank_ranges() -> пары из strand.BLANKS (пробелы и концы строк ES5)
+-- DIGIT_RANGES, WORD_RANGES — пары \d и \w; TOP — последняя единица UTF-16
+
+use core.group
+use matter.strand
+use builtins.string.string_methods
+
+DIGIT_RANGES = [48, 57]
+WORD_RANGES = [
+    48,
+    57,
+    65,
+    90,
+    95,
+    95,
+    97,
+    122
+]
+TOP = 65535
+
+Charsets = Box {
+    cases = string_methods.StringMethods {}
+
+    skill canonical(u) {
+        @upper = cases.case_unit(u, yes)
+        (((u >= 128) ○ (upper < 128)) == yes) {
+            out u
+        }
+        out upper
+    }
+
+    skill ranges_have(ranges, u) {
+        @pairs = group.count(ranges) / 2
+        drum (pairs) {
+            @low = group.get(ranges, beat * 2)
+            @high = group.get(ranges, beat * 2 + 1)
+            (((u >= low) ○ (u <= high)) == yes) {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill class_has(ranges, u, ignore_case) {
+        (ranges_have(ranges, u) == yes) {
+            out yes
+        }
+        (ignore_case == no) {
+            out no
+        }
+        @canon = canonical(u)
+        @canon_kept = (canonical(canon) == canon)
+        (((canon_kept == yes) ○ (ranges_have(ranges, canon) == yes)) == yes) {
+            out yes
+        }
+        @lower = cases.case_unit(canon, no)
+        @lower_kept = (canonical(lower) == canon)
+        out ((lower_kept == yes) ○ (ranges_have(ranges, lower) == yes))
+    }
+
+    skill blank_ranges() {
+        @made = []
+        drum (strand.BLANKS) {
+            @u = group.get(strand.BLANKS, beat)
+            @count = group.count(made)
+            @joined = no
+            (count > 0) {
+                joined = (group.get(made, count - 1) + 1 == u)
+            }
+            pick {
+                (joined == yes) {
+                    made = group.replaced(made, count - 1, u)
+                }
+                {
+                    made = group.add(made, u)
+                    made = group.add(made, u)
+                }
+            }
+        }
+        out made
+    }
+
+    skill inverted(ranges) {
+        @made = []
+        @next = 0
+        @pairs = group.count(ranges) / 2
+        drum (pairs) {
+            @low = group.get(ranges, beat * 2)
+            @high = group.get(ranges, beat * 2 + 1)
+            (low > next) {
+                made = group.add(made, next)
+                made = group.add(made, low - 1)
+            }
+            next = high + 1
+        }
+        (next <= TOP) {
+            made = group.add(made, next)
+            made = group.add(made, TOP)
+        }
+        out made
+    }
+
+    skill escape_ranges(letter) {
+        pick {
+            (letter == 100) {
+                out DIGIT_RANGES
+            }
+            (letter == 68) {
+                out inverted(DIGIT_RANGES)
+            }
+            (letter == 115) {
+                out blank_ranges()
+            }
+            (letter == 83) {
+                out inverted(blank_ranges())
+            }
+            (letter == 119) {
+                out WORD_RANGES
+            }
+        }
+        out inverted(WORD_RANGES)
+    }
+
+    skill line_end(u) {
+        out (((u == 10) ○○ (u == 13)) ○○ ((u == 8232) ○○ (u == 8233)))
+    }
+
+    skill word_unit(u) {
+        out ranges_have(WORD_RANGES, u)
+    }
+}

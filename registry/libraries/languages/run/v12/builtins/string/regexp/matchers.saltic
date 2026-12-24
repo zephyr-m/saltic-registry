@@ -1,0 +1,334 @@
+-- matchers — сопоставитель регулярных выражений V12 с откатом (как libregexp
+-- QuickJS): исполняет instructions.RegexProgram по единицам UTF-16, семантика —
+-- ES5.1 §15.10.2. Откат — явный стек (цепочка Retreat, не рекурсия): точка выбора
+-- хранит команду, позицию, захваты и счётчики повторов; группы неизменяемы, так
+-- что откат — просто взять сохранённые. Просмотр вперёд кладёт метку: тело дошло
+-- до конца — точки выбора над меткой снимаются (атомарность), (?= — дальше с
+-- захватами тела, (?! — неудача; тело не нашлось — (?! идёт дальше с прежними.
+--
+-- RetreatKind — CHOICE (точка выбора), AHEAD и AHEAD_NOT (метки (?= и (?!)
+-- Retreat { kind, pc, pos, caps, marks, below } — звено стека откатов
+-- Matchers { sets, top, pc, pos, captures, counters } — charsets.Charsets; идущая
+--     попытка: вершина стека откатов, команда, позиция, захваты, счётчики повторов
+--     matched_at(compiled, units, at) -> группа 2 × (groups + 1) чисел: начало и
+--         конец каждого захвата (нулевой — всё совпадение), -1 — нет значения;
+--         [] — в позиции at совпадения нет
+--     searched(compiled, units, from) -> то же для первого совпадения с позиции
+--         ≥ from (§15.10.6.2 шаг 9), [] — нет
+-- Внутри: program_executed(compiled, units, at) -> захваты или []; stepped(compiled, step,
+--     units) -> yes, если команда прошла (pc и pos — дальше); retreated() -> yes,
+--     если откат нашёл точку выбора (no — стек пуст); retreat_pushed(kind, target);
+--     marker_popped() -> метка ближайшего просмотра; unit_fits / assertion_holds(
+--     compiled, step, units) -> yes для CHAR ANY CLASS и ^ $ \b \B в pos;
+--     reference_end(compiled, n, units, caps) -> позиция за ссылкой или -1;
+--     filled(count, value) -> группа; cleared(caps, from, to) -> захваты без значений
+
+use core.group
+use builtins.string.regexp.instructions
+use builtins.string.regexp.charsets
+
+RetreatKind = enum {
+    CHOICE,
+    AHEAD,
+    AHEAD_NOT
+}
+
+Retreat = Box {
+    kind = RetreatKind.CHOICE,
+    pc = 0,
+    pos = 0,
+    caps = [],
+    marks = [],
+    below = none
+}
+
+Matchers = Box {
+    sets = Charsets {},
+    top = none,
+    pc = 0,
+    pos = 0,
+    captures = [],
+    counters = []
+
+    skill filled(count, value) {
+        @made = []
+        drum (count) {
+            made = group.add(made, value)
+        }
+        out made
+    }
+
+    skill cleared(caps, from, to) {
+        @made = []
+        drum (caps) {
+            @kept = group.get(caps, beat)
+            (((beat >= from) ○ (beat < to)) == yes) {
+                kept = -1
+            }
+            made = group.add(made, kept)
+        }
+        out made
+    }
+
+    skill retreat_pushed(kind, target) {
+        @below = top
+        top = Retreat {
+            kind = kind,
+            pc = target,
+            pos = pos,
+            caps = captures,
+            marks = counters,
+            below = below
+        }
+        out none
+    }
+
+    skill marker_popped() {
+        always {
+            (top == none) {
+                out Retreat {}
+            }
+            (top) |frame| {
+                top = frame.below
+                ((frame.kind == RetreatKind.CHOICE) == no) {
+                    out frame
+                }
+            }
+        }
+        out Retreat {}
+    }
+
+    skill unit_fits(compiled, step, units) {
+        (pos >= group.count(units)) {
+            out no
+        }
+        @u = group.get(units, pos)
+        @op = step.op
+        (op == instructions.RegexOp.CHAR) {
+            (compiled.ignore_case == yes) {
+                out (sets.canonical(u) == step.a)
+            }
+            out (u == step.a)
+        }
+        (op == instructions.RegexOp.ANY) {
+            out (sets.line_end(u) == no)
+        }
+        @ranges = group.get(compiled.classes, step.a)
+        @has = sets.class_has(ranges, u, compiled.ignore_case)
+        out (has == (step.b == 0))
+    }
+
+    skill assertion_holds(compiled, step, units) {
+        @size = group.count(units)
+        @op = step.op
+        (op == instructions.RegexOp.LINE_START) {
+            (pos == 0) {
+                out yes
+            }
+            out ((compiled.multiline == yes) ○ (sets.line_end(group.get(units, pos - 1)) == yes))
+        }
+        (op == instructions.RegexOp.LINE_END) {
+            (pos == size) {
+                out yes
+            }
+            out ((compiled.multiline == yes) ○ (sets.line_end(group.get(units, pos)) == yes))
+        }
+        @before = no
+        (pos > 0) {
+            before = sets.word_unit(group.get(units, pos - 1))
+        }
+        @after = no
+        (pos < size) {
+            after = sets.word_unit(group.get(units, pos))
+        }
+        @boundary = ((before == after) == no)
+        out (boundary == (step.b == 0))
+    }
+
+    skill reference_end(compiled, n, units, caps) {
+        @start = group.get(caps, n * 2)
+        @end = group.get(caps, n * 2 + 1)
+        (((start < 0) ○○ (end < 0)) == yes) {
+            out pos
+        }
+        @length = end - start
+        (pos + length > group.count(units)) {
+            out -1
+        }
+        drum (length) {
+            @left = group.get(units, start + beat)
+            @right = group.get(units, pos + beat)
+            (compiled.ignore_case == yes) {
+                left = sets.canonical(left)
+                right = sets.canonical(right)
+            }
+            ((left == right) == no) {
+                out -1
+            }
+        }
+        out pos + length
+    }
+
+    skill stepped(compiled, step, units) {
+        @op = step.op
+        @a = step.a
+        pick {
+            (((op == instructions.RegexOp.CHAR) ○○ (op == instructions.RegexOp.ANY)) ○○ (op == instructions.RegexOp.CLASS)) {
+                (unit_fits(compiled, step, units) == no) {
+                    out no
+                }
+                pos = pos + 1
+            }
+            (((op == instructions.RegexOp.LINE_START) ○○ (op == instructions.RegexOp.LINE_END)) ○○ (op == instructions.RegexOp.BOUNDARY)) {
+                (assertion_holds(compiled, step, units) == no) {
+                    out no
+                }
+            }
+            (op == instructions.RegexOp.SPLIT_FIRST) {
+                retreat_pushed(RetreatKind.CHOICE, pc + 1 + a)
+            }
+            (op == instructions.RegexOp.JUMP) {
+                pc = pc + a
+            }
+            (op == instructions.RegexOp.SAVE) {
+                captures = group.replaced(captures, a, pos)
+            }
+            (op == instructions.RegexOp.LOOP_ENTER) {
+                counters = group.replaced(counters, a * 2, 0)
+            }
+            (op == instructions.RegexOp.LOOP_CHOOSE) {
+                @rule = group.get(compiled.loops, a)
+                @done = group.get(counters, a * 2)
+                @exit = pc + 1 + step.b
+                @owed = (done < rule.least)
+                pick {
+                    (owed == yes) {
+                        pc = pc + 1
+                        out yes
+                    }
+                    (((rule.most >= 0) ○ (done >= rule.most)) == yes) {
+                        pc = exit - 1
+                    }
+                    (rule.greedy == yes) {
+                        retreat_pushed(RetreatKind.CHOICE, exit)
+                    }
+                    {
+                        retreat_pushed(RetreatKind.CHOICE, pc + 1)
+                        pc = exit - 1
+                    }
+                }
+            }
+            (op == instructions.RegexOp.LOOP_BODY) {
+                @rule = group.get(compiled.loops, a)
+                counters = group.replaced(counters, a * 2 + 1, pos)
+                (rule.count > 0) {
+                    captures = cleared(captures, rule.first * 2, (rule.first + rule.count) * 2)
+                }
+            }
+            (op == instructions.RegexOp.LOOP_NEXT) {
+                @rule = group.get(compiled.loops, a)
+                @done = group.get(counters, a * 2)
+                @started = group.get(counters, a * 2 + 1)
+                (((done >= rule.least) ○ (pos == started)) == yes) {
+                    out no
+                }
+                counters = group.replaced(counters, a * 2, done + 1)
+                pc = pc + step.b
+            }
+            (op == instructions.RegexOp.BACKREF) {
+                @end = reference_end(compiled, a, units, captures)
+                (end < 0) {
+                    out no
+                }
+                pos = end
+            }
+            (op == instructions.RegexOp.LOOK) {
+                @kind = RetreatKind.AHEAD
+                (step.b == 1) {
+                    kind = RetreatKind.AHEAD_NOT
+                }
+                retreat_pushed(kind, pc + 1 + a)
+            }
+            (op == instructions.RegexOp.LOOK_END) {
+                @marker = marker_popped()
+                (marker.kind == RetreatKind.AHEAD_NOT) {
+                    out no
+                }
+                pc = marker.pc - 1
+                pos = marker.pos
+            }
+        }
+        pc = pc + 1
+        out yes
+    }
+
+    skill retreated() {
+        always {
+            (top == none) {
+                out no
+            }
+            (top) |frame| {
+                top = frame.below
+                ((frame.kind == RetreatKind.AHEAD) == no) {
+                    pc = frame.pc
+                    pos = frame.pos
+                    captures = frame.caps
+                    counters = frame.marks
+                    out yes
+                }
+            }
+        }
+        out no
+    }
+
+    skill program_executed(compiled, units, at) {
+        pc = 0
+        pos = at
+        captures = filled(compiled.groups * 2 + 2, -1)
+        counters = filled(group.count(compiled.loops) * 2, 0)
+        top = none
+        always {
+            @step = group.get(compiled.steps, pc)
+            (step.op == instructions.RegexOp.MATCH) {
+                out captures
+            }
+            (stepped(compiled, step, units) == no) {
+                (retreated() == no) {
+                    out []
+                }
+            }
+        }
+        out []
+    }
+
+    skill matched_at(compiled, units, at) {
+        (((at < 0) ○○ (at > group.count(units))) == yes) {
+            out []
+        }
+        out program_executed(compiled, units, at)
+    }
+
+    skill searched(compiled, units, from) {
+        @start = from
+        (start < 0) {
+            start = 0
+        }
+        @size = group.count(units)
+        @lead = group.get(compiled.steps, 1)
+        @literal = ((lead.op == instructions.RegexOp.CHAR) ○ (compiled.ignore_case == no))
+        drum (size - start + 1) {
+            @at = start + beat
+            @hopeful = yes
+            (literal == yes) {
+                hopeful = ((at < size) ○ (group.get(units, at) == lead.a))
+            }
+            (hopeful == yes) {
+                @found = program_executed(compiled, units, at)
+                (group.count(found) > 0) {
+                    out found
+                }
+            }
+        }
+        out []
+    }
+}

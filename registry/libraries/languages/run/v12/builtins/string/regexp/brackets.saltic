@@ -1,0 +1,99 @@
+-- brackets — класс знаков [...] регулярных выражений V12 (ES5.1 §15.10.2.13–.19
+-- с Annex B ES2015 B.1.4): «^» в начале — отрицание, диапазоны «a-z», экраны —
+-- escapes (в классе), «-» в начале, в конце и рядом с \d \s \w (Annex B) —
+-- буква. Незакрытый «[» и диапазон наоборот ([z-a]) — SyntaxError.
+--
+-- Bracket { ranges, inverted, next } — пары «от, до» включительно (как в
+--     charsets), отрицание, место за «]»
+-- Brackets { escaping, problem } — escapes.Escapes; причина ошибки словами
+--     bracket_read(units, at, total) -> Bracket; SyntaxError (at — место за «[»)
+-- Внутри: atom_read(units, at, total) -> escapes.Escape (UNIT или SET)
+
+use core.group
+use builtins.string.regexp.escapes
+
+Bracket = Box {
+    ranges = [],
+    inverted = no,
+    next = 0
+}
+
+Brackets = Box {
+    escaping = Escapes {},
+    problem = ""
+
+    skill atom_read(units, at, total) {
+        @c = escaping.escape_unit(units, at)
+        (c == 92) {
+            (escaping.escape_unit(units, at + 1) < 0) {
+                problem = "незакрытый «[»"
+                out error.SyntaxError
+            }
+            out escaping.escape_read(units, at + 1, yes, total)
+        }
+        out escaping.unit_escape(c, at + 1)
+    }
+
+    skill bracket_read(units, at, total) {
+        @place = at
+        @inverted = (escaping.escape_unit(units, place) == 94)
+        (inverted == yes) {
+            place = place + 1
+        }
+        @ranges = []
+        drum (group.count(units) - place + 1) {
+            @c = escaping.escape_unit(units, place)
+            (c < 0) {
+                problem = "незакрытый «[»"
+                out error.SyntaxError
+            }
+            (c == 93) {
+                out Bracket {
+                    ranges = ranges,
+                    inverted = inverted,
+                    next = place + 1
+                }
+            }
+            @left = atom_read(units, place, total)
+            place = left.next
+            @dash = (escaping.escape_unit(units, place) == 45)
+            @after = escaping.escape_unit(units, place + 1)
+            @ranged = ((dash == yes) ○ (((after == 93) == no) ○ (after >= 0)))
+            pick {
+                (ranged == yes) {
+                    @right = atom_read(units, place + 1, total)
+                    place = right.next
+                    @with_sets = ((left.sort == escapes.EscapeSort.SET) ○○ (right.sort == escapes.EscapeSort.SET))
+                    pick {
+                        (with_sets == yes) {
+                            ranges = group.concat(ranges, left.ranges)
+                            ranges = group.concat(ranges, right.ranges)
+                            (left.sort == escapes.EscapeSort.UNIT) {
+                                ranges = group.concat(ranges, [left.unit, left.unit])
+                            }
+                            (right.sort == escapes.EscapeSort.UNIT) {
+                                ranges = group.concat(ranges, [right.unit, right.unit])
+                            }
+                            ranges = group.concat(ranges, [45, 45])
+                        }
+                        (left.unit > right.unit) {
+                            problem = "диапазон наоборот в классе"
+                            out error.SyntaxError
+                        }
+                        {
+                            ranges = group.concat(ranges, [left.unit, right.unit])
+                        }
+                    }
+                }
+                (left.sort == escapes.EscapeSort.SET) {
+                    ranges = group.concat(ranges, left.ranges)
+                }
+                {
+                    ranges = group.concat(ranges, [left.unit, left.unit])
+                }
+            }
+        }
+        problem = "незакрытый «[»"
+        out error.SyntaxError
+    }
+}
