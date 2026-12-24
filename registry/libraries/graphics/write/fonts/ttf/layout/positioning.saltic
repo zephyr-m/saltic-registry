@@ -1,0 +1,185 @@
+-- positioning — подтаблицы GPOS без контекста (OpenType 1.9.1, GPOS): 1 одна буква,
+-- 2 пара (кернинг), 3 курсив, 4 метка к базе, 5 метка к лигатуре, 6 метка к метке.
+-- Контекст (7, 8) — context, расширение (9) раскрывает layout. Значения — [x, y,
+-- шаг x, шаг y] (common.value), якоря — [x, y] или []. Что в полях Subtable:
+--     1: items — format 1: [значение]; format 2: значение по номеру покрытия
+--     2: delta — ValueFormat второй буквы (не 0 — вторая буква пары занята); format 1 —
+--     items: по номеру покрытия группа [вторая, значение 1, значение 2]
+--     по возрастанию второй; format 2 — classes, second_classes, items — матрица
+--     [класс 1][класс 2] = [значение 1, значение 2]
+--     3: items — по номеру покрытия [вход, выход]
+--     4, 6: coverage — метки, base_coverage — базы, marks — [класс, якорь] по
+--     номеру метки, items — по номеру базы якоря по классам
+--     5: то же, items — по номеру лигатуры: по частям — якоря по классам
+--
+-- Positioning { reading, shared } — хозяин:
+--     positioned(data, at, kind) -> common.Subtable
+--     single / pair / cursive / attached(data, at, …) -> подтаблицы типов 1 / 2 / 3 / 4–6
+--     mark_array(data, at) -> marks; anchors(data, at, classes, origin) -> якоря одной
+--     базы (смещения — от origin: BaseArray, LigatureAttach)
+
+use core.group
+use registry.libraries.graphics.write.fonts.ttf
+use registry.libraries.graphics.write.fonts.ttf.layout.common
+
+Positioning = Box {
+    reading = Ttf {},
+    shared = Common {}
+
+    skill single(data, at, made) {
+        @format = reading.u16(data, at)
+        @value_format = reading.u16(data, at + 4)
+        (format == 1) {
+            made.items = [shared.value(data, at + 6, value_format)]
+        }
+        (format == 2) {
+            @count = reading.u16(data, at + 6)
+            @size = shared.value_size(value_format)
+            @values = []
+            drum (count) {
+                values = group.add(values, shared.value(data, at + 8 + beat * size, value_format))
+            }
+            made.items = values
+        }
+        out made
+    }
+
+    skill pair(data, at, made) {
+        @format = reading.u16(data, at)
+        @first_format = reading.u16(data, at + 4)
+        @second_format = reading.u16(data, at + 6)
+        @first_size = shared.value_size(first_format)
+        @second_size = shared.value_size(second_format)
+        made.delta = second_format
+        (format == 1) {
+            @count = reading.u16(data, at + 8)
+            @sets = []
+            drum (count) {
+                @set_at = at + reading.u16(data, at + 10 + beat * 2)
+                @pairs = reading.u16(data, set_at)
+                @set = []
+                drum (pairs) {
+                    @record = set_at + 2 + beat * (2 + first_size + second_size)
+                    @first = shared.value(data, record + 2, first_format)
+                    @second = shared.value(data, record + 2 + first_size, second_format)
+                    set = group.add(set, [reading.u16(data, record), first, second])
+                }
+                sets = group.add(sets, set)
+            }
+            made.items = sets
+        }
+        (format == 2) {
+            made.classes = shared.classes(data, at + reading.u16(data, at + 8))
+            made.second_classes = shared.classes(data, at + reading.u16(data, at + 10))
+            @first_count = reading.u16(data, at + 12)
+            @second_count = reading.u16(data, at + 14)
+            @matrix = []
+            drum (first_count) {
+                @row_at = at + 16 + beat * second_count * (first_size + second_size)
+                @row = []
+                drum (second_count) {
+                    @record = row_at + beat * (first_size + second_size)
+                    @first = shared.value(data, record, first_format)
+                    @second = shared.value(data, record + first_size, second_format)
+                    row = group.add(row, [first, second])
+                }
+                matrix = group.add(matrix, row)
+            }
+            made.items = matrix
+        }
+        out made
+    }
+
+    skill cursive(data, at, made) {
+        @count = reading.u16(data, at + 4)
+        @records = []
+        drum (count) {
+            @record = at + 6 + beat * 4
+            @entry_at = reading.u16(data, record)
+            @exit_at = reading.u16(data, record + 2)
+            @entry = []
+            (entry_at > 0) {
+                entry = shared.anchor(data, at + entry_at)
+            }
+            @exit = []
+            (exit_at > 0) {
+                exit = shared.anchor(data, at + exit_at)
+            }
+            records = group.add(records, [entry, exit])
+        }
+        made.items = records
+        out made
+    }
+
+    skill mark_array(data, at) {
+        @count = reading.u16(data, at)
+        @made = []
+        drum (count) {
+            @record = at + 2 + beat * 4
+            @kind = reading.u16(data, record)
+            @anchor_at = at + reading.u16(data, record + 2)
+            made = group.add(made, [kind, shared.anchor(data, anchor_at)])
+        }
+        out made
+    }
+
+    skill anchors(data, at, classes, origin) {
+        @made = []
+        drum (classes) {
+            @offset = reading.u16(data, at + beat * 2)
+            @point = []
+            (offset > 0) {
+                point = shared.anchor(data, origin + offset)
+            }
+            made = group.add(made, point)
+        }
+        out made
+    }
+
+    skill attached(data, at, made, kind) {
+        @classes = reading.u16(data, at + 6)
+        made.base_coverage = shared.coverage(data, at + reading.u16(data, at + 4))
+        made.marks = mark_array(data, at + reading.u16(data, at + 8))
+        @array_at = at + reading.u16(data, at + 10)
+        @count = reading.u16(data, array_at)
+        @records = []
+        (kind == 5) {
+            drum (count) {
+                @attach_at = array_at + reading.u16(data, array_at + 2 + beat * 2)
+                @components = reading.u16(data, attach_at)
+                @parts = []
+                drum (components) {
+                    @row = attach_at + 2 + beat * classes * 2
+                    parts = group.add(parts, anchors(data, row, classes, attach_at))
+                }
+                records = group.add(records, parts)
+            }
+        }
+        ((kind == 5) == no) {
+            drum (count) {
+                @row = array_at + 2 + beat * classes * 2
+                records = group.add(records, anchors(data, row, classes, array_at))
+            }
+        }
+        made.items = records
+        out made
+    }
+
+    skill positioned(data, at, kind) {
+        @made = common.Subtable {
+            kind = kind,
+            format = reading.u16(data, at),
+            coverage = shared.coverage(data, at + reading.u16(data, at + 2))
+        }
+        (kind == 1) {
+            out single(data, at, made)
+        }
+        (kind == 2) {
+            out pair(data, at, made)
+        }
+        (kind == 3) {
+            out cursive(data, at, made)
+        }
+        out attached(data, at, made, kind)
+    }
+}

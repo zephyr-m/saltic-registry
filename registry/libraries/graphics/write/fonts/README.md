@@ -30,7 +30,8 @@ TTF читается и рисуется:
   (`inter/`, `jetbrains-mono/` в библиотеке fonts; пути — `fonts.REGULAR`, `fonts.BOLD`, `fonts.MONO`); ими рисует UIEngine на
   Linux, Acer и Android; проверка — `tests/ttf.saltic`.
 
-Вышло около 570 строк (оценка была 800–1500). Кернинга пока нет.
+Вышло около 570 строк (оценка была 800–1500). Кернинг и лигатуры читаются (ttf/layout),
+применяет их шейпинг (ZEP-320).
 
 Spleen — таблица точек шести размеров (`spleen` и `spleen_large` в библиотеке fonts) —
 теперь только аварийный текст (решение автора 08.12.2026): его рисует и отдаёт глифы
@@ -57,6 +58,11 @@ UTF-8 режет `core.str.letters`, код буквы даёт `raster.code_of`
   (простая буква — флаги и приращения точек, составная — части со сдвигом);
   `ttf/cmap.saltic` — Cmap: подтаблица cmap (формат 12, если есть, иначе 4) и
   `glyph_of(font, code)`; у Ttf — `table_at` (таблицы может не быть);
+  `ttf/names.saltic` — Names: имена букв из post (форматы 1 и 2; нет — «gidN»);
+  `ttf/layout/` — Layout: GSUB и GPOS целиком в данные (письменности, особенности,
+  lookup и подтаблицы: `common` — покрытие, классы, значения, якоря; `substitution` —
+  GSUB 1–4, 8; `positioning` — GPOS 1–6; `context` — 5–8 форматов 1–3; `gdef` — GDEF);
+  применяет их шейпинг (24.12.2026, ZEP-320);
 - `raster/main.saltic` — Raster: `raster_render`, `raster_lcd` (LCD-фильтр
   FILTER), `raster_filled`, `line_image`, `code_of`;
 - `raster/scale.saltic` — Scale: доли пикселя (`FINE`, `STEPS`), `Glyph`, `Image`,

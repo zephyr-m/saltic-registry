@@ -1,0 +1,102 @@
+-- substitution — подтаблицы GSUB без контекста (OpenType 1.9.1, GSUB): 1 одна в одну,
+-- 2 одна в несколько, 3 одна из вариантов, 4 лигатура, 8 обратная цепочка. Контекст
+-- (5, 6) — context, расширение (7) раскрывает layout. Что в полях Subtable:
+--     1: format 1 — delta (прибавка к номеру); format 2 — items: замена по номеру
+--     покрытия
+--     2, 3: items — по номеру покрытия группа букв (последовательность / варианты)
+--     4: items — по номеру покрытия группа [лигатура, [остальные буквы]] по порядку
+--     8: items — замены по номеру покрытия; backtrack, lookahead — группы покрытий
+--
+-- Substitution { reading, shared } — хозяин:
+--     substituted(data, at, kind) -> common.Subtable
+--     sets(data, at) -> группа групп букв по смещениям (у 2 и 3)
+--     ligatures(data, at) -> items типа 4; reverse(data, at) -> подтаблица типа 8
+
+use core.group
+use registry.libraries.graphics.write.fonts.ttf
+use registry.libraries.graphics.write.fonts.ttf.layout.common
+
+Substitution = Box {
+    reading = Ttf {},
+    shared = Common {}
+
+    skill sets(data, at) {
+        @count = reading.u16(data, at + 4)
+        @made = []
+        drum (count) {
+            @place = at + reading.u16(data, at + 6 + beat * 2)
+            @size = reading.u16(data, place)
+            made = group.add(made, shared.glyphs(data, place + 2, size))
+        }
+        out made
+    }
+
+    skill ligatures(data, at) {
+        @count = reading.u16(data, at + 4)
+        @made = []
+        drum (count) {
+            @set_at = at + reading.u16(data, at + 6 + beat * 2)
+            @inside = reading.u16(data, set_at)
+            @set = []
+            drum (inside) {
+                @ligature_at = set_at + reading.u16(data, set_at + 2 + beat * 2)
+                @glyph = reading.u16(data, ligature_at)
+                @components = reading.u16(data, ligature_at + 2)
+                set = group.add(set, [glyph, shared.glyphs(data, ligature_at + 4, components - 1)])
+            }
+            made = group.add(made, set)
+        }
+        out made
+    }
+
+    skill reverse(data, at) {
+        @back_count = reading.u16(data, at + 4)
+        @backtrack = []
+        drum (back_count) {
+            backtrack = group.add(backtrack, shared.coverage(data, at + reading.u16(data, at + 6 + beat * 2)))
+        }
+        @ahead_at = at + 6 + back_count * 2
+        @ahead_count = reading.u16(data, ahead_at)
+        @lookahead = []
+        drum (ahead_count) {
+            lookahead = group.add(lookahead, shared.coverage(data, at + reading.u16(data, ahead_at + 2 + beat * 2)))
+        }
+        @substitutes_at = ahead_at + 2 + ahead_count * 2
+        out common.Subtable {
+            kind = 8,
+            format = 1,
+            coverage = shared.coverage(data, at + reading.u16(data, at + 2)),
+            items = shared.glyphs(data, substitutes_at + 2, reading.u16(data, substitutes_at)),
+            backtrack = backtrack,
+            lookahead = lookahead
+        }
+    }
+
+    skill substituted(data, at, kind) {
+        (kind == 8) {
+            out reverse(data, at)
+        }
+        @format = reading.u16(data, at)
+        @covering = shared.coverage(data, at + reading.u16(data, at + 2))
+        @made = common.Subtable {
+            kind = kind,
+            format = format,
+            coverage = covering
+        }
+        (kind == 1) {
+            (format == 1) {
+                made.delta = reading.i16(data, at + 4)
+            }
+            (format == 2) {
+                made.items = shared.glyphs(data, at + 6, reading.u16(data, at + 4))
+            }
+        }
+        ((kind == 2) ○○ (kind == 3)) {
+            made.items = sets(data, at)
+        }
+        (kind == 4) {
+            made.items = ligatures(data, at)
+        }
+        out made
+    }
+}

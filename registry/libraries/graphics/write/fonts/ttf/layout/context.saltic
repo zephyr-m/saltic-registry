@@ -1,0 +1,133 @@
+-- context — подтаблицы контекста OpenType 1.9.1 (Sequence Context и Chained Sequence
+-- Context, общие у GSUB 5, 6 и GPOS 7, 8), форматы 1–3. Действия — [[место во
+-- входе, номер lookup]]. Что в полях Subtable (chained — цепочка, иначе простой):
+--     format 1: items — по номеру покрытия правила; правило простого — [вход без
+--     первой, действия], цепочки — [назад, вход без первой, вперёд, действия] (буквы)
+--     format 2: то же классами; classes — классы входа (у цепочки ещё back_classes,
+--     ahead_classes); items — по классу первой буквы
+--     format 3: coverage — покрытие первой буквы входа, items — [[покрытия входа],
+--     действия]; у цепочки backtrack и lookahead — группы покрытий
+--
+-- Context { reading, shared } — хозяин:
+--     contextual(data, at, kind, chained) -> common.Subtable
+--     actions(data, at, count) -> действия; rule(data, at, chained) -> правило
+--     rules(data, at, count, origin, chained) -> группа наборов правил
+--     coverages(data, at, count, origin) -> группа покрытий по смещениям от origin
+
+use core.group
+use registry.libraries.graphics.write.fonts.ttf
+use registry.libraries.graphics.write.fonts.ttf.layout.common
+
+Context = Box {
+    reading = Ttf {},
+    shared = Common {}
+
+    skill actions(data, at, count) {
+        @made = []
+        drum (count) {
+            @record = at + beat * 4
+            made = group.add(made, [reading.u16(data, record), reading.u16(data, record + 2)])
+        }
+        out made
+    }
+
+    skill rule(data, at, chained) {
+        (chained == no) {
+            @count = reading.u16(data, at)
+            @acts = reading.u16(data, at + 2)
+            @input = shared.glyphs(data, at + 4, count - 1)
+            out [input, actions(data, at + 4 + (count - 1) * 2, acts)]
+        }
+        @back_count = reading.u16(data, at)
+        @back = shared.glyphs(data, at + 2, back_count)
+        @input_at = at + 2 + back_count * 2
+        @count = reading.u16(data, input_at)
+        @input = shared.glyphs(data, input_at + 2, count - 1)
+        @ahead_at = input_at + 2 + (count - 1) * 2
+        @ahead_count = reading.u16(data, ahead_at)
+        @ahead = shared.glyphs(data, ahead_at + 2, ahead_count)
+        @acts_at = ahead_at + 2 + ahead_count * 2
+        @acts = reading.u16(data, acts_at)
+        out [back, input, ahead, actions(data, acts_at + 2, acts)]
+    }
+
+    skill rules(data, at, count, origin, chained) {
+        @made = []
+        drum (count) {
+            @offset = reading.u16(data, at + beat * 2)
+            @set = []
+            (offset > 0) {
+                @set_at = origin + offset
+                @inside = reading.u16(data, set_at)
+                drum (inside) {
+                    set = group.add(set, rule(data, set_at + reading.u16(data, set_at + 2 + beat * 2), chained))
+                }
+            }
+            made = group.add(made, set)
+        }
+        out made
+    }
+
+    skill coverages(data, at, count, origin) {
+        @made = []
+        drum (count) {
+            made = group.add(made, shared.coverage(data, origin + reading.u16(data, at + beat * 2)))
+        }
+        out made
+    }
+
+    skill contextual(data, at, kind, chained) {
+        @format = reading.u16(data, at)
+        @made = common.Subtable {
+            kind = kind,
+            format = format
+        }
+        @simple = (chained == no)
+        ((format == 1) ○○ (format == 2)) {
+            made.coverage = shared.coverage(data, at + reading.u16(data, at + 2))
+        }
+        ((format == 1) ○ simple) {
+            made.items = rules(data, at + 6, reading.u16(data, at + 4), at, no)
+        }
+        ((format == 2) ○ simple) {
+            made.classes = shared.classes(data, at + reading.u16(data, at + 4))
+            made.items = rules(data, at + 8, reading.u16(data, at + 6), at, no)
+        }
+        ((format == 3) ○ simple) {
+            @count = reading.u16(data, at + 2)
+            @acts = reading.u16(data, at + 4)
+            @input = coverages(data, at + 6, count, at)
+            made.coverage = group.get(input, 0)
+            made.items = [input, actions(data, at + 6 + count * 2, acts)]
+        }
+        ((format == 1) ○ chained) {
+            made.items = rules(data, at + 6, reading.u16(data, at + 4), at, yes)
+        }
+        ((format == 2) ○ chained) {
+            @back_offset = reading.u16(data, at + 4)
+            (back_offset > 0) {
+                made.back_classes = shared.classes(data, at + back_offset)
+            }
+            made.classes = shared.classes(data, at + reading.u16(data, at + 6))
+            @ahead_offset = reading.u16(data, at + 8)
+            (ahead_offset > 0) {
+                made.ahead_classes = shared.classes(data, at + ahead_offset)
+            }
+            made.items = rules(data, at + 12, reading.u16(data, at + 10), at, yes)
+        }
+        ((format == 3) ○ chained) {
+            @back_count = reading.u16(data, at + 2)
+            made.backtrack = coverages(data, at + 4, back_count, at)
+            @input_at = at + 4 + back_count * 2
+            @count = reading.u16(data, input_at)
+            @input = coverages(data, input_at + 2, count, at)
+            @ahead_at = input_at + 2 + count * 2
+            @ahead_count = reading.u16(data, ahead_at)
+            made.lookahead = coverages(data, ahead_at + 2, ahead_count, at)
+            @acts_at = ahead_at + 2 + ahead_count * 2
+            made.coverage = group.get(input, 0)
+            made.items = [input, actions(data, acts_at + 2, reading.u16(data, acts_at))]
+        }
+        out made
+    }
+}

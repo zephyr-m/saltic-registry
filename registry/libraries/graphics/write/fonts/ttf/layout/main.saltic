@@ -1,0 +1,193 @@
+-- layout — таблицы раскладки OpenType 1.9.1 (ребёнок ttf, решение автора 24.12.2026,
+-- ZEP-320): GSUB и GPOS — списки письменностей, особенностей (features) и lookup с
+-- разобранными подтаблицами; GDEF — gdef. Читается целиком при открытии таблицы,
+-- дальше раскладка работает с данными, а не с байтами. Варианты особенностей
+-- (FeatureVariations) и Device не читаются.
+--
+-- Table { present, scripts, features, lookups } — есть ли таблица; письменности
+--     [тег, LangSys по умолчанию или [], [[тег языка, LangSys]]], LangSys — [номер
+--     обязательной особенности или -1, [номера особенностей]]; особенности [тег,
+--     [номера lookup]]; lookups — группа common.Lookup
+-- Layout { reading, shared, substitutions, positions, contexts } — хозяин:
+--     table(font, tag) -> Table для «GSUB» или «GPOS»; нет таблицы или она битая
+--     (смещение за край файла) — present = no, как санитайзер HarfBuzz
+--     language(table, script, language) -> LangSys: письменность или «DFLT», язык
+--     или LangSys по умолчанию; нет ничего — [-1, []]
+--     lookup(data, at, placing) -> common.Lookup (Extension раскрыт)
+--     langsys(data, at) / scripts_of / features_of / lookups_of(data, at, …) — списки
+-- Дети: common, gdef, substitution, positioning, context
+
+use core.num
+use core.group
+use registry.libraries.graphics.write.fonts.ttf
+use registry.libraries.graphics.write.fonts.ttf.layout.common
+use registry.libraries.graphics.write.fonts.ttf.layout.substitution
+use registry.libraries.graphics.write.fonts.ttf.layout.positioning
+use registry.libraries.graphics.write.fonts.ttf.layout.context
+
+Table = Box {
+    present = no,
+    scripts = [],
+    features = [],
+    lookups = []
+}
+
+Layout = Box {
+    reading = Ttf {},
+    shared = Common {},
+    substitutions = Substitution {},
+    positions = Positioning {},
+    contexts = Context {}
+
+    skill langsys(data, at) {
+        @required = reading.u16(data, at + 2)
+        (required == 65535) {
+            required = -1
+        }
+        @count = reading.u16(data, at + 4)
+        out [required, shared.glyphs(data, at + 6, count)]
+    }
+
+    skill scripts_of(data, at) {
+        @count = reading.u16(data, at)
+        @made = []
+        drum (count) {
+            @record = at + 2 + beat * 6
+            @script_at = at + reading.u16(data, record + 4)
+            @default_at = reading.u16(data, script_at)
+            @fallback = []
+            (default_at > 0) {
+                fallback = langsys(data, script_at + default_at)
+            }
+            @languages = []
+            drum (reading.u16(data, script_at + 2)) {
+                @language = script_at + 4 + beat * 6
+                @system = langsys(data, script_at + reading.u16(data, language + 4))
+                languages = group.add(languages, [shared.tag(data, language), system])
+            }
+            made = group.add(made, [shared.tag(data, record), fallback, languages])
+        }
+        out made
+    }
+
+    skill features_of(data, at) {
+        @count = reading.u16(data, at)
+        @made = []
+        drum (count) {
+            @record = at + 2 + beat * 6
+            @feature_at = at + reading.u16(data, record + 4)
+            @lookups = shared.glyphs(data, feature_at + 4, reading.u16(data, feature_at + 2))
+            made = group.add(made, [shared.tag(data, record), lookups])
+        }
+        out made
+    }
+
+    skill lookup(data, at, placing) {
+        @kind = reading.u16(data, at)
+        @flag = reading.u16(data, at + 2)
+        @count = reading.u16(data, at + 4)
+        @made = common.Lookup {
+            kind = kind,
+            flag = flag
+        }
+        (num.bit(flag, 4) == yes) {
+            made.mark_set = reading.u16(data, at + 6 + count * 2)
+        }
+        @extension = 7
+        (placing == yes) {
+            extension = 9
+        }
+        @subtables = []
+        drum (count) {
+            @place = at + reading.u16(data, at + 6 + beat * 2)
+            @real = kind
+            (kind == extension) {
+                real = reading.u16(data, place + 2)
+                place = place + reading.u32(data, place + 4)
+            }
+            made.kind = real
+            @context_kind = (real == 5) ○○ (real == 6)
+            (placing == yes) {
+                context_kind = (real == 7) ○○ (real == 8)
+            }
+            @chained = (real == 6) ○○ (real == 8)
+            (context_kind == yes) {
+                subtables = group.add(subtables, contexts.contextual(data, place, real, chained))
+            }
+            ((context_kind == no) ○ (placing == no)) {
+                subtables = group.add(subtables, substitutions.substituted(data, place, real))
+            }
+            ((context_kind == no) ○ (placing == yes)) {
+                subtables = group.add(subtables, positions.positioned(data, place, real))
+            }
+        }
+        made.subtables = subtables
+        out made
+    }
+
+    skill lookups_of(data, at, placing) {
+        @count = reading.u16(data, at)
+        @made = []
+        drum (count) {
+            made = group.add(made, lookup(data, at + reading.u16(data, at + 2 + beat * 2), placing))
+        }
+        out made
+    }
+
+    skill table(font, tag) {
+        @data = font.data
+        @at = reading.table_at(data, tag)
+        (at < 0) {
+            out Table {}
+        }
+        @placing = (tag == "GPOS")
+        @scripts = scripts_of(data, at + reading.u16(data, at + 4)) rescue |err| {
+            out Table {}
+        }
+        @features = features_of(data, at + reading.u16(data, at + 6)) rescue |err| {
+            out Table {}
+        }
+        @lookups = lookups_of(data, at + reading.u16(data, at + 8), placing) rescue |err| {
+            out Table {}
+        }
+        out Table {
+            present = yes,
+            scripts = scripts,
+            features = features,
+            lookups = lookups
+        }
+    }
+
+    skill language(table, script, language) {
+        @found = []
+        drum (table.scripts) {
+            @entry = group.get(table.scripts, beat)
+            ((group.get(entry, 0) == script) ○ (group.count(found) == 0)) {
+                found = entry
+            }
+        }
+        (group.count(found) == 0) {
+            drum (table.scripts) {
+                @entry = group.get(table.scripts, beat)
+                ((group.get(entry, 0) == "DFLT") ○ (group.count(found) == 0)) {
+                    found = entry
+                }
+            }
+        }
+        (group.count(found) == 0) {
+            out [-1, []]
+        }
+        @languages = group.get(found, 2)
+        drum (languages) {
+            @pair = group.get(languages, beat)
+            (group.get(pair, 0) == language) {
+                out group.get(pair, 1)
+            }
+        }
+        @fallback = group.get(found, 1)
+        (group.count(fallback) == 0) {
+            out [-1, []]
+        }
+        out fallback
+    }
+}

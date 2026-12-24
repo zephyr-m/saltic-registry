@@ -1,0 +1,116 @@
+-- layout — проверка чтения таблиц раскладки (fonts/ttf/layout) и имён букв
+-- (fonts/ttf/names) на шрифтах fonts: письменности, особенности и lookup у GSUB и
+-- GPOS Inter, классы GDEF, кернинг A и V (пара GPOS 2; точные числа — судье),
+-- правила контекста JetBrains Mono (GSUB 6), выбор LangSys, имена из post.
+-- Весь судья — тесты HarfBuzz у шейпинга.
+--
+-- program() -> none; TestsFailed
+-- Kerning — хозяин: kerning(table, shared, first, second) -> шаг x первой буквы пары
+--     из lookup типа 2 или 0; kinds(table) -> типы lookup по порядку
+
+use core.group
+use io.file
+use craft.mantis
+use registry.libraries.graphics.write.fonts.ttf
+use registry.libraries.graphics.write.fonts.ttf.layout
+use registry.libraries.graphics.write.fonts.ttf.layout.common
+use registry.libraries.graphics.write.fonts.ttf.layout.gdef
+use registry.libraries.graphics.write.fonts.ttf.names
+use registry.libraries.graphics.write.fonts
+
+Kerning = Box {
+    skill kinds(table) {
+        @made = []
+        drum (table.lookups) {
+            @lookup = group.get(table.lookups, beat)
+            made = group.add(made, lookup.kind)
+        }
+        out made
+    }
+
+    skill kerning(table, shared, first, second) {
+        drum (table.lookups) {
+            @lookup = group.get(table.lookups, beat)
+            (lookup.kind == 2) {
+                drum (lookup.subtables) {
+                    @part = group.get(lookup.subtables, beat)
+                    @index = shared.covered(part.coverage, first)
+                    @hit = (index >= 0) ○ (part.format == 1)
+                    (hit == yes) {
+                        @set = group.get(part.items, index)
+                        drum (set) {
+                            @pair = group.get(set, beat)
+                            (group.get(pair, 0) == second) {
+                                @value = group.get(pair, 1)
+                                out group.get(value, 2)
+                            }
+                        }
+                    }
+                    @classed = (index >= 0) ○ (part.format == 2)
+                    (classed == yes) {
+                        @row = group.get(part.items, shared.class_of(part.classes, first))
+                        @cell = group.get(row, shared.class_of(part.second_classes, second))
+                        @value = group.get(cell, 0)
+                        ((group.get(value, 2) == 0) == no) {
+                            out group.get(value, 2)
+                        }
+                    }
+                }
+            }
+        }
+        out 0
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @ttf_ops = Ttf {}
+    @reader = Layout {}
+    @shared = Common {}
+    @kern = Kerning {}
+    @font = ttf_ops.ttf_open(ttf_ops.from_bytes(file.read_bytes(fonts.REGULAR)))
+    @gsub = reader.table(font, "GSUB")
+    @gpos = reader.table(font, "GPOS")
+    exam.equal("layout: у Inter есть GSUB и GPOS", [gsub.present, gpos.present], [yes, yes])
+    @scripts = []
+    drum (gsub.scripts) {
+        @entry = group.get(gsub.scripts, beat)
+        scripts = group.add(scripts, group.get(entry, 0))
+    }
+    exam.equal("layout: письменности GSUB", scripts, ["DFLT", "latn"])
+    @tags = []
+    drum (gpos.features) {
+        @entry = group.get(gpos.features, beat)
+        tags = group.add(tags, group.get(entry, 0))
+    }
+    exam.confirms("layout: у GPOS есть kern", group.contains(tags, "kern"))
+    exam.confirms("layout: у GPOS есть mark", group.contains(tags, "mark"))
+    exam.confirms("layout: у GPOS есть пары (тип 2)", group.contains(kern.kinds(gpos), 2))
+    exam.confirms("layout: у GPOS есть метки к базе (тип 4)", group.contains(kern.kinds(gpos), 4))
+    @a = ttf_ops.ttf_glyph_of(font, 65)
+    @v = ttf_ops.ttf_glyph_of(font, 86)
+    exam.confirms("layout: кернинг A и V отрицательный", (kern.kerning(gpos, shared, a, v) < 0))
+    @latin = reader.language(gsub, "latn", "zzzz")
+    exam.confirms("layout: LangSys латиницы по умолчанию — с особенностями", (group.count(group.get(latin, 1)) > 0))
+    @fallback = reader.language(gsub, "cyrl", "")
+    exam.equal("layout: нет письменности — DFLT", fallback, reader.language(gsub, "DFLT", ""))
+    @defs = Gdef {}
+    @found = defs.definitions(font)
+    exam.confirms("layout: у Inter есть GDEF с классами", found.present ○ (group.count(found.classes) > 0))
+    @grave = ttf_ops.ttf_glyph_of(font, 768)
+    exam.equal("layout: U+0300 — метка (класс 3)", shared.class_of(found.classes, grave), 3)
+    exam.equal("layout: A — база (класс 1)", shared.class_of(found.classes, a), 1)
+    @namer = Names {}
+    @named = namer.names(font)
+    exam.equal("names: имя у каждой буквы", group.count(named), font.glyphs)
+    exam.equal("names: A", namer.name_of(named, a), "A")
+    exam.equal("names: .notdef", namer.name_of(named, 0), ".notdef")
+    exam.equal("names: по имени", namer.glyph_named(named, "A"), a)
+    exam.equal("names: gidN без имён", namer.name_of([], 7), "gid7")
+    exam.equal("names: gidN обратно", namer.glyph_named(named, "gid7"), 7)
+    exam.equal("names: нет такого имени", namer.glyph_named(named, "нет-такого"), -1)
+    @mono = ttf_ops.ttf_open(ttf_ops.from_bytes(file.read_bytes(fonts.MONO)))
+    @mono_gsub = reader.table(mono, "GSUB")
+    exam.confirms("layout: у JetBrains Mono есть цепочки контекста (GSUB 6)", group.contains(kern.kinds(mono_gsub), 6))
+    out exam.done()
+}
