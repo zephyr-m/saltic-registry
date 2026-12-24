@@ -1,8 +1,9 @@
 -- ttf — проверка шрифтов TTF (fonts/ttf, ttf/outlines, ttf/cmap, fonts/raster) на Inter:
 -- таблицы, коды букв (и выше FFFF — cmap 12), ширины, контуры простой и составной
--- буквы, шрифт без loca и glyf (теги в копии файла испорчены), маска со
--- сглаживанием; строка «Привет, Saltic · 67 404.75» пишется картинкой PGM в
--- .cache/build/ttf-line.pgm — её смотрят глазами.
+-- буквы, шрифт без loca и glyf (теги в копии файла испорчены), таблица kern форматов 0 и
+-- 2 (собрана в копии файла на месте тега STAT), маска со сглаживанием; строка «Привет,
+-- Saltic · 67 404.75» пишется картинкой PGM в .cache/build/ttf-line.pgm — её смотрят
+-- глазами.
 --
 -- program() -> none; TestsFailed
 
@@ -13,6 +14,7 @@ use io.file
 use craft.mantis
 use registry.libraries.graphics.write.fonts.ttf
 use registry.libraries.graphics.write.fonts.ttf.outlines
+use registry.libraries.graphics.write.fonts.ttf.kern
 use registry.libraries.graphics.write.fonts.raster
 use registry.libraries.graphics.write.fonts
 
@@ -53,6 +55,48 @@ program() {
         []
     }
     exam.equal("ttf: контур без glyf — пусто", group.count(shapeless), 0)
+    @v = ttf_ops.ttf_glyph_of(font, 86)
+    @kerner = Kern {}
+    @kernless = kerner.kern_table(font)
+    exam.equal("kern: у Inter таблицы kern нет", kernless.present, no)
+    @words = [0, 2, 0, 26, 1, 2, 12, 1, 0, a, v, 65456, v, a, 65476, 0, 28, 513, 2, 14, 20, 26, a, 1, 26, v, 1, 0, 65486]
+    @kern_bytes = bytes.new(group.count(words) * 2)
+    drum (words) {
+        @word = group.get(words, beat)
+        bytes.set(kern_bytes, beat * 2, word / 256)
+        bytes.set(kern_bytes, beat * 2 + 1, word % 256)
+    }
+    @original = file.read_bytes(fonts.REGULAR)
+    @kerned = bytes.joined([original, kern_bytes])
+    @end = bytes.count(original)
+    drum (tables) {
+        @record = 12 + beat * 16
+        @tag = str.from_bytes(bytes.slice(kerned, record, record + 4))
+        (tag == "STAT") {
+            drum (4) {
+                bytes.set(kerned, record + beat, str.byte("kern", beat))
+            }
+            drum (4) {
+                @shift = 3 - beat
+                @part = end
+                drum (shift) {
+                    part = part / 256
+                }
+                bytes.set(kerned, record + 8 + beat, part % 256)
+            }
+        }
+    }
+    @with_kern = ttf_ops.ttf_open(ttf_ops.from_bytes(kerned))
+    @table = kerner.kern_table(with_kern)
+    exam.equal("kern: таблица — две подтаблицы", group.count(table.parts), 2)
+    @pairs = group.get(table.parts, 0)
+    @classes = group.get(table.parts, 1)
+    exam.equal("kern: форматы 0 и 2", [pairs.format, classes.format], [0, 2])
+    exam.equal("kern: формат 0 — пара A V", kerner.kern_value(with_kern, pairs, a, v), -80)
+    exam.equal("kern: формат 0 — пара V A", kerner.kern_value(with_kern, pairs, v, a), -60)
+    exam.equal("kern: формат 0 — нет пары A A", kerner.kern_value(with_kern, pairs, a, a), 0)
+    exam.equal("kern: формат 2 — классы A и V", kerner.kern_value(with_kern, classes, a, v), -50)
+    exam.equal("kern: формат 2 — V вне левых классов", kerner.kern_value(with_kern, classes, v, v), 0)
     @glyph = raster_ops.raster_render(font, 72, 32)
     exam.confirms("растр: H 32 пикселя — выше 20 точек", (glyph.height > 20))
     @solid = 0

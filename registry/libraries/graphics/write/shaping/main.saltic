@@ -1,25 +1,27 @@
 -- shaping — шейпинг OpenType: коды Юникода в буквы шрифта с позициями, по устройству
--- HarfBuzz (hb-ot-shape.cc, простой шейпер): свойства букв и кластеры (метки, ZWJ, эмодзи
--- после ZWJ, модификаторы, пары флагов — к предыдущему), письменность и направление, зеркала
--- справа налево (если в шрифте нет rtlm), cmap, классы GDEF (без GDEF — Mn метки), GSUB
--- по плану, ширины и GPOS, шаг 0 у меток GDEF, сдвиги присоединённых, default
--- ignorables — невидимой буквой пробела без шага (или убрать), справа налево —
--- обратный порядок. Таблицы раскладки читает fonts (решение автора 25.12.2026, ZEP-320).
--- Шейперы: простой и арабский (arabic — соединение букв, ступени особенностей). Нет
--- пока: нормализации (разложение и сборка букв), шейперов письменностей
--- (индийские, USE и другие), таблицы kern без GPOS, вертикали.
+-- HarfBuzz (hb-ot-shape.cc): свойства букв и кластеры (метки, ZWJ, эмодзи после ZWJ,
+-- модификаторы, пары флагов — к предыдущему), письменность и направление, зеркала
+-- справа налево (если в шрифте нет rtlm), нормализация с cmap (normalize: разложение,
+-- перестановка меток, сборка, запасные пробелы), классы GDEF (без GDEF — Mn метки), GSUB
+-- по плану, ширины, GPOS и kern без кернинга GPOS, шаг 0 у меток GDEF, сдвиги
+-- присоединённых, default ignorables — невидимой буквой пробела без шага (или убрать),
+-- справа налево — обратный порядок. Таблицы раскладки читает fonts (решение автора
+-- 25.12.2026, ZEP-320). Шейперы: простой, арабский (arabic — соединение букв, ступени
+-- особенностей) и иврит (сборка форм с точками без GPOS mark, перестановка меток; GPOS —
+-- только с письменностью hebr). Нет пока: шейперов индийских, USE и других, вертикали.
 --
--- Prepared { font, gsub, gpos, defs, names } — шрифт и его таблицы раскладки
+-- Prepared { font, gsub, gpos, defs, names, kern } — шрифт и его таблицы раскладки и kern
 -- Shaped { items, names } — буквы в порядке показа (glyphrun.Item) и имена букв шрифта
--- Shaping { face, unicode_ops, mirror, engine, planner, finisher, joiner } — хозяин:
---     prepared(font) -> Prepared — шрифт с разобранными GSUB, GPOS, GDEF и именами (один
---     раз на шрифт); shaped(ready, codes, setup) -> Shaped; ready — Prepared, setup —
---     glyphrun.Setup
+-- Shaping { face, unicode_ops, mirror, engine, planner, finisher, joiner, normalizer } —
+--     хозяин:
+--     prepared(font) -> Prepared — шрифт с разобранными GSUB, GPOS, GDEF, kern и именами
+--     (один раз на шрифт); shaped(ready, codes, setup) -> Shaped; ready — Prepared,
+--     setup — glyphrun.Setup
 --     guessed(items, setup) -> [письменность ISO, «ltr» или «rtl»]
 --     itemized(font, codes) -> буфер: свойства, кластеры
 --     hidden(run, font, remove) — default ignorables: шаг 0, буква пробела или убрать
--- Дети: glyphrun (данные), plan, apply (lookup), charinfo (свойства букв), arabic;
---     adapter — fonts, ucd, bidi
+-- Дети: glyphrun (данные), plan, apply (lookup, kern), charinfo (свойства букв), arabic,
+--     normalize; adapter — fonts, ucd, bidi
 
 use core.num
 use core.group
@@ -31,13 +33,15 @@ use charinfo
 use adapter.fonts
 use adapter.bidi
 use arabic
+use normalize
 
 Prepared = Box {
     font = none,
     gsub = none,
     gpos = none,
     defs = none,
-    names = []
+    names = [],
+    kern = none
 }
 
 Shaped = Box {
@@ -52,7 +56,8 @@ Shaping = Box {
     engine = Apply {},
     planner = Plan {},
     finisher = Finish {},
-    joiner = Arabic {}
+    joiner = Arabic {},
+    normalizer = Normalize {}
 
     skill itemized(font, codes) {
         @made = []
@@ -121,7 +126,8 @@ Shaping = Box {
             gsub = face.layout(font, "GSUB"),
             gpos = face.layout(font, "GPOS"),
             defs = face.definitions(font),
-            names = face.names(font)
+            names = face.names(font),
+            kern = face.kern_table(font)
         }
     }
 
@@ -156,36 +162,70 @@ Shaping = Box {
         @gpos = ready.gpos
         @defs = ready.defs
         @tag = unicode_ops.opentype_tag(script)
-        @scripted = "DFLT"
         @rclt = no
+        @mirrored = yes
+        @present = []
         drum (gsub.scripts) {
-            @entry = group.get(gsub.scripts, beat)
-            (group.get(entry, 0) == tag) {
-                scripted = tag
+            present = group.add(present, group.get(group.get(gsub.scripts, beat), 0))
+        }
+        @scripted = ""
+        drum ([tag, "DFLT", "dflt", "latn"]) {
+            @candidate = group.get([tag, "DFLT", "dflt", "latn"], beat)
+            @chosen = (scripted == "") ○ group.contains(present, candidate)
+            (chosen == yes) {
+                scripted = candidate
             }
         }
         drum (gsub.features) {
             @entry = group.get(gsub.features, beat)
-            (group.get(entry, 0) == "rclt") {
+            @name = group.get(entry, 0)
+            (name == "rclt") {
                 rclt = yes
+            }
+            (name == "rtlm") {
+                mirrored = no
             }
         }
         @shaper = joiner.shaper_of(script, scripted, group.get(guess, 1))
         @wanted = planner.wanted(group.get(guess, 1), setup.features, shaper, script, rclt)
         @substitutions = planner.lookups(gsub, tag, setup.language, wanted, yes)
-        @mirrored = yes
-        drum (gsub.features) {
-            (group.get(group.get(gsub.features, beat), 0) == "rtlm") {
-                mirrored = no
+        @applied = gpos.present
+        (shaper == "hebrew") {
+            @own = no
+            drum (gpos.scripts) {
+                (group.get(group.get(gpos.scripts, beat), 0) == "hebr") {
+                    own = yes
+                }
+            }
+            applied = applied ○ own
+        }
+        @positions = []
+        (applied == yes) {
+            positions = planner.lookups(gpos, tag, setup.language, wanted, no)
+        }
+        @gpos_mark = no
+        @gpos_kern = no
+        drum (positions) {
+            @named = group.get(group.get(positions, beat), 1)
+            drum (named) {
+                @feature = group.get(group.get(named, beat), 0)
+                (feature == "mark") {
+                    gpos_mark = yes
+                }
+                (feature == "kern") {
+                    gpos_kern = yes
+                }
             }
         }
+        ((rtl ○ mirrored) == yes) {
+            drum (items) {
+                @item = group.get(items, beat)
+                item.code = mirror.mirror_of(item.code)
+            }
+        }
+        items = normalizer.normalized(items, font, shaper, gpos_mark)
         drum (items) {
             @item = group.get(items, beat)
-            @code = item.code
-            ((rtl ○ mirrored) == yes) {
-                code = mirror.mirror_of(code)
-            }
-            item.glyph = face.glyph_of(font, code)
             item.kind = 1
             (defs.present == yes) {
                 item.kind = face.class_in(defs.classes, item.glyph)
@@ -211,10 +251,23 @@ Shaping = Box {
             @item = group.get(run.items, beat)
             item.x_advance = face.advance(font, item.glyph)
         }
+        normalizer.widened(run.items, font)
         run.lookups = gpos.lookups
-        @positions = planner.lookups(gpos, tag, setup.language, wanted, no)
         engine.position_all(run, positions)
-        @adjust = (gpos.present == no) ○ (rtl == no)
+        @kern_ranges = []
+        drum (wanted) {
+            @entry = group.get(wanted, beat)
+            (group.get(entry, 0) == "kern") {
+                kern_ranges = group.get(entry, 2)
+            }
+        }
+        @kerning = ready.kern
+        @positioned = ((shaper == "indic") ○○ (shaper == "use")) == no
+        @kerned = kerning.present ○ positioned ○ ((gpos_kern == no) ○○ (applied == no))
+        (kerned == yes) {
+            engine.kern_all(run, font, kerning, kern_ranges, applied)
+        }
+        @adjust = (applied == no) ○ (rtl == no) ○ ((kerned == no) ○○ (kerning.cross == no))
         finisher.zeroed(run, adjust)
         finisher.offsets(run)
         hidden(run, font, setup.remove_ignorables)

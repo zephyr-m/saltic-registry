@@ -1,0 +1,133 @@
+-- kerning — таблица kern шрифта без кернинга в GPOS (как hb_ot_layout_kern,
+-- KerxTable::apply и hb_kern_machine_t у HarfBuzz, hb-kern.hh): каждая подтаблица —
+-- проход по буферу в порядке показа (справа налево — развёрнутому). У буквы с
+-- включённой kern пара — следующая буква, не метка и не default ignorable. Вдоль
+-- строки значение делится: половина вниз — к шагу левой, остальное — к шагу и сдвигу
+-- правой. Поперёк строки (CrossStream) — сдвиг y правой; перед первой такой подтаблицей
+-- все буквы связываются цепочкой курсива (attach к предыдущей), значение -32768 рвёт
+-- связь. С GPOS идут только подтаблицы вдоль строки. Вертикальных, вариативных и
+-- форматов, кроме 0 и 2 (fonts читает только их), нет.
+--
+-- Kerning { face, planner } — хозяин:
+--     kerned(run, font, table, ranges, gpos) — все подтаблицы table (fonts kerning);
+--     ranges — отрезки особенности kern из плана; gpos — применяется ли GPOS
+--     kern_pass(run, font, part, ranges) — одна подтаблица
+--     next_base(run, at) -> место следующей буквы не метки и не default ignorable или -1
+--     flipped(run) — буфер в обратном порядке
+-- BROKEN — -0x8000: разрыв цепочки поперёк строки
+
+use core.num
+use core.group
+use plan
+use adapter.fonts
+
+BROKEN = -32768
+
+Kerning = Box {
+    face = fonts.Typeface {},
+    planner = Plan {}
+
+    skill next_base(run, at) {
+        @next = at + 1
+        always {
+            (next >= group.count(run.items)) {
+                out -1
+            }
+            @item = group.get(run.items, next)
+            @skipped = (item.kind == 3) ○○ item.ignorable
+            (skipped == no) {
+                out next
+            }
+            next = next + 1
+        }
+    }
+
+    skill flipped(run) {
+        @reversed = []
+        @count = group.count(run.items)
+        drum (run.items) {
+            reversed = group.add(reversed, group.get(run.items, count - 1 - beat))
+        }
+        run.items = reversed
+        out none
+    }
+
+    skill kern_pass(run, font, part, ranges) {
+        @at = 0
+        always {
+            (at >= group.count(run.items)) {
+                leave
+            }
+            @item = group.get(run.items, at)
+            @next = at + 1
+            (planner.value_at(ranges, item.cluster) > 0) {
+                @pair = next_base(run, at)
+                (pair < 0) {
+                    leave
+                }
+                next = pair
+                @other = group.get(run.items, pair)
+                (planner.value_at(ranges, other.cluster) > 0) {
+                    @kern = face.kern_value(font, part, item.glyph, other.glyph)
+                    @broken = (part.cross == yes) ○ (kern == BROKEN)
+                    @shifted = (part.cross == yes) ○ (broken == no) ○ ((kern == 0) == no)
+                    @along = (part.cross == no) ○ ((kern == 0) == no)
+                    (broken == yes) {
+                        other.attach = 0
+                        other.attach_kind = 0
+                        other.y_offset = 0
+                    }
+                    (shifted == yes) {
+                        other.y_offset = kern
+                    }
+                    (along == yes) {
+                        @first = num.shift_right(kern, 1)
+                        @second = kern - first
+                        item.x_advance = item.x_advance + first
+                        other.x_advance = other.x_advance + second
+                        other.x_offset = other.x_offset + second
+                    }
+                }
+            }
+            at = next
+        }
+        out none
+    }
+
+    skill kerned(run, font, table, ranges, gpos) {
+        (table.present == no) {
+            out none
+        }
+        @chained = no
+        drum (table.parts) {
+            @part = group.get(table.parts, beat)
+            @known = (part.format == 0) ○○ (part.format == 2)
+            @usable = known ○ part.horizontal ○ (part.variation == no)
+            ((gpos ○ part.cross) == yes) {
+                usable = no
+            }
+            (usable == yes) {
+                ((part.cross ○ (chained == no)) == yes) {
+                    chained = yes
+                    @link = -1
+                    (run.rtl == yes) {
+                        link = 1
+                    }
+                    drum (run.items) {
+                        @item = group.get(run.items, beat)
+                        item.attach_kind = 2
+                        item.attach = link
+                    }
+                }
+                (run.rtl == yes) {
+                    flipped(run)
+                }
+                kern_pass(run, font, part, ranges)
+                (run.rtl == yes) {
+                    flipped(run)
+                }
+            }
+        }
+        out none
+    }
+}

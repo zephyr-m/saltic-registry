@@ -2,13 +2,16 @@
 -- extracted/DerivedGeneralCategory.txt, Scripts.txt (письменности длинными именами,
 -- коды ISO 15924 — из PropertyValueAliases.txt), DerivedCoreProperties.txt
 -- (Default_Ignorable_Code_Point), emoji/emoji-data.txt (Extended_Pictographic),
--- ArabicShaping.txt (тип соединения и группы ALAPH, DALATH RISH — столбцы HarfBuzz).
+-- ArabicShaping.txt (тип соединения и группы ALAPH, DALATH RISH — столбцы HarfBuzz),
+-- UnicodeData.txt (класс сочетания, канонические разложения) и
+-- DerivedNormalizationProps.txt (Full_Composition_Exclusion — что не собирается).
 -- Запуск — из папки пакета, вручную, когда выходит новая версия Юникода:
 --     saltic charinfo/build.saltic build; ./build <папка UCD> charinfo/generated/table.saltic
 -- Таблица — данные Юникода, не код: руками её не правят, только этим сборщиком.
 --
 -- program(folder, output) — прочитать UCD из folder, записать output
--- Builder { categories, scripts, flags, joinings, kinds, codes, database } — хозяин: буферы по
+-- Builder { categories, scripts, flags, joinings, kinds, codes, excluded, database } —
+--     хозяин: буферы по
 --     байту на точку (номер категории, письменности, биты, соединение); kinds, codes —
 --     имена категорий и коды письменностей по номерам
 --     file_entries(path) -> строки файла (adapter/ucd)
@@ -18,6 +21,9 @@
 --     aliases_of(path) -> [[длинное имя, код]] письменностей; rows() -> строки таблицы
 --     joined(path) — соединение из ArabicShaping: 0 U, 1 L, 2 R, 3 D и C, 4 ALAPH,
 --     5 DALATH RISH, 6 T; нет в файле — 7 (X: T у Mn, Me, Cf, иначе U)
+--     normalization(folder) -> [COMBINING, DECOMPOSITIONS, COMPOSITIONS] строками таблицы:
+--     отрезки класса сочетания ≠ 0, канонические разложения [код, a, b] (b = 0 — в одну),
+--     сборки [a, [[b, код]]] без Full_Composition_Exclusion; excluded — байт на точку
 -- TOP — 0x10FFFF; IGNORABLE / PICTOGRAPHIC — биты (как у charinfo)
 
 use io
@@ -39,7 +45,90 @@ Builder = Box {
     joinings = bytes.new(0),
     kinds = ["Cn"],
     codes = ["Zzzz"],
+    excluded = bytes.new(0),
     database = ucd.Database {}
+
+    skill normalization(folder) {
+        @properties = file_entries("{folder}/DerivedNormalizationProps.txt")
+        drum (properties) {
+            @entry = group.get(properties, beat)
+            (group.get(entry, 2) == "Full_Composition_Exclusion") {
+                @first = group.get(entry, 0)
+                drum (group.get(entry, 1) - first + 1) {
+                    bytes.set(excluded, first + beat, 1)
+                }
+            }
+        }
+        @found = file_entries("{folder}/UnicodeData.txt")
+        @classes = []
+        @decompositions = []
+        @pairs = []
+        @starters = bytes.new(TOP + 1)
+        @open = [-2, -2, 0]
+        drum (found) {
+            @entry = group.get(found, beat)
+            @code = group.get(entry, 0)
+            @fields = str.split(group.get(entry, 2), ";")
+            @combining = num.from_text(group.get(fields, 2))
+            (combining > 0) {
+                @opened = group.get(open, 0)
+                @extends = (combining == group.get(open, 2)) ○ (code == group.get(open, 1) + 1)
+                (extends == yes) {
+                    open = [opened, code, combining]
+                }
+                (extends == no) {
+                    (opened >= 0) {
+                        classes = group.add(classes, open)
+                    }
+                    open = [code, code, combining]
+                }
+            }
+            @mapping = group.get(fields, 4)
+            @canonical = (str.bytes(mapping) > 0) ○ (str.starts_with(mapping, "<") == no)
+            (canonical == yes) {
+                @parts = str.split(mapping, " ")
+                @a = num.from_hex(group.get(parts, 0))
+                @b = 0
+                (group.count(parts) > 1) {
+                    b = num.from_hex(group.get(parts, 1))
+                    (bytes.get(excluded, code) == 0) {
+                        pairs = group.add(pairs, [a, b, code])
+                        bytes.set(starters, a, 1)
+                    }
+                }
+                decompositions = group.add(decompositions, "    [{code}, {a}, {b}]")
+            }
+        }
+        (group.get(open, 0) >= 0) {
+            classes = group.add(classes, open)
+        }
+        @combined = []
+        drum (classes) {
+            @range = group.get(classes, beat)
+            @first = group.get(range, 0)
+            @last = group.get(range, 1)
+            @value = group.get(range, 2)
+            combined = group.add(combined, "    [{first}, {last}, {value}]")
+        }
+        @compositions = []
+        drum (TOP + 1) {
+            @a = beat
+            (bytes.get(starters, a) == 1) {
+                @seconds = []
+                drum (pairs) {
+                    @pair = group.get(pairs, beat)
+                    (group.get(pair, 0) == a) {
+                        @b = group.get(pair, 1)
+                        @made = group.get(pair, 2)
+                        seconds = group.add(seconds, "[{b}, {made}]")
+                    }
+                }
+                @list = str.join(seconds, ", ")
+                compositions = group.add(compositions, "    [{a}, [{list}]]")
+            }
+        }
+        out [combined, decompositions, compositions]
+    }
 
     skill file_entries(path) {
         @written = file.read(path)
@@ -186,7 +275,8 @@ program(folder, output) {
         categories = bytes.new(TOP + 1),
         scripts = bytes.new(TOP + 1),
         flags = bytes.new(TOP + 1),
-        joinings = bytes.new(TOP + 1)
+        joinings = bytes.new(TOP + 1),
+        excluded = bytes.new(TOP + 1)
     }
     @general = "{folder}/extracted/DerivedGeneralCategory.txt"
     builder.kinds = builder.filled(builder.categories, general, builder.kinds, [])
@@ -199,12 +289,17 @@ program(folder, output) {
     }
     builder.joined("{folder}/ArabicShaping.txt")
     @made = builder.rows()
+    @normal = builder.normalization(folder)
     @reader = ucd.Database {}
     @edition = reader.version(file.read(general))
     @body = str.join(made, ",\n")
     @count = group.count(made)
-    @head = "-- charinfo/generated/table — СГЕНЕРИРОВАНО charinfo/build.saltic из базы символов\n-- Юникода {edition} (DerivedGeneralCategory, Scripts, PropertyValueAliases,\n-- DerivedCoreProperties, emoji-data, ArabicShaping); руками не править.\n-- VERSION — версия Юникода; RANGES — [первая, последняя, общая категория, письменность\n-- ISO 15924, биты: 1 — Default_Ignorable_Code_Point, 2 — Extended_Pictographic,\n-- соединение (0 U, 1 L, 2 R, 3 D, 4 ALAPH, 5 DALATH RISH, 6 T, 7 X)] по возрастанию,\n-- без дыр от 0 до 10FFFF.\n\nVERSION = \"{edition}\"\n\nRANGES = [\n"
-    file.write(output, "{head}{body}\n]\n")
+    @combining = str.join(group.get(normal, 0), ",\n")
+    @decompositions = str.join(group.get(normal, 1), ",\n")
+    @compositions = str.join(group.get(normal, 2), ",\n")
+    @head = "-- charinfo/generated/table — СГЕНЕРИРОВАНО charinfo/build.saltic из базы символов\n-- Юникода {edition} (DerivedGeneralCategory, Scripts, PropertyValueAliases,\n-- DerivedCoreProperties, emoji-data, ArabicShaping, UnicodeData,\n-- DerivedNormalizationProps); руками не править.\n-- VERSION — версия Юникода; RANGES — [первая, последняя, общая категория, письменность\n-- ISO 15924, биты: 1 — Default_Ignorable_Code_Point, 2 — Extended_Pictographic,\n-- соединение (0 U, 1 L, 2 R, 3 D, 4 ALAPH, 5 DALATH RISH, 6 T, 7 X)] по возрастанию,\n-- без дыр от 0 до 10FFFF. COMBINING — [первая, последняя, класс сочетания] (только\n-- не 0); DECOMPOSITIONS — [код, a, b] канонические (b = 0 — в одну букву), по коду;\n-- COMPOSITIONS — [a, [[b, код]]] сборки без Full_Composition_Exclusion, по a.\n\nVERSION = \"{edition}\"\n\nRANGES = [\n"
+    @rest = "\n]\n\nCOMBINING = [\n{combining}\n]\n\nDECOMPOSITIONS = [\n{decompositions}\n]\n\nCOMPOSITIONS = [\n{compositions}\n]\n"
+    file.write(output, "{head}{body}{rest}")
     io.show("build: Юникод {edition}, {count} отрезков → {output}")
     out none
 }

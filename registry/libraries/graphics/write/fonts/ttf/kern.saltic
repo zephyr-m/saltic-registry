@@ -1,0 +1,173 @@
+-- kern — таблица kern (OpenType 1.9.1, kern; Apple TrueType Reference Manual, kern):
+-- кернинг старых шрифтов без GPOS. Заголовки обоих видов — OpenType (версия 0, подтаблица
+-- с 6 байтами заголовка) и Apple (версия 1.0, 8 байт). Читаются форматы 0 (пары) и 2
+-- (классы, значение — по смещению l + r от начала подтаблицы, как KerxSubTableFormat2
+-- у HarfBuzz); подтаблицы других форматов остаются с номером формата и без данных.
+-- Битая таблица (смещение за край файла) — как нет её, так же делает санитайзер HarfBuzz.
+--
+-- KernTable { present, cross, parts } — есть ли таблица; есть ли подтаблица поперёк
+--     строки (CrossStream); подтаблицы KernPart по порядку
+-- KernPart { format, horizontal, cross, variation, start, pairs, left, right, array } —
+--     формат; горизонтальная ли, поперёк ли, вариативная ли (Apple); начало в файле;
+--     формат 0 — пары [левая, правая, значение] по возрастанию; формат 2 — классы
+--     [первая буква, [значения]] левых и правых и смещение массива
+-- Kern { reading } — хозяин:
+--     kern_table(font) -> KernTable
+--     kern_value(font, part, left, right) -> значение пары букв в единицах шрифта (0 — нет)
+--     kern_parts(data, at, apple) -> подтаблицы; class_table(data, at) -> [первая, [значения]]
+
+use core.group
+use registry.libraries.graphics.write.fonts.ttf
+
+KernTable = Box {
+    present = no,
+    cross = no,
+    parts = []
+}
+
+KernPart = Box {
+    format = 0,
+    horizontal = yes,
+    cross = no,
+    variation = no,
+    start = 0,
+    pairs = [],
+    left = [0, []],
+    right = [0, []],
+    array = 0
+}
+
+Kern = Box {
+    reading = Ttf {}
+
+    skill class_table(data, at) {
+        @first = reading.u16(data, at)
+        @count = reading.u16(data, at + 2)
+        @values = []
+        drum (count) {
+            values = group.add(values, reading.u16(data, at + 4 + beat * 2))
+        }
+        out [first, values]
+    }
+
+    skill kern_parts(data, at, apple) {
+        @count = reading.u16(data, at + 2)
+        @offset = at + 4
+        @header = 6
+        (apple == yes) {
+            count = reading.u32(data, at + 4)
+            offset = at + 8
+            header = 8
+        }
+        @made = []
+        drum (count) {
+            @length = reading.u16(data, offset + 2)
+            @format = reading.u8(data, offset + 4)
+            @coverage = reading.u8(data, offset + 5)
+            @part = KernPart {
+                start = offset,
+                horizontal = ((coverage % 2) == 1),
+                cross = (((coverage / 4) % 2) == 1)
+            }
+            (apple == yes) {
+                length = reading.u32(data, offset)
+                coverage = reading.u8(data, offset + 4)
+                format = reading.u8(data, offset + 5)
+                part.horizontal = (coverage < 128)
+                part.cross = (((coverage / 64) % 2) == 1)
+                part.variation = (((coverage / 32) % 2) == 1)
+            }
+            part.format = format
+            @body = offset + header
+            (format == 0) {
+                @pairs = []
+                drum (reading.u16(data, body)) {
+                    @place = body + 8 + beat * 6
+                    pairs = group.add(pairs, [reading.u16(data, place), reading.u16(data, place + 2), reading.i16(data, place + 4)])
+                }
+                part.pairs = pairs
+            }
+            (format == 2) {
+                part.left = class_table(data, offset + reading.u16(data, body + 2))
+                part.right = class_table(data, offset + reading.u16(data, body + 4))
+                part.array = reading.u16(data, body + 6)
+            }
+            made = group.add(made, part)
+            offset = offset + length
+        }
+        out made
+    }
+
+    skill kern_table(font) {
+        @data = font.data
+        @at = reading.table_at(data, "kern")
+        (at < 0) {
+            out KernTable {}
+        }
+        @version = reading.u16(data, at)
+        @apple = (version == 1) ○ (reading.u16(data, at + 2) == 0)
+        (((version == 0) ○○ apple) == no) {
+            out KernTable {}
+        }
+        @parts = kern_parts(data, at, apple) rescue |err| {
+            out KernTable {}
+        }
+        @cross = no
+        drum (parts) {
+            @part = group.get(parts, beat)
+            (part.cross == yes) {
+                cross = yes
+            }
+        }
+        out KernTable {
+            present = yes,
+            cross = cross,
+            parts = parts
+        }
+    }
+
+    skill kern_value(font, part, left, right) {
+        (part.format == 0) {
+            @low = 0
+            @high = group.count(part.pairs) - 1
+            always {
+                (low > high) {
+                    out 0
+                }
+                @middle = (low + high) / 2
+                @pair = group.get(part.pairs, middle)
+                @first = group.get(pair, 0)
+                @second = group.get(pair, 1)
+                ((first == left) ○ (second == right)) {
+                    out group.get(pair, 2)
+                }
+                @before = (first < left) ○○ ((first == left) ○ (second < right))
+                (before == yes) {
+                    low = middle + 1
+                }
+                (before == no) {
+                    high = middle - 1
+                }
+            }
+        }
+        (part.format == 2) {
+            @left_at = left - group.get(part.left, 0)
+            @right_at = right - group.get(part.right, 0)
+            @left_values = group.get(part.left, 1)
+            @right_values = group.get(part.right, 1)
+            @inside = (left_at >= 0) ○ (left_at < group.count(left_values)) ○ (right_at >= 0) ○ (right_at < group.count(right_values))
+            (inside == no) {
+                out 0
+            }
+            @offset = group.get(left_values, left_at) + group.get(right_values, right_at)
+            (offset < part.array) {
+                out 0
+            }
+            @value = reading.i16(font.data, part.start + offset) rescue |err| {
+                0
+            }
+            out value
+        }
+        out 0
+    }
+}

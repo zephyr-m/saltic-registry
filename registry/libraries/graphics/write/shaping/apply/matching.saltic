@@ -3,7 +3,8 @@
 -- hb-ot-layout-gsubgpos.hh). Флаг lookup (OpenType 1.9.1, LookupFlag): 2 — без баз,
 -- 4 — без лигатур, 8 — без меток, 16 — только метки набора mark_set, старший байт —
 -- только метки этого класса присоединения. Default ignorables (ZWJ, ZWNJ и подобные)
--- сличение тоже пропускает, но не первой буквой.
+-- сличение берёт, если они подходят, иначе пропускает (SKIP_MAYBE у HarfBuzz), но не
+-- первой буквой.
 --
 -- Matching { face } — хозяин:
 --     skipped(run, item, lookup) -> yes, если флаг lookup прячет букву
@@ -11,6 +12,10 @@
 --     буквы или -1
 --     fits(run, glyph, mode, value, classes) -> yes, если буква подходит: mode «glyph» —
 --     value — номер буквы, «class» — класс по classes, «coverage» — value — покрытие
+--     stepped(run, at, lookup, mode, value, classes, forward, context) -> место следующей
+--     (forward) или предыдущей подходящей буквы или -1; context — контекст (backtrack,
+--     lookahead): там ZWNJ пропускается; в GSUB скрытые (CGJ, теги, FVS) и ZWNJ входа —
+--     только буквой
 --     input(run, at, lookup, mode, values, classes) -> места входа (с at) или []
 --     backtrack / lookahead(run, at, lookup, mode, values, classes) -> yes, если буквы
 --     до at (назад, ближняя первой) / после at подходят
@@ -85,16 +90,43 @@ Matching = Box {
         out (face.covered(value, glyph) >= 0)
     }
 
+    skill stepped(run, at, lookup, mode, value, classes, forward, context) {
+        @place = at
+        @size = group.count(run.items)
+        always {
+            @step = -1
+            (forward == yes) {
+                step = 1
+            }
+            place = place + step
+            ((place < 0) ○○ (place >= size)) {
+                out -1
+            }
+            @item = group.get(run.items, place)
+            (skipped(run, item, lookup) == no) {
+                (fits(run, item.glyph, mode, value, classes) == yes) {
+                    out place
+                }
+                @code = item.code
+                @joiner = (code == 8204)
+                @tag = (code >= 917536) ○ (code <= 917631)
+                @selector = (code >= 6155) ○ (code <= 6159) ○ ((code == 6158) == no)
+                @hidden = (code == 847) ○○ tag ○○ selector
+                @joiner_loose = run.placing ○○ context ○○ (joiner == no)
+                @loose = joiner_loose ○ (run.placing ○○ (hidden == no))
+                ((item.ignorable ○ loose) == no) {
+                    out -1
+                }
+            }
+        }
+    }
+
     skill input(run, at, lookup, mode, values, classes) {
         @made = [at]
         @place = at
         drum (values) {
-            @next = next_index(run, place, lookup)
+            @next = stepped(run, place, lookup, mode, group.get(values, beat), classes, yes, no)
             (next < 0) {
-                out []
-            }
-            @item = group.get(run.items, next)
-            (fits(run, item.glyph, mode, group.get(values, beat), classes) == no) {
                 out []
             }
             made = group.add(made, next)
@@ -106,12 +138,8 @@ Matching = Box {
     skill backtrack(run, at, lookup, mode, values, classes) {
         @place = at
         drum (values) {
-            @previous = prev_index(run, place, lookup)
+            @previous = stepped(run, place, lookup, mode, group.get(values, beat), classes, no, yes)
             (previous < 0) {
-                out no
-            }
-            @item = group.get(run.items, previous)
-            (fits(run, item.glyph, mode, group.get(values, beat), classes) == no) {
                 out no
             }
             place = previous
@@ -122,12 +150,8 @@ Matching = Box {
     skill lookahead(run, at, lookup, mode, values, classes) {
         @place = at
         drum (values) {
-            @next = next_index(run, place, lookup)
+            @next = stepped(run, place, lookup, mode, group.get(values, beat), classes, yes, yes)
             (next < 0) {
-                out no
-            }
-            @item = group.get(run.items, next)
-            (fits(run, item.glyph, mode, group.get(values, beat), classes) == no) {
                 out no
             }
             place = next
