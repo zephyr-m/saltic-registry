@@ -5,27 +5,34 @@
 -- это проверки, которым нужна своя машина. Нет железа — проверка сама пишет
 -- «пропущено: причина» и выходит зелёной. SALTIC_SCRATCH — своя чистая папка
 -- у каждой (RUN), как у checks. Вывод — на экран целиком; в конце — итог.
+-- Пакет-проект (свой tarantul.json) — тем же приёмом, что у checks (его Checks:
+-- projects, package_of, built): раз на пакет tarantul get с каталогом из этого
+-- реестра (LOCAL=корень), сборка из папки пакета (свои пути — от его корня).
 --
 -- program() -> none; HardwareFailed (упавшие — списком), NoSalticHome
 -- BUILD — папка собранного; RUN — чистые папки прогона; HEAP — куча проверки;
---     HOME_KEY — переменная дома Saltic
+--     HOME_KEY — переменная дома Saltic; LOCAL — каталог tarantul
 
 use io
 use core.str
 use core.group
 use core.process
 use io.file
+use workbench.check.checks
 
 BUILD = ".cache/build/hardware"
 RUN = ".cache/build/hardware-run"
 HEAP = "268435456"
 HOME_KEY = "SALTIC_HOME"
+LOCAL = "TARANTUL_CATALOG"
 
 program() {
+    @kit = checks.Checks {}
     @saltic = process.variable(HOME_KEY) rescue |err| {
         io.show("hardware: нет SALTIC_HOME — дом Saltic задаёт justfile реестра")
         out error.NoSalticHome
     }
+    @compiler = "{saltic}/bootstrap/saltic"
     @here = process.capture(["pwd"], "", [])
     @root = str.without_last(here.output)
     process.run(["rm", "-rf", RUN], "", [])
@@ -41,14 +48,45 @@ program() {
         }
     }
     @failed = []
+    @packages = kit.projects(paths)
+    @fetched = []
+    (group.count(packages) > 0) {
+        @tarantul = "{root}/{BUILD}/tarantul"
+        @tool_log = "{root}/{BUILD}/tarantul.log"
+        file.write(tool_log, "")
+        (kit.built([compiler, "{saltic}/workbench/tarantul/main.saltic", tarantul, HEAP, "x86_64"], "", [], tool_log) == no) {
+            io.show("hardware: tarantul не собрался — журнал {tool_log}:")
+            kit.shown(tool_log)
+            out error.HardwareFailed
+        }
+        drum (packages) {
+            @project = group.get(packages, beat)
+            @fetch = process.capture([tarantul, "get"], project, ["{LOCAL}={root}"])
+            (fetch.code == 0) {
+                fetched = group.add(fetched, project)
+            }
+            ((fetch.code == 0) == no) {
+                io.show(fetch.output)
+                io.show("hardware: tarantul get в {project} упал")
+                failed = group.add(failed, "tarantul get в {project}")
+            }
+        }
+    }
     drum (paths) {
         @path = group.get(paths, beat)
         @name = str.replaced(str.without_suffix(path, ".saltic"), "/", "_")
         @binary = "{root}/{BUILD}/{name}"
         @scratch = "{root}/{RUN}/{name}"
+        @package = kit.package_of(path)
+        @folder = ""
+        @source = path
+        (group.contains(fetched, package) == yes) {
+            folder = package
+            source = str.without_prefix(path, "{package}/")
+        }
         process.run(["mkdir", "-p", scratch], "", [])
         io.show("== {path}")
-        @built = process.capture(["{saltic}/bootstrap/saltic", path, binary, HEAP, "x86_64"], "", [])
+        @built = process.capture([compiler, source, binary, HEAP, "x86_64"], folder, [])
         ((built.code == 0) == no) {
             io.show(built.output)
             io.show("hardware: не собралась")
