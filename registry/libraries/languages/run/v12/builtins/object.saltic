@@ -2,21 +2,30 @@
 -- простых значений делает builtins.object_boxed), Object.prototype.valueOf и
 -- toString («[object Object]», у функции — Function, иначе [[Class]] — Array,
 -- String…; у простых — Number, Boolean, String; у undefined и null —
--- Undefined и Null, §15.2.4.2), Object.defineProperty и
+-- Undefined и Null, §15.2.4.2), hasOwnProperty, propertyIsEnumerable и
+-- isPrototypeOf (§15.2.4.5–7; ключ-объект — пока Unsupported), Object.defineProperty,
+-- defineProperties, create, getPrototypeOf, getOwnPropertyNames, keys и
 -- getOwnPropertyDescriptor (§8.12.9: данные и get / set, writable,
--- enumerable, configurable; у неизменяемого — TypeError).
+-- enumerable, configurable; у неизменяемого — TypeError). Нет ещё:
+-- toLocaleString, preventExtensions, seal, freeze, isExtensible, isSealed, isFrozen
+-- (у комнаты нет [[Extensible]]).
 --
 -- Objects { kinds, weaving, js, problem } — datum.Values, strand.Strands,
 --     numeric.Numbers, причина отказа
---     object_called(room, name, receiver, args, shape) -> datum.Value; TypeError,
---         незнакомое имя — Unsupported (shape — Object.prototype)
+--     object_called(room, name, receiver, args, shape, array_shape) -> datum.Value;
+--         TypeError, незнакомое имя — Unsupported (shape — Object.prototype)
 -- Внутри: object_defined(room, args) / descriptor_made(room, args, shape); flag(room, h,
---     name, now) -> поле-булево описания или now; same_kept(a, b) -> SameValue
+--     name, now) -> поле-булево описания или now; same_kept(a, b) -> SameValue;
+--     key_of(v) -> ключ; own_tested / prototype_tested — проверки прототипа;
+--     keys_listed(room, args, array_shape, shown_only) -> массив ключей;
+--     object_created(room, args); properties_defined(room, o, properties) -> o
 
 use core.str
+use core.group
 use matter.datum
 use matter.strand
 use matter.numeric
+use builtins.array.arraylike
 
 Objects = Box {
     kinds = datum.Values {},
@@ -41,7 +50,7 @@ Objects = Box {
         out kinds.truthy(room.looked(h, key))
     }
 
-    skill object_called(room, name, receiver, args, shape) {
+    skill object_called(room, name, receiver, args, shape, array_shape) {
         (name == "Object.prototype.valueOf") {
             out kinds.copied(receiver)
         }
@@ -87,8 +96,176 @@ Objects = Box {
         (name == "Object.getOwnPropertyDescriptor") {
             out descriptor_made(room, args, shape)
         }
+        (name == "Object.prototype.hasOwnProperty") {
+            out own_tested(room, receiver, args, no)
+        }
+        (name == "Object.prototype.propertyIsEnumerable") {
+            out own_tested(room, receiver, args, yes)
+        }
+        (name == "Object.prototype.isPrototypeOf") {
+            out prototype_tested(room, receiver, args)
+        }
+        (name == "Object.getPrototypeOf") {
+            @o = kinds.argument_at(args, 0)
+            ((o.kind == datum.Kind.OBJECT) == no) {
+                problem = "getPrototypeOf: не объект"
+                out error.TypeError
+            }
+            @parent = room.prototype_of(o.handle)
+            (parent < 0) {
+                out kinds.null_of()
+            }
+            out kinds.handle_of(parent)
+        }
+        (name == "Object.getOwnPropertyNames") {
+            out keys_listed(room, args, array_shape, no)
+        }
+        (name == "Object.keys") {
+            out keys_listed(room, args, array_shape, yes)
+        }
+        (name == "Object.create") {
+            out object_created(room, args)
+        }
+        (name == "Object.defineProperties") {
+            @o = kinds.argument_at(args, 0)
+            @properties = kinds.argument_at(args, 1)
+            out properties_defined(room, o, properties)
+        }
         problem = "нет родной функции {name}"
         out error.Unsupported
+    }
+
+    skill key_of(v) {
+        (v.kind == datum.Kind.OBJECT) {
+            problem = "ключ — объект: его ToString здесь ещё не сделан"
+            out error.Unsupported
+        }
+        out kinds.as_words(v)
+    }
+
+    skill own_tested(room, receiver, args, shown_only) {
+        @key = key_of(kinds.argument_at(args, 0))
+        @missing = ((receiver.kind == datum.Kind.UNDEFINED) ○○ (receiver.kind == datum.Kind.NULL))
+        (missing == yes) {
+            problem = "hasOwnProperty: this — undefined или null"
+            out error.TypeError
+        }
+        ((receiver.kind == datum.Kind.OBJECT) == no) {
+            out kinds.truth_of(no)
+        }
+        @h = receiver.handle
+        @owned = room.has_own(h, key)
+        (((owned == yes) ○ (shown_only == yes)) == yes) {
+            out kinds.truth_of(room.enumerable(h, key))
+        }
+        out kinds.truth_of(owned)
+    }
+
+    skill prototype_tested(room, receiver, args) {
+        @v = kinds.argument_at(args, 0)
+        ((v.kind == datum.Kind.OBJECT) == no) {
+            out kinds.truth_of(no)
+        }
+        @missing = ((receiver.kind == datum.Kind.UNDEFINED) ○○ (receiver.kind == datum.Kind.NULL))
+        (missing == yes) {
+            problem = "isPrototypeOf: this — undefined или null"
+            out error.TypeError
+        }
+        ((receiver.kind == datum.Kind.OBJECT) == no) {
+            out kinds.truth_of(no)
+        }
+        @at = room.prototype_of(v.handle)
+        always {
+            (at < 0) {
+                leave
+            }
+            (at == receiver.handle) {
+                out kinds.truth_of(yes)
+            }
+            at = room.prototype_of(at)
+        }
+        out kinds.truth_of(no)
+    }
+
+    skill keys_listed(room, args, array_shape, shown_only) {
+        @o = kinds.argument_at(args, 0)
+        ((o.kind == datum.Kind.OBJECT) == no) {
+            problem = "список ключей: не объект"
+            out error.TypeError
+        }
+        @keys = room.own_keys(o.handle)
+        (shown_only == yes) {
+            keys = room.shown_keys(o.handle)
+        }
+        @like = ArrayLike {}
+        @made = like.array_made(room, array_shape)
+        drum (keys) {
+            @key = group.get(keys, beat)
+            room.put(made, like.slot_key(beat), kinds.words_of(key))
+        }
+        like.span_put(room, made, group.count(keys))
+        out kinds.handle_of(made)
+    }
+
+    skill object_created(room, args) {
+        @parent = kinds.argument_at(args, 0)
+        @to_null = (parent.kind == datum.Kind.NULL)
+        (((parent.kind == datum.Kind.OBJECT) ○○ (to_null == yes)) == no) {
+            problem = "create: прототип — объект или null"
+            out error.TypeError
+        }
+        @shape = -1
+        (to_null == no) {
+            shape = parent.handle
+        }
+        @made = kinds.handle_of(room.created(shape))
+        @properties = kinds.argument_at(args, 1)
+        (properties.kind == datum.Kind.UNDEFINED) {
+            out made
+        }
+        out properties_defined(room, made, properties)
+    }
+
+    skill properties_defined(room, o, properties) {
+        ((o.kind == datum.Kind.OBJECT) == no) {
+            problem = "defineProperties: не объект"
+            out error.TypeError
+        }
+        @missing = ((properties.kind == datum.Kind.UNDEFINED) ○○ (properties.kind == datum.Kind.NULL))
+        (missing == yes) {
+            problem = "defineProperties: описания — undefined или null"
+            out error.TypeError
+        }
+        @plain = ((properties.kind == datum.Kind.NUMBER) ○○ (properties.kind == datum.Kind.BOOLEAN))
+        (plain == yes) {
+            out o
+        }
+        (properties.kind == datum.Kind.STRING) {
+            @size = group.count(properties.words.units)
+            (size == 0) {
+                out o
+            }
+            problem = "defineProperties: описание — не объект (знак строки)"
+            out error.TypeError
+        }
+        @keys = room.shown_keys(properties.handle)
+        @pairs = []
+        drum (keys) {
+            @key = group.get(keys, beat)
+            @desc = room.looked(properties.handle, key)
+            ((desc.kind == datum.Kind.OBJECT) == no) {
+                problem = "defineProperties: описание — не объект"
+                out error.TypeError
+            }
+            pairs = group.add(pairs, [kinds.words_of(key), desc])
+        }
+        drum (pairs) {
+            @pair = group.get(pairs, beat)
+            @key_value = group.get(pair, 0)
+            @desc_value = group.get(pair, 1)
+            object_defined(room, [o, key_value, desc_value])
+        }
+        out o
     }
 
     skill object_defined(room, args) {
