@@ -1,19 +1,153 @@
--- errors — ошибки V12 как объекты JS (ES5.1 §15.11): ошибка движка при ловушке
--- try становится объектом с name (TypeError, ReferenceError, RangeError,
--- SyntaxError) и message; текст непойманного — «name: message» или String(v).
+-- errors — ошибки V12 как объекты JS (ES5.1 §15.11): Error и шесть родных
+-- (EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError) —
+-- глобальные конструкторы со своими прототипами; прототип родной наследует
+-- Error.prototype; name и message "" — у прототипов, своё message — у объекта,
+-- если дано (неперечисляемое). Error(m) и new Error(m) — одно (§15.11.1); m —
+-- объект: ToString через машину (NeedsCall, вид "string"). Ошибка движка при
+-- ловушке try — объект того же вида с прототипом по имени. Error.prototype.toString
+-- (§15.11.4.4): this — не объект — TypeError; name и message — простые; объект
+-- в них пока Unsupported (нужен второй круг протокола).
 --
--- Errors { kinds, weaving } — datum.Values, strand.Strands
---     error_object(room, shape, err, reason) -> объект ошибки (прототип shape)
+-- Errors { kinds, weaving, problem, shapes, frames, kind_out, value_out }
+--     shape_made(room, parent, name, maker) -> прототип name (наследует parent)
+--     error_named(name) -> yes, если родная функция ошибок
+--     error_called(room, name, receiver, args) -> итог или NeedsCall; TypeError, Unsupported
+--     error_resumed(room, got) -> объект ошибки; frame_dropped()
+--     error_object(room, err, reason) -> объект ошибки движка
 --     uncaught_text(room, v) -> текст непойманного
+-- Внутри: shape_of(name) -> прототип или -1; made_error(room, name) -> объект;
+--     text_of(v, fallback) -> простое текстом; error_text(room, receiver)
+-- NATIVE — имена родных ошибок; TO_STRING — имя Error.prototype.toString
 
+use core.group
 use matter.datum
 use matter.strand
 
+ERROR = "Error"
+NATIVE = [
+    "EvalError",
+    "RangeError",
+    "ReferenceError",
+    "SyntaxError",
+    "TypeError",
+    "URIError"
+]
+TO_STRING = "Error.prototype.toString"
+
 Errors = Box {
     kinds = datum.Values {},
-    weaving = strand.Strands {}
+    weaving = strand.Strands {},
+    problem = "",
+    shapes = [],
+    frames = [],
+    kind_out = "string",
+    value_out = datum.Value {}
 
-    skill error_object(room, shape, err, reason) {
+    skill shape_made(room, parent, name, maker) {
+        @made = room.created(parent)
+        room.class_set(made, ERROR)
+        @name_text = kinds.words_of(weaving.woven(name))
+        @empty = kinds.words_of(weaving.woven(""))
+        room.put_hidden(made, weaving.woven("name"), name_text)
+        room.put_hidden(made, weaving.woven("message"), empty)
+        room.put_hidden(made, weaving.woven("constructor"), kinds.handle_of(maker))
+        room.put_hidden(maker, weaving.woven("prototype"), kinds.handle_of(made))
+        room.marked(maker, weaving.woven("prototype"), no, no, no)
+        shapes = group.add(shapes, [name, made])
+        out made
+    }
+
+    skill shape_of(name) {
+        drum (shapes) {
+            @pair = group.get(shapes, beat)
+            (group.get(pair, 0) == name) {
+                out group.get(pair, 1)
+            }
+        }
+        out -1
+    }
+
+    skill error_named(name) {
+        (name == ERROR) {
+            out yes
+        }
+        (name == TO_STRING) {
+            out yes
+        }
+        out group.contains(NATIVE, name)
+    }
+
+    skill made_error(room, name) {
+        @shape = shape_of(name)
+        @made = room.created(shape)
+        room.class_set(made, ERROR)
+        out made
+    }
+
+    skill error_called(room, name, receiver, args) {
+        (name == TO_STRING) {
+            out error_text(room, receiver)
+        }
+        @made = made_error(room, name)
+        @message = kinds.argument_at(args, 0)
+        (message.kind == datum.Kind.UNDEFINED) {
+            out kinds.handle_of(made)
+        }
+        (message.kind == datum.Kind.OBJECT) {
+            frames = group.add(frames, made)
+            kind_out = "string"
+            value_out = kinds.copied(message)
+            out error.NeedsCall
+        }
+        @text = kinds.as_words(message)
+        room.put_hidden(made, weaving.woven("message"), kinds.words_of(text))
+        out kinds.handle_of(made)
+    }
+
+    skill error_resumed(room, got) {
+        @made = group.get(frames, group.count(frames) - 1)
+        frame_dropped()
+        room.put_hidden(made, weaving.woven("message"), kinds.copied(got))
+        out kinds.handle_of(made)
+    }
+
+    skill frame_dropped() {
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        out none
+    }
+
+    skill text_of(v, fallback) {
+        (v.kind == datum.Kind.UNDEFINED) {
+            out fallback
+        }
+        (v.kind == datum.Kind.OBJECT) {
+            problem = "{TO_STRING}: name или message — объект, его ToString здесь ещё не сделан"
+            out error.Unsupported
+        }
+        @text = kinds.as_words(v)
+        out weaving.unwoven(text)
+    }
+
+    skill error_text(room, receiver) {
+        ((receiver.kind == datum.Kind.OBJECT) == no) {
+            problem = "{TO_STRING}: this — не объект"
+            out error.TypeError
+        }
+        @name_value = room.looked(receiver.handle, weaving.woven("name"))
+        @message_value = room.looked(receiver.handle, weaving.woven("message"))
+        @name = text_of(name_value, ERROR)
+        @message = text_of(message_value, "")
+        @joined = "{name}: {message}"
+        (name == "") {
+            joined = message
+        }
+        (message == "") {
+            joined = name
+        }
+        out kinds.words_of(weaving.woven(joined))
+    }
+
+    skill error_object(room, err, reason) {
         @name = "TypeError"
         (err == error.ReferenceError) {
             name = "ReferenceError"
@@ -24,8 +158,7 @@ Errors = Box {
         (err == error.SyntaxError) {
             name = "SyntaxError"
         }
-        @made = room.created(shape)
-        room.put_hidden(made, weaving.woven("name"), kinds.words_of(weaving.woven(name)))
+        @made = made_error(room, name)
         room.put_hidden(made, weaving.woven("message"), kinds.words_of(weaving.woven(reason)))
         out kinds.handle_of(made)
     }

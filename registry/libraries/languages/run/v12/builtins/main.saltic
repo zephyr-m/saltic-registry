@@ -4,7 +4,7 @@
 -- Object и Object.prototype, errors — ошибки как объекты JS, function —
 -- Function.prototype, array (+ arraylike, array_walks, array_sort) — Array и
 -- все методы ES5, string (+ string_methods) — String, number (+ boolean,
--- number_text) — Number и Boolean, math — Math; дальше — json, date, globals. Глобальный eval
+-- number_text) — Number и Boolean, math — Math, errors — Error и шесть родных; дальше — json, date, globals. Глобальный eval
 -- — родной, исполняет машина (runner.eval_run).
 --
 -- Builtins { kinds, weaving, js, problem, shape, objects, failures } —
@@ -20,7 +20,8 @@
 --     function_text(args) -> исходник для Function(…); протокол «позови и
 --     верни»: NeedsCall — позвать asked_callee, ответ — resumed(room, got)
 --     (стек waiting), итог — native_answer(); native_depth(), unwound_to(level);
---     unbind(room, callee, args) -> yes у связанной: цель и аргументы — в unbound_*
+--     unbind(room, callee, args) -> yes у связанной: цель и аргументы — в unbound_*;
+--     constructs(name) -> yes, если родная функция — конструктор (MAKERS и ошибки)
 -- Внутри: planted(room, holder, key, name) -> родная функция неперечисляемым
 --     свойством holder
 
@@ -39,6 +40,15 @@ use builtins.string
 use builtins.number
 use builtins.number.boolean
 use builtins.math
+
+MAKERS = [
+    "Object",
+    "Function",
+    "Array",
+    "String",
+    "Number",
+    "Boolean"
+]
 
 Builtins = Box {
     kinds = datum.Values {},
@@ -159,7 +169,26 @@ Builtins = Box {
         @maker_function = planted(room, global, "Function", "Function")
         room.put_hidden(maker_function, weaving.woven("prototype"), kinds.handle_of(function_shape))
         room.put_hidden(function_shape, weaving.woven("constructor"), kinds.handle_of(maker_function))
+        failures.shapes = []
+        failures.frames = []
+        @maker_error = planted(room, global, errors.ERROR, errors.ERROR)
+        @error_shape = failures.shape_made(room, shape, errors.ERROR, maker_error)
+        planted(room, error_shape, "toString", errors.TO_STRING)
+        drum (errors.NATIVE) {
+            @native_name = group.get(errors.NATIVE, beat)
+            @maker_native = planted(room, global, native_name, native_name)
+            failures.shape_made(room, error_shape, native_name, maker_native)
+        }
         out shape
+    }
+
+    skill constructs(name) {
+        (group.contains(MAKERS, name) == yes) {
+            out yes
+        }
+        @erroring = failures.error_named(name)
+        @method = (name == errors.TO_STRING)
+        out ((erroring == yes) ○ (method == no))
     }
 
     skill made_object(room, as_array) {
@@ -209,6 +238,18 @@ Builtins = Box {
                     out error.NeedsCall
                 }
                 problem = figures.problem
+                out err
+            }
+            out made
+        }
+        (failures.error_named(name) == yes) {
+            @made = failures.error_called(room, name, receiver, args) rescue |err| {
+                (err == error.NeedsCall) {
+                    request_taken(failures.kind_out, receiver, receiver, [], failures.value_out)
+                    waiting = group.add(waiting, "error")
+                    out error.NeedsCall
+                }
+                problem = failures.problem
                 out err
             }
             out made
@@ -349,6 +390,11 @@ Builtins = Box {
             answer = made
             out none
         }
+        (kind == "error") {
+            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+            answer = failures.error_resumed(room, got)
+            out none
+        }
         (kind == "number") {
             waiting = group.slice(waiting, 0, group.count(waiting) - 1)
             @made = figures.figure_resumed(room, got, number_shape) rescue |err| {
@@ -427,6 +473,9 @@ Builtins = Box {
             (kind == "math") {
                 maths.frame_dropped()
             }
+            (kind == "error") {
+                failures.frame_dropped()
+            }
             (kind == "number") {
                 figures.frame_dropped()
             }
@@ -453,7 +502,7 @@ Builtins = Box {
         out functions.function_source(args)
     }
     skill error_made(room, err, reason) {
-        out failures.error_object(room, shape, err, reason)
+        out failures.error_object(room, err, reason)
     }
 
     skill uncaught_text(room, v) {
