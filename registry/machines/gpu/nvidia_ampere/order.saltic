@@ -1,0 +1,61 @@
+-- order — порядок команд SM 8.6: кто кого ждёт. Табло зависимостей в железе
+-- нет: каждая команда сама несёт поле управления, биты 125:105 (NAK
+-- sm70_encode.rs set_instr_deps; ir.rs InstrDeps; calc_instr_deps.rs).
+-- Команды с постоянной задержкой (счёт) ждут счётом тактов: stall — сколько
+-- тактов выждать до следующей команды (0…15). Долгие (LDG, S2R) ставят барьер
+-- записи (written, 0…5) — «результат будет готов» — и барьер чтения (read) —
+-- «источники дочитаны»; потребитель ждёт их маской waits (бит n — барьер n).
+-- yielding — отдать ход другой группе нитей; reuse — держать источники в кэше
+-- операндов (бит n — источник n).
+--
+-- Timing { stall, yielding, written, read, waits, reuse } — поле управления одной команды;
+--     written / read — NO_BARRIER (7), если барьера нет
+-- control_put(words, timing) -> слова с полем управления: stall 108:105, yield 109,
+--     барьер записи 112:110, чтения 115:113, маска ожидания 121:116, reuse 125:122;
+--     NoSuchBarrier — барьер не 0…5 и не 7, маска шире шести барьеров; WideField —
+--     stall больше 15, reuse шире четырёх бит
+-- NO_BARRIER — «барьера нет»; BARRIERS — их шесть
+
+use registry.machines.gpu.nvidia_ampere.instruction
+
+NO_BARRIER = 7
+BARRIERS = 6
+
+Timing = Box {
+    stall = 1,
+    yielding = no,
+    written = 7,
+    read = 7,
+    waits = 0,
+    reuse = 0
+}
+
+Order = Box {
+    instruction_ops = Instruction {}
+
+    skill barrier_rule(barrier) {
+        (barrier == NO_BARRIER) {
+            out none
+        }
+        ((barrier < 0) ○○ (barrier >= BARRIERS)) {
+            out error.NoSuchBarrier
+        }
+        out none
+    }
+
+    skill control_put(words, timing) {
+        barrier_rule(timing.written)
+        barrier_rule(timing.read)
+        ((timing.waits < 0) ○○ (timing.waits >= 64)) {
+            out error.NoSuchBarrier
+        }
+        @made = instruction_ops.bits_put(words, 108, 105, timing.stall)
+        (timing.yielding == yes) {
+            made = instruction_ops.bits_put(made, 109, 109, 1)
+        }
+        made = instruction_ops.bits_put(made, 112, 110, timing.written)
+        made = instruction_ops.bits_put(made, 115, 113, timing.read)
+        made = instruction_ops.bits_put(made, 121, 116, timing.waits)
+        out instruction_ops.bits_put(made, 125, 122, timing.reuse)
+    }
+}

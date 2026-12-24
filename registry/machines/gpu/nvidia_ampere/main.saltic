@@ -1,0 +1,107 @@
+-- nvidia_ampere — машина «ядро SM» видеокарты NVIDIA Ampere (SM 8.6: GA102…GA107,
+-- RTX 2050 / 30xx): свой ассемблер ядер, без PTX и закрытых библиотек. Что такое
+-- ядро SM: в видеокарте мультипроцессоры (SM), каждый ведёт группы по 32 нити
+-- (warp); у нити свои регистры R0…R254 по 32 бита (RZ — ноль) и предикаты
+-- P0…P6 (PT — «да»). Драйвер запускает сетку групп (CTA), каждая нить исполняет
+-- ядро — программу из команд по 128 бит — и узнаёт, кто она, из особых
+-- регистров (SR_TID, SR_CTAID). Порядок команд ядро держит само (order: такты и
+-- барьеры). Машина о драйвере не знает: драйвер берёт слова ядра и кладёт их в
+-- память видеокарты. Источник кодировок — открытый Mesa NAK (sm70_encode.rs;
+-- ссылки в шапках детей). Программа ядра — команды подряд по четыре слова, младшее
+-- первым; в память ложится байтами младший вперёд (NAK encode_sm70_shader — Vec<u32>).
+--
+-- Assembler — лицо машины:
+--     register(index) / immediate_value(value) / constant(bank, offset) -> места
+--         registers.Place (пара — place.wide = yes); predicate(index, inverted) -> Predicate
+--     guarded(predicate) — сторож следующих команд (@P0; predicate(7, no) — снова без условия)
+--     operation(opcode, dst, sources, timing) -> слова MOV, IADD3, IMAD, IMAD_WIDE, FFMA,
+--         FADD, FMUL (math); compare(relation, dst, sources, timing) -> слова ISETP
+--     access(opcode, type, place, address, timing) -> слова LDG / STG (memory)
+--     special_read(dst, index, timing) -> слова S2R (special.TID_X …)
+--     flow_op(opcode, steps, timing) -> слова EXIT, BRA (на steps команд от следующей), NOP
+--     assembled(steps) -> слова программы; kernel_bytes(words) -> core.bytes
+-- Поле управления (timing) — order.Timing: stall, yielding, written, read, waits, reuse
+
+use core.group
+use core.bytes
+use registry.machines.gpu.nvidia_ampere.registers
+use registry.machines.gpu.nvidia_ampere.instruction
+use registry.machines.gpu.nvidia_ampere.order
+use registry.machines.gpu.nvidia_ampere.math
+use registry.machines.gpu.nvidia_ampere.memory
+use registry.machines.gpu.nvidia_ampere.special
+use registry.machines.gpu.nvidia_ampere.flow
+
+Assembler = Box {
+    registers_ops = Registers {},
+    math_ops = Math {},
+    memory_ops = Memory {},
+    special_ops = Special {},
+    flow_ops = Flow {}
+
+    skill register(index) {
+        out registers_ops.register(index)
+    }
+
+    skill immediate_value(value) {
+        out registers_ops.immediate_value(value)
+    }
+
+    skill constant(bank, offset) {
+        out registers_ops.constant(bank, offset)
+    }
+
+    skill predicate(index, inverted) {
+        out registers_ops.predicate(index, inverted)
+    }
+
+    skill guarded(predicate) {
+        @bits = registers_ops.guard_bits(predicate)
+        math_ops.guard = bits
+        memory_ops.guard = bits
+        special_ops.guard = bits
+        flow_ops.guard = bits
+        out none
+    }
+
+    skill operation(opcode, dst, sources, timing) {
+        out math_ops.operation(opcode, dst, sources, timing)
+    }
+
+    skill compare(relation, dst, sources, timing) {
+        out math_ops.compare(relation, dst, sources, timing)
+    }
+
+    skill access(opcode, type, place, address, timing) {
+        out memory_ops.access(opcode, type, place, address, timing)
+    }
+
+    skill special_read(dst, index, timing) {
+        out special_ops.special_read(dst, index, timing)
+    }
+
+    skill flow_op(opcode, steps, timing) {
+        out flow_ops.flow_op(opcode, steps, timing)
+    }
+
+    skill assembled(steps) {
+        @made = []
+        drum (steps) {
+            made = group.concat(made, group.get(steps, beat))
+        }
+        out made
+    }
+
+    skill kernel_bytes(words) {
+        @made = bytes.new(group.count(words) * 4)
+        drum (words) {
+            @word = group.get(words, beat)
+            @at = beat * 4
+            drum (4) {
+                bytes.set(made, at + beat, word % 256)
+                word = word / 256
+            }
+        }
+        out made
+    }
+}

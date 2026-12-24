@@ -1,0 +1,73 @@
+-- instruction — команда SM 8.6 (Ampere, GA10x): 128 бит, четыре слова по 32
+-- бита, младшее — первое, как в памяти видеокарты (Mesa NAK sm70_encode.rs:
+-- SM70Encoder.inst — [u32; 4], set_opcode, set_pred). Общее у всех: биты 11:0 —
+-- код операции (у счёта 8:0 — код, 11:9 — вид источников), 14:12 — сторож
+-- (предикат P0…P6, PT — 7), 15 — сторож наоборот (@!P), 105:125 — порядок (order).
+--
+-- blank() -> [0, 0, 0, 0]
+-- bits_put(words, high, low, value) -> слова, где поле high:low заменено на value;
+--     поле может идти через границу слов (смещение BRA — биты 81:34); WideField —
+--     значение шире поля или меньше нуля
+-- opcoded(words, opcode, guard) -> слова с кодом операции и сторожем (поле 15:12, число)
+-- MOV, IADD3, IMAD, IMAD_WIDE, FFMA, FADD, FMUL, ISETP — коды счёта (9 бит);
+-- LDG, STG, S2R, EXIT, BRA, NOP — коды прочих (12 бит); WORD — 2^32
+
+use core.group
+use core.num
+
+MOV = 2
+IADD3 = 16
+IMAD = 36
+IMAD_WIDE = 37
+FFMA = 35
+FADD = 33
+FMUL = 32
+ISETP = 12
+LDG = 2433
+STG = 2438
+S2R = 2329
+EXIT = 2381
+BRA = 2375
+NOP = 2328
+WORD = 4294967296
+
+Instruction = Box {
+    skill blank() {
+        out [0, 0, 0, 0]
+    }
+
+    skill bits_put(words, high, low, value) {
+        @room = num.power2(high - low + 1)
+        ((value < 0) ○○ (value >= room)) {
+            out error.WideField
+        }
+        @made = []
+        drum (4) {
+            @word = group.get(words, beat)
+            @start = beat * 32
+            @finish = start + 31
+            ((high >= start) ○ (low <= finish)) {
+                @bottom = low
+                (bottom < start) {
+                    bottom = start
+                }
+                @top = high
+                (top > finish) {
+                    top = finish
+                }
+                @span = num.power2(top - bottom + 1)
+                @piece = value / num.power2(bottom - low) % span
+                @shift = num.power2(bottom - start)
+                @old = word / shift % span
+                word = word + (piece - old) * shift
+            }
+            made = group.add(made, word)
+        }
+        out made
+    }
+
+    skill opcoded(words, opcode, guard) {
+        @made = bits_put(words, 11, 0, opcode)
+        out bits_put(made, 15, 12, guard)
+    }
+}

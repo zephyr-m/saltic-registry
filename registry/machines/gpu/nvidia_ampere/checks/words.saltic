@@ -1,0 +1,188 @@
+-- words — слова команд ассемблера SM 8.6 против полей кодировщика Mesa NAK
+-- (src/nouveau/compiler/nak/sm70_encode.rs, коммит в паспорте). Каждое
+-- ожидаемое слово сложено вручную из полей NAK (поле → его биты, значение),
+-- без чужих ассемблеров и дизассемблеров: nvdisasm в окружении нет. Четыре слова
+-- (MOV R1 из c[0x0][0x28], EXIT, BRA на себя, NOP) совпадают с общеизвестными
+-- словами листингов ptxas — по памяти агента, не проверено оракулом.
+-- Последним — ядро «записать номер нити в буфер» (адрес буфера —
+-- c[0x0][0x160], как в ABI CUDA; где он будет у нас — решит драйвер).
+--
+-- Trial — hex(words) -> «0x… 0x… 0x… 0x…» для сравнения и показа
+-- program() -> none; TestsFailed
+
+use core.group
+use core.num
+use core.str
+use core.bytes
+use craft.mantis
+use registry.machines.gpu.nvidia_ampere
+use registry.machines.gpu.nvidia_ampere.registers
+use registry.machines.gpu.nvidia_ampere.instruction
+use registry.machines.gpu.nvidia_ampere.order
+use registry.machines.gpu.nvidia_ampere.math
+use registry.machines.gpu.nvidia_ampere.memory
+use registry.machines.gpu.nvidia_ampere.special
+
+Trial = Box {
+    skill hex(words) {
+        @text = ""
+        drum (words) {
+            @digits = num.hex_wide(group.get(words, beat), 8)
+            (beat > 0) {
+                text = "{text} "
+            }
+            text = "{text}0x{digits}"
+        }
+        out text
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = Trial {}
+    @gpu = nvidia_ampere.Assembler {}
+    @plain = order.Timing {}
+    @r0 = gpu.register(0)
+    @r1 = gpu.register(1)
+    @r2 = gpu.register(2)
+    @r3 = gpu.register(3)
+    @r4 = gpu.register(4)
+    @r5 = gpu.register(5)
+    @zero = gpu.register(registers.RZ)
+    @prologue = order.Timing {
+        stall = 2,
+        yielding = yes
+    }
+    exam.equal("MOV R1, c[0x0][0x28] — вид 5, смещение 53:38, полосы 75:72 = 0xf", trial.hex(gpu.operation(instruction.MOV, r1, [gpu.constant(0, 40)], prologue)), "0x00017A02 0x00000A00 0x00000F00 0x000FE400")
+    @ending = order.Timing {
+        stall = 5,
+        yielding = yes
+    }
+    exam.equal("EXIT — код 0x94d, условие 89:87 = PT", trial.hex(gpu.flow_op(instruction.EXIT, 0, ending)), "0x0000794D 0x00000000 0x03800000 0x000FEA00")
+    @still = order.Timing {
+        stall = 0
+    }
+    exam.equal("BRA на себя — смещение −4 слова в 81:34", trial.hex(gpu.flow_op(instruction.BRA, -1, still)), "0x00007947 0xFFFFFFF0 0x0383FFFF 0x000FC000")
+    exam.equal("BRA вперёд на 2 команды — +8 слов", trial.hex(gpu.flow_op(instruction.BRA, 2, still)), "0x00007947 0x00000020 0x03800000 0x000FC000")
+    exam.equal("NOP", trial.hex(gpu.flow_op(instruction.NOP, 0, still)), "0x00007918 0x00000000 0x00000000 0x000FC000")
+    @slow = order.Timing {
+        written = 0
+    }
+    exam.equal("S2R R0, SR_TID.X — номер 0x21 в 79:72, барьер записи 0", trial.hex(gpu.special_read(r0, special.TID_X, slow)), "0x00007919 0x00000000 0x00002100 0x000E0200")
+    exam.equal("S2R R3, SR_CTAID.X — 0x25", trial.hex(gpu.special_read(r3, special.CTAID_X, plain)), "0x00037919 0x00000000 0x00002500 0x000FC200")
+    exam.equal("IADD3 R0, R0, 0x1, RZ — вид 4, PT в местах переноса", trial.hex(gpu.operation(instruction.IADD3, r0, [r0, gpu.immediate_value(1), zero], plain)), "0x00007810 0x00000001 0x07FFE0FF 0x000FC200")
+    @minus = gpu.register(1)
+    minus.negative = yes
+    exam.equal("IADD3 R4, R2, -R1, R3 — «−» среднего 63", trial.hex(gpu.operation(instruction.IADD3, r4, [r2, minus, r3], plain)), "0x02047210 0x80000001 0x07FFE003 0x000FC200")
+    @p0 = gpu.predicate(0, no)
+    exam.equal("ISETP.GE.AND P0, PT, R0, c[0x0][0x170], PT", trial.hex(gpu.compare(math.GREATER_EQUAL, p0, [r0, gpu.constant(0, 368)], plain)), "0x00007A0C 0x00005C00 0x03F06270 0x000FC200")
+    @unsigned = gpu.register(5)
+    unsigned.signed = no
+    @bound = gpu.immediate_value(64)
+    bound.signed = no
+    exam.equal("ISETP.LT.U32.AND P1, PT, R5, 0x40, PT — знак 73 = 0", trial.hex(gpu.compare(math.LESS, gpu.predicate(1, no), [unsigned, bound], plain)), "0x0500780C 0x00000040 0x03F21070 0x000FC200")
+    exam.equal("IMAD R5, R0, R1, R2 — со знаком (73)", trial.hex(gpu.operation(instruction.IMAD, r5, [r0, r1, r2], plain)), "0x00057224 0x00000001 0x000E0202 0x000FC200")
+    @lane = gpu.register(0)
+    lane.signed = no
+    @four = gpu.immediate_value(4)
+    four.signed = no
+    @pointer = gpu.register(2)
+    pointer.wide = yes
+    @waiting = order.Timing {
+        stall = 4,
+        waits = 1
+    }
+    @widened = gpu.operation(instruction.IMAD_WIDE, pointer, [lane, four, pointer], waiting)
+    exam.equal("IMAD.WIDE.U32 R2, R0, 0x4, R2 — ждёт барьер 0 (121:116)", trial.hex(widened), "0x00027825 0x00000004 0x000E0002 0x001FC800")
+    exam.equal("FFMA R4, R1, R2, R3", trial.hex(gpu.operation(instruction.FFMA, r4, [r1, r2, r3], plain)), "0x01047223 0x00000002 0x00000003 0x000FC200")
+    @sized = gpu.register(1)
+    sized.absolute = yes
+    @flipped = gpu.register(2)
+    flipped.negative = yes
+    exam.equal("FFMA R4, |R1|, -R2, R3 — |·| первого 73, «−» среднего 63", trial.hex(gpu.operation(instruction.FFMA, r4, [sized, flipped, r3], plain)), "0x01047223 0x80000002 0x00000203 0x000FC200")
+    @one = gpu.immediate_value(1065353216)
+    exam.equal("FADD R4, R1, 1.0 — вид 2: число в среднем, RZ в последнем", trial.hex(gpu.operation(instruction.FADD, r4, [r1, one], plain)), "0x01047421 0x3F800000 0x000000FF 0x000FC200")
+    exam.equal("FADD R4, -R1, R2 — «−» первого 72", trial.hex(gpu.operation(instruction.FADD, r4, [minus, r2], plain)), "0x01047221 0x00000002 0x00000100 0x000FC200")
+    @clamped = gpu.register(4)
+    clamped.saturated = yes
+    exam.equal("FMUL.SAT R4, R1, R2 — RZ последним, .SAT 77, 86:84 = 4", trial.hex(gpu.operation(instruction.FMUL, clamped, [r1, r2], plain)), "0x01047220 0x00000002 0x004020FF 0x000FC200")
+    exam.equal("MOV R0, 0x2a — вид 4", trial.hex(gpu.operation(instruction.MOV, r0, [gpu.immediate_value(42)], plain)), "0x00007802 0x0000002A 0x00000F00 0x000FC200")
+    exam.equal("MOV R0, -1 — дополнительным кодом", trial.hex(gpu.operation(instruction.MOV, r0, [gpu.immediate_value(-1)], plain)), "0x00007802 0xFFFFFFFF 0x00000F00 0x000FC200")
+    @loaded = order.Timing {
+        written = 1
+    }
+    @shifted = gpu.register(2)
+    shifted.wide = yes
+    shifted.offset = 16
+    exam.equal("LDG.E.STRONG.GPU R5, [R2.64+0x10]", trial.hex(gpu.access(instruction.LDG, memory.B32, r5, shifted, loaded)), "0x02057981 0x0000103F 0x0C1EE900 0x000E4200")
+    @back = gpu.register(2)
+    back.wide = yes
+    back.offset = -4
+    exam.equal("LDG.E.U8 R5, [R2.64-0x4] — сдвиг дополнительным кодом в 24 битах", trial.hex(gpu.access(instruction.LDG, memory.U8, r5, back, loaded)), "0x02057981 0xFFFFFC3F 0x0C1EE100 0x000E4200")
+    exam.equal("STG.E.STRONG.GPU [R2.64], R0 — URZ в 69:64", trial.hex(gpu.access(instruction.STG, memory.B32, r0, pointer, plain)), "0x02007986 0x00000000 0x0C10E93F 0x000FC200")
+    gpu.guarded(p0)
+    exam.equal("@P0 EXIT — сторож 14:12 = 0", trial.hex(gpu.flow_op(instruction.EXIT, 0, ending)), "0x0000094D 0x00000000 0x03800000 0x000FEA00")
+    gpu.guarded(gpu.predicate(0, yes))
+    exam.equal("@!P0 EXIT — бит 15", trial.hex(gpu.flow_op(instruction.EXIT, 0, ending)), "0x0000894D 0x00000000 0x03800000 0x000FEA00")
+    gpu.guarded(gpu.predicate(registers.PT, no))
+    @far = gpu.register(256) rescue |err| { err }
+    exam.confirms("R256 нет — NoSuchRegister", (far == error.NoSuchRegister))
+    @crooked = gpu.constant(0, 354) rescue |err| { err }
+    exam.confirms("c[0x0][0x162] — не кратно 4: NoSuchConstant", (crooked == error.NoSuchConstant))
+    @headless = gpu.operation(instruction.IADD3, r0, [one, r1, r2], plain) rescue |err| { err }
+    exam.confirms("число первым источником — NotRegister", (headless == error.NotRegister))
+    @narrow = gpu.operation(instruction.IMAD_WIDE, r2, [lane, four, pointer], plain) rescue |err| { err }
+    exam.confirms("IMAD.WIDE в одиночный регистр — PairNeeded", (narrow == error.PairNeeded))
+    @odd = gpu.register(3)
+    odd.wide = yes
+    @crossed = gpu.operation(instruction.IMAD_WIDE, odd, [lane, four, pointer], plain) rescue |err| { err }
+    exam.confirms("пара с нечётного R3 — Unaligned", (crossed == error.Unaligned))
+    @doubled = gpu.operation(instruction.IADD3, r4, [minus, minus, r3], plain) rescue |err| { err }
+    exam.confirms("IADD3 с «−» у первых двух — ModifiedSource", (doubled == error.ModifiedSource))
+    @crowded = gpu.operation(instruction.FFMA, r4, [r1, one, gpu.constant(0, 0)], plain) rescue |err| { err }
+    exam.confirms("число и константа разом — TwoWideSources", (crowded == error.TwoWideSources))
+    @mixed = gpu.operation(instruction.IMAD, r5, [lane, r1, r2], plain) rescue |err| { err }
+    exam.confirms("IMAD .U32 на знаковый — MixedSign", (mixed == error.MixedSign))
+    @lazy = order.Timing {
+        stall = 16
+    }
+    @sleepy = gpu.flow_op(instruction.NOP, 0, lazy) rescue |err| { err }
+    exam.confirms("stall 16 — WideField (поле 4 бита)", (sleepy == error.WideField))
+    @wrong = order.Timing {
+        written = 6
+    }
+    @barred = gpu.flow_op(instruction.NOP, 0, wrong) rescue |err| { err }
+    exam.confirms("барьер 6 — NoSuchBarrier (их шесть: 0…5)", (barred == error.NoSuchBarrier))
+    @single = gpu.access(instruction.LDG, memory.B64, r5, pointer, plain) rescue |err| { err }
+    exam.confirms("LDG.64 в одиночный регистр — PairNeeded", (single == error.PairNeeded))
+    @distant = gpu.register(2)
+    distant.wide = yes
+    distant.offset = 8388608
+    @remote = gpu.access(instruction.STG, memory.B32, r0, distant, plain) rescue |err| { err }
+    exam.confirms("сдвиг 2^23 — FarOffset", (remote == error.FarOffset))
+    @strange = gpu.flow_op(instruction.MOV, 0, plain) rescue |err| { err }
+    exam.confirms("MOV не ход — NoSuchOperation", (strange == error.NoSuchOperation))
+    @warm = gpu.register(0)
+    warm.saturated = yes
+    @hot = gpu.operation(instruction.IADD3, warm, [r0, r1, r2], plain) rescue |err| { err }
+    exam.confirms(".SAT у целого — NoSaturate", (hot == error.NoSaturate))
+    @steps = []
+    steps = group.add(steps, gpu.special_read(r0, special.TID_X, slow))
+    steps = group.add(steps, gpu.operation(instruction.MOV, r2, [gpu.constant(0, 352)], plain))
+    @settle = order.Timing {
+        stall = 5
+    }
+    steps = group.add(steps, gpu.operation(instruction.MOV, r3, [gpu.constant(0, 356)], settle))
+    steps = group.add(steps, widened)
+    steps = group.add(steps, gpu.access(instruction.STG, memory.B32, r0, pointer, plain))
+    steps = group.add(steps, gpu.flow_op(instruction.EXIT, 0, ending))
+    steps = group.add(steps, gpu.flow_op(instruction.BRA, -1, still))
+    @code = gpu.assembled(steps)
+    exam.equal("ядро «номер нити в буфер» — 7 команд, 28 слов", group.count(code), 28)
+    exam.equal("вторая команда — MOV R2, c[0x0][0x160]", trial.hex(group.slice(code, 4, 8)), "0x00027A02 0x00005800 0x00000F00 0x000FC200")
+    @laid = gpu.kernel_bytes(code)
+    exam.equal("байтами — 112", bytes.count(laid), 112)
+    exam.equal("младший байт первым: 0x19 (S2R)", bytes.get(laid, 0), 25)
+    exam.equal("второй байт: 0x79 (PT и старшие биты кода)", bytes.get(laid, 1), 121)
+    out exam.done()
+}

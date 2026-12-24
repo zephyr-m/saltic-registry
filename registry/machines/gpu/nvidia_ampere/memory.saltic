@@ -1,0 +1,102 @@
+-- memory — чтение и запись глобальной памяти SM 8.6: LDG и STG (NAK
+-- sm70_encode.rs: OpLd, OpSt — MemSpace::Global; set_mem_access, set_mem_type,
+-- set_mem_order для SM 8.0+, set_eviction_priority). Адрес — регистр (31:24),
+-- у пары — 64 бита (бит 90, .E), плюс сдвиг со знаком 63:40 (24 бита) и
+-- однородный регистр: всегда URZ (63) — у LDG в 37:32, у STG в 69:64, бит 72 —
+-- URZ 64-битный, бит 91 — вид с однородным регистром (так пишет NAK). Порядок
+-- памяти — всегда сильный на всю видеокарту (.STRONG.GPU, 80:77 = 7, как у NAK
+-- для глобальной памяти), вытеснение — обычное (86:84 = 1).
+--
+-- Memory { guard } — сторож следующих команд: поле 15:12 (registers.guard_bits; PT — 7)
+-- access(opcode, type, place, address, timing) -> слова LDG (place — куда, 23:16) или STG
+--     (place — что, 39:32); type — U8, S8, U16, S16, B32, B64, B128 (75:73);
+--     address — registers.Place регистра, offset — сдвиг; NoSuchOperation, NotRegister,
+--     FarOffset (сдвиг вне ±2^23), PairNeeded (B64 — пара), Unaligned (B128 — R4n)
+-- U8, S8, U16, S16, B32, B64, B128 — ширина доступа
+-- Внутри: address_put — поля адреса; register_rule(type, place) — пара и четвёрка
+
+use registry.machines.gpu.nvidia_ampere.registers
+use registry.machines.gpu.nvidia_ampere.instruction
+use registry.machines.gpu.nvidia_ampere.order
+
+U8 = 0
+S8 = 1
+U16 = 2
+S16 = 3
+B32 = 4
+B64 = 5
+B128 = 6
+URZ = 63
+STRONG_GPU = 7
+NORMAL = 1
+REACH = 8388608
+OFFSET_ROOM = 16777216
+
+Memory = Box {
+    instruction_ops = Instruction {},
+    registers_ops = Registers {},
+    order_ops = Order {},
+    guard = registers.PT
+
+    skill access(opcode, type, place, address, timing) {
+        ((opcode == instruction.LDG) ○○ (opcode == instruction.STG)) {
+            register_rule(type, place)
+            @made = instruction_ops.opcoded(instruction_ops.blank(), opcode, guard)
+            made = address_put(made, opcode, address)
+            @at = 16
+            (opcode == instruction.STG) {
+                at = 32
+            }
+            made = instruction_ops.bits_put(made, at + 7, at, registers_ops.register_bits(place))
+            (opcode == instruction.LDG) {
+                made = instruction_ops.bits_put(made, 83, 81, registers.PT)
+            }
+            made = instruction_ops.bits_put(made, 75, 73, type)
+            made = instruction_ops.bits_put(made, 80, 77, STRONG_GPU)
+            made = instruction_ops.bits_put(made, 86, 84, NORMAL)
+            out order_ops.control_put(made, timing)
+        }
+        out error.NoSuchOperation
+    }
+
+    skill address_put(words, opcode, address) {
+        ((address.kind == registers.REGISTER) == no) {
+            out error.NotRegister
+        }
+        ((address.offset < 0 - REACH) ○○ (address.offset >= REACH)) {
+            out error.FarOffset
+        }
+        @shift = address.offset
+        (shift < 0) {
+            shift = shift + OFFSET_ROOM
+        }
+        @made = instruction_ops.bits_put(words, 31, 24, registers_ops.register_bits(address))
+        (address.wide == yes) {
+            made = instruction_ops.bits_put(made, 90, 90, 1)
+        }
+        made = instruction_ops.bits_put(made, 63, 40, shift)
+        @uniform = 32
+        (opcode == instruction.STG) {
+            uniform = 64
+        }
+        made = instruction_ops.bits_put(made, uniform + 5, uniform, URZ)
+        made = instruction_ops.bits_put(made, 72, 72, 1)
+        out instruction_ops.bits_put(made, 91, 91, 1)
+    }
+
+    skill register_rule(type, place) {
+        ((place.kind == registers.REGISTER) == no) {
+            out error.NotRegister
+        }
+        ((type < U8) ○○ (type > B128)) {
+            out error.WideField
+        }
+        ((type == B64) ○ (place.wide == no)) {
+            out error.PairNeeded
+        }
+        ((type == B128) ○ ((place.index % 4 == 0) == no)) {
+            out error.Unaligned
+        }
+        out none
+    }
+}

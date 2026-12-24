@@ -1,0 +1,47 @@
+-- flow — ход ядра SM 8.6: EXIT (нить кончила), BRA (переход), NOP (ничего).
+-- Переход — относительный: на steps команд от следующей (−1 — на себя;
+-- так ptxas кончает ядро: EXIT, потом BRA на себя). Смещение — в словах по 4
+-- байта, steps × 4, дополнительным кодом в 48 битах 81:34 — поле идёт через
+-- границу слов (NAK sm70_encode.rs: OpExit 0x94d, OpBra 0x947 — set_rel_offset,
+-- get_rel_offset «target_ip − ip − 4», OpNop 0x918). Условный переход — сторожем.
+--
+-- Flow { guard } — сторож следующих команд: поле 15:12 (registers.guard_bits; PT — 7)
+-- flow_op(opcode, steps, timing) -> слова EXIT, BRA или NOP (steps — только у BRA,
+--     у прочих 0); NoSuchOperation, FarJump (за ±2^45 команд)
+-- Внутри: у EXIT и BRA условие 89:87 — PT; .U у BRA (бит 32) — 0
+
+use core.group
+use registry.machines.gpu.nvidia_ampere.registers
+use registry.machines.gpu.nvidia_ampere.instruction
+use registry.machines.gpu.nvidia_ampere.order
+
+JUMP_ROOM = 281474976710656
+JUMP_REACH = 35184372088832
+
+Flow = Box {
+    instruction_ops = Instruction {},
+    order_ops = Order {},
+    guard = registers.PT
+
+    skill flow_op(opcode, steps, timing) {
+        @known = [instruction.NOP, instruction.EXIT, instruction.BRA]
+        (group.contains(known, opcode) == no) {
+            out error.NoSuchOperation
+        }
+        @made = instruction_ops.opcoded(instruction_ops.blank(), opcode, guard)
+        (opcode == instruction.BRA) {
+            ((steps < 0 - JUMP_REACH) ○○ (steps >= JUMP_REACH)) {
+                out error.FarJump
+            }
+            @shift = steps * 4
+            (shift < 0) {
+                shift = shift + JUMP_ROOM
+            }
+            made = instruction_ops.bits_put(made, 81, 34, shift)
+        }
+        ((opcode == instruction.NOP) == no) {
+            made = instruction_ops.bits_put(made, 89, 87, registers.PT)
+        }
+        out order_ops.control_put(made, timing)
+    }
+}

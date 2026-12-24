@@ -1,0 +1,296 @@
+-- math — счёт SM 8.6: MOV, IADD3, IMAD, IMAD.WIDE, FFMA, FADD, FMUL и сравнение
+-- ISETP (NAK sm70_encode.rs: encode_alu_base, OpMov, OpIAdd3, OpIMad, OpIMad64,
+-- OpFFma, OpFAdd, OpFMul, OpISetP, set_int_cmp_op). Три места источников:
+-- первое — регистр, биты 31:24 (|·| 73, «−» 72); среднее, биты 63:32 — регистр
+-- (39:32, |·| 62, «−» 63), непосредственное число или константа (смещение 53:38,
+-- банк 58:54); последнее — регистр, 71:64 (|·| 74, «−» 75). Вид источников 11:9:
+-- 1 — все регистры, 4 — среднее число, 5 — средняя константа; 2 и 3 — число или
+-- константа у третьего источника, тогда второй ложится в последнее место.
+-- Место назначения — 23:16. IMAD.WIDE пишет пару: dst и третий источник — 64 бита.
+--
+-- Math { guard } — сторож следующих команд: поле 15:12 (registers.guard_bits; PT — 7)
+-- operation(opcode, dst, sources, timing) -> слова: один источник — MOV, два — FADD, FMUL,
+--     три — IADD3, IMAD, IMAD_WIDE (dst = a × b + c), FFMA; SourceCount, NoSuchOperation,
+--     NotRegister (dst и первый источник — регистры), TwoWideSources (число или
+--     константа — только в одном месте), ModifiedSource, ModifiedImmediate, NoSaturate,
+--     MixedSign (у IMAD знак двух множителей один), PairNeeded, Unaligned, WideImmediate
+-- compare(relation, dst, sources, timing) -> слова ISETP.<relation>.AND dst, PT, a, b, PT:
+--     dst — registers.Predicate; знак — signed у источников; NoSuchRelation, NotRegister,
+--     InvertedDestination (место-предикат не бывает «наоборот»)
+-- LESS, EQUAL, LESS_EQUAL, GREATER, NOT_EQUAL, GREATER_EQUAL — отношения ISETP
+-- Внутри: rules / integer_rules / wide_rules — отказы; arranged — источники по местам
+--     (FADD с числом и FMUL — с RZ); alu_fields, form_of, middle_put, last_put,
+--     modifiers — поля мест; extras — поля своей команды (MOV — четыре полосы 75:72,
+--     FMUL — 86:84 = 4, IADD3 — PT в местах переноса, IMAD — знак 73)
+
+use core.group
+use registry.machines.gpu.nvidia_ampere.registers
+use registry.machines.gpu.nvidia_ampere.instruction
+use registry.machines.gpu.nvidia_ampere.order
+
+LESS = 1
+EQUAL = 2
+LESS_EQUAL = 3
+GREATER = 4
+NOT_EQUAL = 5
+GREATER_EQUAL = 6
+QUAD_LANES = 15
+FMUL_DIVIDE = 4
+
+Math = Box {
+    instruction_ops = Instruction {},
+    registers_ops = Registers {},
+    order_ops = Order {},
+    guard = registers.PT
+
+    skill operation(opcode, dst, sources, timing) {
+        rules(opcode, dst, sources)
+        @slots = arranged(opcode, sources)
+        @made = instruction_ops.opcoded(instruction_ops.blank(), opcode, guard)
+        made = alu_fields(made, dst, slots)
+        made = extras(made, opcode, dst, sources)
+        out order_ops.control_put(made, timing)
+    }
+
+    skill compare(relation, dst, sources, timing) {
+        ((relation < LESS) ○○ (relation > GREATER_EQUAL)) {
+            out error.NoSuchRelation
+        }
+        ((group.count(sources) == 2) == no) {
+            out error.SourceCount
+        }
+        integer_rules(instruction.IMAD, sources)
+        @first = group.get(sources, 0)
+        ((first.kind == registers.REGISTER) == no) {
+            out error.NotRegister
+        }
+        (dst.inverted == yes) {
+            out error.InvertedDestination
+        }
+        @made = instruction_ops.opcoded(instruction_ops.blank(), instruction.ISETP, guard)
+        made = alu_fields(made, registers.Place {}, [first, group.get(sources, 1), registers.Place {}])
+        made = instruction_ops.bits_put(made, 70, 68, registers.PT)
+        (first.signed == yes) {
+            made = instruction_ops.bits_put(made, 73, 73, 1)
+        }
+        made = instruction_ops.bits_put(made, 78, 76, relation)
+        made = instruction_ops.bits_put(made, 83, 81, dst.index)
+        made = instruction_ops.bits_put(made, 86, 84, registers.PT)
+        made = instruction_ops.bits_put(made, 89, 87, registers.PT)
+        out order_ops.control_put(made, timing)
+    }
+
+    skill rules(opcode, dst, sources) {
+        @wanted = 3
+        ((opcode == instruction.FADD) ○○ (opcode == instruction.FMUL)) {
+            wanted = 2
+        }
+        (opcode == instruction.MOV) {
+            wanted = 1
+        }
+        @known = [instruction.MOV, instruction.IADD3, instruction.IMAD, instruction.IMAD_WIDE, instruction.FFMA, instruction.FADD, instruction.FMUL]
+        (group.contains(known, opcode) == no) {
+            out error.NoSuchOperation
+        }
+        ((group.count(sources) == wanted) == no) {
+            out error.SourceCount
+        }
+        ((dst.kind == registers.REGISTER) == no) {
+            out error.NotRegister
+        }
+        @first = group.get(sources, 0)
+        (opcode == instruction.MOV) {
+            ((first.negative == yes) ○○ (first.absolute == yes)) {
+                out error.ModifiedSource
+            }
+        }
+        (((opcode == instruction.MOV) == no) ○ ((first.kind == registers.REGISTER) == no)) {
+            out error.NotRegister
+        }
+        @floating = group.contains([instruction.FFMA, instruction.FADD, instruction.FMUL], opcode)
+        ((dst.saturated == yes) ○ (floating == no)) {
+            out error.NoSaturate
+        }
+        ((floating == no) ○ ((opcode == instruction.MOV) == no)) {
+            integer_rules(opcode, sources)
+        }
+        (opcode == instruction.IMAD_WIDE) {
+            wide_rules(dst, group.get(sources, 2))
+        }
+        out none
+    }
+
+    skill integer_rules(opcode, sources) {
+        drum (sources) {
+            @each = group.get(sources, beat)
+            (each.absolute == yes) {
+                out error.ModifiedSource
+            }
+            ((each.negative == yes) ○ ((opcode == instruction.IADD3) == no)) {
+                out error.ModifiedSource
+            }
+        }
+        @first = group.get(sources, 0)
+        @second = group.get(sources, 1)
+        (opcode == instruction.IADD3) {
+            ((first.negative == yes) ○ (second.negative == yes)) {
+                out error.ModifiedSource
+            }
+            out none
+        }
+        ((first.signed == second.signed) == no) {
+            out error.MixedSign
+        }
+        out none
+    }
+
+    skill wide_rules(dst, third) {
+        (dst.wide == no) {
+            out error.PairNeeded
+        }
+        (third.kind == registers.IMMEDIATE) {
+            out error.WideImmediate
+        }
+        ((third.kind == registers.REGISTER) ○ (third.wide == no)) {
+            out error.PairNeeded
+        }
+        ((third.kind == registers.CONSTANT) ○ ((third.offset % 8 == 0) == no)) {
+            out error.Unaligned
+        }
+        out none
+    }
+
+    skill arranged(opcode, sources) {
+        @first = group.get(sources, 0)
+        (opcode == instruction.MOV) {
+            out [registers.Place {}, first, registers.Place {}]
+        }
+        @second = group.get(sources, 1)
+        @zero = registers_ops.register(registers.RZ)
+        (opcode == instruction.FMUL) {
+            out [first, second, zero]
+        }
+        (opcode == instruction.FADD) {
+            (second.kind == registers.REGISTER) {
+                out [first, second, registers.Place {}]
+            }
+            out [first, zero, second]
+        }
+        out sources
+    }
+
+    skill alu_fields(words, dst, slots) {
+        @first = group.get(slots, 0)
+        @second = group.get(slots, 1)
+        @third = group.get(slots, 2)
+        @made = words
+        (dst.kind == registers.REGISTER) {
+            made = instruction_ops.bits_put(made, 23, 16, registers_ops.register_bits(dst))
+        }
+        (first.kind == registers.REGISTER) {
+            made = instruction_ops.bits_put(made, 31, 24, registers_ops.register_bits(first))
+            made = modifiers(made, first, 73, 72)
+        }
+        pick {
+            ((third.kind == registers.ABSENT) ○○ (third.kind == registers.REGISTER)) {
+                made = last_put(made, third)
+                made = middle_put(made, second)
+            }
+            {
+                ((second.kind == registers.IMMEDIATE) ○○ (second.kind == registers.CONSTANT)) {
+                    out error.TwoWideSources
+                }
+                made = middle_put(made, third)
+                made = last_put(made, second)
+            }
+        }
+        out instruction_ops.bits_put(made, 11, 9, form_of(second, third))
+    }
+
+    skill form_of(second, third) {
+        pick {
+            (third.kind == registers.IMMEDIATE) {
+                out 2
+            }
+            (third.kind == registers.CONSTANT) {
+                out 3
+            }
+            (second.kind == registers.IMMEDIATE) {
+                out 4
+            }
+            (second.kind == registers.CONSTANT) {
+                out 5
+            }
+        }
+        out 1
+    }
+
+    skill middle_put(words, place) {
+        pick {
+            (place.kind == registers.REGISTER) {
+                @made = instruction_ops.bits_put(words, 39, 32, registers_ops.register_bits(place))
+                out modifiers(made, place, 62, 63)
+            }
+            (place.kind == registers.IMMEDIATE) {
+                ((place.negative == yes) ○○ (place.absolute == yes)) {
+                    out error.ModifiedImmediate
+                }
+                out instruction_ops.bits_put(words, 63, 32, place.value)
+            }
+            (place.kind == registers.CONSTANT) {
+                @made_2 = instruction_ops.bits_put(words, 53, 38, place.offset)
+                made_2 = instruction_ops.bits_put(made_2, 58, 54, place.bank)
+                out modifiers(made_2, place, 62, 63)
+            }
+        }
+        out words
+    }
+
+    skill last_put(words, place) {
+        (place.kind == registers.REGISTER) {
+            @made = instruction_ops.bits_put(words, 71, 64, registers_ops.register_bits(place))
+            out modifiers(made, place, 74, 75)
+        }
+        out words
+    }
+
+    skill modifiers(words, place, absolute, negative) {
+        @made = words
+        (place.absolute == yes) {
+            made = instruction_ops.bits_put(made, absolute, absolute, 1)
+        }
+        (place.negative == yes) {
+            made = instruction_ops.bits_put(made, negative, negative, 1)
+        }
+        out made
+    }
+
+    skill extras(words, opcode, dst, sources) {
+        @made = words
+        (dst.saturated == yes) {
+            made = instruction_ops.bits_put(made, 77, 77, 1)
+        }
+        pick {
+            (opcode == instruction.MOV) {
+                made = instruction_ops.bits_put(made, 75, 72, QUAD_LANES)
+            }
+            (opcode == instruction.FMUL) {
+                made = instruction_ops.bits_put(made, 86, 84, FMUL_DIVIDE)
+            }
+            (opcode == instruction.IADD3) {
+                made = instruction_ops.bits_put(made, 80, 77, 15)
+                made = instruction_ops.bits_put(made, 83, 81, registers.PT)
+                made = instruction_ops.bits_put(made, 86, 84, registers.PT)
+                made = instruction_ops.bits_put(made, 90, 87, 15)
+            }
+            ((opcode == instruction.IMAD) ○○ (opcode == instruction.IMAD_WIDE)) {
+                made = instruction_ops.bits_put(made, 83, 81, registers.PT)
+                @first = group.get(sources, 0)
+                (first.signed == yes) {
+                    made = instruction_ops.bits_put(made, 73, 73, 1)
+                }
+            }
+        }
+        out made
+    }
+}

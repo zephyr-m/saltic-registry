@@ -1,0 +1,119 @@
+-- registers — места операндов SM 8.6: у каждой нити свои R0…R254 по 32 бита,
+-- RZ (255) — всегда ноль; предикаты P0…P6 по биту, PT (7) — всегда «да»;
+-- непосредственное число — 32 бита в самой команде; константа c[банк][смещение] —
+-- слово из банка констант, который кладёт драйвер (параметры ядра). Пара R2:R3 —
+-- 64-битное место (wide), номер чётный (NAK sm70_encode.rs: zero_reg, true_reg,
+-- set_reg, set_pred_reg, set_src_cb; ir.rs RegRef).
+--
+-- Place { kind, index, value, bank, offset, wide, negative, absolute, signed, saturated } —
+--     операнд: kind — REGISTER, IMMEDIATE, CONSTANT (ABSENT — пустое место); offset — байт
+--     константы или сдвиг адреса LDG / STG; wide — пара (64 бита); у источника negative /
+--     absolute — «−» и |·|, signed — целое со знаком (IMAD, ISETP; no — .U32);
+--     у места назначения saturated — зажать в 0…1 (.SAT)
+-- Predicate { index, inverted } — предикат: сторож команды или место ISETP
+-- register(index) -> Place R0…R255 (255 — RZ); NoSuchRegister
+-- immediate_value(value) -> Place: −2^31…2^32 − 1, отрицательное — дополнительным кодом;
+--     WideField
+-- constant(bank, offset) -> Place c[bank][offset]: банк 0…17, смещение 0…65535 кратно 4;
+--     NoSuchConstant
+-- predicate(index, inverted) -> Predicate P0…P7 (7 — PT); NoSuchPredicate
+-- guard_bits(predicate) -> поле сторожа 15:12: номер, +8 — «наоборот» (@!P)
+-- register_bits(place) -> номер регистра; у пары номер чётный — Unaligned
+-- RZ, PT — номера нуля и «да»; WORD — 2^32
+
+ABSENT = 0
+REGISTER = 1
+IMMEDIATE = 2
+CONSTANT = 3
+RZ = 255
+PT = 7
+BANKS = 18
+BANK_BYTES = 65536
+WORD = 4294967296
+
+Place = Box {
+    kind = 0,
+    index = 0,
+    value = 0,
+    bank = 0,
+    offset = 0,
+    wide = no,
+    negative = no,
+    absolute = no,
+    signed = yes,
+    saturated = no
+}
+
+Predicate = Box {
+    index = 7,
+    inverted = no
+}
+
+Registers = Box {
+    skill register(index) {
+        ((index < 0) ○○ (index > RZ)) {
+            out error.NoSuchRegister
+        }
+        out Place {
+            kind = REGISTER,
+            index = index
+        }
+    }
+
+    skill immediate_value(value) {
+        ((value < 0 - WORD / 2) ○○ (value >= WORD)) {
+            out error.WideField
+        }
+        @bits = value
+        (bits < 0) {
+            bits = bits + WORD
+        }
+        out Place {
+            kind = IMMEDIATE,
+            value = bits
+        }
+    }
+
+    skill constant(bank, offset) {
+        ((bank < 0) ○○ (bank >= BANKS)) {
+            out error.NoSuchConstant
+        }
+        ((offset < 0) ○○ (offset >= BANK_BYTES)) {
+            out error.NoSuchConstant
+        }
+        ((offset % 4 == 0) == no) {
+            out error.NoSuchConstant
+        }
+        out Place {
+            kind = CONSTANT,
+            bank = bank,
+            offset = offset
+        }
+    }
+
+    skill predicate(index, inverted) {
+        ((index < 0) ○○ (index > PT)) {
+            out error.NoSuchPredicate
+        }
+        out Predicate {
+            index = index,
+            inverted = inverted
+        }
+    }
+
+    skill guard_bits(predicate) {
+        (predicate.inverted == yes) {
+            out predicate.index + 8
+        }
+        out predicate.index
+    }
+
+    skill register_bits(place) {
+        ((place.wide == yes) ○ (place.index < RZ)) {
+            ((place.index % 2 == 0) == no) {
+                out error.Unaligned
+            }
+        }
+        out place.index
+    }
+}
