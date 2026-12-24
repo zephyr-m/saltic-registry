@@ -15,7 +15,9 @@
 -- Calling { kinds, weaving, js, problem } — datum.Values, strand.Strands,
 --     numeric.Numbers, причина последнего отказа
 --     kind_name(room, v) -> typeof («function» у функции)
---     closure_made(room, plan, index, scope, base, maker_shape) -> функция с телом
+--     closure_made(room, plan, index, scope, base, maker_shape, this_value) -> функция с телом
+--         (у стрелки — this_value в слоте LEXICAL_THIS, у стрелки и метода — без prototype и с
+--         меткой NOT_CONSTRUCTOR: new — TypeError; ES2015 §14.2, §14.3)
 --         (прототип — maker_shape, Function.prototype)
 --         index (prototype — объект с прототипом base, Object.prototype;
 --         prototype, constructor и length — неперечисляемые)
@@ -32,6 +34,9 @@ use core.group
 use matter.datum
 use matter.strand
 use matter.numeric
+
+LEXICAL_THIS = "%this"
+NOT_CONSTRUCTOR = "%not_constructor"
 
 Frame = Box {
     body = -1,
@@ -71,13 +76,23 @@ Calling = Box {
         out kinds.type_name(v)
     }
 
-    skill closure_made(room, plan, index, scope, base, maker_shape) {
+    skill closure_made(room, plan, index, scope, base, maker_shape, this_value) {
         @made = room.created(maker_shape)
         room.made_callable(made, index, scope)
         @shape = group.get(plan.bodies, index)
-        @prototype = room.created(base)
-        room.put_hidden(prototype, weaving.woven("constructor"), kinds.handle_of(made))
-        room.put_hidden(made, weaving.woven("prototype"), kinds.handle_of(prototype))
+        (shape.arrow == yes) {
+            @this_key = weaving.woven(LEXICAL_THIS)
+            room.engine_put(made, this_key, kinds.copied(this_value))
+        }
+        (shape.constructible == no) {
+            @refused_key = weaving.woven(NOT_CONSTRUCTOR)
+            room.engine_put(made, refused_key, kinds.truth_of(yes))
+        }
+        (shape.constructible == yes) {
+            @prototype = room.created(base)
+            room.put_hidden(prototype, weaving.woven("constructor"), kinds.handle_of(made))
+            room.put_hidden(made, weaving.woven("prototype"), kinds.handle_of(prototype))
+        }
         room.put_hidden(made, weaving.woven("length"), kinds.figure_of(js.small(group.count(shape.params))))
         out kinds.handle_of(made)
     }
@@ -98,7 +113,9 @@ Calling = Box {
             room.put(listing, weaving.phrased(js.small(beat)), group.get(args, beat))
         }
         room.put_hidden(listing, weaving.woven("length"), kinds.figure_of(js.small(group.count(args))))
-        room.put(scope, weaving.woven("arguments"), kinds.handle_of(listing))
+        (shape.arrow == no) {
+            room.put(scope, weaving.woven("arguments"), kinds.handle_of(listing))
+        }
         drum (shape.params) {
             @value = kinds.undefined_of()
             (beat < group.count(args)) {
@@ -114,6 +131,10 @@ Calling = Box {
         ((empty == yes) ○ (shape.strict == no)) {
             self = kinds.handle_of(global)
         }
+        (shape.arrow == yes) {
+            @this_key = weaving.woven(LEXICAL_THIS)
+            self = room.engine_get(callee.handle, this_key)
+        }
         out Entry {
             body = index,
             scope = scope,
@@ -125,6 +146,11 @@ Calling = Box {
     skill instance_made(room, callee, base) {
         ((callee.kind == datum.Kind.OBJECT) == no) {
             problem = "new — не у функции"
+            out error.TypeError
+        }
+        @refused_key = weaving.woven(NOT_CONSTRUCTOR)
+        (room.engine_has(callee.handle, refused_key) == yes) {
+            problem = "new — не у конструктора (стрелка или метод)"
             out error.TypeError
         }
         @shape = room.looked(callee.handle, weaving.woven("prototype"))

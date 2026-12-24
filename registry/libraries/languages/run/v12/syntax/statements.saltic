@@ -8,7 +8,10 @@
 --     sentence(flow) -> node.Node инструкции; block(flow) -> "block";
 --     function_of(flow, kind) — после слова function (или имени get / set):
 --         "function" (объявление, имя обязательно) или
---         "lambda" (выражение) с детьми "params" и "block"
+--         "lambda" (выражение) с детьми "params" и "block"; "method" — короткий метод
+--         литерала объекта (ES2015 §14.3)
+--     arrow_of(flow) -> "arrow" (ES2015 §14.2): параметры — имя или (имена), тело — блок
+--         или выражение (тогда блок с return)
 -- Внутри: declarations_of(flow, no_in, word) — var -> "var"; let / const (ES2015 §13.3.1) ->
 --     "lexical" с text let или const (const без значения — ошибка, кроме for-in); no_in —
 --     в начале for; body_of(flow) — тело if, while, do, for, with, метки: let / const там —
@@ -314,6 +317,48 @@ Statements = Box {
         }
         flow.required("\}")
         out flow.noded("switch", "", arms)
+    }
+
+    skill arrow_of(flow) {
+        @start = flow.at
+        @params = []
+        @here = flow.current()
+        (here.kind == token.Kind.NAME) {
+            flow.next()
+            params = [flow.noded("name", here.text, [])]
+        }
+        (flow.is(token.Kind.PUNCT, "(") == yes) {
+            flow.next()
+            drum (group.count(flow.tokens)) {
+                (flow.is(token.Kind.PUNCT, ")") == yes) {
+                    leave
+                }
+                @param = flow.next()
+                ((param.kind == token.Kind.NAME) == no) {
+                    out flow.failed("не сделано: у стрелки годятся только простые имена параметров")
+                }
+                params = group.add(params, flow.noded("name", param.text, []))
+                (flow.is(token.Kind.PUNCT, ",") == yes) {
+                    flow.next()
+                }
+            }
+            flow.required(")")
+        }
+        flow.required("=>")
+        @body = flow.noded("block", "", [])
+        pick {
+            (flow.is(token.Kind.PUNCT, "\{") == yes) {
+                body = block(flow)
+            }
+            {
+                @value = forms.assigned(flow, no)
+                @given = flow.noded("return", "", [value])
+                body = flow.noded("block", "", [given])
+            }
+        }
+        @made = flow.noded("arrow", "", [flow.noded("params", "", params), body])
+        made.place = start
+        out made
     }
 
     skill function_of(flow, kind) {
