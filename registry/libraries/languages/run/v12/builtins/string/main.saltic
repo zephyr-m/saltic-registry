@@ -1,6 +1,8 @@
 -- string — String и основа String.prototype V12 (ES5.1 §15.5): String(v) и
 -- new String(v) (обёртка: [[Class]] String, значение — во внутреннем слоте,
--- length и индексы — свойства только для чтения), String.fromCharCode,
+-- length и индексы — свойства только для чтения), String.fromCharCode, String.raw
+-- (ES2015 §21.1.2.4: куски raw и подстановки между ними — ToString по очереди, объект зовёт
+-- машина, кадр «raw» / «raw_sub»; лишние подстановки не трогает; геттеры raw и length не зовёт),
 -- valueOf и toString. Предварительный проход (coerce_step): у каждой родной
 -- строковой функции описание spec — по знаку на this и на каждый аргумент:
 -- s — к строке, n — к числу, «-» — не трогать, «+» в конце — как предыдущий
@@ -9,8 +11,8 @@
 -- значениями (string_run; методы — string_methods). Кадр — StringFrame.
 --
 -- StringFrame { name, receiver, args, spec, position, constructing, phase, at,
---     found, source } — replace с функцией: "call" — ждём её ответ, "text" — его
---     строку; где нашли, что нашли, в какой строке
+--     found, source, total } — replace с функцией: "call" — ждём её ответ, "text" — его
+--     строку; где нашли, что нашли, в какой строке; у String.raw — "raw", total кусков
 -- Strings { kinds, weaving, js, problem, frames, kind_out, callee_out,
 --     receiver_out, args_out, value_out, methods, array_shape }
 --     string_called(room, name, receiver, args, constructing, shape) ->
@@ -18,7 +20,8 @@
 --     string_resumed(room, got, shape) — дальше; frame_dropped()
 --     string_wrapped(room, v, shape) -> номер обёртки строки v
 -- Внутри: spec_of(name); need_at(spec, p) -> знак позиции p (-1 — this);
---     coerce_step(room, shape); string_run(room, shape); replace_done(got)
+--     coerce_step(room, shape); string_run(room, shape); replace_done(got);
+--     raw_step(room) — куски String.raw; raw_taken(piece) — кусок или подстановка (по фазе «raw» / «raw_sub»)
 
 use core.str
 use core.group
@@ -37,7 +40,8 @@ StringFrame = Box {
     phase = "",
     at = 0,
     found = Strand {},
-    source = Strand {}
+    source = Strand {},
+    total = 0
 }
 
 Strings = Box {
@@ -75,6 +79,9 @@ Strings = Box {
         }
         (name == "String.fromCharCode") {
             out "-n+"
+        }
+        (name == "String.raw") {
+            out "--"
         }
         (((name == "String.prototype.toString") ○○ (name == "String.prototype.valueOf")) == yes) {
             out "-"
@@ -148,6 +155,10 @@ Strings = Box {
 
     skill string_resumed(room, got, shape) {
         @frame = group.get(frames, group.count(frames) - 1)
+        (str.starts_with(frame.phase, "raw") == yes) {
+            raw_taken(got)
+            out raw_step(room)
+        }
         (frame.phase == "call") {
             (got.kind == datum.Kind.OBJECT) {
                 frame.phase = "text"
@@ -176,6 +187,29 @@ Strings = Box {
     skill string_run(room, shape) {
         @frame = group.get(frames, group.count(frames) - 1)
         @name = frame.name
+        (name == "String.raw") {
+            @site = kinds.argument_at(frame.args, 0)
+            (site.kind == datum.Kind.OBJECT) {
+                @raw = room.looked(site.handle, weaving.woven("raw"))
+                (raw.kind == datum.Kind.OBJECT) {
+                    @written = room.looked(raw.handle, weaving.woven("length"))
+                    @measure = kinds.as_number(written)
+                    @zero = js.small(0)
+                    @positive = js.lesser(zero, measure)
+                    (positive == yes) {
+                        frame.total = js.integral(measure)
+                    }
+                    frame.receiver = kinds.copied(raw)
+                    frame.phase = "raw"
+                    frame.at = 0
+                    frame.source = weaving.woven("")
+                    out raw_step(room)
+                }
+            }
+            frame_dropped()
+            problem = "String.raw: шаблон или его raw — не объект"
+            out error.TypeError
+        }
         (name == "String.prototype.replace") {
             @swap = kinds.argument_at(frame.args, 1)
             @callable = ((swap.kind == datum.Kind.OBJECT) ○ ((room.callable_of(swap.handle) == -1) == no))
@@ -239,6 +273,69 @@ Strings = Box {
             out err
         }
         out made
+    }
+
+    skill raw_step(room) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        drum (2 * (frame.total - frame.at) + 1) {
+            @i = frame.at
+            (i >= frame.total) {
+                leave
+            }
+            @given = kinds.undefined_of()
+            @skipped = no
+            pick {
+                (frame.phase == "raw") {
+                    @raw = frame.receiver
+                    @key = weaving.phrased(js.small(i))
+                    given = room.looked(raw.handle, key)
+                }
+                {
+                    @substitution = i + 1
+                    @inside = ((substitution < frame.total) ○ (substitution < group.count(frame.args)))
+                    pick {
+                        (inside == yes) {
+                            given = group.get(frame.args, substitution)
+                        }
+                        {
+                            skipped = yes
+                        }
+                    }
+                }
+            }
+            pick {
+                (skipped == yes) {
+                    frame.at = i + 1
+                    frame.phase = "raw"
+                }
+                (given.kind == datum.Kind.OBJECT) {
+                    kind_out = "string"
+                    value_out = kinds.copied(given)
+                    out error.NeedsCall
+                }
+                {
+                    raw_taken(given)
+                }
+            }
+        }
+        @made = kinds.words_of(frame.source)
+        frame_dropped()
+        out made
+    }
+
+    skill raw_taken(piece) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        frame.source = weaving.concatenated(frame.source, kinds.as_words(piece))
+        pick {
+            (frame.phase == "raw") {
+                frame.phase = "raw_sub"
+            }
+            {
+                frame.at = frame.at + 1
+                frame.phase = "raw"
+            }
+        }
+        out none
     }
 
     skill replace_done(got) {
