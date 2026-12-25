@@ -8,7 +8,9 @@
 -- getOwnPropertyDescriptor (§8.12.9: данные и get / set, writable,
 -- enumerable, configurable; у неизменяемого — TypeError); preventExtensions, seal,
 -- freeze, isExtensible, isSealed, isFrozen — ребёнок integrity. ES2015: ключ-символ (datum.key_from),
--- getOwnPropertySymbols (§19.1.2.8), «[object Symbol]»; names и keys символов не видят. Нет ещё:
+-- getOwnPropertySymbols (§19.1.2.8), «[object Symbol]»; names и keys символов не видят;
+-- Object.is (SameValue: NaN = NaN, +0 ≠ −0 — так же и у defineProperty), setPrototypeOf
+-- (§19.1.2.18: нерасширяемый или круг — TypeError), assign — ребёнок assign (зовёт builtins). Нет ещё:
 -- toLocaleString.
 --
 -- Objects { kinds, weaving, js, problem, guard } — datum.Values, strand.Strands,
@@ -30,7 +32,7 @@ use matter.numeric
 use builtins.array.arraylike
 use builtins.fundamental.object.integrity
 
-MAKER_NAMES = ["defineProperty", "defineProperties", "getOwnPropertyDescriptor", "getOwnPropertyNames", "getOwnPropertySymbols", "getPrototypeOf", "keys", "create", "preventExtensions", "isExtensible", "seal", "isSealed", "freeze", "isFrozen"]
+MAKER_NAMES = ["assign", "is", "setPrototypeOf", "defineProperty", "defineProperties", "getOwnPropertyDescriptor", "getOwnPropertyNames", "getOwnPropertySymbols", "getPrototypeOf", "keys", "create", "preventExtensions", "isExtensible", "seal", "isSealed", "freeze", "isFrozen"]
 
 Objects = Box {
     kinds = datum.Values {},
@@ -52,6 +54,14 @@ Objects = Box {
         (((a.kind == datum.Kind.NUMBER) ○ (b.kind == datum.Kind.NUMBER)) == yes) {
             ((js.is_nan(a.figure) == yes) ○ (js.is_nan(b.figure) == yes)) {
                 out yes
+            }
+            @zero = js.small(0)
+            @one = js.small(1)
+            @zeros = ((js.same_value(a.figure, zero) == yes) ○ (js.same_value(b.figure, zero) == yes))
+            (zeros == yes) {
+                @left = js.lesser(js.divided(one, a.figure), zero)
+                @right = js.lesser(js.divided(one, b.figure), zero)
+                out (left == right)
             }
         }
         out kinds.strictly_equal(a, b)
@@ -110,6 +120,46 @@ Objects = Box {
         }
         (name == "Object.defineProperty") {
             out object_defined(room, args)
+        }
+        (name == "Object.is") {
+            out kinds.truth_of(same_kept(kinds.argument_at(args, 0), kinds.argument_at(args, 1)))
+        }
+        (name == "Object.setPrototypeOf") {
+            @o = kinds.argument_at(args, 0)
+            @parent = kinds.argument_at(args, 1)
+            @missing = ((o.kind == datum.Kind.UNDEFINED) ○○ (o.kind == datum.Kind.NULL))
+            @shaped = ((parent.kind == datum.Kind.OBJECT) ○○ (parent.kind == datum.Kind.NULL))
+            (((missing == yes) ○○ (shaped == no)) == yes) {
+                problem = "setPrototypeOf: объект — не undefined и не null, прототип — объект или null"
+                out error.TypeError
+            }
+            ((o.kind == datum.Kind.OBJECT) == no) {
+                out o
+            }
+            @wanted = -1
+            (parent.kind == datum.Kind.OBJECT) {
+                wanted = parent.handle
+            }
+            @at = wanted
+            @cycled = no
+            always {
+                (at < 0) {
+                    leave
+                }
+                (at == o.handle) {
+                    cycled = yes
+                    leave
+                }
+                at = room.prototype_of(at)
+            }
+            @moved = ((room.prototype_of(o.handle) == wanted) == no)
+            @refused = ((room.extensible(o.handle) == no) ○○ (cycled == yes))
+            (((moved == yes) ○ (refused == yes)) == yes) {
+                problem = "setPrototypeOf: объект нерасширяем или прототип даёт круг"
+                out error.TypeError
+            }
+            room.prototype_set(o.handle, wanted)
+            out o
         }
         (name == "Object.getOwnPropertyDescriptor") {
             out descriptor_made(room, args, shape)
