@@ -1,12 +1,13 @@
--- binding — привязка значения к цели в коде V12 (ребёнок stating; выделен по правилу автора о
--- здравых правках, ZEP-329: stating перерос закон 512 строк): объявления var / let / const
+-- binding — привязка значения к цели в коде V12 (ребёнок expressing: его зовут присваивание-
+-- выражение и stating; выделен из stating, ZEP-329): присваивание (§12.14), объявления var / let / const
 -- (§13.3.1–13.3.2), левая часть for-in и for-of (ES2015 §13.7.5.10 ForIn/OfBodyEvaluation:
 -- var, let / const — окружение витка, имя, a.b, a[b], образец), параметр catch и образцы:
 -- массив (§13.3.3.6 IteratorBindingInitialization: дыра, цель, по умолчанию — если undefined,
 -- ...остаток; итератор — compiling.iterating; исключение — IteratorClose и дальше; в конце не
 -- кончился — return()) и объект (§13.3.3.5–7: не null / undefined, ключ — имя или [выражение]
 -- через ToPropertyKey, GetV, по умолчанию; ...остаток — CopyDataProperties без названных ключей,
--- ES2018, forms.copier). Выражения компилирует forms (expressing) — параметром.
+-- ES2018, forms.copier). Выражения компилирует forms (expressing) — параметром: expressing
+-- отдаёт второй такой же Expressing (twinned), не себя (решение автора 25.12, ZEP-200).
 --
 -- Binding { weaving, iterators } — strand.Strands, iterating.Iterating
 --     declared(forms, code, tree) — "var" и "lexical" (элементы "let" и "destructure");
@@ -15,8 +16,8 @@
 --     bound(forms, code, target, mode) — значение со стека → в цель; mode — "var" (STORE),
 --         "lexical" (LEXICAL_INIT), "assign" (имя — STORE, a.b и a[b] — SET; литерал [ ] и { } —
 --         образец, его проверяет node.pattern_fault: ранняя ошибка); Unsupported
---     expression_compiled(forms, code, tree) — выражение-инструкция; [a] = v и {a} = v — образец
---         (§12.14.5; внутри других выражений — пока нет: expressing не может звать binding)
+--     assignment_compiled(forms, code, tree) — a = v, a op= v (имя — STORE, a.b и a[b] — SET); [a] = v и
+--         {a} = v — образец (§12.14.5), в любом месте выражения; на стеке остаётся значение v
 --     left_bound(forms, code, left) -> yes, если открыто окружение витка (let / const:
 --         BLOCK_ENTER и LEXICAL; выход — CATCH_EXIT у stating)
 --     pattern_bound / object_bound(forms, code, pattern, mode) — образец-массив / объект
@@ -84,18 +85,54 @@ Binding = Box {
         out none
     }
 
-    skill expression_compiled(forms, code, tree) {
-        @destructuring = ((tree.kind == "assign") ○ (tree.text == "="))
-        (destructuring == yes) {
-            @left = group.get(tree.items, 0)
-            destructuring = ((left.kind == "array") ○○ (left.kind == "object"))
+    skill assignment_compiled(forms, code, tree) {
+        @target = group.get(tree.items, 0)
+        @value = group.get(tree.items, 1)
+        (((target.kind == "array") ○○ (target.kind == "object")) == yes) {
+            forms.compiled(code, value)
+            code.emitted(opcode.Op.DUPLICATE, 0, 0)
+            out bound(forms, code, target, "assign")
         }
-        (destructuring == no) {
-            out forms.compiled(code, tree)
+        @plain = (tree.text == "=")
+        @op = opcode.Op.ADD
+        (plain == no) {
+            @signed = str.without_last(tree.text)
+            @signs = forms.operator_ops
+            op = signs.binary_op(signed) rescue |err| {
+                forms.problem = signs.problem
+                out err
+            }
         }
-        forms.compiled(code, group.get(tree.items, 1))
-        code.emitted(opcode.Op.DUPLICATE, 0, 0)
-        out bound(forms, code, group.get(tree.items, 0), "assign")
+        (target.kind == "name") {
+            forms.strict_name(target.text)
+            @name = forms.name_in(code, target.text)
+            (plain == no) {
+                code.emitted(opcode.Op.LOAD, name, 0)
+            }
+            pick {
+                (plain == yes) {
+                    forms.named_compiled(code, value, weaving.woven(target.text))
+                }
+                {
+                    forms.compiled(code, value)
+                }
+            }
+            (plain == no) {
+                forms.simple(code, op)
+            }
+            code.emitted(opcode.Op.STORE, name, 0)
+            out none
+        }
+        forms.reference_put(code, target, yes)
+        (plain == no) {
+            forms.simple(code, opcode.Op.DUPLICATE_PAIR)
+            forms.simple(code, opcode.Op.GET)
+        }
+        forms.compiled(code, value)
+        (plain == no) {
+            forms.simple(code, op)
+        }
+        out forms.simple(code, opcode.Op.SET)
     }
 
     skill bound(forms, code, target, mode) {

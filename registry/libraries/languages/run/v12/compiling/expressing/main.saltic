@@ -12,14 +12,17 @@
 -- и ++ — пока как this.x (без [[Set]] с получателем); super(…) — NEW b 1 и THIS_BIND.
 --
 -- Expressing { kinds, js, weaving, strict, problem, literal_ops, class_maker, operator_ops,
---     copier, iterators } — строгий ли код сейчас; причина BadSyntax; дети literals, classes,
---     operators, copying (CopyDataProperties — его берёт и stating.binding)
+--     copier, iterators, binds } — строгий ли код сейчас; причина BadSyntax; дети literals, classes,
+--     operators, copying (CopyDataProperties), binding (присваивание, объявления и образцы — его
+--     берёт и stating: forms.binds)
 --     compiled(code, tree) — команды выражения: на стеке остаётся его значение;
 --     named_compiled(code, tree, name) — и имя безымянной функции; text_constant(code, s),
---     name_in(code, text), syntax_fault(reason), strict_name(name) — для binding
--- Внутри: child(tree, i) -> ребёнок i; simple(code, op) — команда без аргументов;
---     reference_put(code, target, writing) — (→ основа ключ) у a.b и a[b] (super для записи — this);
---     unary_of / update_of / assign_of / logical_of / chosen_of / listing / furnished /
+--     name_in(code, text), syntax_fault(reason), strict_name(name), simple(code, op) — команда
+--     без аргументов, reference_put(code, target, writing) — (→ основа ключ) у a.b и a[b] (super
+--     для записи — this) — для binding; twinned() -> второй такой же Expressing (строгость и
+--     контекст super / new.target): его, а не себя, expressing отдаёт binding (решение автора 25.12)
+-- Внутри: child(tree, i) -> ребёнок i;
+--     unary_of / update_of / logical_of / chosen_of / listing / furnished /
 --     members_put / sequence_of / called_of(code, tree) (вызываемое текстом — node.described,
 --     в CALL); arguments_put(code, items) -> yes, если со spread (тогда — массивом);
 --     spread_listed(code, items) — элементы в массив на стеке (APPEND, …spread — iterating)
@@ -28,6 +31,7 @@ use core.str
 use core.group
 use compiling.opcode
 use compiling.bytecode
+use compiling.expressing.binding
 use compiling.expressing.classes
 use compiling.expressing.copying
 use compiling.expressing.literals
@@ -47,7 +51,19 @@ Expressing = Box {
     class_maker = classes.Classes {},
     operator_ops = operators.Operators {},
     copier = copying.Copying {},
-    iterators = Iterating {}
+    iterators = Iterating {},
+    binds = binding.Binding {}
+
+    skill twinned() {
+        @twin = Expressing {
+            strict = strict
+        }
+        @maker = twin.class_maker
+        maker.super_calls = class_maker.super_calls
+        maker.super_props = class_maker.super_props
+        maker.targets = class_maker.targets
+        out twin
+    }
 
     skill child(tree, i) {
         out group.get(tree.items, i)
@@ -148,7 +164,12 @@ Expressing = Box {
                 out update_of(code, tree)
             }
             (kind == "assign") {
-                out assign_of(code, tree)
+                @twin = twinned()
+                @assigned = binds.assignment_compiled(twin, code, tree) rescue |err| {
+                    problem = twin.problem
+                    out err
+                }
+                out assigned
             }
             (kind == "sequence") {
                 out sequence_of(code, tree)
@@ -366,59 +387,6 @@ Expressing = Box {
         }
         problem = "не сделано: ++ и -- над «{target.kind}» (годится имя, a.b и a[b])"
         out error.Unsupported
-    }
-
-    skill assign_of(code, tree) {
-        @target = child(tree, 0)
-        (((target.kind == "array") ○○ (target.kind == "object")) == yes) {
-            @pattern = target.as_pattern()
-            @fault = pattern.pattern_fault(strict)
-            (str.bytes(fault) > 0) {
-                out syntax_fault(fault)
-            }
-            problem = "не сделано: образец [ ] = … и \{ \} = … внутри выражения (только инструкцией и в for-of)"
-            out error.Unsupported
-        }
-        @value = child(tree, 1)
-        @plain = (tree.text == "=")
-        @op = opcode.Op.ADD
-        (plain == no) {
-            @signed = str.without_last(tree.text)
-            op = operator_ops.binary_op(signed) rescue |err| {
-                problem = operator_ops.problem
-                out err
-            }
-        }
-        (target.kind == "name") {
-            strict_name(target.text)
-            @name = name_in(code, target.text)
-            (plain == no) {
-                code.emitted(opcode.Op.LOAD, name, 0)
-            }
-            pick {
-                (plain == yes) {
-                    named_compiled(code, value, weaving.woven(target.text))
-                }
-                {
-                    compiled(code, value)
-                }
-            }
-            (plain == no) {
-                simple(code, op)
-            }
-            code.emitted(opcode.Op.STORE, name, 0)
-            out none
-        }
-        reference_put(code, target, yes)
-        (plain == no) {
-            simple(code, opcode.Op.DUPLICATE_PAIR)
-            simple(code, opcode.Op.GET)
-        }
-        compiled(code, value)
-        (plain == no) {
-            simple(code, op)
-        }
-        out simple(code, opcode.Op.SET)
     }
 
     skill sequence_of(code, tree) {
