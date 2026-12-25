@@ -5,21 +5,23 @@
 -- ловушку, размотать до ловушки. Команды и соседей (heap, scoping, calling,
 -- builtins) знает runner.
 --
--- Registers { kinds, stack, top, plan, body, pc, scope, frames, handlers,
---     this_now } — datum.Values; стек (top — сколько в нём); программа
---     (bytecode.Code, тела — в plan.bodies), тело (-1 — программа), адрес,
---     окружение, кадры (calling.Frame), ловушки (calling.Handler), this
+-- Registers { kinds, stack, top, plan, body, pc, scope, frames, handlers, this_now,
+--     function_now, target_now, problem } — стек (top — сколько в нём); программа (bytecode.Code,
+--     тела — в plan.bodies), тело (-1 — программа), адрес, окружение, кадры (calling.Frame),
+--     ловушки (calling.Handler), this, активная функция и new.target (ES2015), причина отказа
 --     booted(code, place, self) — начать программу
 --     stacked(v) — положить копию; unstacked() -> снять; peeked(depth) ->
 --         под вершиной; gathered(n) -> n аргументов снизу вверх
 --     current_code() -> bytecode.Code тела; step_taken(code) -> команда по
 --         адресу (адрес — дальше); depth() -> сколько кадров
 --     body_added(code) — тело в конец plan.bodies; bodies_count()
---     framed(constructing, made) — кадр: куда вернуться; went_to(index,
---         place, self) — войти в тело; returned(v) — вернуться (у new
---         не-объект → созданный объект)
---     trap_set(target) / trap_dropped() — ловушка try; unwound(v) -> yes, если
---         ловушка была: кадры и стек — как при ней, v на стеке, адрес — её
+--     framed(constructing, made) — кадр: куда вернуться; went_to(index, place, self) — войти в
+--         тело; went_into(entry) — и с функцией и new.target; context() -> calling.Entry (this,
+--         функция, new.target — стрелке); returned(v) — вернуться (у new не-объект → созданный
+--         объект; у производного конструктора — this, §9.2.2: TypeError, ReferenceError уже у
+--         вызвавшего)
+--     trap_set(target) / trap_dropped() — ловушка try; unwound(v) -> yes, если ловушка была:
+--         кадры и стек — как при ней (this, функция, new.target — из кадра её вызова), v на стеке
 
 use core.group
 use matter.datum
@@ -36,7 +38,10 @@ Registers = Box {
     scope = -1,
     frames = [],
     handlers = [],
-    this_now = datum.Value {}
+    this_now = datum.Value {},
+    function_now = datum.Value {},
+    target_now = datum.Value {},
+    problem = ""
 
     skill booted(code, place, self) {
         plan = code
@@ -112,10 +117,27 @@ Registers = Box {
             scope = scope,
             base = top,
             this_value = kinds.copied(this_now),
+            function_value = kinds.copied(function_now),
+            target_value = kinds.copied(target_now),
             constructing = constructing,
             made = made
         })
         out none
+    }
+
+    skill went_into(entry) {
+        went_to(entry.body, entry.scope, entry.this_value)
+        function_now = kinds.copied(entry.function_value)
+        target_now = kinds.copied(entry.target_value)
+        out none
+    }
+
+    skill context() {
+        out calling.Entry {
+            this_value = kinds.copied(this_now),
+            function_value = kinds.copied(function_now),
+            target_value = kinds.copied(target_now)
+        }
     }
 
     skill went_to(index, place, self) {
@@ -127,6 +149,8 @@ Registers = Box {
     }
 
     skill returned(value) {
+        @leaving = current_code()
+        @own_this = kinds.copied(this_now)
         @frame = group.get(frames, group.count(frames) - 1)
         frames = group.slice(frames, 0, group.count(frames) - 1)
         body = frame.body
@@ -134,8 +158,23 @@ Registers = Box {
         scope = frame.scope
         top = frame.base
         this_now = kinds.copied(frame.this_value)
+        function_now = kinds.copied(frame.function_value)
+        target_now = kinds.copied(frame.target_value)
         @given = value
-        (((frame.constructing == yes) ○ ((value.kind == datum.Kind.OBJECT) == no)) == yes) {
+        @plain = ((value.kind == datum.Kind.OBJECT) == no)
+        @derived = ((frame.constructing == yes) ○ (leaving.derived == yes))
+        (((derived == yes) ○ (plain == yes)) == yes) {
+            ((value.kind == datum.Kind.UNDEFINED) == no) {
+                problem = "производный конструктор вернул не объект и не undefined"
+                out error.TypeError
+            }
+            (own_this.kind == datum.Kind.HOLE) {
+                problem = "производный конструктор: нет super() — this не связан"
+                out error.ReferenceError
+            }
+            given = own_this
+        }
+        (((frame.constructing == yes) ○ (plain == yes)) ○ (derived == no)) {
             given = kinds.handle_of(frame.made)
         }
         stacked(given)
@@ -148,8 +187,7 @@ Registers = Box {
             top = top,
             depth = group.count(frames),
             body = body,
-            scope = scope,
-            this_value = kinds.copied(this_now)
+            scope = scope
         })
         out none
     }
@@ -165,11 +203,16 @@ Registers = Box {
         }
         @trap = group.get(handlers, group.count(handlers) - 1)
         handlers = group.slice(handlers, 0, group.count(handlers) - 1)
+        (group.count(frames) > trap.depth) {
+            @caller = group.get(frames, trap.depth)
+            this_now = kinds.copied(caller.this_value)
+            function_now = kinds.copied(caller.function_value)
+            target_now = kinds.copied(caller.target_value)
+        }
         frames = group.slice(frames, 0, trap.depth)
         body = trap.body
         scope = trap.scope
         top = trap.top
-        this_now = kinds.copied(trap.this_value)
         stacked(v)
         pc = trap.pc
         out yes

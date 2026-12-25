@@ -1,29 +1,38 @@
 -- binding — привязка значения к цели в коде V12 (ребёнок stating; выделен по правилу автора о
 -- здравых правках, ZEP-329: stating перерос закон 512 строк): объявления var / let / const
 -- (§13.3.1–13.3.2), левая часть for-in и for-of (ES2015 §13.7.5.10 ForIn/OfBodyEvaluation:
--- var, let / const — окружение витка, имя, a.b, a[b], образец) и образцы-массивы
--- (§13.3.3.6 IteratorBindingInitialization: дыра, цель, значение по умолчанию — если
--- undefined, ...остаток; итератор — compiling.iterating; исключение — IteratorClose и дальше;
--- в конце не кончился — return()). Выражения компилирует forms (expressing) — параметром.
+-- var, let / const — окружение витка, имя, a.b, a[b], образец), параметр catch и образцы:
+-- массив (§13.3.3.6 IteratorBindingInitialization: дыра, цель, по умолчанию — если undefined,
+-- ...остаток; итератор — compiling.iterating; исключение — IteratorClose и дальше; в конце не
+-- кончился — return()) и объект (§13.3.3.5–7: не null / undefined, ключ — имя или [выражение]
+-- через ToPropertyKey, GetV, по умолчанию; ...остаток — CopyDataProperties без названных ключей,
+-- ES2018, forms.copier). Выражения компилирует forms (expressing) — параметром.
 --
 -- Binding { weaving, iterators } — strand.Strands, iterating.Iterating
 --     declared(forms, code, tree) — "var" и "lexical" (элементы "let" и "destructure");
 --         function_declared(forms, code, tree) — объявление function: CLOSURE и имя (§10.5);
 --         function_annexed(forms, code, tree) — функция блока ещё и в var (нестрогий, Annex B.3.3)
 --     bound(forms, code, target, mode) — значение со стека → в цель; mode — "var" (STORE),
---         "lexical" (LEXICAL_INIT), "assign" (имя — STORE, a.b и a[b] — SET); Unsupported
---     expression_compiled(forms, code, tree) — выражение-инструкция; [a, b] = v — образец (ES2015
---         §12.14.5; внутри других выражений — пока нет: expressing не может звать binding)
+--         "lexical" (LEXICAL_INIT), "assign" (имя — STORE, a.b и a[b] — SET; литерал [ ] и { } —
+--         образец, его проверяет node.pattern_fault: ранняя ошибка); Unsupported
+--     expression_compiled(forms, code, tree) — выражение-инструкция; [a] = v и {a} = v — образец
+--         (§12.14.5; внутри других выражений — пока нет: expressing не может звать binding)
 --     left_bound(forms, code, left) -> yes, если открыто окружение витка (let / const:
 --         BLOCK_ENTER и LEXICAL; выход — CATCH_EXIT у stating)
---     pattern_bound(forms, code, pattern, mode) — образец-массив
+--     pattern_bound / object_bound(forms, code, pattern, mode) — образец-массив / объект
+--     catch_bound(forms, code, catcher) — CATCH_ENTER: имя, а у образца (и без имени, ES2019) —
+--         скрытое «%e…» (у образца оно ещё и в служебном слоте: DECLARE, STORE — его читает LOAD),
+--         имена образца — LEXICAL в окружении catch (§13.15.7; имя дважды — ранняя ошибка)
 -- Внутри: member_bound(forms, code, target) — a.b и a[b] (значение — через скрытое «%v…»);
---     element_bound(forms, code, element, p, mode) — элемент образца
+--     element_bound(forms, code, element, p, mode) — элемент образца; defaulted(forms, code,
+--     element) -> цель: у "default" — значение по умолчанию, если undefined (имя — функции)
 
+use core.str
 use core.group
 use compiling.opcode
 use compiling.iterating
 use matter.strand
+use syntax.node
 
 Binding = Box {
     weaving = strand.Strands {},
@@ -42,7 +51,7 @@ Binding = Box {
                 (one.kind == "destructure") {
                     (group.count(one.items) > 1) {
                         forms.compiled(code, group.get(one.items, 1))
-                        pattern_bound(forms, code, group.get(one.items, 0), mode)
+                        bound(forms, code, group.get(one.items, 0), mode)
                     }
                 }
                 (valued == yes) {
@@ -79,7 +88,7 @@ Binding = Box {
         @destructuring = ((tree.kind == "assign") ○ (tree.text == "="))
         (destructuring == yes) {
             @left = group.get(tree.items, 0)
-            destructuring = (left.kind == "array")
+            destructuring = ((left.kind == "array") ○○ (left.kind == "object"))
         }
         (destructuring == no) {
             out forms.compiled(code, tree)
@@ -95,8 +104,16 @@ Binding = Box {
             (kind == "arraypattern") {
                 pattern_bound(forms, code, target, mode)
             }
-            (kind == "array") {
-                pattern_bound(forms, code, target.as_pattern(), mode)
+            (((kind == "array") ○○ (kind == "object")) == yes) {
+                @pattern = target.as_pattern()
+                @fault = pattern.pattern_fault(forms.strict)
+                (str.bytes(fault) > 0) {
+                    out forms.syntax_fault(fault)
+                }
+                bound(forms, code, pattern, mode)
+            }
+            (kind == "objectpattern") {
+                object_bound(forms, code, target, mode)
             }
             (((kind == "name") ○○ (kind == "let")) == yes) {
                 @slot = forms.name_in(code, target.text)
@@ -112,10 +129,6 @@ Binding = Box {
             }
             (((kind == "member") ○○ (kind == "index")) == yes) {
                 member_bound(forms, code, target)
-            }
-            (kind == "object") {
-                forms.problem = "не сделано: образец объекта (следующий шаг)"
-                out error.Unsupported
             }
             {
                 out forms.syntax_fault("слева — не цель присваивания: «{kind}»")
@@ -184,29 +197,9 @@ Binding = Box {
                 iterators.iterator_rest(code, p)
                 bound(forms, code, group.get(element.items, 0), mode)
             }
-            (element.kind == "default") {
-                @target = group.get(element.items, 0)
-                @fallback = group.get(element.items, 1)
-                iterators.iterator_taken(code, p)
-                code.emitted(opcode.Op.DUPLICATE, 0, 0)
-                code.emitted(opcode.Op.UNDEFINED, 0, 0)
-                code.emitted(opcode.Op.STRICT_EQUAL, 0, 0)
-                @skip = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
-                code.emitted(opcode.Op.POP, 0, 0)
-                pick {
-                    (target.kind == "name") {
-                        forms.named_compiled(code, fallback, weaving.woven(target.text))
-                    }
-                    {
-                        forms.compiled(code, fallback)
-                    }
-                }
-                code.patched(skip, code.here())
-                bound(forms, code, target, mode)
-            }
             {
                 iterators.iterator_taken(code, p)
-                bound(forms, code, element, mode)
+                bound(forms, code, defaulted(forms, code, element), mode)
             }
         }
         out none
@@ -225,5 +218,112 @@ Binding = Box {
         iterators.iterator_abandoned(code, p)
         code.patched(over, code.here())
         out none
+    }
+
+    skill defaulted(forms, code, element) {
+        ((element.kind == "default") == no) {
+            out element
+        }
+        @target = group.get(element.items, 0)
+        @fallback = group.get(element.items, 1)
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        code.emitted(opcode.Op.UNDEFINED, 0, 0)
+        code.emitted(opcode.Op.STRICT_EQUAL, 0, 0)
+        @skip = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        pick {
+            (target.kind == "name") {
+                forms.named_compiled(code, fallback, weaving.woven(target.text))
+            }
+            {
+                forms.compiled(code, fallback)
+            }
+        }
+        code.patched(skip, code.here())
+        out target
+    }
+
+    skill object_bound(forms, code, pattern, mode) {
+        @p = code.here()
+        @source = code.named(weaving.woven("%o{p}"))
+        @excluded = code.named(weaving.woven("%x{p}"))
+        @last = Node {}
+        (group.count(pattern.items) > 0) {
+            last = group.get(pattern.items, group.count(pattern.items) - 1)
+        }
+        @resting = (last.kind == "rest")
+        code.emitted(opcode.Op.REQUIRE_OBJECT, 1, 0)
+        code.emitted(opcode.Op.DECLARE, source, 0)
+        code.emitted(opcode.Op.STORE, source, 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        (resting == yes) {
+            code.emitted(opcode.Op.DECLARE, excluded, 0)
+            code.emitted(opcode.Op.OBJECT, 0, 1)
+            code.emitted(opcode.Op.STORE, excluded, 0)
+            code.emitted(opcode.Op.POP, 0, 0)
+        }
+        @literal = forms.literal_ops
+        drum (pattern.items) {
+            @prop = group.get(pattern.items, beat)
+            (prop.kind == "rest") {
+                @copier = forms.copier
+                code.emitted(opcode.Op.OBJECT, 0, 0)
+                code.emitted(opcode.Op.LOAD, source, 0)
+                code.emitted(opcode.Op.LOAD, excluded, 0)
+                copier.properties_copied(code, yes)
+                out bound(forms, code, group.get(prop.items, 0), mode)
+            }
+            code.emitted(opcode.Op.LOAD, source, 0)
+            pick {
+                (group.count(prop.items) > 1) {
+                    forms.compiled(code, group.get(prop.items, 1))
+                    code.emitted(opcode.Op.TO_KEY, 0, 0)
+                }
+                {
+                    forms.text_constant(code, literal.key_of(prop))
+                }
+            }
+            (resting == yes) {
+                @key = code.named(weaving.woven("%k{p}"))
+                code.emitted(opcode.Op.DECLARE, key, 0)
+                code.emitted(opcode.Op.STORE, key, 0)
+                code.emitted(opcode.Op.LOAD, excluded, 0)
+                code.emitted(opcode.Op.LOAD, key, 0)
+                code.emitted(opcode.Op.APPEND, 0, 0)
+                code.emitted(opcode.Op.POP, 0, 0)
+            }
+            code.emitted(opcode.Op.GET, 0, 0)
+            bound(forms, code, defaulted(forms, code, group.get(prop.items, 0)), mode)
+        }
+        out none
+    }
+
+    skill catch_bound(forms, code, catcher) {
+        @patterned = (group.count(catcher.items) > 1)
+        @caught_name = catcher.text
+        (((patterned == yes) ○○ (str.bytes(caught_name) == 0)) == yes) {
+            @at = code.here()
+            caught_name = "%e{at}"
+        }
+        @caught = forms.name_in(code, caught_name)
+        (patterned == yes) {
+            code.emitted(opcode.Op.DECLARE, caught, 0)
+            code.emitted(opcode.Op.STORE, caught, 0)
+        }
+        code.emitted(opcode.Op.CATCH_ENTER, caught, 0)
+        (patterned == no) {
+            out none
+        }
+        @pattern = group.get(catcher.items, 1)
+        @names = pattern.bound_names()
+        drum (names) {
+            @name = group.get(names, beat)
+            (group.contains(group.slice(names, 0, beat), name) == yes) {
+                out forms.syntax_fault("catch: имя {name} в образце дважды")
+            }
+            code.emitted(opcode.Op.LEXICAL, forms.name_in(code, name), 0)
+        }
+        code.emitted(opcode.Op.LOAD, caught, 0)
+        out bound(forms, code, pattern, "lexical")
     }
 }

@@ -1,10 +1,11 @@
 -- stepping — тихие команды машины V12 (ребёнок runner, разгрузка 05.12.2026):
--- те, что не зовут JS и не падают — стек, переходы, замыкание, this, ловушки
+-- те, что не зовут JS и не падают — стек, переходы, замыкание (у стрелки — контекст regs), ловушки
 -- try, окружения catch и with-имени, блока ES2015 (BLOCK_ENTER, LEXICAL, LEXICAL_INIT,
 -- BLOCK_RENEW, VAR_STORE — names.lexicals), имя безымянной функции (NAME_SET), ключи for-in, typeof значения,
--- APPEND (элемент в конец массива-литерала: spread, ES2015 §12.2.5). Машину не
+-- APPEND (элемент в конец массива-литерала: spread, ES2015 §12.2.5), OWN_KEYS и ENUMERABLE
+-- (CopyDataProperties, ES2018 §7.3.25: свои ключи — строки, потом символы). Машину не
 -- держит: регистры, комнату и соседей получает параметрами; команды, которые
--- зовут JS (get / set, ToPrimitive, вызовы) или падают, — у runner.
+-- зовут JS (get / set, ToPrimitive, вызовы), — у runner, падают — у runner и classing.
 --
 -- Stepping { kinds, ops, weaving, js } — datum.Values, operating.Operating,
 --     strand.Strands, numeric.Numbers
@@ -12,7 +13,9 @@
 --         команда тихая и сделана, no — делает runner; shapes —
 --         [Object.prototype, Function.prototype, Array.prototype]
 --     arguments_taken(regs, room, step) -> аргументы CALL / NEW со стека (у CALL_SPREAD и
---         NEW_SPREAD — из массива на вершине); appended(room, target, v, hole) — APPEND
+--         NEW_SPREAD — из массива на вершине); appended(room, target, v, hole) — APPEND;
+--     own_listed(room, source, excluded, shape) -> массив своих ключей (у строки — индексы), кроме
+--         excluded (ключи strand.keyed)
 
 use core.group
 use compiling.opcode
@@ -59,6 +62,45 @@ Stepping = Box {
     }
 
 
+    skill own_listed(room, source, excluded, shape) {
+        @made = room.created(shape)
+        room.arrayed(made)
+        @keys = []
+        pick {
+            (source.kind == datum.Kind.OBJECT) {
+                @own = room.own_keys(source.handle)
+                @symbols = []
+                drum (own) {
+                    @key = group.get(own, beat)
+                    pick {
+                        (kinds.keyed_symbol(key) == yes) {
+                            symbols = group.add(symbols, key)
+                        }
+                        {
+                            keys = group.add(keys, key)
+                        }
+                    }
+                }
+                keys = group.concat(keys, symbols)
+            }
+            (source.kind == datum.Kind.STRING) {
+                drum (weaving.extent(source.words)) {
+                    keys = group.add(keys, weaving.phrased(js.small(beat)))
+                }
+            }
+        }
+        @count = 0
+        drum (keys) {
+            @key = group.get(keys, beat)
+            (group.contains(excluded, weaving.keyed(key)) == no) {
+                room.put(made, weaving.phrased(js.small(count)), kinds.words_of(key))
+                count = count + 1
+            }
+        }
+        room.put(made, weaving.woven("length"), kinds.figure_of(js.small(count)))
+        out kinds.handle_of(made)
+    }
+
     skill carried(regs, room, names, calls, code_now, step, shapes) {
         @op = step.op
         pick {
@@ -89,6 +131,35 @@ Stepping = Box {
                 @hole = (step.b == 1)
                 appended(room, regs.peeked(0), item, hole)
             }
+            (op == opcode.Op.OWN_KEYS) {
+                @excluded = []
+                (step.b == 1) {
+                    @listed = regs.unstacked()
+                    @size = room.own(listed.handle, weaving.woven("length"))
+                    @figure = size.figure
+                    drum (figure.whole) {
+                        @named = room.own(listed.handle, weaving.phrased(js.small(beat)))
+                        excluded = group.add(excluded, weaving.keyed(named.words))
+                    }
+                }
+                regs.stacked(own_listed(room, regs.peeked(0), excluded, group.get(shapes, 2)))
+            }
+            (op == opcode.Op.ENUMERABLE) {
+                @k = regs.unstacked()
+                @o = regs.unstacked()
+                @shown = yes
+                (o.kind == datum.Kind.OBJECT) {
+                    @key = kinds.key_from(k)
+                    shown = room.has_own(o.handle, key)
+                    (shown == yes) {
+                        shown = room.enumerable(o.handle, key)
+                    }
+                }
+                regs.stacked(kinds.truth_of(shown))
+            }
+            (op == opcode.Op.WELL_KNOWN) {
+                regs.stacked(calls.iterator_symbol)
+            }
             (op == opcode.Op.KEYS) {
                 regs.stacked(names.listed(room, regs.unstacked(), group.get(shapes, 2)))
             }
@@ -101,10 +172,7 @@ Stepping = Box {
                 }
             }
             (op == opcode.Op.CLOSURE) {
-                regs.stacked(calls.closure_made(room, regs.plan, step.a, regs.scope, group.get(shapes, 0), group.get(shapes, 1), regs.this_now))
-            }
-            (op == opcode.Op.THIS) {
-                regs.stacked(regs.this_now)
+                regs.stacked(calls.closure_made(room, regs.plan, step.a, regs.scope, group.get(shapes, 0), group.get(shapes, 1), regs.context()))
             }
             (op == opcode.Op.TRY_ENTER) {
                 regs.trap_set(step.a)

@@ -7,10 +7,12 @@
 --     "string" и у свойства с ключом-строкой; у прочих — пусто); place — номер
 --     токена function у функции (её место в тексте — ключ тела), иначе -1
 --     bound_names() -> имена, которые связывает объявление или образец (BoundNames, ES2015
---         §13.3.3.1: "let" и "name" — своё имя; образец — имена целей; "default", "rest",
+--         §13.3.3.1: "let" и "name" — своё имя; образец — имена целей; "default", "rest", "prop",
 --         "destructure" — первого ребёнка)
---     as_pattern() -> литерал массива как образец присваивания (ES2015 §12.14.5: [a, b = 1, ...c]
---         → "arraypattern"); прочее — копия
+--     as_pattern() -> литерал массива или объекта как образец присваивания (ES2015 §12.14.5:
+--         [a, b = 1, ...c] → "arraypattern", {a, b: c = 1, ...d} → "objectpattern" с "prop"); прочее —
+--         копия; element_pattern() -> то же, a = 1 → "default" [цель, значение];
+--         pattern_fault(strict) -> "" у верного образца присваивания, иначе причина (ранняя ошибка)
 --     described() -> вызываемое текстом: «f», «o.f», «(…).f», «o[…]» — в причину «не функция»
 --     outline() -> дерево скобками; cloned() -> такая же копия (новый хозяин —
 --         компилятору, который держит finally у себя)
@@ -45,7 +47,7 @@ Node = Box {
             out [text]
         }
         @names = []
-        @inner = ((kind == "arraypattern") ○○ (kind == "hole"))
+        @inner = group.contains(["arraypattern", "objectpattern", "hole"], kind)
         @count = group.count(items)
         (inner == no) {
             count = 1
@@ -57,8 +59,20 @@ Node = Box {
         out names
     }
 
+    skill element_pattern() {
+        (((kind == "assign") ○ (text == "=")) == yes) {
+            @left = group.get(items, 0)
+            out Node {
+                kind = "default",
+                items = [left.as_pattern(), group.get(items, 1)]
+            }
+        }
+        out as_pattern()
+    }
+
     skill as_pattern() {
-        ((kind == "array") == no) {
+        @known = ((kind == "array") ○○ (kind == "object"))
+        (known == no) {
             out cloned()
         }
         @elements = []
@@ -68,27 +82,78 @@ Node = Box {
             (group.count(item.items) > 0) {
                 first = group.get(item.items, 0)
             }
-            @element = item.as_pattern()
+            @element = item.element_pattern()
             pick {
                 (item.kind == "spread") {
                     element = Node {
                         kind = "rest",
+                        text = item.text,
                         items = [first.as_pattern()]
                     }
                 }
-                (((item.kind == "assign") ○ (item.text == "=")) == yes) {
+                (((kind == "object") ○ ((item.kind == "init") ○○ (item.kind == "cover"))) == yes) {
+                    @parts = [first.element_pattern()]
+                    (group.count(item.items) > 1) {
+                        parts = group.add(parts, group.get(item.items, 1))
+                    }
                     element = Node {
-                        kind = "default",
-                        items = [first.as_pattern(), group.get(item.items, 1)]
+                        kind = "prop",
+                        text = item.text,
+                        units = item.units,
+                        items = parts
                     }
                 }
             }
             elements = group.add(elements, element)
         }
+        @pattern_kind = "arraypattern"
+        (kind == "object") {
+            pattern_kind = "objectpattern"
+        }
         out Node {
-            kind = "arraypattern",
+            kind = pattern_kind,
             items = elements
         }
+    }
+
+    skill pattern_fault(strict) {
+        pick {
+            (kind == "name") {
+                @banned = ((text == "eval") ○○ (text == "arguments"))
+                (((strict == yes) ○ (banned == yes)) == yes) {
+                    out "строгий режим: {text} нельзя менять"
+                }
+                out ""
+            }
+            (((kind == "member") ○○ (kind == "index")) == yes) {
+                out ""
+            }
+            (kind == "hole") {
+                out ""
+            }
+            (((kind == "arraypattern") ○○ (kind == "objectpattern")) == yes) {
+                drum (items) {
+                    @item = group.get(items, beat)
+                    @inner = item.pattern_fault(strict)
+                    @last = (beat == (group.count(items) - 1))
+                    (((item.kind == "rest") ○ (last == no)) == yes) {
+                        inner = "...остаток — только последним"
+                    }
+                    (str.bytes(inner) > 0) {
+                        out inner
+                    }
+                }
+                out ""
+            }
+            (((kind == "rest") ○○ ((kind == "default") ○○ (kind == "prop"))) == yes) {
+                @first = group.get(items, 0)
+                ((kind == "rest") ○ ((first.kind == "default") ○○ (text == ","))) {
+                    out "у ...остатка не бывает значения по умолчанию и запятой за ним"
+                }
+                out first.pattern_fault(strict)
+            }
+        }
+        out "в образце — не цель присваивания: «{kind}»"
     }
 
     skill described() {

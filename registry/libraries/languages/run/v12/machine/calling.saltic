@@ -3,32 +3,30 @@
 -- вызов, instanceof, typeof «function». Состояние машины (стек, кадры, адрес)
 -- не трогает: получает комнату (heap.Heap) и код программы и отдаёт ответ —
 -- куда войти (Entry); кадры кладёт и снимает сама машина. Окружение вызова —
--- объект комнаты с прототипом-замыканием: цепочка областей видимости —
--- цепочка прототипов.
+-- объект комнаты с прототипом-замыканием: цепочка областей видимости — цепочка прототипов.
+-- У вызова три значения окружения функции (ES2015 §8.1.1.3): this, активная функция и
+-- new.target; у стрелки они — снаружи (слоты LEXICAL_THIS, LEXICAL_FUNCTION, LEXICAL_TARGET).
 --
--- Frame { body, pc, scope, base, this_value, constructing, made } — кадр
---     вызова у машины: куда вернуться; base — вершина стека до вызова; у new —
---     созданный объект
--- Handler { pc, top, depth, body, scope, this_value } — ловушка try: куда
---     прыгнуть и что вернуть (вершина стека, число кадров, тело, окружение)
--- Entry { body, scope, this_value } — куда войти: тело, новое окружение, this
--- Calling { kinds, weaving, js, problem, array_shape, iterator_key, values_maker } — datum.Values,
---     strand.Strands, numeric.Numbers, причина отказа; Array.prototype, ключ Symbol.iterator,
---     Array.prototype.values (их ставит машина при запуске)
---     kind_name(room, v) -> typeof («function» у функции)
---     closure_made(room, plan, index, scope, base, maker_shape, this_value) -> функция с телом
---         (у стрелки — this_value в слоте LEXICAL_THIS, у стрелки и метода — без prototype и с
---         меткой NOT_CONSTRUCTOR: new — TypeError; ES2015 §14.2, §14.3)
---         (прототип — maker_shape, Function.prototype)
---         index (prototype — объект с прототипом base, Object.prototype;
---         prototype, constructor и length — неперечисляемые)
---     entered(room, plan, callee, receiver, args, global, base) -> Entry: параметры, arguments
---         (прототип base; [Symbol.iterator] — values_maker, ES2015 §9.4.4.7), остаток ...name —
---         массив, имя функции-выражения, this (undefined и null → глобальный объект, у строгой
---         функции — как есть); не функция — TypeError
+-- Frame { body, pc, scope, base, this_value, function_value, target_value, constructing, made }
+--     — кадр вызова у машины: куда вернуться; base — вершина стека до вызова; у new — объект
+-- Handler { pc, top, depth, body, scope } — ловушка try: куда прыгнуть и что вернуть
+-- Entry { body, scope, this_value, function_value, target_value } — куда войти (и контекст стрелки)
+-- Calling { kinds, weaving, js, problem, array_shape, iterator_key, values_maker, iterator_symbol,
+--     next_target } — причина отказа; Array.prototype, Symbol.iterator (ключ и символ),
+--     Array.prototype.values — wired(natives) при запуске; next_target — new.target следующего входа
+--     kind_name(room, v) -> typeof («function» у функции); target_taken() -> next_target (и сброс);
+--     aimed(callee, super_call, outer) -> next_target у NEW: callee, у super(…) (1) — outer
+--     closure_made(room, plan, index, scope, base, maker_shape, outer) -> функция с телом
+--         index (прототип — maker_shape; prototype — объект с прототипом base, prototype,
+--         constructor и length — неперечисляемые); у стрелки — контекст outer (Entry) в слотах,
+--         у стрелки и метода — без prototype и с NOT_CONSTRUCTOR: new — TypeError (§14.2, §14.3)
+--     entered(room, plan, callee, receiver, args, global, base, target) -> Entry: параметры,
+--         arguments (прототип base; [Symbol.iterator] — values_maker, §9.4.4.7), ...остаток —
+--         массив, имя функции-выражения, this (undefined и null → глобальный, у строгой — как
+--         есть; у производного конструктора — HOLE до super(), §9.2.2); не функция — TypeError
 --     descends(room, subject, maker) -> yes/no — instanceof; TypeError
---     instance_made(room, callee, base) -> объект для new (прототип — prototype
---         функции, иначе base)
+--     instance_made(room, callee, target, base) -> объект для new (прототип — prototype target,
+--         new.target, иначе base); не конструктор — TypeError
 
 use core.str
 use core.group
@@ -38,6 +36,8 @@ use matter.numeric
 use machine.scoping
 
 LEXICAL_THIS = "%this"
+LEXICAL_FUNCTION = "%function"
+LEXICAL_TARGET = "%new_target"
 NOT_CONSTRUCTOR = "%not_constructor"
 
 Frame = Box {
@@ -46,6 +46,8 @@ Frame = Box {
     scope = -1,
     base = 0,
     this_value = datum.Value {},
+    function_value = datum.Value {},
+    target_value = datum.Value {},
     constructing = no,
     made = -1
 }
@@ -55,14 +57,15 @@ Handler = Box {
     top = 0,
     depth = 0,
     body = -1,
-    scope = -1,
-    this_value = datum.Value {}
+    scope = -1
 }
 
 Entry = Box {
     body = -1,
     scope = -1,
-    this_value = datum.Value {}
+    this_value = datum.Value {},
+    function_value = datum.Value {},
+    target_value = datum.Value {}
 }
 
 Calling = Box {
@@ -72,7 +75,33 @@ Calling = Box {
     problem = "",
     array_shape = -1,
     iterator_key = Strand {},
-    values_maker = -1
+    values_maker = -1,
+    iterator_symbol = datum.Value {},
+    next_target = datum.Value {}
+
+    skill wired(natives) {
+        @symbols = natives.symbols
+        iterator_symbol = kinds.copied(symbols.iterator)
+        iterator_key = kinds.symbol_key(symbols.iterator)
+        array_shape = natives.array_shape
+        @iterations = natives.iterations
+        values_maker = iterations.values_maker
+        out none
+    }
+
+    skill aimed(callee, super_call, outer) {
+        next_target = kinds.copied(callee)
+        (super_call == 1) {
+            next_target = kinds.copied(outer)
+        }
+        out next_target
+    }
+
+    skill target_taken() {
+        @target = kinds.copied(next_target)
+        next_target = kinds.undefined_of()
+        out target
+    }
 
     skill kind_name(room, v) {
         ((v.kind == datum.Kind.OBJECT) ○ ((room.callable_of(v.handle) == -1) == no)) {
@@ -81,13 +110,14 @@ Calling = Box {
         out kinds.type_name(v)
     }
 
-    skill closure_made(room, plan, index, scope, base, maker_shape, this_value) {
+    skill closure_made(room, plan, index, scope, base, maker_shape, outer) {
         @made = room.created(maker_shape)
         room.made_callable(made, index, scope)
         @shape = group.get(plan.bodies, index)
         (shape.arrow == yes) {
-            @this_key = weaving.woven(LEXICAL_THIS)
-            room.engine_put(made, this_key, kinds.copied(this_value))
+            room.engine_put(made, weaving.woven(LEXICAL_THIS), kinds.copied(outer.this_value))
+            room.engine_put(made, weaving.woven(LEXICAL_FUNCTION), kinds.copied(outer.function_value))
+            room.engine_put(made, weaving.woven(LEXICAL_TARGET), kinds.copied(outer.target_value))
         }
         (shape.constructible == no) {
             @refused_key = weaving.woven(NOT_CONSTRUCTOR)
@@ -106,7 +136,7 @@ Calling = Box {
         out kinds.handle_of(made)
     }
 
-    skill entered(room, plan, callee, receiver, args, global, base) {
+    skill entered(room, plan, callee, receiver, args, global, base, target) {
         @index = -1
         (callee.kind == datum.Kind.OBJECT) {
             index = room.callable_of(callee.handle)
@@ -163,19 +193,29 @@ Calling = Box {
         ((empty == yes) ○ (shape.strict == no)) {
             self = kinds.handle_of(global)
         }
+        @maker = kinds.copied(callee)
+        @made_for = kinds.copied(target)
+        (shape.derived == yes) {
+            self = datum.Value {
+                kind = datum.Kind.HOLE
+            }
+        }
         (shape.arrow == yes) {
-            @this_key = weaving.woven(LEXICAL_THIS)
-            self = room.engine_get(callee.handle, this_key)
+            self = room.engine_get(callee.handle, weaving.woven(LEXICAL_THIS))
+            maker = room.engine_get(callee.handle, weaving.woven(LEXICAL_FUNCTION))
+            made_for = room.engine_get(callee.handle, weaving.woven(LEXICAL_TARGET))
         }
         out Entry {
             body = index,
             scope = scope,
-            this_value = self
+            this_value = self,
+            function_value = maker,
+            target_value = made_for
         }
     }
 
 
-    skill instance_made(room, callee, base) {
+    skill instance_made(room, callee, target, base) {
         ((callee.kind == datum.Kind.OBJECT) == no) {
             problem = "new — не у функции"
             out error.TypeError
@@ -185,10 +225,12 @@ Calling = Box {
             problem = "new — не у конструктора (стрелка или метод)"
             out error.TypeError
         }
-        @shape = room.looked(callee.handle, weaving.woven("prototype"))
         @parent = base
-        (shape.kind == datum.Kind.OBJECT) {
-            parent = shape.handle
+        (target.kind == datum.Kind.OBJECT) {
+            @shape = room.looked(target.handle, weaving.woven("prototype"))
+            (shape.kind == datum.Kind.OBJECT) {
+                parent = shape.handle
+            }
         }
         out room.created(parent)
     }
