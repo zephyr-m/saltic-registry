@@ -1,0 +1,153 @@
+-- traversal — обход коллекции V12 по порядку вставки (ES2015 §23.1.5, §23.2.5,
+-- §23.1.3.5, §23.2.3.6): %MapIteratorPrototype% и %SetIteratorPrototype% (next,
+-- [Symbol.toStringTag] «Map Iterator» / «Set Iterator»; прототип — %IteratorPrototype%)
+-- и forEach. Итератор — объект комнаты: слоты — номер записей (undefined — кончился),
+-- следующее место, вид ("keys", "values", "entries"); идёт по месту, поэтому видит
+-- удаление и вставку на полпути. forEach зовёт колбэк f(значение, ключ, коллекция) (у Set
+-- значение — ключ) по протоколу «позови и верни»: кадр EachFrame в стеке frames, что
+-- позвать — в steps (array.iteration.Iteration). Итог шага — step_result итераторов
+-- массива (iterations — параметром, как у итератора строки).
+--
+-- EachFrame { number, at, callback, self, target } — номер записей, следующее место,
+--     колбэк, его this, сама коллекция
+-- Traversal { kinds, weaving, js, map_shape, set_shape, array_shape, frames }
+--     iterators_founded(room, functions, symbols, iterations, array_made)
+--     collection_iterator(room, family, number, kind) -> новый итератор (family — Map, Set)
+--     collection_next(room, name, receiver, stores, iterations, steps) -> итог next; TypeError
+--     each_begun(room, number, receiver, args, stores, steps) -> undefined или NeedsCall; TypeError
+--     each_resumed(room, stores, steps) -> дальше после колбэка; each_dropped()
+-- Внутри: each_step(room, stores, steps); entry_shown(room, records, at, kind) -> значение шага
+
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+
+EachFrame = Box {
+    number = -1,
+    at = 0,
+    callback = datum.Value {},
+    self = datum.Value {},
+    target = datum.Value {}
+}
+
+Traversal = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    map_shape = -1,
+    set_shape = -1,
+    array_shape = -1,
+    frames = []
+
+    skill iterators_founded(room, functions, symbols, iterations, array_made) {
+        array_shape = array_made
+        @tag_key = symbols.known_key(room, "toStringTag")
+        map_shape = room.created(iterations.iterator_shape)
+        functions.native_planted(room, map_shape, "next", "%MapIteratorPrototype%.next")
+        room.put(map_shape, tag_key, kinds.words_of(weaving.woven("Map Iterator")))
+        room.marked(map_shape, tag_key, no, no, yes)
+        set_shape = room.created(iterations.iterator_shape)
+        functions.native_planted(room, set_shape, "next", "%SetIteratorPrototype%.next")
+        room.put(set_shape, tag_key, kinds.words_of(weaving.woven("Set Iterator")))
+        room.marked(set_shape, tag_key, no, no, yes)
+        out none
+    }
+
+    skill collection_iterator(room, family, number, kind) {
+        @made = room.created(map_shape)
+        room.class_set(made, "Map Iterator")
+        (family == "Set") {
+            made = room.created(set_shape)
+            room.class_set(made, "Set Iterator")
+        }
+        room.slots_put(made, [kinds.figure_of(js.small(number)), kinds.figure_of(js.small(0)), kinds.words_of(weaving.woven(kind))])
+        out kinds.handle_of(made)
+    }
+
+    skill entry_shown(room, records, at, kind) {
+        @key = group.get(records.keys, at)
+        @value = group.get(records.values, at)
+        (kind == "keys") {
+            out kinds.copied(key)
+        }
+        (kind == "values") {
+            out kinds.copied(value)
+        }
+        @made = room.created(array_shape)
+        room.arrayed(made)
+        room.put(made, weaving.woven("0"), key)
+        room.put(made, weaving.woven("1"), value)
+        out kinds.handle_of(made)
+    }
+
+    skill collection_next(room, name, receiver, stores, iterations, steps) {
+        @wanted = "Map Iterator"
+        (name == "%SetIteratorPrototype%.next") {
+            wanted = "Set Iterator"
+        }
+        @own = ((receiver.kind == datum.Kind.OBJECT) ○ (room.class_of(receiver.handle) == wanted))
+        (own == no) {
+            out steps.type_refused("{name}: this — не {wanted}")
+        }
+        @h = receiver.handle
+        @inner = room.slots_of(h)
+        @held = group.get(inner, 0)
+        @kind = group.get(inner, 2)
+        @finished = kinds.handle_of(iterations.step_result(room, kinds.undefined_of(), yes))
+        ((held.kind == datum.Kind.NUMBER) == no) {
+            out finished
+        }
+        @number_figure = held.figure
+        @place = group.get(inner, 1)
+        @place_figure = place.figure
+        @records = group.get(stores, number_figure.whole)
+        @at = records.alive_from(place_figure.whole)
+        (at < 0) {
+            room.slots_put(h, [kinds.undefined_of(), place, kind])
+            out finished
+        }
+        room.slots_put(h, [held, kinds.figure_of(js.small(at + 1)), kind])
+        @shown = entry_shown(room, records, at, weaving.unwoven(kind.words))
+        out kinds.handle_of(iterations.step_result(room, shown, no))
+    }
+
+    skill each_begun(room, number, receiver, args, stores, steps) {
+        @callback = kinds.argument_at(args, 0)
+        @callable = ((callback.kind == datum.Kind.OBJECT) ○ ((room.callable_of(callback.handle) == -1) == no))
+        (callable == no) {
+            out steps.type_refused("forEach: колбэк — не функция")
+        }
+        @frame = EachFrame {
+            number = number,
+            callback = callback,
+            self = kinds.argument_at(args, 1),
+            target = kinds.copied(receiver)
+        }
+        frames = group.add(frames, frame)
+        out each_step(room, stores, steps)
+    }
+
+    skill each_step(room, stores, steps) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        @records = group.get(stores, frame.number)
+        @at = records.alive_from(frame.at)
+        (at < 0) {
+            each_dropped()
+            out kinds.undefined_of()
+        }
+        frame.at = at + 1
+        @key = kinds.copied(group.get(records.keys, at))
+        @value = kinds.copied(group.get(records.values, at))
+        out steps.called_out(frame.callback, frame.self, [value, key, kinds.copied(frame.target)])
+    }
+
+    skill each_dropped() {
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        out none
+    }
+
+    skill each_resumed(room, stores, steps) {
+        out each_step(room, stores, steps)
+    }
+}

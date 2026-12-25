@@ -1,0 +1,147 @@
+-- filling — конструктор коллекции V12 с итерируемым аргументом (ES2015 §23.1.1.1, §23.2.1.1,
+-- §23.3.1.1, §23.4.1.1): adder = Get(коллекция, "set" или "add") — не функция — TypeError;
+-- обход — array.iteration (GetIterator, IteratorStep, IteratorValue); у Map и WeakMap элемент
+-- должен быть объектом (иначе IteratorClose и TypeError), ключ и значение — Get(элемент, "0")
+-- и Get(элемент, "1"); на каждый элемент — Call(adder, коллекция, …). Все вызовы JS — протокол
+-- «позови и верни»: кадр FillFrame в стеке frames, что позвать — в steps. Исключение в
+-- adder или next итератор не закрывает: родная функция не узнаёт о нём (протокол без отката).
+--
+-- FillFrame { target, adder, passage, phase, pairs, key, failure } — коллекция, adder, обход,
+--     фаза ("adder", "iterate", "key", "value", "add", "close"), пары ли (Map, WeakMap),
+--     ключ элемента, текст ошибки на закрытии
+-- Filling { kinds, weaving, frames, iterator_key }
+--     fill_begun(room, target, iterable, boxed, pairs, steps) -> коллекция или NeedsCall;
+--         TypeError (boxed — обёртка простого для поиска [Symbol.iterator])
+--     fill_resumed(room, got, steps) -> дальше с ответом машины; frame_dropped()
+-- Внутри: fill_went(room, frame, got, steps) — шаг по фазе; item_taken(room, frame, steps) —
+--     элемент готов; adder_called(frame, args, steps)
+
+use core.group
+use matter.datum
+use matter.strand
+use builtins.iteration
+
+FillFrame = Box {
+    target = datum.Value {},
+    adder = datum.Value {},
+    passage = iteration.Passage {},
+    phase = "adder",
+    pairs = no,
+    key = datum.Value {},
+    failure = ""
+}
+
+Filling = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    frames = [],
+    iterator_key = Strand {}
+
+    skill fill_begun(room, target, iterable, boxed, pairs, steps) {
+        @name = "add"
+        (pairs == yes) {
+            name = "set"
+        }
+        @frame = FillFrame {
+            target = kinds.copied(target),
+            passage = iteration.Passage {
+                lookup = kinds.copied(boxed),
+                receiver = kinds.copied(iterable)
+            },
+            pairs = pairs
+        }
+        frames = group.add(frames, frame)
+        @adder = steps.property_got(room, target, target, weaving.woven(name)) rescue |err| {
+            out err
+        }
+        out fill_resumed(room, adder, steps)
+    }
+
+    skill fill_resumed(room, got, steps) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        @made = fill_went(room, frame, got, steps) rescue |err| {
+            ((err == error.NeedsCall) == no) {
+                frame_dropped()
+            }
+            out err
+        }
+        frame_dropped()
+        out made
+    }
+
+    skill adder_called(frame, args, steps) {
+        frame.phase = "add"
+        out steps.called_out(frame.adder, frame.target, args)
+    }
+
+    skill item_taken(room, frame, steps) {
+        @passage = frame.passage
+        @item = kinds.copied(passage.value)
+        (frame.pairs == no) {
+            out adder_called(frame, [item], steps)
+        }
+        ((item.kind == datum.Kind.OBJECT) == no) {
+            frame.failure = "элемент итерируемого — не объект [ключ, значение]"
+            frame.phase = "close"
+            steps.iterator_closing(room, passage) rescue |err| {
+                out err
+            }
+            out steps.type_refused(frame.failure)
+        }
+        frame.phase = "key"
+        @key = steps.property_got(room, item, item, weaving.woven("0")) rescue |err| {
+            out err
+        }
+        out fill_went(room, frame, key, steps)
+    }
+
+    skill fill_went(room, frame, got, steps) {
+        @passage = frame.passage
+        (frame.phase == "adder") {
+            @callable = ((got.kind == datum.Kind.OBJECT) ○ ((room.callable_of(got.handle) == -1) == no))
+            (callable == no) {
+                out steps.type_refused("конструктор коллекции: adder — не функция")
+            }
+            frame.adder = kinds.copied(got)
+            frame.phase = "iterate"
+            steps.iterable_opened(room, passage, iterator_key) rescue |err| {
+                out err
+            }
+            out steps.type_refused("конструктор коллекции: аргумент — не итерируемое")
+        }
+        (frame.phase == "add") {
+            frame.phase = "iterate"
+            out steps.next_called(passage)
+        }
+        (frame.phase == "key") {
+            frame.key = kinds.copied(got)
+            frame.phase = "value"
+            @item = passage.value
+            @value = steps.property_got(room, item, item, weaving.woven("1")) rescue |err| {
+                out err
+            }
+            out fill_went(room, frame, value, steps)
+        }
+        (frame.phase == "value") {
+            out adder_called(frame, [kinds.copied(frame.key), kinds.copied(got)], steps)
+        }
+        (frame.phase == "close") {
+            steps.passage_advanced(room, passage, got) rescue |err| {
+                out err
+            }
+            out steps.type_refused(frame.failure)
+        }
+        @ready = steps.passage_advanced(room, passage, got) rescue |err| {
+            out err
+        }
+        (ready == yes) {
+            out item_taken(room, frame, steps)
+        }
+        out kinds.copied(frame.target)
+    }
+
+    skill frame_dropped() {
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        out none
+    }
+}

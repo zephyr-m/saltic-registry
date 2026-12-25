@@ -1,0 +1,266 @@
+-- collections — коллекции V12 с ключами (ES2015 §23): Map, Set, WeakMap, WeakSet.
+-- Экземпляр — объект комнаты с [[Class]] по семейству и номером записей в слоте 0 (записи —
+-- store.Store в stores, на запуск, как реестр символов); ключи сравниваются по SameValueZero
+-- (§7.2.10: NaN равен NaN, −0 — это +0, ключ −0 хранится как +0). Без new — TypeError;
+-- с итерируемым — filling. Методы: Map — get, set, has, delete, clear, size (геттер), forEach,
+-- keys, values, entries (= [Symbol.iterator]); Set — add, has, delete, clear, size, forEach,
+-- values (= keys = [Symbol.iterator]), entries; WeakMap — get, set, has, delete; WeakSet —
+-- add, has, delete (ключ — только объект; сборщика нет — слабость не видна); [Symbol.species]
+-- у Map и Set — сам this, [Symbol.toStringTag] — имя семейства. Обход — traversal.
+--
+-- Collections { kinds, weaving, js, stores, steps, filling, rounds, owners } — записи, обходчик
+--     (что позвать и текст ошибки — в steps: его builtins и спрашивает), конструктор с
+--     итерируемым, обход, чей кадр сверху ("fill", "each")
+--     collection_founded(room, global, base, functions, symbols, iterations, array_made)
+--     collection_named(name) -> yes у имён модуля
+--     collection_called(room, name, receiver, args, constructing, boxed, iterations) -> итог или
+--         NeedsCall; TypeError (boxed — ToObject первого аргумента)
+--     collection_resumed(room, got) -> дальше с ответом машины; frame_dropped()
+-- Внутри: family_founded(room, global, base, functions, family, methods, tag_key) -> прототип;
+--     owner_left(err) — снять владельца кадра, если не NeedsCall; key_text(v) -> текст
+--     SameValueZero; store_of(room, receiver, family, method) -> записи или TypeError;
+--     method_called(room, family, method, receiver, args) -> итог метода
+-- FAMILIES — семейства (длинные имена раньше: WeakMap до Map); METHODS — методы по семействам
+
+use core.str
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+use builtins.iteration
+use builtins.collections.store
+use builtins.collections.filling
+use builtins.collections.traversal
+
+FAMILIES = ["WeakMap", "WeakSet", "Map", "Set"]
+METHODS = [["delete", "get", "set", "has"], ["add", "delete", "has"], ["get", "set", "has", "delete", "clear", "forEach", "keys", "values"], ["add", "has", "delete", "clear", "entries", "forEach"]]
+
+Collections = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    stores = [],
+    steps = Iteration {},
+    filling = Filling {},
+    rounds = Traversal {},
+    owners = []
+
+    skill family_founded(room, global, base, functions, family, methods, tag_key) {
+        @shape = room.created(base)
+        @maker = functions.native_planted(room, global, family, family)
+        functions.maker_linked(room, maker, shape)
+        room.marked(maker, weaving.woven("prototype"), no, no, no)
+        functions.planted_each(room, shape, "{family}.prototype.", methods)
+        room.put(shape, tag_key, kinds.words_of(weaving.woven(family)))
+        room.marked(shape, tag_key, no, no, yes)
+        out shape
+    }
+
+    skill collection_founded(room, global, base, functions, symbols, iterations, array_made) {
+        @tag_key = symbols.known_key(room, "toStringTag")
+        @iterator_key = symbols.known_key(room, "iterator")
+        @species_key = symbols.known_key(room, "species")
+        @size_key = weaving.woven("size")
+        filling.iterator_key = iterator_key
+        rounds.iterators_founded(room, functions, symbols, iterations, array_made)
+        drum (FAMILIES) {
+            @family = group.get(FAMILIES, beat)
+            @shape = family_founded(room, global, base, functions, family, group.get(METHODS, beat), tag_key)
+            (beat >= 2) {
+                @walker = "entries"
+                @also = "keys"
+                (family == "Set") {
+                    walker = "values"
+                }
+                @iterating = functions.native_planted(room, shape, walker, "{family}.prototype.{walker}")
+                room.put_hidden(shape, iterator_key, kinds.handle_of(iterating))
+                (family == "Set") {
+                    room.put_hidden(shape, weaving.woven(also), kinds.handle_of(iterating))
+                }
+                @reader = functions.native_made(room, "{family}.prototype.size")
+                room.accessor_put(shape, size_key, "get", reader)
+                room.marked(shape, size_key, no, yes, yes)
+                @maker = room.own(global, weaving.woven(family))
+                @species = functions.native_made(room, "{family}[Symbol.species]")
+                room.accessor_put(maker.handle, species_key, "get", species)
+                room.marked(maker.handle, species_key, no, yes, yes)
+            }
+        }
+        out none
+    }
+
+    skill collection_named(name) {
+        drum (FAMILIES) {
+            @family = group.get(FAMILIES, beat)
+            (str.starts_with(name, family) == yes) {
+                out yes
+            }
+        }
+        out ((name == "%MapIteratorPrototype%.next") ○○ (name == "%SetIteratorPrototype%.next"))
+    }
+
+    skill owner_left(err) {
+        ((err == error.NeedsCall) == no) {
+            owners = group.slice(owners, 0, group.count(owners) - 1)
+        }
+        out err
+    }
+
+    skill key_text(v) {
+        (v.kind == datum.Kind.NUMBER) {
+            @spelled = js.spelled(v.figure)
+            out "n{spelled}"
+        }
+        (v.kind == datum.Kind.STRING) {
+            @keyed = weaving.keyed(v.words)
+            out "s{keyed}"
+        }
+        (v.kind == datum.Kind.BOOLEAN) {
+            out "b{v.truth}"
+        }
+        (v.kind == datum.Kind.SYMBOL) {
+            out "y{v.handle}"
+        }
+        (v.kind == datum.Kind.OBJECT) {
+            out "o{v.handle}"
+        }
+        out kinds.type_name(v)
+    }
+
+    skill store_of(room, receiver, family, method) {
+        @own = ((receiver.kind == datum.Kind.OBJECT) ○ (room.class_of(receiver.handle) == family))
+        (own == no) {
+            out steps.type_refused("{family}.prototype.{method}: this — не {family}")
+        }
+        @inner = room.slots_of(receiver.handle)
+        @held = group.get(inner, 0)
+        @figure = held.figure
+        out figure.whole
+    }
+
+    skill method_called(room, family, method, receiver, args) {
+        @number = store_of(room, receiver, family, method)
+        @records = group.get(stores, number)
+        @key = kinds.argument_at(args, 0)
+        @text = key_text(key)
+        @weak = str.starts_with(family, "Weak")
+        @object = (key.kind == datum.Kind.OBJECT)
+        @adding = ((method == "set") ○○ (method == "add"))
+        @refused = ((weak == yes) ○ (object == no))
+        (((refused == yes) ○ (adding == yes)) == yes) {
+            out steps.type_refused("{family}.prototype.{method}: ключ — не объект")
+        }
+        (refused == yes) {
+            (method == "get") {
+                out kinds.undefined_of()
+            }
+            out kinds.truth_of(no)
+        }
+        (adding == yes) {
+            (text == "n0") {
+                key = kinds.figure_of(js.small(0))
+            }
+            @value = kinds.argument_at(args, 1)
+            (method == "add") {
+                value = kinds.copied(key)
+            }
+            records.entry_put(text, key, value)
+            out kinds.copied(receiver)
+        }
+        (method == "get") {
+            @place = records.entry_at(text)
+            (place < 0) {
+                out kinds.undefined_of()
+            }
+            out kinds.copied(group.get(records.values, place))
+        }
+        (method == "has") {
+            out kinds.truth_of((records.entry_at(text) >= 0))
+        }
+        (method == "delete") {
+            out kinds.truth_of(records.entry_removed(text))
+        }
+        (method == "clear") {
+            records.entries_cleared()
+            out kinds.undefined_of()
+        }
+        (method == "size") {
+            out kinds.figure_of(js.small(records.size))
+        }
+        (method == "forEach") {
+            owners = group.add(owners, "each")
+            @walked = rounds.each_begun(room, number, receiver, args, stores, steps) rescue |err| {
+                out owner_left(err)
+            }
+            owners = group.slice(owners, 0, group.count(owners) - 1)
+            out walked
+        }
+        out rounds.collection_iterator(room, family, number, method)
+    }
+
+    skill collection_called(room, name, receiver, args, constructing, boxed, iterations) {
+        @next = ((name == "%MapIteratorPrototype%.next") ○○ (name == "%SetIteratorPrototype%.next"))
+        (next == yes) {
+            out rounds.collection_next(room, name, receiver, stores, iterations, steps)
+        }
+        (str.ends_with(name, "[Symbol.species]") == yes) {
+            out kinds.copied(receiver)
+        }
+        @family = ""
+        drum (FAMILIES) {
+            @candidate = group.get(FAMILIES, beat)
+            @prefix = "{candidate}.prototype."
+            (((str.bytes(family) == 0) ○ (str.starts_with(name, prefix) == yes)) == yes) {
+                family = candidate
+            }
+        }
+        (str.bytes(family) > 0) {
+            @method = str.slice(name, str.bytes(family) + 11, str.bytes(name))
+            out method_called(room, family, method, receiver, args)
+        }
+        (constructing == no) {
+            out steps.type_refused("{name}: конструктор зовут только с new")
+        }
+        room.class_set(receiver.handle, name)
+        room.slots_put(receiver.handle, [kinds.figure_of(js.small(group.count(stores)))])
+        stores = group.add(stores, Store {})
+        @iterable = kinds.argument_at(args, 0)
+        (((iterable.kind == datum.Kind.UNDEFINED) ○○ (iterable.kind == datum.Kind.NULL)) == yes) {
+            out kinds.copied(receiver)
+        }
+        @pairs = str.ends_with(name, "Map")
+        owners = group.add(owners, "fill")
+        @made = filling.fill_begun(room, receiver, iterable, boxed, pairs, steps) rescue |err| {
+            out owner_left(err)
+        }
+        owners = group.slice(owners, 0, group.count(owners) - 1)
+        out made
+    }
+
+    skill collection_resumed(room, got) {
+        @owner = group.get(owners, group.count(owners) - 1)
+        (owner == "each") {
+            @walked = rounds.each_resumed(room, stores, steps) rescue |err| {
+                out owner_left(err)
+            }
+            owners = group.slice(owners, 0, group.count(owners) - 1)
+            out walked
+        }
+        @made = filling.fill_resumed(room, got, steps) rescue |err| {
+            out owner_left(err)
+        }
+        owners = group.slice(owners, 0, group.count(owners) - 1)
+        out made
+    }
+
+    skill frame_dropped() {
+        @owner = group.get(owners, group.count(owners) - 1)
+        owners = group.slice(owners, 0, group.count(owners) - 1)
+        (owner == "each") {
+            rounds.each_dropped()
+            out none
+        }
+        filling.frame_dropped()
+        out none
+    }
+}

@@ -1,0 +1,188 @@
+-- array_from — Array.from и Array.of V12 (ES2015 §22.1.2.1, §22.1.2.3). from(items, mapFn,
+-- thisArg): mapFn — не undefined и не функция — TypeError; items undefined или null —
+-- TypeError; есть [Symbol.iterator] — обход итерируемого (builtins.iteration), иначе —
+-- похожий на массив: length (геттер; объект превращает машина, steps.number_asked; ToLength)
+-- и Get по индексам (геттер). Каждое значение — через mapFn(значение, индекс) с this =
+-- thisArg, если он дан. of(...items) — массив из аргументов. Итог — всегда Array: this-
+-- конструктор не зовётся (родная функция не умеет new — протокол «позови и верни» без
+-- вида "construct"). Вызовы JS — протокол «позови и верни»: кадр FromFrame в стеке frames.
+--
+-- FromFrame { made, mapper, self, passage, index, total, phase, like } — итог-массив, mapFn и
+--     его this, обход, следующий индекс, длина похожего, фаза ("iterate", "map", "length",
+--     "length_number", "item"), похожий ли на массив
+-- ArrayFrom { kinds, weaving, js, frames, steps, iterator_key, like } — что позвать и текст
+--     ошибки — в steps (его builtins и спрашивает)
+--     from_named(name) -> yes у Array.from и Array.of
+--     from_called(room, name, args, boxed, shape) -> массив или NeedsCall; TypeError (boxed —
+--         ToObject первого аргумента, shape — Array.prototype)
+--     from_resumed(room, got) -> дальше с ответом машины; frame_dropped()
+-- Внутри: from_went(room, frame, got) — шаг по фазе; item_kept(room, frame, v) — значение
+--     в массив и дальше; like_next(room, frame) — похожий дальше
+
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+use builtins.iteration
+use builtins.array.arraylike
+
+FromFrame = Box {
+    made = -1,
+    mapper = datum.Value {},
+    self = datum.Value {},
+    passage = iteration.Passage {},
+    index = 0,
+    total = 0,
+    phase = "iterate",
+    like = no
+}
+
+ArrayFrom = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    frames = [],
+    steps = Iteration {},
+    iterator_key = Strand {},
+    like = ArrayLike {}
+
+    skill from_named(name) {
+        out ((name == "Array.from") ○○ (name == "Array.of"))
+    }
+
+    skill from_called(room, name, args, boxed, shape) {
+        @made = like.array_made(room, shape)
+        (name == "Array.of") {
+            drum (args) {
+                room.put(made, like.slot_key(beat), group.get(args, beat))
+            }
+            like.span_put(room, made, group.count(args))
+            out kinds.handle_of(made)
+        }
+        @items = kinds.argument_at(args, 0)
+        @mapper = kinds.argument_at(args, 1)
+        @mapping = ((mapper.kind == datum.Kind.UNDEFINED) == no)
+        @callable = ((mapper.kind == datum.Kind.OBJECT) ○ ((room.callable_of(mapper.handle) == -1) == no))
+        (((mapping == yes) ○ (callable == no)) == yes) {
+            out steps.type_refused("Array.from: mapFn — не функция")
+        }
+        (((items.kind == datum.Kind.UNDEFINED) ○○ (items.kind == datum.Kind.NULL)) == yes) {
+            out steps.type_refused("Array.from: items — undefined или null")
+        }
+        @frame = FromFrame {
+            made = made,
+            mapper = mapper,
+            self = kinds.argument_at(args, 2),
+            passage = iteration.Passage {
+                lookup = kinds.copied(boxed),
+                receiver = kinds.copied(items)
+            }
+        }
+        frames = group.add(frames, frame)
+        steps.iterable_opened(room, frame.passage, iterator_key) rescue |err| {
+            ((err == error.NeedsCall) == no) {
+                frame_dropped()
+            }
+            out err
+        }
+        out from_resumed(room, kinds.undefined_of())
+    }
+
+    skill from_resumed(room, got) {
+        @frame = group.get(frames, group.count(frames) - 1)
+        @made = from_went(room, frame, got) rescue |err| {
+            ((err == error.NeedsCall) == no) {
+                frame_dropped()
+            }
+            out err
+        }
+        frame_dropped()
+        out made
+    }
+
+    skill item_kept(room, frame, v) {
+        room.put(frame.made, like.slot_key(frame.index), v)
+        frame.index = frame.index + 1
+        (frame.like == yes) {
+            out like_next(room, frame)
+        }
+        frame.phase = "iterate"
+        out steps.next_called(frame.passage)
+    }
+
+    skill like_next(room, frame) {
+        @source = frame.passage
+        @lookup = source.lookup
+        @mapper = frame.mapper
+        @mapping = ((mapper.kind == datum.Kind.UNDEFINED) == no)
+        drum (frame.total - frame.index) {
+            frame.phase = "item"
+            @v = steps.property_got(room, lookup, lookup, like.slot_key(frame.index)) rescue |err| {
+                out err
+            }
+            (mapping == yes) {
+                frame.phase = "map"
+                out steps.called_out(frame.mapper, frame.self, [v, kinds.figure_of(js.small(frame.index))])
+            }
+            room.put(frame.made, like.slot_key(frame.index), v)
+            frame.index = frame.index + 1
+        }
+        like.span_put(room, frame.made, frame.total)
+        out kinds.handle_of(frame.made)
+    }
+
+    skill from_went(room, frame, got) {
+        @mapper = frame.mapper
+        @mapping = ((mapper.kind == datum.Kind.UNDEFINED) == no)
+        (frame.phase == "map") {
+            out item_kept(room, frame, got)
+        }
+        (((frame.phase == "item") ○ (mapping == yes)) == yes) {
+            frame.phase = "map"
+            out steps.called_out(frame.mapper, frame.self, [kinds.copied(got), kinds.figure_of(js.small(frame.index))])
+        }
+        (frame.phase == "item") {
+            out item_kept(room, frame, got)
+        }
+        (((frame.phase == "length") ○ (got.kind == datum.Kind.OBJECT)) == yes) {
+            frame.phase = "length_number"
+            out steps.number_asked(got)
+        }
+        @length_asked = ((frame.phase == "length") ○○ (frame.phase == "length_number"))
+        (length_asked == yes) {
+            @n = js.integral(kinds.as_number(got))
+            (n < 0) {
+                n = 0
+            }
+            frame.total = n
+            out like_next(room, frame)
+        }
+        @passage = frame.passage
+        @ready = steps.passage_advanced(room, passage, got) rescue |err| {
+            out err
+        }
+        (ready == yes) {
+            (mapping == yes) {
+                frame.phase = "map"
+                out steps.called_out(frame.mapper, frame.self, [kinds.copied(passage.value), kinds.figure_of(js.small(frame.index))])
+            }
+            out item_kept(room, frame, passage.value)
+        }
+        (passage.absent == yes) {
+            frame.like = yes
+            frame.phase = "length"
+            @lookup = passage.lookup
+            @length = steps.property_got(room, lookup, lookup, weaving.woven("length")) rescue |err| {
+                out err
+            }
+            out from_went(room, frame, length)
+        }
+        like.span_put(room, frame.made, frame.index)
+        out kinds.handle_of(frame.made)
+    }
+
+    skill frame_dropped() {
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        out none
+    }
+}

@@ -1,0 +1,181 @@
+-- iteration — обход итерируемого из родной функции V12 (ES2015 §7.4.1–§7.4.6: GetIterator,
+-- IteratorStep, IteratorValue, IteratorClose; §7.3.1 Get — с геттером): каждый вызов JS —
+-- протокол «позови и верни» (NeedsCall, что позвать — в *_out; текст ошибки — в problem: потребители
+-- зовут и отказывают через Iteration, а builtins спрашивает её же). Состояние обхода — запись
+-- Passage в кадре того, кто обходит, поэтому вложенные обходы друг другу не мешают. next
+-- берётся один раз (запись итератора, как с ES2017). Берут Array.from и конструкторы
+-- коллекций (Map, Set, WeakMap, WeakSet).
+--
+-- Passage { lookup, receiver, iterator, next, result, phase, value, absent } — где искать
+--     свойства (обёртка простого), сам итерируемый, итератор и его next, итог next, фаза
+--     ("method", "iterator", "next", "result", "done", "value", "return_get", "return"),
+--     готовое значение, нет @@iterator (undefined или null)
+-- Iteration { kinds, weaving, problem, kind_out, callee_out, receiver_out, args_out, value_out }
+--     property_got(room, lookup, receiver, key) -> Get: значение или NeedsCall (геттер)
+--     called_out(callee, receiver, args) -> NeedsCall: позвать callee; number_asked(v) ->
+--         NeedsCall: ToNumber объекта; type_refused(text) -> TypeError с текстом
+--     iterable_opened(room, passage, key) -> GetIterator (key — ключ Symbol.iterator): NeedsCall или
+--         no (absent — метода нет); TypeError
+--     passage_advanced(room, passage, got) -> с ответом машины дальше: yes — готово passage.value, no —
+--         кончился (или закрыт), NeedsCall; TypeError
+--     next_called(passage) -> NeedsCall: позвать next
+--     iterator_closing(room, passage) -> IteratorClose: NeedsCall (позвать return) или no (return нет)
+-- Внутри: callable(room, v) -> yes у функции; result_read(room, passage) — done и value итога
+
+use matter.datum
+use matter.strand
+
+Passage = Box {
+    lookup = datum.Value {},
+    receiver = datum.Value {},
+    iterator = datum.Value {},
+    next = datum.Value {},
+    result = datum.Value {},
+    phase = "method",
+    value = datum.Value {},
+    absent = no
+}
+
+Iteration = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    problem = "",
+    kind_out = "call",
+    callee_out = datum.Value {},
+    receiver_out = datum.Value {},
+    args_out = [],
+    value_out = datum.Value {}
+
+    skill callable(room, v) {
+        (v.kind == datum.Kind.OBJECT) {
+            out ((room.callable_of(v.handle) == -1) == no)
+        }
+        out no
+    }
+
+    skill type_refused(text) {
+        problem = text
+        out error.TypeError
+    }
+
+    skill number_asked(v) {
+        kind_out = "number"
+        value_out = kinds.copied(v)
+        out error.NeedsCall
+    }
+
+    skill called_out(callee, receiver, args) {
+        kind_out = "call"
+        callee_out = kinds.copied(callee)
+        receiver_out = kinds.copied(receiver)
+        args_out = args
+        out error.NeedsCall
+    }
+
+    skill property_got(room, lookup, receiver, key) {
+        ((lookup.kind == datum.Kind.OBJECT) == no) {
+            out kinds.undefined_of()
+        }
+        @holder = room.holder_of(lookup.handle, key)
+        (holder < 0) {
+            out kinds.undefined_of()
+        }
+        (room.is_accessor(holder, key) == yes) {
+            @getter = room.getter_of(holder, key)
+            (getter < 0) {
+                out kinds.undefined_of()
+            }
+            out called_out(kinds.handle_of(getter), receiver, [])
+        }
+        out kinds.copied(room.looked(lookup.handle, key))
+    }
+
+    skill iterable_opened(room, passage, key) {
+        passage.phase = "method"
+        @method = property_got(room, passage.lookup, passage.receiver, key) rescue |err| {
+            out err
+        }
+        out passage_advanced(room, passage, method)
+    }
+
+    skill next_called(passage) {
+        passage.phase = "result"
+        out called_out(passage.next, passage.iterator, [])
+    }
+
+    skill result_read(room, passage) {
+        passage.phase = "done"
+        @done = property_got(room, passage.result, passage.result, weaving.woven("done")) rescue |err| {
+            out err
+        }
+        out passage_advanced(room, passage, done)
+    }
+
+    skill iterator_closing(room, passage) {
+        passage.phase = "return_get"
+        @method = property_got(room, passage.iterator, passage.iterator, weaving.woven("return")) rescue |err| {
+            out err
+        }
+        out passage_advanced(room, passage, method)
+    }
+
+    skill passage_advanced(room, passage, got) {
+        @phase = passage.phase
+        @empty = ((got.kind == datum.Kind.UNDEFINED) ○○ (got.kind == datum.Kind.NULL))
+        (phase == "method") {
+            (empty == yes) {
+                passage.absent = yes
+                out no
+            }
+            (callable(room, got) == no) {
+                out type_refused("итерируемое: [Symbol.iterator] — не функция")
+            }
+            passage.phase = "iterator"
+            out called_out(got, passage.receiver, [])
+        }
+        (phase == "iterator") {
+            ((got.kind == datum.Kind.OBJECT) == no) {
+                out type_refused("итерируемое: [Symbol.iterator]() — не объект")
+            }
+            passage.iterator = kinds.copied(got)
+            passage.phase = "next"
+            @next = property_got(room, got, got, weaving.woven("next")) rescue |err| {
+                out err
+            }
+            out passage_advanced(room, passage, next)
+        }
+        (phase == "next") {
+            passage.next = kinds.copied(got)
+            out next_called(passage)
+        }
+        (phase == "result") {
+            ((got.kind == datum.Kind.OBJECT) == no) {
+                out type_refused("итератор: next() — не объект")
+            }
+            passage.result = kinds.copied(got)
+            out result_read(room, passage)
+        }
+        (phase == "done") {
+            (kinds.truthy(got) == yes) {
+                out no
+            }
+            passage.phase = "value"
+            @value = property_got(room, passage.result, passage.result, weaving.woven("value")) rescue |err| {
+                out err
+            }
+            out passage_advanced(room, passage, value)
+        }
+        (phase == "value") {
+            passage.value = kinds.copied(got)
+            out yes
+        }
+        (phase == "return_get") {
+            (empty == yes) {
+                out no
+            }
+            passage.phase = "return"
+            out called_out(got, passage.iterator, [])
+        }
+        out no
+    }
+}
