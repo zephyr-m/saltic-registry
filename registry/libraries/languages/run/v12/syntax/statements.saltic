@@ -1,5 +1,5 @@
 -- statements — инструкции ES5 (ECMA-262 §12–§13): по первому слову — блок,
--- var (и let / const ES2015), function, if, while, do, for и for-in, continue, break, return, throw,
+-- var (и let / const ES2015), function, class (ES2015, связь как let), if, while, do, for и for-in, continue, break, return, throw,
 -- try, switch, with, debugger, метка, выражение. После return, break,
 -- continue и throw перевод строки сам ставит «;». Выражения разбирает
 -- expressions; курсор (cursor.Cursor) приходит параметром flow.
@@ -12,6 +12,8 @@
 --         литерала объекта (ES2015 §14.3)
 --     arrow_of(flow) -> "arrow" (ES2015 §14.2): параметры — имя или (имена), тело — блок
 --         или выражение (тогда блок с return)
+--     class_parsed(flow, named) -> "class" (ES2015 §14.5): дети — "constructor" (свой или пустой),
+--         "members" и "statics" (узлы init / get / set с "method"); extends — пока ошибка
 -- Внутри: declarations_of(flow, no_in, word) — var -> "var"; let / const (ES2015 §13.3.1) ->
 --     "lexical" с text let или const (const без значения — ошибка, кроме for-in); no_in —
 --     в начале for; body_of(flow) — тело if, while, do, for, with, метки: let / const там —
@@ -50,6 +52,12 @@ Statements = Box {
                 (word == "function") {
                     flow.next()
                     out function_of(flow, "function")
+                }
+                (word == "class") {
+                    flow.next()
+                    @made = class_parsed(flow, yes)
+                    @binding = flow.noded("let", made.text, [made])
+                    out flow.noded("lexical", "let", [binding])
                 }
                 (word == "if") {
                     flow.next()
@@ -359,6 +367,73 @@ Statements = Box {
         @made = flow.noded("arrow", "", [flow.noded("params", "", params), body])
         made.place = start
         out made
+    }
+
+    skill class_parsed(flow, named) {
+        @start = flow.at - 1
+        @name = ""
+        @here = flow.current()
+        (here.kind == token.Kind.NAME) {
+            flow.next()
+            name = here.text
+        }
+        ((named == yes) ○ (str.bytes(name) == 0)) {
+            out flow.failed("у объявления class нет имени")
+        }
+        (flow.is(token.Kind.KEYWORD, "extends") == yes) {
+            out flow.failed("class … extends — ещё не сделано")
+        }
+        flow.required("\{")
+        @maker = flow.noded("constructor", name, [flow.noded("params", "", []), flow.noded("block", "", [])])
+        maker.place = start
+        @members = []
+        @statics = []
+        drum (group.count(flow.tokens)) {
+            (flow.is(token.Kind.PUNCT, "\}") == yes) {
+                leave
+            }
+            @spare = flow.is(token.Kind.PUNCT, ";")
+            (spare == yes) {
+                flow.next()
+            }
+            (spare == no) {
+                @lone = ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (flow.ahead_text(1) == "("))
+                @fixed = ((flow.is(token.Kind.KEYWORD, "static") == yes) ○ (lone == no))
+                (fixed == yes) {
+                    flow.next()
+                    lone = ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (flow.ahead_text(1) == "("))
+                }
+                @word = flow.current()
+                @kind = "init"
+                (((word.kind == token.Kind.NAME) ○ ((word.text == "get") ○○ (word.text == "set"))) ○ (lone == no)) {
+                    flow.next()
+                    kind = word.text
+                }
+                @sign = forms.key(flow)
+                @building = (((kind == "init") ○ (fixed == no)) ○ (sign.text == "constructor"))
+                pick {
+                    (building == yes) {
+                        maker = function_of(flow, "constructor")
+                        maker.text = name
+                    }
+                    {
+                        @shape = function_of(flow, "method")
+                        @member = flow.noded(kind, sign.text, [shape])
+                        member.units = sign.units
+                        pick {
+                            (fixed == yes) {
+                                statics = group.add(statics, member)
+                            }
+                            {
+                                members = group.add(members, member)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        flow.required("\}")
+        out flow.noded("class", name, [maker, flow.noded("members", "", members), flow.noded("statics", "", statics)])
     }
 
     skill function_of(flow, kind) {
