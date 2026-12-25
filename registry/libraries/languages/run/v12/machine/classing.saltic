@@ -1,14 +1,15 @@
 -- classing — классы ES2015 в машине V12 (ребёнок runner): команды, которые не зовут JS, но
 -- могут отказать — this производного конструктора (HOLE до super(), §9.2.2, §12.2.2), super
 -- (§12.3.5: база — [[HomeObject]] активной функции, конструктор — её [[Prototype]]),
--- new.target (§12.3.8), наследование (§14.5.14). Регистры и комнату получает параметрами, как
--- stepping; отказ — ошибка, причина — в problem.
+-- new.target (§12.3.8), наследование (§14.5.14) и instanceof по цепочке прототипов (§11.8.6).
+-- Регистры и комнату получает параметрами, как stepping; отказ — ошибка, причина — в problem.
 --     THIS (→ this; HOLE — ReferenceError); THIS_BIND (v → v: this = v; уже связан —
 --         ReferenceError; у родного наследуемого — прототип v от new.target, как
 --         OrdinaryCreateFromConstructor); NEW_TARGET (→ new.target или undefined)
 --     HOME_SET a b (… → …: у функции под a — [[HomeObject]] = объект под b, слот HOME)
 --     SUPER_BASE (→ прототип [[HomeObject]] или null); SUPER_CONSTRUCTOR (→ [[Prototype]]
 --         активной функции; проверку «конструктор ли» делает NEW)
+--     INSTANCEOF (o f → да / нет: f — функция с prototype-объектом, иначе TypeError)
 --     HERITAGE (p → p: null или конструктор, иначе TypeError); CLASS_EXTEND (p pp c → c: pp —
 --         объект или null, иначе TypeError; [[Prototype]] c — p, у null — Function.prototype;
 --         [[Prototype]] c.prototype — pp)
@@ -16,8 +17,8 @@
 -- Classing { kinds, weaving, problem }
 --     classed(regs, room, step, shapes) -> yes, если команда — отсюда и сделана; shapes —
 --         [Object.prototype, Function.prototype, Array.prototype]; ReferenceError, TypeError
--- Внутри: declined(kind, reason) -> ошибка с причиной; constructor(room, v) -> yes у функции,
---     которую можно new (не стрелка и не метод)
+-- Внутри: declined(kind, reason) -> ошибка с причиной; descends(room, subject, maker) -> yes / no;
+--     constructor(room, v) -> yes у функции, которую можно new (не стрелка и не метод)
 -- HOME — служебный слот [[HomeObject]]
 
 use core.str
@@ -50,10 +51,48 @@ Classing = Box {
         out (room.engine_has(v.handle, refused_key) == no)
     }
 
+    skill descends(room, subject, maker) {
+        @index = -1
+        (maker.kind == datum.Kind.OBJECT) {
+            index = room.callable_of(maker.handle)
+        }
+        (index == -1) {
+            problem = "справа от instanceof — не функция"
+            out error.TypeError
+        }
+        @shape = room.looked(maker.handle, weaving.woven("prototype"))
+        ((shape.kind == datum.Kind.OBJECT) == no) {
+            problem = "у функции нет prototype"
+            out error.TypeError
+        }
+        ((subject.kind == datum.Kind.OBJECT) == no) {
+            out no
+        }
+        @at = room.prototype_of(subject.handle)
+        drum (group.count(room.rooms) + 1) {
+            (at < 0) {
+                leave
+            }
+            (at == shape.handle) {
+                out yes
+            }
+            at = room.prototype_of(at)
+        }
+        out no
+    }
+
     skill classed(regs, room, step, shapes) {
         @op = step.op
         @active = regs.function_now
         pick {
+            (op == opcode.Op.INSTANCEOF) {
+                @maker = kinds.copied(regs.unstacked())
+                @subject = kinds.copied(regs.unstacked())
+                @answer = descends(room, subject, maker) rescue |err| {
+                    out err
+                }
+                regs.stacked(kinds.truth_of(answer))
+            }
             (op == opcode.Op.THIS) {
                 @self = regs.this_now
                 (self.kind == datum.Kind.HOLE) {

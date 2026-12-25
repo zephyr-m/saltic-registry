@@ -2,9 +2,9 @@
 -- (обёртку простого делает builtins), undefined и null — TypeError; источники по
 -- очереди: undefined и null пропускаются, у строки — её индексы, у объекта — свои
 -- ключи (heap.own_keys: индексы, строки, символы), перечисляемые на миг чтения.
--- [[Get]] — геттер зовёт машина (протокол «позови и верни», фаза "get"); [[Set]] с
--- throw = true — как scoping.member_set машины: сеттер по цепочке зовёт машина (фаза
--- "set"), нет сеттера, только чтение, новое у нерасширяемого — TypeError.
+-- Get(from, key) и Set(to, key, v, true) делает машина своим путём — просьбы протокола
+-- «позови и верни» "get" и "set" (builtins.asking; решение автора 26.12, ZEP-200): геттеры,
+-- сеттеры, прототипы, только чтение, нерасширяемость — как у a.b и a.b = v в строгом коде.
 --
 -- AssignFrame { target, sources, at, keys, step, source, key, phase } — кадр: цель,
 --     источники, какой сейчас, его ключи, какой ключ, сам источник, ключ и фаза ожидания
@@ -13,8 +13,8 @@
 --     assign_called(room, args) -> цель или NeedsCall; TypeError
 --     assign_resumed(room, got) -> цель или NeedsCall; frame_dropped()
 -- Внутри: assign_step(room) — ключи по очереди (key_taken(room, frame) — один ключ);
---     source_opened(room, frame) — ключи следующего источника; value_set(room, frame,
---     key, v) -> none или NeedsCall; TypeError
+--     source_opened(room, frame) — ключи следующего источника; key_given(key) -> ключ значением
+--     (символ или строка) для просьбы
 
 use core.group
 use matter.datum
@@ -64,14 +64,12 @@ Assigns = Box {
     skill assign_resumed(room, got) {
         @frame = group.get(frames, group.count(frames) - 1)
         (frame.phase == "get") {
-            value_set(room, frame, frame.key, got) rescue |err| {
-                (err == error.NeedsCall) {
-                    frame.phase = "set"
-                    out err
-                }
-                frame_dropped()
-                out err
-            }
+            frame.phase = "set"
+            kind_out = "set"
+            value_out = kinds.copied(frame.target)
+            receiver_out = kinds.copied(frame.target)
+            args_out = [key_given(frame.key), kinds.copied(got)]
+            out error.NeedsCall
         }
         out assign_step(room)
     }
@@ -130,78 +128,30 @@ Assigns = Box {
         @key = group.get(frame.keys, frame.step)
         frame.step = frame.step + 1
         @source = frame.source
-        @value = kinds.undefined_of()
-        @shown = (source.kind == datum.Kind.STRING)
-        pick {
-            (shown == yes) {
-                value = kinds.words_of(weaving.piece_at(source.words, frame.step - 1))
-            }
+        (source.kind == datum.Kind.OBJECT) {
+            @shown = no
             (room.has_own(source.handle, key) == yes) {
                 shown = room.enumerable(source.handle, key)
-                value = room.own(source.handle, key)
+            }
+            (shown == no) {
+                out none
             }
         }
-        (shown == no) {
-            out none
+        frame.key = Strand {
+            units = key.units
         }
-        @getter = -1
-        (source.kind == datum.Kind.OBJECT) {
-            (room.is_accessor(source.handle, key) == yes) {
-                getter = room.getter_of(source.handle, key)
-                value = kinds.undefined_of()
-            }
-        }
-        (getter >= 0) {
-            frame.key = Strand {
-                units = key.units
-            }
-            frame.phase = "get"
-            kind_out = "call"
-            callee_out = kinds.handle_of(getter)
-            receiver_out = kinds.copied(source)
-            args_out = []
-            out error.NeedsCall
-        }
-        value_set(room, frame, key, value) rescue |err| {
-            (err == error.NeedsCall) {
-                frame.phase = "set"
-                out err
-            }
-            frame_dropped()
-            out err
-        }
-        out none
+        frame.phase = "get"
+        kind_out = "get"
+        value_out = kinds.copied(source)
+        receiver_out = kinds.copied(source)
+        args_out = [key_given(key)]
+        out error.NeedsCall
     }
 
-    skill value_set(room, frame, key, v) {
-        @target = frame.target
-        @h = target.handle
-        @text = weaving.unwoven(key)
-        @holder = room.holder_of(h, key)
-        (holder >= 0) {
-            (room.is_accessor(holder, key) == yes) {
-                @setter = room.setter_of(holder, key)
-                (setter < 0) {
-                    problem = "Object.assign: у {text} нет set"
-                    out error.TypeError
-                }
-                kind_out = "call"
-                callee_out = kinds.handle_of(setter)
-                receiver_out = kinds.copied(target)
-                args_out = [kinds.copied(v)]
-                out error.NeedsCall
-            }
-            (room.writable(holder, key) == no) {
-                problem = "Object.assign: {text} только для чтения"
-                out error.TypeError
-            }
+    skill key_given(key) {
+        (kinds.keyed_symbol(key) == yes) {
+            out kinds.key_symbol(key)
         }
-        @growing = ((room.has_own(h, key) == no) ○ (room.extensible(h) == no))
-        (growing == yes) {
-            problem = "Object.assign: объект нерасширяем — нового свойства {text} не добавить"
-            out error.TypeError
-        }
-        room.put(h, key, v)
-        out none
+        out kinds.words_of(key)
     }
 }
