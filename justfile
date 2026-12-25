@@ -11,9 +11,13 @@ default:
     just --list
 
 # Проверки пакетов (registry/**/checks/*.saltic с program()): собрать родным
-# x86-64 и прогнать каждую — программа workbench/check/checks.saltic
+# x86-64 и прогнать каждую — программа workbench/check/checks.saltic. Сначала — лимиты
+# канона (512 строк кода, шапка, скобки, немота) инструментом языка с храповиком реестра
+# workbench/check/limits-known.txt и limits-parens.txt (решение автора 25.12.2026, ZEP-200)
 checks:
     mkdir -p .cache/build/tools
+    {{compiler}} {{saltic}}/workbench/check/limits/main.saltic .cache/build/tools/limits 536870912 x86_64
+    .cache/build/tools/limits
     {{compiler}} workbench/check/checks.saltic .cache/build/tools/checks 268435456 x86_64
     .cache/build/tools/checks
 
