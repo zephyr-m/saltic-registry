@@ -8,10 +8,13 @@
 --     sentence(flow) -> node.Node инструкции; block(flow) -> "block"; функции, стрелки,
 --         классы и параметры — ребёнок functions
 -- Внутри: declarations_of(flow, no_in, word) — var -> "var"; let / const (ES2015 §13.3.1) ->
---     "lexical" с text let или const (const без значения — ошибка, кроме for-in); no_in —
+--     "lexical" с text let или const (const и образец без значения — ошибка, кроме for-in и
+--     for-of; образец — "destructure" [образец, значение]); no_in —
 --     в начале for; body_of(flow) — тело if, while, do, for, with, метки: let / const там —
 --     ранняя ошибка (Statement, не StatementListItem, ES2015 §13); looped(flow) —
---     for и for-in; tried(flow) — try; switched(flow) — switch; jumped(flow,
+--     for, for-in и for-of (ES2015 §13.7.5: "forof" — левая часть, итерируемое, тело);
+--     pattern_of(flow) -> "arraypattern" (§13.3.3: дети — "hole", цель, "default" [цель,
+--     значение], "rest" [цель]; цель — "name" или образец, target_of); tried(flow) — try; switched(flow) — switch; jumped(flow,
 --     word) — continue / break; returned(flow) — return
 
 use core.str
@@ -197,21 +200,37 @@ Statements = Box {
     skill declarations_of(flow, no_in, word) {
         @items = []
         drum (group.count(flow.tokens)) {
-            @here = flow.next()
-            ((here.kind == token.Kind.NAME) == no) {
-                out flow.failed("после {word} ожидалось имя")
+            @patterned = flow.is(token.Kind.PUNCT, "[")
+            @pattern = flow.noded("empty", "", [])
+            @name = ""
+            pick {
+                (patterned == yes) {
+                    pattern = pattern_of(flow)
+                }
+                {
+                    @here = flow.next()
+                    ((here.kind == token.Kind.NAME) == no) {
+                        out flow.failed("после {word} ожидалось имя")
+                    }
+                    name = here.text
+                }
             }
             @value = []
             (flow.is(token.Kind.PUNCT, "=") == yes) {
                 flow.next()
                 value = [forms.assigned(flow, no_in)]
             }
-            @bare = ((word == "const") ○ (group.count(value) == 0))
-            @head = ((no_in == yes) ○ (flow.is(token.Kind.KEYWORD, "in") == yes))
+            @heading = ((flow.is(token.Kind.KEYWORD, "in") == yes) ○○ (flow.is(token.Kind.NAME, "of") == yes))
+            @head = ((no_in == yes) ○ (heading == yes))
+            @bare = (((word == "const") ○○ (patterned == yes)) ○ (group.count(value) == 0))
             (((bare == yes) ○ (head == no)) == yes) {
-                out flow.failed("const {here.text} без значения")
+                out flow.failed("{word} без значения")
             }
-            items = group.add(items, flow.noded("let", here.text, value))
+            @made = flow.noded("let", name, value)
+            (patterned == yes) {
+                made = flow.noded("destructure", "", group.concat([pattern], value))
+            }
+            items = group.add(items, made)
             (flow.is(token.Kind.PUNCT, ",") == no) {
                 leave
             }
@@ -221,6 +240,54 @@ Statements = Box {
             out flow.noded("var", "", items)
         }
         out flow.noded("lexical", word, items)
+    }
+
+    skill pattern_of(flow) {
+        flow.required("[")
+        @items = []
+        drum (group.count(flow.tokens)) {
+            pick {
+                (flow.is(token.Kind.PUNCT, "]") == yes) {
+                    leave
+                }
+                (flow.is(token.Kind.PUNCT, ",") == yes) {
+                    flow.next()
+                    items = group.add(items, flow.noded("hole", "", []))
+                }
+                (flow.is(token.Kind.PUNCT, "...") == yes) {
+                    flow.next()
+                    items = group.add(items, flow.noded("rest", "", [target_of(flow)]))
+                    (flow.is(token.Kind.PUNCT, "]") == no) {
+                        out flow.failed("после ...остатка — только «]»")
+                    }
+                }
+                {
+                    @target = target_of(flow)
+                    (flow.is(token.Kind.PUNCT, "=") == yes) {
+                        flow.next()
+                        @fallback = forms.assigned(flow, no)
+                        target = flow.noded("default", "", [target, fallback])
+                    }
+                    items = group.add(items, target)
+                    (flow.is(token.Kind.PUNCT, ",") == yes) {
+                        flow.next()
+                    }
+                }
+            }
+        }
+        flow.required("]")
+        out flow.noded("arraypattern", "", items)
+    }
+
+    skill target_of(flow) {
+        (flow.is(token.Kind.PUNCT, "[") == yes) {
+            out pattern_of(flow)
+        }
+        @here = flow.next()
+        ((here.kind == token.Kind.NAME) == no) {
+            out flow.failed("в образце ожидалось имя или [ (образец объекта — следующий шаг)")
+        }
+        out flow.noded("name", here.text, [])
     }
 
     skill looped(flow) {
@@ -248,6 +315,28 @@ Statements = Box {
             flow.required(")")
             @body = body_of(flow)
             out flow.noded("forin", "", [start, source, body])
+        }
+        (flow.is(token.Kind.NAME, "of") == yes) {
+            flow.next()
+            @declaring = ((start.kind == "var") ○○ (start.kind == "lexical"))
+            (declaring == yes) {
+                @first = group.get(start.items, 0)
+                @settled = (first.kind == "destructure")
+                @valued = (group.count(first.items) > 0)
+                (settled == yes) {
+                    valued = (group.count(first.items) > 1)
+                }
+                (((valued == yes) ○○ (group.count(start.items) > 1)) == yes) {
+                    out flow.failed("в for-of слева — одно объявление без значения")
+                }
+            }
+            @iterated = forms.assigned(flow, no)
+            flow.required(")")
+            (flow.is(token.Kind.KEYWORD, "function") == yes) {
+                out flow.failed("объявление function нельзя телом for-of")
+            }
+            @loop_body = body_of(flow)
+            out flow.noded("forof", "", [start, iterated, loop_body])
         }
         flow.required(";")
         @test = flow.noded("empty", "", [])

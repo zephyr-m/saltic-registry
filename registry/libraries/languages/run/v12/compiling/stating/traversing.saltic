@@ -1,0 +1,135 @@
+-- traversing — голова и хвост for-in и for-of в коде V12 (ребёнок stating; выделен по правилу
+-- автора о здравых правках, ZEP-329: stating перерос закон 512 строк). Тело, циклы и стражи
+-- (break / continue / return) ведёт stating, левую часть — binding. for-in (ES5 §12.6.4) —
+-- массив ключей (KEYS) и номер в скрытых «%keys…», «%i…»; for-of (ES2015 §13.7.5.12–13
+-- ForIn/OfHeadEvaluation, ForIn/OfBodyEvaluation) — итератор (compiling.iterating): шаг —
+-- до ловушки; левая часть и тело — под ловушкой TRY_ENTER (исключение — IteratorClose без
+-- проверок и дальше); next бросил — итератор не закрываем.
+--
+-- Pass { start, exit, handler, place } — проход: начало витка, прыжок «кончились», ловушка,
+--     место записи итератора
+-- Traversing { weaving, kinds, js, iterators, binding, scopes }
+--     in_opened(forms, code, tree, hidden) -> Pass — до витка и на витке: ключ на стеке
+--     of_opened(forms, code, tree) -> Pass — итератор, шаг: значение на стеке, ловушка
+--     in_closed(code, pass) / of_closed(code, pass) — конец витка и выход из цикла
+-- Внутри: head_compiled(forms, code, tree) — выражение головы; у let / const — в окружении
+--     с мёртвой зоной их имён (TDZ, §13.7.5.12 шаг 2); их имя среди var тела — ранняя ошибка (§13.7.5.1)
+
+use compiling.opcode
+use compiling.blocks
+use compiling.iterating
+use compiling.stating.binding
+use core.group
+use matter.datum
+use matter.numeric
+use matter.strand
+
+Pass = Box {
+    start = 0,
+    exit = 0,
+    handler = 0,
+    place = -1
+}
+
+Traversing = Box {
+    weaving = strand.Strands {},
+    kinds = datum.Values {},
+    js = numeric.Numbers {},
+    iterators = Iterating {},
+    binding = Binding {},
+    scopes = Blocks {}
+
+    skill head_compiled(forms, code, tree) {
+        @left = group.get(tree.items, 0)
+        @lexical = (left.kind == "lexical")
+        (lexical == yes) {
+            @one = group.get(left.items, 0)
+            @names = one.bound_names()
+            @pairs = []
+            drum (names) {
+                pairs = group.add(pairs, [group.get(names, beat), no])
+            }
+            @body_names = scopes.hoisted([group.get(tree.items, 2)], [])
+            scopes.clashed(pairs, body_names) rescue |err| {
+                out forms.syntax_fault(scopes.problem)
+            }
+            code.emitted(opcode.Op.BLOCK_ENTER, 0, 0)
+            drum (names) {
+                code.emitted(opcode.Op.LEXICAL, forms.name_in(code, group.get(names, beat)), 0)
+            }
+        }
+        forms.compiled(code, group.get(tree.items, 1))
+        (lexical == yes) {
+            code.emitted(opcode.Op.CATCH_EXIT, 0, 0)
+        }
+        out none
+    }
+
+    skill in_opened(forms, code, tree, hidden) {
+        @keys = forms.name_in(code, "%keys{hidden}")
+        @index = forms.name_in(code, "%i{hidden}")
+        @left = group.get(tree.items, 0)
+        (left.kind == "var") {
+            binding.declared(forms, code, left)
+        }
+        code.emitted(opcode.Op.DECLARE, keys, 0)
+        code.emitted(opcode.Op.DECLARE, index, 0)
+        head_compiled(forms, code, tree)
+        code.emitted(opcode.Op.KEYS, 0, 0)
+        code.emitted(opcode.Op.STORE, keys, 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        code.emitted(opcode.Op.CONSTANT, code.constant(kinds.figure_of(js.small(0))), 0)
+        code.emitted(opcode.Op.STORE, index, 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        @start = code.here()
+        code.emitted(opcode.Op.LOAD, index, 0)
+        code.emitted(opcode.Op.LOAD, keys, 0)
+        forms.text_constant(code, weaving.woven("length"))
+        code.emitted(opcode.Op.GET, 0, 0)
+        code.emitted(opcode.Op.LESS, 0, 0)
+        @exit = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
+        code.emitted(opcode.Op.LOAD, keys, 0)
+        code.emitted(opcode.Op.LOAD, index, 0)
+        code.emitted(opcode.Op.GET, 0, 0)
+        code.emitted(opcode.Op.UPDATE_NAME, index, 1)
+        code.emitted(opcode.Op.POP, 0, 0)
+        out Pass {
+            start = start,
+            exit = exit
+        }
+    }
+
+    skill in_closed(code, pass) {
+        code.emitted(opcode.Op.JUMP, pass.start, 0)
+        code.patched(pass.exit, code.here())
+        out none
+    }
+
+    skill of_opened(forms, code, tree) {
+        @left = group.get(tree.items, 0)
+        (left.kind == "var") {
+            binding.declared(forms, code, left)
+        }
+        head_compiled(forms, code, tree)
+        @p = iterators.iterator_opened(code)
+        @start = code.here()
+        @exit = iterators.iterator_stepped(code, p)
+        @handler = code.emitted(opcode.Op.TRY_ENTER, 0, 0)
+        out Pass {
+            start = start,
+            exit = exit,
+            handler = handler,
+            place = p
+        }
+    }
+
+    skill of_closed(code, pass) {
+        code.emitted(opcode.Op.TRY_EXIT, 0, 0)
+        code.emitted(opcode.Op.JUMP, pass.start, 0)
+        code.patched(pass.handler, code.here())
+        iterators.iterator_abandoned(code, pass.place)
+        code.patched(pass.exit, code.here())
+        code.emitted(opcode.Op.POP, 0, 0)
+        out none
+    }
+}

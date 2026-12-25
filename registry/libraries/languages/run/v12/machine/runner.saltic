@@ -14,7 +14,7 @@
 --     Object.prototype, брошенное, «CALL — прямой eval», компиляция eval,
 --     тихие команды (stepping), что вызывает CALL (из второго операнда — для причины «не функция»)
 --     executed(code) -> datum.Value — исполнить программу
--- Внутри: key_of(v) -> ключ (ToString); named_value / property /
+-- Внутри: key_of(v) -> ключ (ToPropertyKey: символ — свой ключ, иначе ToString); named_value / property /
 --     property_set / name_set — над scoping (отказ → fault с причиной);
 --     fault(kind, reason) — ошибка; called(f, this, args, constructing, made)
 --     — вход по ответу calling; advanced(code, step) -> yes / no (HALT);
@@ -23,7 +23,8 @@
 --     команды; driven(depth) / sheltered(depth) — крутить машину (без внешних
 --     ловушек), пока кадров больше depth; eval_run(args, direct) — eval: тела
 --     копией в программу (evaluating), свой кадр, итог — RESULT_PUSH;
---     serviced() — протокол «позови и верни» родных функций (builtins)
+--     serviced() — протокол «позови и верни» родных функций (builtins); ES2015 — WELL_KNOWN
+--     (Symbol.iterator) и REQUIRE_OBJECT для итераторов в коде (compiling.iterating)
 
 use core.str
 use core.group
@@ -67,7 +68,8 @@ Runner = Box {
     }
 
     skill key_of(v) {
-        out kinds.as_words(primitive(v, "string"))
+        @simple = primitive(v, "string")
+        out kinds.key_from(simple)
     }
 
     skill named_value(name) {
@@ -152,20 +154,6 @@ Runner = Box {
         @target_code = group.get(plan.bodies, entry.body)
         (((target_code.classy == yes) ○ (constructing == no)) == yes) {
             out fault(error.TypeError, "конструктор класса без new")
-        }
-        (target_code.rest == yes) {
-            @leftover = natives_ops.made_object(room, 1)
-            @fixed = group.count(target_code.params) - 1
-            @spare = group.count(args) - fixed
-            @kept = 0
-            drum (spare) {
-                @slot_key = weaving.phrased(js.small(beat))
-                room.put(leftover, slot_key, group.get(args, fixed + beat))
-                kept = beat + 1
-            }
-            room.put(leftover, weaving.woven("length"), kinds.figure_of(js.small(kept)))
-            @rest_name = group.get(target_code.params, fixed)
-            room.put(entry.scope, rest_name, kinds.handle_of(leftover))
         }
         regs.framed(constructing, made)
         regs.went_to(entry.body, entry.scope, entry.this_value)
@@ -413,13 +401,25 @@ Runner = Box {
             (op == opcode.Op.EVAL_MARK) {
                 direct_eval = yes
             }
+            (op == opcode.Op.WELL_KNOWN) {
+                @symbols = natives_ops.symbols
+                regs.stacked(symbols.iterator)
+            }
+            (op == opcode.Op.REQUIRE_OBJECT) {
+                @checked = regs.peeked(0)
+                ((checked.kind == datum.Kind.OBJECT) == no) {
+                    out fault(error.TypeError, "итератор: ждали объект, а пришло простое значение")
+                }
+            }
             (op == opcode.Op.RESULT_PUSH) {
                 regs.stacked(result)
             }
             (op == opcode.Op.STRINGIFY) {
-                @value = regs.unstacked()
-                @text = key_of(value)
-                regs.stacked(kinds.words_of(text))
+                @shown = primitive(regs.unstacked(), "string")
+                (shown.kind == datum.Kind.SYMBOL) {
+                    out fault(error.TypeError, "символ не превращается в строку")
+                }
+                regs.stacked(kinds.words_of(kinds.as_words(shown)))
             }
             (op == opcode.Op.FREEZE) {
                 @target = regs.unstacked()
@@ -439,19 +439,19 @@ Runner = Box {
                 }
                 regs.stacked(kinds.handle_of(made))
             }
-            (op == opcode.Op.CALL) {
+            (((op == opcode.Op.CALL) ○○ (op == opcode.Op.CALL_SPREAD)) == yes) {
                 calling_name = ""
                 (step.b > 0) {
                     @label = code_now.name_at(step.b - 1)
                     calling_name = weaving.unwoven(label)
                 }
-                @args = regs.gathered(step.a)
+                @args = quiet.arguments_taken(regs, room, step)
                 @callee = kinds.copied(regs.unstacked())
                 @receiver = kinds.copied(regs.unstacked())
                 called(callee, receiver, args, no, -1)
             }
-            (op == opcode.Op.NEW) {
-                @args = regs.gathered(step.a)
+            (((op == opcode.Op.NEW) ○○ (op == opcode.Op.NEW_SPREAD)) == yes) {
+                @args = quiet.arguments_taken(regs, room, step)
                 @callee = kinds.copied(regs.unstacked())
                 (natives_ops.unbind(room, callee, args) == yes) {
                     callee = kinds.copied(natives_ops.unbound_callee)
@@ -519,6 +519,12 @@ Runner = Box {
         names.string_shape = natives_ops.string_shape
         names.number_shape = natives_ops.number_shape
         names.boolean_shape = natives_ops.boolean_shape
+        names.symbol_shape = natives_ops.symbol_shape
+        @symbols = natives_ops.symbols
+        calls.iterator_key = kinds.symbol_key(symbols.iterator)
+        calls.array_shape = natives_ops.array_shape
+        @iterations = natives_ops.iterations
+        calls.values_maker = iterations.values_maker
         result = kinds.undefined_of()
         regs.booted(code, global, kinds.handle_of(global))
         always {

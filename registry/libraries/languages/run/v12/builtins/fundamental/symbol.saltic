@@ -1,0 +1,189 @@
+-- symbol — Symbol и Symbol.prototype V12 (ES2015 §19.4): символ — простое значение
+-- (datum.Kind.SYMBOL, номер комнаты: слот 0 — описание или undefined, слот 1 — да, если
+-- символ из реестра Symbol.for). Symbol([описание]) — новый символ (описание — ToString;
+-- объект превращает машина — протокол «позови и верни», kind_out "string"; new — TypeError
+-- у машины: не конструктор); Symbol.for / keyFor — общий реестр по ключу-строке;
+-- хорошо известные (§6.1.5.1) — свойства Symbol, не пишутся и не перечисляются (движок
+-- пока сам смотрит только Symbol.iterator); prototype — toString («Symbol(описание)»),
+-- valueOf, [Symbol.toPrimitive], get description (ES2019), [Symbol.toStringTag] = "Symbol".
+-- Ключ-символ свойства — datum.symbol_key.
+--
+-- Symbols { kinds, weaving, js, problem, frames, kind_out, callee_out, receiver_out,
+--     args_out, value_out, registry, shape, maker, iterator } — протокол, реестр (ключ → номер),
+--     Symbol.prototype, Symbol, Symbol.iterator; known_key(room, name) -> ключ Symbol.name
+--     symbol_founded(room, global, base, functions) -> Symbol.prototype (base —
+--         Object.prototype; functions — function.Functions)
+--     symbol_called(room, name, receiver, args) -> итог или NeedsCall; TypeError
+--     symbol_resumed(room, got) -> итог по строке машины (finished); frame_dropped()
+--     symbol_wrapped(room, v) -> обёртка символа ([[Class]] Symbol, ToObject)
+-- Внутри: symbol_made(room, description, registered) -> символ; kept_symbol(room, v) ->
+--     thisSymbolValue (§19.4.3); registered(room, key) -> символ реестра; symbol_described(room, args, name)
+-- WELL_KNOWN — имена хорошо известных символов ES2015–ES2018
+
+use core.dict
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+
+WELL_KNOWN = ["asyncIterator", "hasInstance", "isConcatSpreadable", "iterator", "match", "matchAll", "replace", "search", "species", "split", "toPrimitive", "toStringTag", "unscopables"]
+
+Symbols = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    problem = "",
+    frames = [],
+    kind_out = "string",
+    callee_out = datum.Value {},
+    receiver_out = datum.Value {},
+    args_out = [],
+    value_out = datum.Value {},
+    registry = dict.new(),
+    shape = -1,
+    maker = -1,
+    iterator = datum.Value {}
+
+    skill known_key(room, name) {
+        out kinds.symbol_key(room.own(maker, weaving.woven(name)))
+    }
+
+    skill symbol_founded(room, global, base, functions) {
+        shape = room.created(base)
+        maker = functions.native_planted(room, global, "Symbol", "Symbol")
+        functions.maker_linked(room, maker, shape)
+        room.marked(maker, weaving.woven("prototype"), no, no, no)
+        functions.planted_each(room, maker, "Symbol.", ["for", "keyFor"])
+        functions.planted_each(room, shape, "Symbol.prototype.", ["toString", "valueOf"])
+        drum (WELL_KNOWN) {
+            @known = group.get(WELL_KNOWN, beat)
+            @made = symbol_made(room, kinds.words_of(weaving.woven("Symbol.{known}")), no)
+            @known_name = weaving.woven(known)
+            room.put(maker, known_name, made)
+            room.marked(maker, known_name, no, no, no)
+            (known == "iterator") {
+                iterator = made
+            }
+        }
+        @primitive_key = known_key(room, "toPrimitive")
+        @primitive_maker = functions.native_made(room, "Symbol.prototype[Symbol.toPrimitive]")
+        room.put_hidden(shape, primitive_key, kinds.handle_of(primitive_maker))
+        room.marked(shape, primitive_key, no, no, yes)
+        @tag_key = known_key(room, "toStringTag")
+        room.put(shape, tag_key, kinds.words_of(weaving.woven("Symbol")))
+        room.marked(shape, tag_key, no, no, yes)
+        @reader = functions.native_made(room, "Symbol.prototype.description")
+        room.accessor_put(shape, weaving.woven("description"), "get", reader)
+        room.marked(shape, weaving.woven("description"), no, yes, yes)
+        out shape
+    }
+
+    skill symbol_made(room, description, registered) {
+        @made = room.created(-1)
+        room.slots_put(made, [kinds.copied(description), kinds.truth_of(registered)])
+        out datum.Value {
+            kind = datum.Kind.SYMBOL,
+            handle = made
+        }
+    }
+
+    skill symbol_wrapped(room, v) {
+        @made = room.created(shape)
+        room.class_set(made, "Symbol")
+        room.slots_put(made, [kinds.copied(v)])
+        out made
+    }
+
+    skill kept_symbol(room, v) {
+        (v.kind == datum.Kind.SYMBOL) {
+            out kinds.copied(v)
+        }
+        (((v.kind == datum.Kind.OBJECT) ○ (room.class_of(v.handle) == "Symbol")) == yes) {
+            out kinds.copied(group.get(room.slots_of(v.handle), 0))
+        }
+        problem = "метод Symbol.prototype: this — не символ"
+        out error.TypeError
+    }
+
+    skill registered(room, key) {
+        @text = weaving.keyed(key.words)
+        (dict.has(registry, text) == yes) {
+            out datum.Value {
+                kind = datum.Kind.SYMBOL,
+                handle = dict.get(registry, text)
+            }
+        }
+        @made = symbol_made(room, key, yes)
+        dict.set(registry, text, made.handle)
+        out made
+    }
+
+    skill symbol_described(room, args, name) {
+        @given = kinds.argument_at(args, 0)
+        (((given.kind == datum.Kind.UNDEFINED) ○ (name == "Symbol")) == yes) {
+            out symbol_made(room, given, no)
+        }
+        (given.kind == datum.Kind.SYMBOL) {
+            problem = "{name}: символ не превращается в строку"
+            out error.TypeError
+        }
+        (given.kind == datum.Kind.OBJECT) {
+            frames = group.add(frames, name)
+            kind_out = "string"
+            value_out = kinds.copied(given)
+            out error.NeedsCall
+        }
+        out symbol_finished(room, kinds.words_of(kinds.as_words(given)), name)
+    }
+
+    skill symbol_resumed(room, got) {
+        @name = group.get(frames, group.count(frames) - 1)
+        frame_dropped()
+        out symbol_finished(room, got, name)
+    }
+
+    skill symbol_finished(room, got, name) {
+        (name == "Symbol.for") {
+            out registered(room, got)
+        }
+        out symbol_made(room, got, no)
+    }
+
+    skill frame_dropped() {
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        out none
+    }
+
+    skill symbol_called(room, name, receiver, args) {
+        (((name == "Symbol") ○○ (name == "Symbol.for")) == yes) {
+            out symbol_described(room, args, name)
+        }
+        (name == "Symbol.keyFor") {
+            @given = kinds.argument_at(args, 0)
+            ((given.kind == datum.Kind.SYMBOL) == no) {
+                problem = "Symbol.keyFor: не символ"
+                out error.TypeError
+            }
+            @inner = room.slots_of(given.handle)
+            @from_registry = group.get(inner, 1)
+            (from_registry.truth == yes) {
+                out kinds.copied(group.get(inner, 0))
+            }
+            out kinds.undefined_of()
+        }
+        @own = kept_symbol(room, receiver)
+        @description = group.get(room.slots_of(own.handle), 0)
+        (name == "Symbol.prototype.description") {
+            out kinds.copied(description)
+        }
+        (name == "Symbol.prototype.toString") {
+            @shown = weaving.woven("")
+            (description.kind == datum.Kind.STRING) {
+                shown = description.words
+            }
+            @opened = weaving.concatenated(weaving.woven("Symbol("), shown)
+            out kinds.words_of(weaving.concatenated(opened, weaving.woven(")")))
+        }
+        out own
+    }
+}

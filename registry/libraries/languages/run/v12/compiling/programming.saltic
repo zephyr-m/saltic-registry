@@ -16,7 +16,8 @@
 --     функции, инструкции;
 --     functions_in(code, items) — тела всех функций внутри; body_of(tree) ->
 --     номер тела (имена var — blocks.hoisted); defaults_put(code, fallbacks) — пролог значений
---     параметров по умолчанию (аргумент undefined — вычислить); directed(items) -> yes,
+--     параметров по умолчанию (аргумент undefined — вычислить) и параметров-образцов (ES2015
+--     §14.1.19: аргумент — в скрытом «%paramN», имена образца — var тела); directed(items) -> yes,
 --     если "use strict"; params_checked(body, tree) — BadSyntax; reason() -> причина;
 --     eval_compiled(tree, offset, strict) -> тело eval (номера тел — с offset, base)
 
@@ -156,14 +157,24 @@ Programming = Box {
         @fallbacks = []
         drum (params.items) {
             @param = group.get(params.items, beat)
+            (param.kind == "destructure") {
+                param.text = "%param{beat}"
+            }
             body.params = group.add(body.params, weaving.woven(param.text))
             (param.kind == "rest") {
                 body.rest = yes
                 counting = no
             }
-            (group.count(param.items) > 0) {
-                fallbacks = group.add(fallbacks, param)
+            @patterned = (param.kind == "destructure")
+            @defaulted = (group.count(param.items) > 0)
+            (patterned == yes) {
+                defaulted = (group.count(param.items) > 1)
+            }
+            (defaulted == yes) {
                 counting = no
+            }
+            (((defaulted == yes) ○○ (patterned == yes)) == yes) {
+                fallbacks = group.add(fallbacks, param)
             }
             (counting == yes) {
                 arity = arity + 1
@@ -212,16 +223,30 @@ Programming = Box {
         @forms = rules.forms
         drum (fallbacks) {
             @param = group.get(fallbacks, beat)
-            @param_name = weaving.woven(param.text)
-            @slot = code.named(param_name)
-            code.emitted(opcode.Op.LOAD, slot, 0)
-            code.emitted(opcode.Op.UNDEFINED, 0, 0)
-            code.emitted(opcode.Op.STRICT_EQUAL, 0, 0)
-            @skip = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
-            forms.compiled(code, group.get(param.items, 0))
-            code.emitted(opcode.Op.STORE, slot, 0)
-            code.emitted(opcode.Op.POP, 0, 0)
-            code.patched(skip, code.here())
+            @patterned = (param.kind == "destructure")
+            @fallback_at = 0
+            (patterned == yes) {
+                fallback_at = 1
+            }
+            @slot = code.named(weaving.woven(param.text))
+            (group.count(param.items) > fallback_at) {
+                code.emitted(opcode.Op.LOAD, slot, 0)
+                code.emitted(opcode.Op.UNDEFINED, 0, 0)
+                code.emitted(opcode.Op.STRICT_EQUAL, 0, 0)
+                @skip = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
+                forms.compiled(code, group.get(param.items, fallback_at))
+                code.emitted(opcode.Op.STORE, slot, 0)
+                code.emitted(opcode.Op.POP, 0, 0)
+                code.patched(skip, code.here())
+            }
+            (patterned == yes) {
+                @names = param.bound_names()
+                drum (names) {
+                    code.emitted(opcode.Op.DECLARE, code.named(weaving.woven(group.get(names, beat))), 0)
+                }
+                code.emitted(opcode.Op.LOAD, slot, 0)
+                rules.pattern_declared(code, group.get(param.items, 0))
+            }
         }
         out none
     }
@@ -246,17 +271,29 @@ Programming = Box {
         }
         @seen = []
         @names = group.add([], tree.text)
+        @declared = []
         drum (params.items) {
             @param = group.get(params.items, beat)
-            @repeated = group.contains(seen, param.text)
+            pick {
+                (param.kind == "destructure") {
+                    declared = group.concat(declared, param.bound_names())
+                }
+                {
+                    declared = group.add(declared, param.text)
+                }
+            }
+        }
+        drum (declared) {
+            @param_name = group.get(declared, beat)
+            @repeated = group.contains(seen, param_name)
             (((repeated == yes) ○ (body.strict == yes)) == yes) {
-                out rules.syntax_said("строгий режим: параметр {param.text} дважды")
+                out rules.syntax_said("строгий режим: параметр {param_name} дважды")
             }
             (repeated == yes) {
-                out rules.syntax_said("параметр {param.text} дважды: у стрелки и непростых параметров — нельзя")
+                out rules.syntax_said("параметр {param_name} дважды: у стрелки и непростых параметров — нельзя")
             }
-            seen = group.add(seen, param.text)
-            names = group.add(names, param.text)
+            seen = group.add(seen, param_name)
+            names = group.add(names, param_name)
         }
         (body.strict == no) {
             out none

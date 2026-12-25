@@ -7,13 +7,15 @@
 -- defineProperties, create, getPrototypeOf, getOwnPropertyNames, keys и
 -- getOwnPropertyDescriptor (§8.12.9: данные и get / set, writable,
 -- enumerable, configurable; у неизменяемого — TypeError); preventExtensions, seal,
--- freeze, isExtensible, isSealed, isFrozen — ребёнок integrity. Нет ещё:
+-- freeze, isExtensible, isSealed, isFrozen — ребёнок integrity. ES2015: ключ-символ (datum.key_from),
+-- getOwnPropertySymbols (§19.1.2.8), «[object Symbol]»; names и keys символов не видят. Нет ещё:
 -- toLocaleString.
 --
 -- Objects { kinds, weaving, js, problem, guard } — datum.Values, strand.Strands,
 --     numeric.Numbers, причина отказа, integrity.Integrity
 --     object_called(room, name, receiver, args, shape, array_shape) -> datum.Value;
 --         TypeError, незнакомое имя — Unsupported (shape — Object.prototype)
+--     object_founded(room, global, shape, functions) -> Object (MAKER_NAMES — его методы)
 -- Внутри: object_defined(room, args) / descriptor_made(room, args, shape); flag(room, h,
 --     name, now) -> поле-булево описания или now; same_kept(a, b) -> SameValue;
 --     key_of(v) -> ключ; own_tested / prototype_tested — проверки прототипа;
@@ -26,7 +28,9 @@ use matter.datum
 use matter.strand
 use matter.numeric
 use builtins.array.arraylike
-use builtins.object.integrity
+use builtins.fundamental.object.integrity
+
+MAKER_NAMES = ["defineProperty", "defineProperties", "getOwnPropertyDescriptor", "getOwnPropertyNames", "getOwnPropertySymbols", "getPrototypeOf", "keys", "create", "preventExtensions", "isExtensible", "seal", "isSealed", "freeze", "isFrozen"]
 
 Objects = Box {
     kinds = datum.Values {},
@@ -34,6 +38,15 @@ Objects = Box {
     js = numeric.Numbers {},
     problem = "",
     guard = Integrity {}
+
+    skill object_founded(room, global, shape, functions) {
+        functions.planted_each(room, shape, "Object.prototype.", ["valueOf", "toString"])
+        @maker = functions.native_planted(room, global, "Object", "Object")
+        functions.maker_linked(room, maker, shape)
+        functions.planted_each(room, shape, "Object.prototype.", ["hasOwnProperty", "propertyIsEnumerable", "isPrototypeOf"])
+        functions.planted_each(room, maker, "Object.", MAKER_NAMES)
+        out maker
+    }
 
     skill same_kept(a, b) {
         (((a.kind == datum.Kind.NUMBER) ○ (b.kind == datum.Kind.NUMBER)) == yes) {
@@ -73,6 +86,9 @@ Objects = Box {
                 }
                 (receiver.kind == datum.Kind.STRING) {
                     kind = "String"
+                }
+                (receiver.kind == datum.Kind.SYMBOL) {
+                    kind = "Symbol"
                 }
                 (receiver.kind == datum.Kind.OBJECT) {
                     ((room.callable_of(receiver.handle) == -1) == no) {
@@ -120,10 +136,13 @@ Objects = Box {
             out kinds.handle_of(parent)
         }
         (name == "Object.getOwnPropertyNames") {
-            out keys_listed(room, args, array_shape, no)
+            out keys_listed(room, args, array_shape, "names")
         }
         (name == "Object.keys") {
-            out keys_listed(room, args, array_shape, yes)
+            out keys_listed(room, args, array_shape, "keys")
+        }
+        (name == "Object.getOwnPropertySymbols") {
+            out keys_listed(room, args, array_shape, "symbols")
         }
         (name == "Object.create") {
             out object_created(room, args)
@@ -149,7 +168,7 @@ Objects = Box {
             problem = "ключ — объект: его ToString здесь ещё не сделан"
             out error.Unsupported
         }
-        out kinds.as_words(v)
+        out kinds.key_from(v)
     }
 
     skill own_tested(room, receiver, args, shown_only) {
@@ -196,23 +215,32 @@ Objects = Box {
         out kinds.truth_of(no)
     }
 
-    skill keys_listed(room, args, array_shape, shown_only) {
+    skill keys_listed(room, args, array_shape, which) {
         @o = kinds.argument_at(args, 0)
         ((o.kind == datum.Kind.OBJECT) == no) {
             problem = "список ключей: не объект"
             out error.TypeError
         }
         @keys = room.own_keys(o.handle)
-        (shown_only == yes) {
+        (which == "keys") {
             keys = room.shown_keys(o.handle)
         }
+        @symbolic = (which == "symbols")
         @like = ArrayLike {}
         @made = like.array_made(room, array_shape)
+        @count = 0
         drum (keys) {
             @key = group.get(keys, beat)
-            room.put(made, like.slot_key(beat), kinds.words_of(key))
+            (kinds.keyed_symbol(key) == symbolic) {
+                @item = kinds.words_of(key)
+                (symbolic == yes) {
+                    item = kinds.key_symbol(key)
+                }
+                room.put(made, like.slot_key(count), item)
+                count = count + 1
+            }
         }
-        like.span_put(room, made, group.count(keys))
+        like.span_put(room, made, count)
         out kinds.handle_of(made)
     }
 
@@ -284,7 +312,7 @@ Objects = Box {
             problem = "defineProperty: нужен объект и описание-объект"
             out error.TypeError
         }
-        @key = kinds.as_words(kinds.argument_at(args, 1))
+        @key = key_of(kinds.argument_at(args, 1))
         @d = desc.handle
         @wants_get = room.reaches(d, weaving.woven("get"))
         @wants_set = room.reaches(d, weaving.woven("set"))
@@ -373,7 +401,7 @@ Objects = Box {
             problem = "getOwnPropertyDescriptor: не объект"
             out error.TypeError
         }
-        @key = kinds.as_words(kinds.argument_at(args, 1))
+        @key = key_of(kinds.argument_at(args, 1))
         @h = o.handle
         (room.has_own(h, key) == no) {
             out kinds.undefined_of()

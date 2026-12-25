@@ -1,26 +1,63 @@
 -- stepping — тихие команды машины V12 (ребёнок runner, разгрузка 05.12.2026):
 -- те, что не зовут JS и не падают — стек, переходы, замыкание, this, ловушки
 -- try, окружения catch и with-имени, блока ES2015 (BLOCK_ENTER, LEXICAL, LEXICAL_INIT,
--- BLOCK_RENEW, VAR_STORE — names.lexicals), имя безымянной функции (NAME_SET), ключи for-in, typeof значения. Машину не
+-- BLOCK_RENEW, VAR_STORE — names.lexicals), имя безымянной функции (NAME_SET), ключи for-in, typeof значения,
+-- APPEND (элемент в конец массива-литерала: spread, ES2015 §12.2.5). Машину не
 -- держит: регистры, комнату и соседей получает параметрами; команды, которые
 -- зовут JS (get / set, ToPrimitive, вызовы) или падают, — у runner.
 --
--- Stepping { kinds, ops, weaving } — datum.Values, operating.Operating,
---     strand.Strands
+-- Stepping { kinds, ops, weaving, js } — datum.Values, operating.Operating,
+--     strand.Strands, numeric.Numbers
 --     carried(regs, room, names, calls, code_now, step, shapes) -> yes, если
 --         команда тихая и сделана, no — делает runner; shapes —
 --         [Object.prototype, Function.prototype, Array.prototype]
+--     arguments_taken(regs, room, step) -> аргументы CALL / NEW со стека (у CALL_SPREAD и
+--         NEW_SPREAD — из массива на вершине); appended(room, target, v, hole) — APPEND
 
 use core.group
 use compiling.opcode
 use matter.datum
 use matter.strand
 use machine.operating
+use matter.numeric
 
 Stepping = Box {
     kinds = datum.Values {},
     ops = Operating {},
-    weaving = strand.Strands {}
+    weaving = strand.Strands {},
+    js = numeric.Numbers {}
+
+    skill appended(room, target, v, hole) {
+        @length_key = weaving.woven("length")
+        @size = room.own(target.handle, length_key)
+        @figure = size.figure
+        @count = figure.whole
+        pick {
+            (hole == yes) {
+                room.put(target.handle, length_key, kinds.figure_of(js.small(count + 1)))
+            }
+            {
+                room.put(target.handle, weaving.phrased(js.small(count)), v)
+            }
+        }
+        out none
+    }
+
+    skill arguments_taken(regs, room, step) {
+        @spread = ((step.op == opcode.Op.CALL_SPREAD) ○○ (step.op == opcode.Op.NEW_SPREAD))
+        (spread == no) {
+            out regs.gathered(step.a)
+        }
+        @listed = regs.unstacked()
+        @size = room.own(listed.handle, weaving.woven("length"))
+        @figure = size.figure
+        @args = []
+        drum (figure.whole) {
+            args = group.add(args, room.own(listed.handle, weaving.phrased(js.small(beat))))
+        }
+        out args
+    }
+
 
     skill carried(regs, room, names, calls, code_now, step, shapes) {
         @op = step.op
@@ -43,6 +80,14 @@ Stepping = Box {
             }
             (op == opcode.Op.DECLARE) {
                 names.name_declared(room, regs.scope, code_now.name_at(step.a))
+            }
+            (op == opcode.Op.APPEND) {
+                @item = kinds.undefined_of()
+                (step.b == 0) {
+                    item = regs.unstacked()
+                }
+                @hole = (step.b == 1)
+                appended(room, regs.peeked(0), item, hole)
             }
             (op == opcode.Op.KEYS) {
                 regs.stacked(names.listed(room, regs.unstacked(), group.get(shapes, 2)))

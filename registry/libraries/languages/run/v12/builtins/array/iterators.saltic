@@ -1,0 +1,132 @@
+-- iterators — итераторы массива V12 (ES2015 §22.1.5, §25.1.2): %IteratorPrototype%
+-- ([Symbol.iterator]() — сам this), %ArrayIteratorPrototype% (next, [Symbol.toStringTag]
+-- «Array Iterator»), Array.prototype.values (он же [Symbol.iterator] и arguments[Symbol.iterator]),
+-- keys, entries. Итератор — объект комнаты: слоты — что обходим (undefined — кончился),
+-- номер, вид ("values", "keys", "entries"); next читает length заново на каждом шаге
+-- (§22.1.5.2.1; геттер length и элементов — пока нет: элемент берётся как данные, как у
+-- методов массива). Итог шага — { value, done } (CreateIterResultObject, §7.4.7) — его
+-- берёт и итератор строки (step_result).
+--
+-- ArrayIterators { kinds, weaving, js, problem, like, base, shape, iterator_shape, array_shape }
+--     iterator_founded(room, base, array_made, functions, symbols) — прототипы итераторов и
+--         методы массива (base — Object.prototype; symbols — symbol.Symbols)
+--     iterator_named(name) -> yes, если имя — этого модуля
+--     iterator_called(room, name, receiver) -> итог; TypeError
+--     step_result(room, value, done) -> номер объекта { value, done }
+--     values_maker — Array.prototype.values (для arguments)
+-- Внутри: array_stepped(room, h) -> итог next; entry_made(room, index, value) -> [index, value]
+-- NAMES — родные функции модуля
+
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+use builtins.array.arraylike
+
+NAMES = ["Array.prototype.values", "Array.prototype.keys", "Array.prototype.entries", "%ArrayIteratorPrototype%.next", "%IteratorPrototype%[Symbol.iterator]"]
+
+ArrayIterators = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    problem = "",
+    like = ArrayLike {},
+    base = -1,
+    shape = -1,
+    iterator_shape = -1,
+    array_shape = -1,
+    values_maker = -1
+
+    skill iterator_founded(room, prototype, array_made, functions, symbols) {
+        base = prototype
+        array_shape = array_made
+        @iterator_key = symbols.known_key(room, "iterator")
+        iterator_shape = room.created(base)
+        @own_iterator = functions.native_made(room, "%IteratorPrototype%[Symbol.iterator]")
+        room.put_hidden(iterator_shape, iterator_key, kinds.handle_of(own_iterator))
+        shape = room.created(iterator_shape)
+        functions.native_planted(room, shape, "next", "%ArrayIteratorPrototype%.next")
+        @tag_key = symbols.known_key(room, "toStringTag")
+        room.put(shape, tag_key, kinds.words_of(weaving.woven("Array Iterator")))
+        room.marked(shape, tag_key, no, no, yes)
+        functions.planted_each(room, array_shape, "Array.prototype.", ["keys", "entries"])
+        values_maker = functions.native_planted(room, array_shape, "values", "Array.prototype.values")
+        room.put_hidden(array_shape, iterator_key, kinds.handle_of(values_maker))
+        out none
+    }
+
+    skill iterator_named(name) {
+        out group.contains(NAMES, name)
+    }
+
+    skill step_result(room, value, done) {
+        @made = room.created(base)
+        room.put(made, weaving.woven("value"), value)
+        room.put(made, weaving.woven("done"), kinds.truth_of(done))
+        out made
+    }
+
+    skill entry_made(room, index, value) {
+        @made = like.array_made(room, array_shape)
+        room.put(made, like.slot_key(0), kinds.figure_of(js.small(index)))
+        room.put(made, like.slot_key(1), value)
+        like.span_put(room, made, 2)
+        out made
+    }
+
+    skill array_stepped(room, h) {
+        @inner = room.slots_of(h)
+        @iterated = group.get(inner, 0)
+        @finished = kinds.handle_of(step_result(room, kinds.undefined_of(), yes))
+        ((iterated.kind == datum.Kind.OBJECT) == no) {
+            out finished
+        }
+        @place = group.get(inner, 1)
+        @figure = place.figure
+        @index = figure.whole
+        @kind = group.get(inner, 2)
+        (index >= like.size_of(room, iterated.handle)) {
+            room.slots_put(h, [kinds.undefined_of(), place, kind])
+            out finished
+        }
+        room.slots_put(h, [iterated, kinds.figure_of(js.small(index + 1)), kind])
+        @item = like.item_at(room, iterated.handle, index)
+        @shown = weaving.unwoven(kind.words)
+        (shown == "keys") {
+            item = kinds.figure_of(js.small(index))
+        }
+        (shown == "entries") {
+            item = kinds.handle_of(entry_made(room, index, item))
+        }
+        out kinds.handle_of(step_result(room, item, no))
+    }
+
+    skill iterator_called(room, name, receiver) {
+        (name == "%IteratorPrototype%[Symbol.iterator]") {
+            out kinds.copied(receiver)
+        }
+        (name == "%ArrayIteratorPrototype%.next") {
+            @own = ((receiver.kind == datum.Kind.OBJECT) ○ (room.class_of(receiver.handle) == "Array Iterator"))
+            (own == no) {
+                problem = "%ArrayIteratorPrototype%.next: this — не итератор массива"
+                out error.TypeError
+            }
+            out array_stepped(room, receiver.handle)
+        }
+        ((receiver.kind == datum.Kind.OBJECT) == no) {
+            problem = "{name}: this — undefined или null"
+            out error.TypeError
+        }
+        @kind = "values"
+        (name == "Array.prototype.keys") {
+            kind = "keys"
+        }
+        (name == "Array.prototype.entries") {
+            kind = "entries"
+        }
+        @made = room.created(shape)
+        room.class_set(made, "Array Iterator")
+        room.slots_put(made, [kinds.copied(receiver), kinds.figure_of(js.small(0)), kinds.words_of(weaving.woven(kind))])
+        out kinds.handle_of(made)
+    }
+}

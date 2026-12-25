@@ -1,0 +1,197 @@
+-- iterating — протокол итераторов ES2015 (§7.4: GetIterator, IteratorStep, IteratorValue,
+-- IteratorClose) в коде V12 — командами машины, как BytecodeGenerator у V8: метод
+-- [Symbol.iterator] — GET по WELL_KNOWN 0, вызовы next и return — CALL, итог шага не объект —
+-- REQUIRE_OBJECT. Запись итератора (iterator, next, done; §7.4.1) — скрытые имена
+-- «%it…», «%next…», «%done…» с адресом открытия (в JS таких имён не бывает, у каждого места
+-- свои). Берут for-of (stating), spread (expressing) и образцы-массивы (stating.binding).
+--
+-- Iterating { weaving, kinds }
+--     iterator_opened(code) -> место p: значение со стека → запись итератора; next
+--         берётся один раз (§7.4.1)
+--     iterator_stepped(code, p) -> адрес прыжка «кончился» (на стеке там — итог шага, его
+--         снимает тот, кто вписывает адрес); иначе → значение шага
+--     iterator_taken(code, p) — → значение шага или undefined, если кончился (done
+--         запоминается: next после конца не зовётся; бросил next — тоже конец, §13.3.3.6)
+--     iterator_rest(code, p) — → массив оставшихся значений (элемент ...остаток)
+--     iterator_closed(code, p) — IteratorClose при обычном выходе: return(), если есть и
+--         итератор не кончился; итог не объект — TypeError
+--     iterator_spread(code) — (массив итерируемое → массив): все значения — в конец (APPEND);
+--     spread_in(items) -> yes, если среди элементов или аргументов есть ...spread
+--     iterator_abandoned(code, p) — при исключении (оно на стеке): return() без проверок,
+--         его ошибки глотаются, исходное исключение — дальше (THROW)
+-- Внутри: hidden(code, word, p) -> номер скрытого имени; key_put(code, text) — CONSTANT
+--     строки; called_back(code, p, word) — this и метод записи на стек; done_set(code, p, flag)
+
+use core.group
+use compiling.opcode
+use matter.datum
+use matter.strand
+
+Iterating = Box {
+    weaving = strand.Strands {},
+    kinds = datum.Values {}
+
+    skill spread_in(items) {
+        drum (items) {
+            @item = group.get(items, beat)
+            (item.kind == "spread") {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill iterator_spread(code) {
+        @p = iterator_opened(code)
+        @start = code.here()
+        @exit = iterator_stepped(code, p)
+        code.emitted(opcode.Op.APPEND, 0, 0)
+        code.emitted(opcode.Op.JUMP, start, 0)
+        code.patched(exit, code.here())
+        code.emitted(opcode.Op.POP, 0, 0)
+        out none
+    }
+
+    skill hidden(code, word, p) {
+        out code.named(weaving.woven("%{word}{p}"))
+    }
+
+    skill key_put(code, text) {
+        code.emitted(opcode.Op.CONSTANT, code.constant(kinds.words_of(weaving.woven(text))), 0)
+        out none
+    }
+
+    skill called_back(code, p, word) {
+        code.emitted(opcode.Op.LOAD, hidden(code, "it", p), 0)
+        (word == "next") {
+            code.emitted(opcode.Op.LOAD, hidden(code, "next", p), 0)
+            out none
+        }
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        key_put(code, word)
+        code.emitted(opcode.Op.GET, 0, 0)
+        out none
+    }
+
+    skill iterator_opened(code) {
+        @p = code.here()
+        code.emitted(opcode.Op.DECLARE, hidden(code, "it", p), 0)
+        code.emitted(opcode.Op.DECLARE, hidden(code, "next", p), 0)
+        code.emitted(opcode.Op.DECLARE, hidden(code, "done", p), 0)
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        code.emitted(opcode.Op.WELL_KNOWN, 0, 0)
+        code.emitted(opcode.Op.GET, 0, 0)
+        code.emitted(opcode.Op.CALL, 0, 0)
+        code.emitted(opcode.Op.REQUIRE_OBJECT, 0, 0)
+        code.emitted(opcode.Op.STORE, hidden(code, "it", p), 0)
+        key_put(code, "next")
+        code.emitted(opcode.Op.GET, 0, 0)
+        code.emitted(opcode.Op.STORE, hidden(code, "next", p), 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        code.emitted(opcode.Op.FALSE, 0, 0)
+        code.emitted(opcode.Op.STORE, hidden(code, "done", p), 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        out p
+    }
+
+    skill iterator_stepped(code, p) {
+        called_back(code, p, "next")
+        code.emitted(opcode.Op.CALL, 0, 0)
+        code.emitted(opcode.Op.REQUIRE_OBJECT, 0, 0)
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        key_put(code, "done")
+        code.emitted(opcode.Op.GET, 0, 0)
+        @exit = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+        key_put(code, "value")
+        code.emitted(opcode.Op.GET, 0, 0)
+        out exit
+    }
+
+    skill done_set(code, p, flag) {
+        @op = opcode.Op.FALSE
+        (flag == yes) {
+            op = opcode.Op.TRUE
+        }
+        code.emitted(op, 0, 0)
+        code.emitted(opcode.Op.STORE, hidden(code, "done", p), 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        out none
+    }
+
+    skill iterator_taken(code, p) {
+        code.emitted(opcode.Op.LOAD, hidden(code, "done", p), 0)
+        @spent = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+        done_set(code, p, yes)
+        @exit = iterator_stepped(code, p)
+        done_set(code, p, no)
+        @over = code.emitted(opcode.Op.JUMP, 0, 0)
+        code.patched(exit, code.here())
+        code.emitted(opcode.Op.POP, 0, 0)
+        code.patched(spent, code.here())
+        code.emitted(opcode.Op.UNDEFINED, 0, 0)
+        code.patched(over, code.here())
+        out none
+    }
+
+    skill iterator_rest(code, p) {
+        code.emitted(opcode.Op.OBJECT, 0, 1)
+        @start = code.here()
+        code.emitted(opcode.Op.LOAD, hidden(code, "done", p), 0)
+        @spent = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+        done_set(code, p, yes)
+        @exit = iterator_stepped(code, p)
+        code.emitted(opcode.Op.APPEND, 0, 0)
+        done_set(code, p, no)
+        code.emitted(opcode.Op.JUMP, start, 0)
+        code.patched(exit, code.here())
+        code.emitted(opcode.Op.POP, 0, 0)
+        code.patched(spent, code.here())
+        out none
+    }
+
+    skill iterator_closed(code, p) {
+        code.emitted(opcode.Op.LOAD, hidden(code, "done", p), 0)
+        @spent = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+        called_back(code, p, "return")
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        code.emitted(opcode.Op.NULL, 0, 0)
+        code.emitted(opcode.Op.EQUAL, 0, 0)
+        @absent = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+        code.emitted(opcode.Op.CALL, 0, 0)
+        code.emitted(opcode.Op.REQUIRE_OBJECT, 0, 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        @over = code.emitted(opcode.Op.JUMP, 0, 0)
+        code.patched(absent, code.here())
+        code.emitted(opcode.Op.POP, 0, 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        code.patched(spent, code.here())
+        code.patched(over, code.here())
+        out none
+    }
+
+    skill iterator_abandoned(code, p) {
+        code.emitted(opcode.Op.LOAD, hidden(code, "done", p), 0)
+        @spent = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+        @swallow = code.emitted(opcode.Op.TRY_ENTER, 0, 0)
+        called_back(code, p, "return")
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        code.emitted(opcode.Op.NULL, 0, 0)
+        code.emitted(opcode.Op.EQUAL, 0, 0)
+        @absent = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+        code.emitted(opcode.Op.CALL, 0, 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        @called = code.emitted(opcode.Op.JUMP, 0, 0)
+        code.patched(absent, code.here())
+        code.emitted(opcode.Op.POP, 0, 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        code.patched(called, code.here())
+        code.emitted(opcode.Op.TRY_EXIT, 0, 0)
+        @over = code.emitted(opcode.Op.JUMP, 0, 0)
+        code.patched(swallow, code.here())
+        code.emitted(opcode.Op.POP, 0, 0)
+        code.patched(spent, code.here())
+        code.patched(over, code.here())
+        code.emitted(opcode.Op.THROW, 0, 0)
+        out none
+    }
+}

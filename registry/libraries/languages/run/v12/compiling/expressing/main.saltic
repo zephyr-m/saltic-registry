@@ -19,7 +19,9 @@
 --     аргументов;
 --     unary_of / update_of / assign_of /
 --     logical_of / chosen_of / listing / furnished / members_put / sequence_of /
---     called_of(code, tree); callee_text(callee) -> «f», «o.f», «(…).f», «o[…]» — в CALL (закон 4)
+--     called_of(code, tree) (вызываемое текстом — node.described, в CALL); arguments_put(code,
+--     items) -> yes, если со spread (тогда — массивом); spread_listed(code, items) — элементы в
+--     массив на стеке (APPEND, …spread — iterating.iterator_spread)
 
 use core.str
 use core.group
@@ -28,6 +30,7 @@ use compiling.bytecode
 use compiling.expressing.classes
 use compiling.expressing.literals
 use compiling.expressing.operators
+use compiling.iterating
 use matter.datum
 use matter.numeric
 use matter.strand
@@ -40,7 +43,8 @@ Expressing = Box {
     problem = "",
     literal_ops = literals.Literals {},
     class_maker = classes.Classes {},
-    operator_ops = operators.Operators {}
+    operator_ops = operators.Operators {},
+    iterators = Iterating {}
 
     skill child(tree, i) {
         out group.get(tree.items, i)
@@ -73,25 +77,13 @@ Expressing = Box {
 
     skill compiled(code, tree) {
         @kind = tree.kind
+        (literal_ops.leaf(kind) == yes) {
+            @leafed = literal_ops.leaf_compiled(code, tree, strict) rescue |err| {
+                out syntax_fault(literal_ops.problem)
+            }
+            out none
+        }
         pick {
-            (kind == "number") {
-                @numbered = literal_ops.number_compiled(code, tree, strict) rescue |err| {
-                    out syntax_fault(literal_ops.problem)
-                }
-                out none
-            }
-            (kind == "string") {
-                @stringed = literal_ops.string_compiled(code, tree, strict) rescue |err| {
-                    out syntax_fault(literal_ops.problem)
-                }
-                out none
-            }
-            (kind == "regex") {
-                @patterned = literal_ops.regex_compiled(code, tree) rescue |err| {
-                    out syntax_fault(literal_ops.problem)
-                }
-                out none
-            }
             (kind == "template_object") {
                 @pieces = literal_ops.template_pieces(tree)
                 listing(code, group.get(pieces, 0))
@@ -123,15 +115,6 @@ Expressing = Box {
             (kind == "name") {
                 code.emitted(opcode.Op.LOAD, name_in(code, tree.text), 0)
                 out none
-            }
-            (kind == "null") {
-                out simple(code, opcode.Op.NULL)
-            }
-            (kind == "true") {
-                out simple(code, opcode.Op.TRUE)
-            }
-            (kind == "false") {
-                out simple(code, opcode.Op.FALSE)
             }
             (kind == "member") {
                 compiled(code, child(tree, 0))
@@ -200,10 +183,11 @@ Expressing = Box {
             (kind == "new") {
                 compiled(code, child(tree, 0))
                 @count = group.count(tree.items) - 1
-                drum (count) {
-                    compiled(code, child(tree, beat + 1))
+                @making = opcode.Op.NEW
+                (arguments_put(code, group.slice(tree.items, 1, count + 1)) == yes) {
+                    making = opcode.Op.NEW_SPREAD
                 }
-                code.emitted(opcode.Op.NEW, count, 0)
+                code.emitted(making, count, 0)
                 out none
             }
         }
@@ -245,42 +229,22 @@ Expressing = Box {
             }
         }
         @count = group.count(tree.items) - 1
-        drum (count) {
-            compiled(code, child(tree, beat + 1))
-        }
+        @spread = arguments_put(code, group.slice(tree.items, 1, count + 1))
         (((callee.kind == "name") ○ (callee.text == "eval")) == yes) {
             simple(code, opcode.Op.EVAL_MARK)
         }
-        @described = callee_text(callee)
+        @described = callee.described()
         @label = 0
         (str.bytes(described) > 0) {
             @spelled = weaving.woven(described)
             label = code.named(spelled) + 1
         }
-        code.emitted(opcode.Op.CALL, count, label)
+        @calling = opcode.Op.CALL
+        (spread == yes) {
+            calling = opcode.Op.CALL_SPREAD
+        }
+        code.emitted(calling, count, label)
         out none
-    }
-
-    skill callee_text(callee) {
-        (callee.kind == "name") {
-            out callee.text
-        }
-        @known = ((callee.kind == "member") ○○ (callee.kind == "index"))
-        (known == no) {
-            out ""
-        }
-        @base = child(callee, 0)
-        @head = "(…)"
-        (base.kind == "name") {
-            head = base.text
-        }
-        (base.kind == "this") {
-            head = "this"
-        }
-        (callee.kind == "member") {
-            out "{head}.{callee.text}"
-        }
-        out "{head}[…]"
     }
 
     skill logical_of(code, tree) {
@@ -402,6 +366,10 @@ Expressing = Box {
 
     skill assign_of(code, tree) {
         @target = child(tree, 0)
+        (target.kind == "array") {
+            problem = "не сделано: образец [ ] = … внутри выражения (только инструкцией и в for-of)"
+            out error.Unsupported
+        }
         @value = child(tree, 1)
         @plain = (tree.text == "=")
         @op = opcode.Op.ADD
@@ -462,8 +430,43 @@ Expressing = Box {
         out none
     }
 
+    skill spread_listed(code, items) {
+        drum (items) {
+            @item = group.get(items, beat)
+            pick {
+                (item.kind == "hole") {
+                    code.emitted(opcode.Op.APPEND, 0, 1)
+                }
+                (item.kind == "spread") {
+                    compiled(code, child(item, 0))
+                    iterators.iterator_spread(code)
+                }
+                {
+                    compiled(code, item)
+                    code.emitted(opcode.Op.APPEND, 0, 0)
+                }
+            }
+        }
+        out none
+    }
+
+    skill arguments_put(code, items) {
+        (iterators.spread_in(items) == yes) {
+            code.emitted(opcode.Op.OBJECT, 0, 1)
+            spread_listed(code, items)
+            out yes
+        }
+        drum (items) {
+            compiled(code, group.get(items, beat))
+        }
+        out no
+    }
+
     skill listing(code, tree) {
         code.emitted(opcode.Op.OBJECT, 0, 1)
+        (iterators.spread_in(tree.items) == yes) {
+            out spread_listed(code, tree.items)
+        }
         drum (tree.items) {
             @item = child(tree, beat)
             ((item.kind == "hole") == no) {

@@ -3,13 +3,15 @@
 -- --depth 1 tc39/test262). Обходит папку тестов, каждый *.js (кроме
 -- *_FIXTURE.js) гоняет отдельным процессом single (timeout LIMIT секунд) и
 -- считает по группам — две первые папки под test/ (built-ins/Array,
--- language/expressions): PASS, FAIL, SKIP (не ES5), TIMEOUT. Ход — строкой
+-- language/expressions): PASS, FAIL, SKIP (features не поддержаны), TIMEOUT; итог — двумя
+-- числами: ES5 (тесты без features, для сравнения с прошлым) и ES5 + поддержанное. Ход — строкой
 -- каждые STEP тестов; провалы — в файл FAILED (путь и причина), итог — на экран.
 --
 -- program(root, folder, single) — root — папка test262, folder — что гонять
 --     (test, test/built-ins/Array…), single — собранный conformance/single
 -- Tally — хозяин: walked(folder) -> файлы тестов; group_of(path) -> группа;
---     counted(group, kind) — плюс один; shown() — таблица групп
+--     counted(group, kind, featured) — плюс один (featured — у теста есть features); shown()
+--     — таблица групп и два итога
 -- LIMIT — секунд на тест; STEP — как часто печатать ход; FAILED — список провалов
 
 use io
@@ -17,6 +19,7 @@ use io.file
 use core.str
 use core.group
 use core.process
+use conformance.meta
 
 LIMIT = "10"
 STEP = 250
@@ -65,7 +68,7 @@ Tally = Box {
         out "{first}/{second}"
     }
 
-    skill counted(name, kind) {
+    skill counted(name, kind, featured) {
         @at = -1
         drum (groups) {
             (group.get(groups, beat) == name) {
@@ -74,7 +77,7 @@ Tally = Box {
         }
         (at < 0) {
             groups = group.add(groups, name)
-            rows = group.add(rows, [0, 0, 0, 0])
+            rows = group.add(rows, [0, 0, 0, 0, 0, 0])
             at = group.count(groups) - 1
         }
         @row = group.get(rows, at)
@@ -89,13 +92,20 @@ Tally = Box {
             slot = 3
         }
         row = group.replaced(row, slot, group.get(row, slot) + 1)
+        @plain = (((featured == no) ○ ((kind == "SKIP") == no)) == yes)
+        (plain == yes) {
+            row = group.replaced(row, 5, group.get(row, 5) + 1)
+        }
+        (((plain == yes) ○ (kind == "PASS")) == yes) {
+            row = group.replaced(row, 4, group.get(row, 4) + 1)
+        }
         rows = group.replaced(rows, at, row)
         out none
     }
 
     skill shown() {
-        @totals = [0, 0, 0, 0]
-        io.show("группа · прошло · упало · не ES5 · завис · % из ES5")
+        @totals = [0, 0, 0, 0, 0, 0]
+        io.show("группа · прошло · упало · пропущено · завис · % из прогнанных")
         drum (groups) {
             @row = group.get(rows, beat)
             @name = group.get(groups, beat)
@@ -109,7 +119,7 @@ Tally = Box {
                 share = passed * 100 / tried
             }
             io.show("{name} · {passed} · {failed} · {skipped} · {hung} · {share}%")
-            drum (4) {
+            drum (6) {
                 totals = group.replaced(totals, beat, group.get(totals, beat) + group.get(row, beat))
             }
         }
@@ -120,7 +130,14 @@ Tally = Box {
         (all_tried > 0) {
             all_share = all_passed * 100 / all_tried
         }
-        io.show("ИТОГО: прошло {all_passed} из {all_tried} тестов ES5 ({all_share}%), не ES5 — {all_skipped}")
+        @plain_passed = group.get(totals, 4)
+        @plain_tried = group.get(totals, 5)
+        @plain_share = 0
+        (plain_tried > 0) {
+            plain_share = plain_passed * 100 / plain_tried
+        }
+        io.show("ИТОГО ES5 (без features): прошло {plain_passed} из {plain_tried} ({plain_share}%)")
+        io.show("ИТОГО ES5 + поддержанное (meta.SUPPORTED): прошло {all_passed} из {all_tried} ({all_share}%), пропущено — {all_skipped}")
         out none
     }
 }
@@ -156,7 +173,12 @@ program(root, folder, single) {
             }
             failures = group.add(failures, "{path} — {why}")
         }
-        tally.counted(tally.group_of(path), kind)
+        @card = Meta {}
+        @text = file.read(path) rescue |err| {
+            ""
+        }
+        card.meta_read(text)
+        tally.counted(tally.group_of(path), kind, card.featured())
         @number = beat + 1
         ((number % STEP) == 0) {
             io.show("test262: {number} из {total}")

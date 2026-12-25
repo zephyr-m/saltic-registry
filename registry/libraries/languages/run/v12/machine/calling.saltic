@@ -12,8 +12,9 @@
 -- Handler { pc, top, depth, body, scope, this_value } — ловушка try: куда
 --     прыгнуть и что вернуть (вершина стека, число кадров, тело, окружение)
 -- Entry { body, scope, this_value } — куда войти: тело, новое окружение, this
--- Calling { kinds, weaving, js, problem } — datum.Values, strand.Strands,
---     numeric.Numbers, причина последнего отказа
+-- Calling { kinds, weaving, js, problem, array_shape, iterator_key, values_maker } — datum.Values,
+--     strand.Strands, numeric.Numbers, причина отказа; Array.prototype, ключ Symbol.iterator,
+--     Array.prototype.values (их ставит машина при запуске)
 --     kind_name(room, v) -> typeof («function» у функции)
 --     closure_made(room, plan, index, scope, base, maker_shape, this_value) -> функция с телом
 --         (у стрелки — this_value в слоте LEXICAL_THIS, у стрелки и метода — без prototype и с
@@ -21,10 +22,10 @@
 --         (прототип — maker_shape, Function.prototype)
 --         index (prototype — объект с прототипом base, Object.prototype;
 --         prototype, constructor и length — неперечисляемые)
---     entered(room, plan, callee, receiver, args, global, base) -> Entry: параметры,
---         arguments (прототип base), имя функции-выражения, this (undefined и null →
---         глобальный объект, у строгой функции — как есть);
---         не функция — TypeError
+--     entered(room, plan, callee, receiver, args, global, base) -> Entry: параметры, arguments
+--         (прототип base; [Symbol.iterator] — values_maker, ES2015 §9.4.4.7), остаток ...name —
+--         массив, имя функции-выражения, this (undefined и null → глобальный объект, у строгой
+--         функции — как есть); не функция — TypeError
 --     descends(room, subject, maker) -> yes/no — instanceof; TypeError
 --     instance_made(room, callee, base) -> объект для new (прототип — prototype
 --         функции, иначе base)
@@ -34,6 +35,7 @@ use core.group
 use matter.datum
 use matter.strand
 use matter.numeric
+use machine.scoping
 
 LEXICAL_THIS = "%this"
 NOT_CONSTRUCTOR = "%not_constructor"
@@ -67,7 +69,10 @@ Calling = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
     js = numeric.Numbers {},
-    problem = ""
+    problem = "",
+    array_shape = -1,
+    iterator_key = Strand {},
+    values_maker = -1
 
     skill kind_name(room, v) {
         ((v.kind == datum.Kind.OBJECT) ○ ((room.callable_of(v.handle) == -1) == no)) {
@@ -117,6 +122,9 @@ Calling = Box {
             room.put(listing, weaving.phrased(js.small(beat)), group.get(args, beat))
         }
         room.put_hidden(listing, weaving.woven("length"), kinds.figure_of(js.small(group.count(args))))
+        (values_maker >= 0) {
+            room.put_hidden(listing, iterator_key, kinds.handle_of(values_maker))
+        }
         (shape.arrow == no) {
             room.put(scope, weaving.woven("arguments"), kinds.handle_of(listing))
         }
@@ -125,7 +133,27 @@ Calling = Box {
             (beat < group.count(args)) {
                 value = group.get(args, beat)
             }
-            room.put(scope, group.get(shape.params, beat), value)
+            @param_name = group.get(shape.params, beat)
+            pick {
+                (weaving.unit_at(param_name, 0) == scoping.ENGINE_MARK) {
+                    room.engine_put(scope, param_name, value)
+                }
+                {
+                    room.put(scope, param_name, value)
+                }
+            }
+        }
+        (shape.rest == yes) {
+            @leftover = room.created(array_shape)
+            room.arrayed(leftover)
+            @fixed = group.count(shape.params) - 1
+            @kept = 0
+            drum (group.count(args) - fixed) {
+                room.put(leftover, weaving.phrased(js.small(beat)), group.get(args, fixed + beat))
+                kept = beat + 1
+            }
+            room.put(leftover, weaving.woven("length"), kinds.figure_of(js.small(kept)))
+            room.put(scope, group.get(shape.params, fixed), kinds.handle_of(leftover))
         }
         (((str.bytes(shape.label) > 0) ○ (room.has_own(scope, weaving.woven(shape.label)) == no)) == yes) {
             room.put(scope, weaving.woven(shape.label), callee)

@@ -1,24 +1,22 @@
 -- builtins — встроенные объекты V12 (шаг 10; решение автора 05.12.2026: только
 -- на Saltic, без JS внутри движка). Родная функция — объект комнаты с
--- callable = -2 и именем в Room.builtin; это имя ведёт к модулю: object —
--- Object и Object.prototype, errors — ошибки как объекты JS, function —
--- Function.prototype, array (+ arraylike, array_walks, array_sort) — Array и
--- все методы ES5, string (+ string_methods) — String, number (+ boolean,
--- number_text, globals) — Number, Boolean, isNaN и parse*, string (+ uri) — и функции URI,
--- number (+ math) — Math, errors — Error и шесть родных, json (+ writing) — JSON, date (+ calendar,
--- text, parsing, methods) — Date. Глобальный eval
--- — родной, исполняет машина (runner.eval_run).
+-- callable = -2 и именем в Room.builtin; это имя ведёт к модулю. fundamental (ECMA-262 §19,
+-- Fundamental Objects): object — Object, errors — ошибки как объекты JS, function —
+-- Function.prototype и посадка родных функций, symbol — Symbol (ES2015); array (+ arraylike, array_walks, array_sort,
+-- spanning, iterators — итераторы массива и %IteratorPrototype%, ES2015) — Array, string
+-- (+ string_methods, uri, regexp, string_iterator) — String, URI, RegExp, number (+ boolean,
+-- number_text, globals, math) — Number, Boolean, isNaN и parse*, Math, json (+ writing) —
+-- JSON, date — Date. Каждый объект садит себя сам (*_founded по
+-- объектам); глобальный eval — родной, исполняет машина (runner.eval_run).
 --
--- Builtins { kinds, weaving, js, problem, shape, objects, failures } —
---     datum.Values, strand.Strands, numeric.Numbers, причина отказа,
---     Object.prototype, модули object и errors
+-- Builtins { kinds, weaving, js, problem, shape, …модули…, *_shape } — прототипы простых
+--     и объектов (string, number, boolean, symbol, function, array, date)
 --     founded(room, global) -> Object.prototype: глобальные undefined, NaN,
---         Infinity (только чтение, не перечисляются), Object с методами, eval
---     native_called(room, name, receiver, args) -> datum.Value; TypeError,
---         незнакомое имя — Unsupported
+--         Infinity (только чтение, не перечисляются) и все объекты по модулям
+--     native_called(room, callee, receiver, args, constructing) -> datum.Value; TypeError,
+--         незнакомое имя — Unsupported (Object.getPrototypeOf, keys и т. п. — ToObject, ES2015)
 --     error_made(room, err, reason) -> объект ошибки; uncaught_text(room, v);
---     object_boxed(room, v) -> обёртка простого (ToObject: строка, число, булево);
---     string_shape, number_shape, boolean_shape — прототипы простых (для scoping);
+--     object_boxed(room, v) -> обёртка простого (ToObject: строка, число, булево, символ);
 --     function_text(args) -> исходник для Function(…); протокол «позови и
 --     верни»: NeedsCall — asked_kind "call" (позвать asked_callee), "number",
 --     "string" или "primitive" (ToPrimitive с подсказкой Number) у asked_value;
@@ -26,17 +24,18 @@
 --     (стек waiting), итог — native_answer(); native_depth(), unwound_to(level);
 --     unbind(room, callee, args) -> yes у связанной: цель и аргументы — в unbound_*;
 --     constructs(name) -> yes, если родная функция — конструктор (MAKERS и ошибки)
--- Внутри: planted(room, holder, key, name) -> родная функция неперечисляемым
---     свойством holder; length — functions.native_length (не пишется, не виден, удаляется — как с ES2015)
+-- Внутри: протокол модуля — deferred(err, kind, module) (у модуля kind_out, callee_out,
+--     receiver_out, args_out, value_out, problem), value_asked(err, kind, module, receiver),
+--     pending_kept(err, module), answered(made), dropped_at(kind, wanted, module)
 
 use core.str
 use core.group
 use matter.datum
 use matter.strand
 use matter.numeric
-use builtins.object
-use builtins.errors
-use builtins.function
+use builtins.fundamental.object
+use builtins.fundamental.errors
+use builtins.fundamental.function
 use builtins.array
 use builtins.array.array_walks
 use builtins.array.array_sort
@@ -50,6 +49,9 @@ use builtins.number.math
 use builtins.json
 use builtins.date
 use builtins.string.regexp
+use builtins.fundamental.symbol
+use builtins.array.iterators
+use builtins.string.string_iterator
 
 MAKERS = [
     "RegExp",
@@ -85,6 +87,10 @@ Builtins = Box {
     calendars = date.Dates {},
     date_shape = -1,
     regexps = regexp.Regexps {},
+    symbols = symbol.Symbols {},
+    symbol_shape = -1,
+    iterations = iterators.ArrayIterators {},
+    string_steps = string_iterator.StringIterators {},
     number_shape = -1,
     boolean_shape = -1,
     string_shape = -1,
@@ -100,17 +106,6 @@ Builtins = Box {
     unbound_callee = datum.Value {},
     unbound_args = []
 
-    skill planted(room, holder, key, name) {
-        @made = room.created(function_shape)
-        room.made_native(made, name)
-        @arity = functions.native_length(name)
-        @length_key = weaving.woven("length")
-        room.put_hidden(made, length_key, kinds.figure_of(js.small(arity)))
-        room.marked(made, length_key, no, no, yes)
-        room.put_hidden(holder, weaving.woven(key), kinds.handle_of(made))
-        out made
-    }
-
     skill founded(room, global) {
         room.put(global, weaving.woven("undefined"), kinds.undefined_of())
         room.put(global, weaving.woven("NaN"), kinds.figure_of(js.nan()))
@@ -120,138 +115,25 @@ Builtins = Box {
             room.marked(global, weaving.woven(group.get(constants, beat)), no, no, no)
         }
         shape = room.created(-1)
-        function_shape = room.created(shape)
-        room.made_native(function_shape, "Function.prototype")
-        planted(room, function_shape, "call", "Function.prototype.call")
-        planted(room, function_shape, "apply", "Function.prototype.apply")
-        planted(room, function_shape, "bind", "Function.prototype.bind")
-        planted(room, function_shape, "toString", "Function.prototype.toString")
-        planted(room, shape, "valueOf", "Object.prototype.valueOf")
-        planted(room, shape, "toString", "Object.prototype.toString")
-        @maker = planted(room, global, "Object", "Object")
-        room.put_hidden(maker, weaving.woven("prototype"), kinds.handle_of(shape))
-        room.put_hidden(shape, weaving.woven("constructor"), kinds.handle_of(maker))
-        @shape_names = ["hasOwnProperty", "propertyIsEnumerable", "isPrototypeOf"]
-        drum (shape_names) {
-            @method = group.get(shape_names, beat)
-            planted(room, shape, method, "Object.prototype.{method}")
-        }
-        @maker_names = ["defineProperty", "defineProperties", "getOwnPropertyDescriptor", "getOwnPropertyNames", "getPrototypeOf", "keys", "create", "preventExtensions", "isExtensible", "seal", "isSealed", "freeze", "isFrozen"]
-        drum (maker_names) {
-            @method = group.get(maker_names, beat)
-            planted(room, maker, method, "Object.{method}")
-        }
-        array_shape = room.created(shape)
-        room.arrayed(array_shape)
-        @maker_array = planted(room, global, "Array", "Array")
-        room.put_hidden(maker_array, weaving.woven("prototype"), kinds.handle_of(array_shape))
-        room.put_hidden(array_shape, weaving.woven("constructor"), kinds.handle_of(maker_array))
-        planted(room, maker_array, "isArray", "Array.isArray")
-        @methods = ["push", "pop", "shift", "unshift", "slice", "splice", "concat", "reverse", "indexOf", "lastIndexOf", "join", "toString", "forEach", "map", "filter", "every", "some", "reduce", "reduceRight", "sort"]
-        drum (methods) {
-            @method = group.get(methods, beat)
-            planted(room, array_shape, method, "Array.prototype.{method}")
-        }
-        string_shape = room.created(shape)
-        room.class_set(string_shape, "String")
-        room.slots_put(string_shape, [kinds.words_of(weaving.woven(""))])
-        room.put(string_shape, weaving.woven("length"), kinds.figure_of(js.small(0)))
-        room.marked(string_shape, weaving.woven("length"), no, no, no)
-        @maker_string = planted(room, global, "String", "String")
-        room.put_hidden(maker_string, weaving.woven("prototype"), kinds.handle_of(string_shape))
-        room.put_hidden(string_shape, weaving.woven("constructor"), kinds.handle_of(maker_string))
-        planted(room, maker_string, "fromCharCode", "String.fromCharCode")
-        planted(room, maker_string, "raw", "String.raw")
-        strings.array_shape = array_shape
-        @string_names = ["toString", "valueOf", "charAt", "charCodeAt", "concat", "indexOf", "lastIndexOf", "localeCompare", "slice", "substring", "substr", "split", "toLowerCase", "toUpperCase", "toLocaleLowerCase", "toLocaleUpperCase", "trim", "replace", "match", "search"]
-        drum (string_names) {
-            @method = group.get(string_names, beat)
-            planted(room, string_shape, method, "String.prototype.{method}")
-        }
-        number_shape = room.created(shape)
-        room.class_set(number_shape, "Number")
-        room.slots_put(number_shape, [kinds.figure_of(js.small(0))])
-        @maker_number = planted(room, global, "Number", "Number")
-        room.put_hidden(maker_number, weaving.woven("prototype"), kinds.handle_of(number_shape))
-        room.put_hidden(number_shape, weaving.woven("constructor"), kinds.handle_of(maker_number))
-        figures.figure_constants(room, maker_number)
-        @number_names = ["toString", "toLocaleString", "valueOf", "toFixed", "toExponential", "toPrecision"]
-        drum (number_names) {
-            @method = group.get(number_names, beat)
-            planted(room, number_shape, method, "Number.prototype.{method}")
-        }
-        boolean_shape = room.created(shape)
-        room.class_set(boolean_shape, "Boolean")
-        room.slots_put(boolean_shape, [kinds.truth_of(no)])
-        @maker_boolean = planted(room, global, "Boolean", "Boolean")
-        room.put_hidden(maker_boolean, weaving.woven("prototype"), kinds.handle_of(boolean_shape))
-        room.put_hidden(boolean_shape, weaving.woven("constructor"), kinds.handle_of(maker_boolean))
-        planted(room, boolean_shape, "toString", "Boolean.prototype.toString")
-        planted(room, boolean_shape, "valueOf", "Boolean.prototype.valueOf")
-        @mathematics = room.created(shape)
-        room.class_set(mathematics, "Math")
-        room.put_hidden(global, weaving.woven("Math"), kinds.handle_of(mathematics))
-        maths.math_constants(room, mathematics)
-        @math_names = ["abs", "acos", "asin", "atan", "atan2", "ceil", "cos", "exp", "floor", "log", "max", "min", "pow", "random", "round", "sin", "sqrt", "tan"]
-        drum (math_names) {
-            @method = group.get(math_names, beat)
-            planted(room, mathematics, method, "Math.{method}")
-        }
-        @notation = room.created(shape)
-        room.class_set(notation, "JSON")
-        room.put_hidden(global, weaving.woven("JSON"), kinds.handle_of(notation))
-        planted(room, notation, "parse", "JSON.parse")
-        planted(room, notation, "stringify", "JSON.stringify")
-        drum (globals.NAMES) {
-            @global_name = group.get(globals.NAMES, beat)
-            planted(room, global, global_name, global_name)
-        }
-        drum (uri.NAMES) {
-            @uri_name = group.get(uri.NAMES, beat)
-            planted(room, global, uri_name, uri_name)
-        }
-        date_shape = room.created(shape)
-        @maker_date = planted(room, global, "Date", "Date")
-        room.put_hidden(maker_date, weaving.woven("prototype"), kinds.handle_of(date_shape))
-        room.marked(maker_date, weaving.woven("prototype"), no, no, no)
-        room.put_hidden(date_shape, weaving.woven("constructor"), kinds.handle_of(maker_date))
-        @date_statics = ["parse", "UTC", "now"]
-        drum (date_statics) {
-            @method = group.get(date_statics, beat)
-            planted(room, maker_date, method, "Date.{method}")
-        }
-        @date_methods = ["toString", "toDateString", "toTimeString", "toLocaleString", "toLocaleDateString", "toLocaleTimeString", "valueOf", "getTime", "getFullYear", "getUTCFullYear", "getMonth", "getUTCMonth", "getDate", "getUTCDate", "getDay", "getUTCDay", "getHours", "getUTCHours", "getMinutes", "getUTCMinutes", "getSeconds", "getUTCSeconds", "getMilliseconds", "getUTCMilliseconds", "getTimezoneOffset", "setTime", "setMilliseconds", "setUTCMilliseconds", "setSeconds", "setUTCSeconds", "setMinutes", "setUTCMinutes", "setHours", "setUTCHours", "setDate", "setUTCDate", "setMonth", "setUTCMonth", "setFullYear", "setUTCFullYear", "toUTCString", "toISOString", "toJSON", "getYear", "toGMTString"]
-        drum (date_methods) {
-            @method = group.get(date_methods, beat)
-            planted(room, date_shape, method, "Date.prototype.{method}")
-        }
-        regexps.array_shape = array_shape
-        regexps.regexp_shape = shape
-        @regexp_shape = regexps.regexp_literal(room, weaving.woven(""), weaving.woven(""))
-        regexps.regexp_shape = regexp_shape
-        @maker_regexp = planted(room, global, "RegExp", "RegExp")
-        room.put_hidden(maker_regexp, weaving.woven("prototype"), kinds.handle_of(regexp_shape))
-        room.marked(maker_regexp, weaving.woven("prototype"), no, no, no)
-        room.put_hidden(regexp_shape, weaving.woven("constructor"), kinds.handle_of(maker_regexp))
-        @regexp_methods = ["exec", "test", "toString"]
-        drum (regexp_methods) {
-            @method = group.get(regexp_methods, beat)
-            planted(room, regexp_shape, method, "RegExp.prototype.{method}")
-        }
-        planted(room, global, "eval", "eval")
-        @maker_function = planted(room, global, "Function", "Function")
-        room.put_hidden(maker_function, weaving.woven("prototype"), kinds.handle_of(function_shape))
-        room.put_hidden(function_shape, weaving.woven("constructor"), kinds.handle_of(maker_function))
-        failures.shapes = []
-        failures.frames = []
-        @maker_error = planted(room, global, errors.ERROR, errors.ERROR)
-        @error_shape = failures.shape_made(room, shape, errors.ERROR, maker_error)
-        planted(room, error_shape, "toString", errors.TO_STRING)
-        drum (errors.NATIVE) {
-            @native_name = group.get(errors.NATIVE, beat)
-            @maker_native = planted(room, global, native_name, native_name)
-            failures.shape_made(room, error_shape, native_name, maker_native)
-        }
+        function_shape = functions.function_founded(room, shape)
+        objects.object_founded(room, global, shape, functions)
+        array_shape = arrays.array_founded(room, global, shape, functions)
+        string_shape = strings.string_founded(room, global, shape, functions, array_shape)
+        number_shape = figures.figure_founded(room, global, shape, functions)
+        boolean_shape = truths.truth_founded(room, global, shape, functions)
+        maths.math_founded(room, global, shape, functions)
+        jsons.json_founded(room, global, shape, functions)
+        functions.planted_each(room, global, "", globals.NAMES)
+        functions.planted_each(room, global, "", uri.NAMES)
+        date_shape = calendars.date_founded(room, global, shape, functions)
+        regexps.regexp_founded(room, global, shape, functions, array_shape)
+        functions.native_planted(room, global, "eval", "eval")
+        @maker_function = functions.native_planted(room, global, "Function", "Function")
+        functions.maker_linked(room, maker_function, function_shape)
+        failures.errors_founded(room, global, shape, functions)
+        symbol_shape = symbols.symbol_founded(room, global, shape, functions)
+        iterations.iterator_founded(room, shape, array_shape, functions, symbols)
+        string_steps.string_iterator_founded(room, string_shape, iterations, functions, symbols)
         out shape
     }
 
@@ -285,69 +167,106 @@ Builtins = Box {
         out none
     }
 
+    skill deferred(err, kind, module) {
+        (err == error.NeedsCall) {
+            request_taken(module.kind_out, module.callee_out, module.receiver_out, module.args_out, module.value_out)
+            waiting = group.add(waiting, kind)
+            out error.NeedsCall
+        }
+        problem = module.problem
+        out err
+    }
+
+    skill pending_kept(err, module) {
+        (err == error.NeedsCall) {
+            request_taken(module.kind_out, module.callee_out, module.receiver_out, module.args_out, module.value_out)
+            out error.NeedsCall
+        }
+        waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+        problem = module.problem
+        out err
+    }
+
+    skill value_asked(err, kind, module, receiver) {
+        (err == error.NeedsCall) {
+            request_taken(module.kind_out, receiver, receiver, [], module.value_out)
+            waiting = group.add(waiting, kind)
+            out error.NeedsCall
+        }
+        problem = module.problem
+        out err
+    }
+
+    skill answered(made) {
+        waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+        answer = made
+        out none
+    }
+
+    skill dropped_at(kind, wanted, module) {
+        (kind == wanted) {
+            module.frame_dropped()
+        }
+        out none
+    }
+
     skill native_called(room, callee, receiver, args, constructing) {
         @name = room.native_of(callee.handle)
         @target = kinds.copied(receiver)
         (((str.starts_with(name, "Array.prototype.") == yes) ○ (receiver.kind == datum.Kind.STRING)) == yes) {
             target = kinds.handle_of(strings.string_wrapped(room, receiver, string_shape))
         }
+        (iterations.iterator_named(name) == yes) {
+            @stepped = iterations.iterator_called(room, name, target) rescue |err| {
+                problem = iterations.problem
+                out err
+            }
+            out stepped
+        }
+        (string_steps.string_iterator_named(name) == yes) {
+            @walked = string_steps.string_iterator_called(room, name, receiver, iterations) rescue |err| {
+                out deferred(err, "string_iterator", string_steps)
+            }
+            out walked
+        }
         (regexps.regexp_named(room, name, args) == yes) {
             @made = regexps.regexp_called(room, name, receiver, args, constructing) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(regexps.kind_out, regexps.callee_out, regexps.receiver_out, regexps.args_out, regexps.value_out)
-                    waiting = group.add(waiting, "regexp")
-                    out error.NeedsCall
-                }
-                problem = regexps.problem
-                out err
+                out deferred(err, "regexp", regexps)
+            }
+            out made
+        }
+        @first = kinds.argument_at(args, 0)
+        @described = ((name == "String") ○ ((first.kind == datum.Kind.SYMBOL) ○ (constructing == no)))
+        (described == yes) {
+            out symbols.symbol_called(room, "Symbol.prototype.toString", first, [])
+        }
+        (str.starts_with(name, "Symbol") == yes) {
+            @made = symbols.symbol_called(room, name, receiver, args) rescue |err| {
+                out deferred(err, "symbol", symbols)
             }
             out made
         }
         (str.starts_with(name, "String") == yes) {
             @made = strings.string_called(room, name, receiver, args, constructing, string_shape) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(strings.kind_out, strings.callee_out, strings.receiver_out, strings.args_out, strings.value_out)
-                    waiting = group.add(waiting, "string")
-                    out error.NeedsCall
-                }
-                problem = strings.problem
-                out err
+                out deferred(err, "string", strings)
             }
             out made
         }
         (str.starts_with(name, "Number") == yes) {
             @made = figures.figure_called(room, name, receiver, args, constructing, number_shape) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(figures.kind_out, receiver, receiver, [], figures.value_out)
-                    waiting = group.add(waiting, "number")
-                    out error.NeedsCall
-                }
-                problem = figures.problem
-                out err
+                out value_asked(err, "number", figures, receiver)
             }
             out made
         }
         (calendars.date_named(name) == yes) {
             @made = calendars.date_called(room, name, receiver, args, constructing, date_shape) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(calendars.kind_out, calendars.callee_out, calendars.receiver_out, calendars.args_out, calendars.value_out)
-                    waiting = group.add(waiting, "date")
-                    out error.NeedsCall
-                }
-                problem = calendars.problem
-                out err
+                out deferred(err, "date", calendars)
             }
             out made
         }
         (failures.error_named(name) == yes) {
             @made = failures.error_called(room, name, receiver, args) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(failures.kind_out, receiver, receiver, [], failures.value_out)
-                    waiting = group.add(waiting, "error")
-                    out error.NeedsCall
-                }
-                problem = failures.problem
-                out err
+                out value_asked(err, "error", failures, receiver)
             }
             out made
         }
@@ -360,25 +279,13 @@ Builtins = Box {
         }
         (addresses.uri_named(name) == yes) {
             @made = addresses.uri_called(room, name, args) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(addresses.kind_out, receiver, receiver, [], addresses.value_out)
-                    waiting = group.add(waiting, "uri")
-                    out error.NeedsCall
-                }
-                problem = addresses.problem
-                out err
+                out value_asked(err, "uri", addresses, receiver)
             }
             out made
         }
         (numerals.global_named(name) == yes) {
             @made = numerals.global_called(room, name, args) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(numerals.kind_out, receiver, receiver, [], numerals.value_out)
-                    waiting = group.add(waiting, "global")
-                    out error.NeedsCall
-                }
-                problem = numerals.problem
-                out err
+                out value_asked(err, "global", numerals, receiver)
             }
             out made
         }
@@ -397,8 +304,7 @@ Builtins = Box {
             }
             out made
         }
-        @first = kinds.argument_at(args, 0)
-        @simple = (((first.kind == datum.Kind.STRING) ○○ (first.kind == datum.Kind.NUMBER)) ○○ (first.kind == datum.Kind.BOOLEAN))
+        @simple = (((first.kind == datum.Kind.STRING) ○○ (first.kind == datum.Kind.NUMBER)) ○○ ((first.kind == datum.Kind.BOOLEAN) ○○ (first.kind == datum.Kind.SYMBOL)))
         (((name == "Object") ○ (simple == yes)) == yes) {
             out object_boxed(room, first)
         }
@@ -416,51 +322,32 @@ Builtins = Box {
         }
         (spans.span_needed(room, name, target) == yes) {
             @begun = spans.span_called(room, callee, receiver, args, constructing, target) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(spans.kind_out, spans.callee_out, spans.receiver_out, spans.args_out, spans.value_out)
-                    waiting = group.add(waiting, "span")
-                    out error.NeedsCall
-                }
-                problem = spans.problem
-                out err
+                out deferred(err, "span", spans)
             }
             out native_called(room, callee, receiver, args, constructing)
         }
         (walks.walk_named(name) == yes) {
             @made = walks.walk_called(room, name, target, args, array_shape) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(walks.kind_out, walks.callee_out, walks.receiver_out, walks.args_out, walks.value_out)
-                    waiting = group.add(waiting, "walk")
-                    out error.NeedsCall
-                }
-                problem = walks.problem
-                out err
+                out deferred(err, "walk", walks)
             }
             out made
         }
         (name == "Array.prototype.sort") {
             @made = sorts.sort_called(room, target, args) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(sorts.kind_out, sorts.callee_out, sorts.receiver_out, sorts.args_out, sorts.value_out)
-                    waiting = group.add(waiting, "sort")
-                    out error.NeedsCall
-                }
-                problem = sorts.problem
-                out err
+                out deferred(err, "sort", sorts)
             }
             out made
         }
         (str.starts_with(name, "Array") == yes) {
             @made = arrays.array_called(room, name, target, args, array_shape) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(arrays.kind_out, arrays.callee_out, arrays.receiver_out, arrays.args_out, arrays.value_out)
-                    waiting = group.add(waiting, "array")
-                    out error.NeedsCall
-                }
-                problem = arrays.problem
-                out err
+                out deferred(err, "array", arrays)
             }
             out made
+        }
+        @boxing = group.contains(["Object.getPrototypeOf", "Object.keys", "Object.getOwnPropertyNames", "Object.getOwnPropertySymbols", "Object.getOwnPropertyDescriptor"], name)
+        @given = object_boxed(room, first)
+        (((boxing == yes) ○ (given.kind == datum.Kind.OBJECT)) == yes) {
+            args = group.replaced(args, 0, given)
         }
         (str.starts_with(name, "Object") == yes) {
             @made = objects.object_called(room, name, receiver, args, shape, array_shape) rescue |err| {
@@ -509,26 +396,16 @@ Builtins = Box {
         @kind = group.get(waiting, group.count(waiting) - 1)
         (kind == "string") {
             @made = strings.string_resumed(room, got, string_shape) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(strings.kind_out, strings.callee_out, strings.receiver_out, strings.args_out, strings.value_out)
-                    out error.NeedsCall
-                }
-                waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-                problem = strings.problem
-                out err
+                out pending_kept(err, strings)
             }
-            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-            answer = made
-            out none
+            out answered(made)
         }
         (kind == "math") {
             @made = maths.math_resumed(room, got) rescue |err| {
                 request_taken("number", got, got, [], maths.value_out)
                 out err
             }
-            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-            answer = made
-            out none
+            out answered(made)
         }
         (kind == "uri") {
             waiting = group.slice(waiting, 0, group.count(waiting) - 1)
@@ -541,31 +418,15 @@ Builtins = Box {
         }
         (kind == "regexp") {
             @made = regexps.regexp_resumed(room, got) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(regexps.kind_out, regexps.callee_out, regexps.receiver_out, regexps.args_out, regexps.value_out)
-                    out error.NeedsCall
-                }
-                waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-                problem = regexps.problem
-                out err
+                out pending_kept(err, regexps)
             }
-            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-            answer = made
-            out none
+            out answered(made)
         }
         (kind == "date") {
             @made = calendars.date_resumed(room, got, date_shape) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(calendars.kind_out, calendars.callee_out, calendars.receiver_out, calendars.args_out, calendars.value_out)
-                    out error.NeedsCall
-                }
-                waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-                problem = calendars.problem
-                out err
+                out pending_kept(err, calendars)
             }
-            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-            answer = made
-            out none
+            out answered(made)
         }
         (kind == "global") {
             @made = numerals.global_resumed(room, got) rescue |err| {
@@ -577,8 +438,16 @@ Builtins = Box {
                 problem = numerals.problem
                 out err
             }
+            out answered(made)
+        }
+        (kind == "string_iterator") {
             waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-            answer = made
+            answer = string_steps.string_iterator_resumed(room, got)
+            out none
+        }
+        (kind == "symbol") {
+            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+            answer = symbols.symbol_resumed(room, got)
             out none
         }
         (kind == "error") {
@@ -597,13 +466,7 @@ Builtins = Box {
         }
         (kind == "span") {
             @ready = spans.span_resumed(room, got) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(spans.kind_out, spans.callee_out, spans.receiver_out, spans.args_out, spans.value_out)
-                    out error.NeedsCall
-                }
-                waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-                problem = spans.problem
-                out err
+                out pending_kept(err, spans)
             }
             waiting = group.slice(waiting, 0, group.count(waiting) - 1)
             @made = native_called(room, ready.callee, ready.receiver, ready.args, ready.constructing) rescue |err| {
@@ -614,45 +477,21 @@ Builtins = Box {
         }
         (kind == "walk") {
             @made = walks.walk_resumed(room, got) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(walks.kind_out, walks.callee_out, walks.receiver_out, walks.args_out, walks.value_out)
-                    out error.NeedsCall
-                }
-                waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-                problem = walks.problem
-                out err
+                out pending_kept(err, walks)
             }
-            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-            answer = made
-            out none
+            out answered(made)
         }
         (kind == "sort") {
             @made = sorts.sort_resumed(room, got) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(sorts.kind_out, sorts.callee_out, sorts.receiver_out, sorts.args_out, sorts.value_out)
-                    out error.NeedsCall
-                }
-                waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-                problem = sorts.problem
-                out err
+                out pending_kept(err, sorts)
             }
-            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-            answer = made
-            out none
+            out answered(made)
         }
         (kind == "array") {
             @made = arrays.array_resumed(room, got) rescue |err| {
-                (err == error.NeedsCall) {
-                    request_taken(arrays.kind_out, arrays.callee_out, arrays.receiver_out, arrays.args_out, arrays.value_out)
-                    out error.NeedsCall
-                }
-                waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-                problem = arrays.problem
-                out err
+                out pending_kept(err, arrays)
             }
-            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-            answer = made
-            out none
+            out answered(made)
         }
         waiting = group.slice(waiting, 0, group.count(waiting) - 1)
         answer = kinds.copied(got)
@@ -666,42 +505,19 @@ Builtins = Box {
     skill unwound_to(level) {
         drum (group.count(waiting) - level + 1) {
             @kind = group.get(waiting, group.count(waiting) - 1)
-            (kind == "array") {
-                arrays.frame_dropped()
-            }
-            (kind == "span") {
-                spans.frame_dropped()
-            }
-            (kind == "walk") {
-                walks.frame_dropped()
-            }
-            (kind == "sort") {
-                sorts.frame_dropped()
-            }
-            (kind == "string") {
-                strings.frame_dropped()
-            }
-            (kind == "math") {
-                maths.frame_dropped()
-            }
-            (kind == "error") {
-                failures.frame_dropped()
-            }
-            (kind == "global") {
-                numerals.frame_dropped()
-            }
-            (kind == "date") {
-                calendars.frame_dropped()
-            }
-            (kind == "regexp") {
-                regexps.frame_dropped()
-            }
-            (kind == "uri") {
-                addresses.frame_dropped()
-            }
-            (kind == "number") {
-                figures.frame_dropped()
-            }
+            dropped_at(kind, "array", arrays)
+            dropped_at(kind, "span", spans)
+            dropped_at(kind, "walk", walks)
+            dropped_at(kind, "sort", sorts)
+            dropped_at(kind, "string", strings)
+            dropped_at(kind, "math", maths)
+            dropped_at(kind, "error", failures)
+            dropped_at(kind, "symbol", symbols)
+            dropped_at(kind, "global", numerals)
+            dropped_at(kind, "date", calendars)
+            dropped_at(kind, "regexp", regexps)
+            dropped_at(kind, "uri", addresses)
+            dropped_at(kind, "number", figures)
             waiting = group.slice(waiting, 0, group.count(waiting) - 1)
         }
         out none
@@ -718,6 +534,9 @@ Builtins = Box {
         }
         (v.kind == datum.Kind.BOOLEAN) {
             out kinds.handle_of(truths.truth_wrapped(room, v, boolean_shape))
+        }
+        (v.kind == datum.Kind.SYMBOL) {
+            out kinds.handle_of(symbols.symbol_wrapped(room, v))
         }
         out kinds.copied(v)
     }
