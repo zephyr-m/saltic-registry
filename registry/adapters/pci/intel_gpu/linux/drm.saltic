@@ -6,7 +6,7 @@
 -- буфера прямо, как в GGTT без ОС. Порция блиттера — свой буфер batch: слова и
 -- MI_BATCH_BUFFER_END; GEM_EXECBUFFER2 на кольцо node.engine (BLT, для ядер EU —
 -- RENDER) со всеми буферами узла (последний — порция); конец — GEM_WAIT по
--- порции. Аргументы ioctl — в своей странице (core.device: args_page, args_*; смещения ARGS_*).
+-- порции. Аргументы ioctl — в своей странице (пакет ioctl — registry/adapters/linux/ioctl: args_page, args_*; смещения ARGS_*).
 --
 -- RenderNode { fd, page, args, batch, buffers, next_at, engine, device, generation } — открытый узел: page —
 --     memfd страницы аргументов, args — её адрес; batch — GemBuffer порции;
@@ -35,6 +35,7 @@ use core.u32
 use core.address
 use core.group
 use core.device
+use registry.adapters.linux.ioctl
 use registry.adapters.pci.intel_gpu.linux.finder
 use registry.adapters.pci.intel_gpu.cards
 
@@ -87,36 +88,37 @@ GemBuffer = Box {
 }
 
 Drm = Box {
+    ioctl_ops = Ioctl {},
     finder_ops = Finder {},
     cards_ops = Cards {}
 
     skill gem_create(node, bytes) {
-        device.args_clean(node.args, ARGS_CREATE, 16)
-        device.args_put64(node.args, ARGS_CREATE, bytes)
+        ioctl_ops.args_clean(node.args, ARGS_CREATE, 16)
+        ioctl_ops.args_put64(node.args, ARGS_CREATE, bytes)
         device.control(node.fd, GEM_CREATE, node.args + ARGS_CREATE)
-        out device.args_take32(node.args, ARGS_CREATE + 8)
+        out ioctl_ops.args_take32(node.args, ARGS_CREATE + 8)
     }
 
     skill gem_view(node, handle, bytes) {
-        device.args_clean(node.args, ARGS_VIEW, 32)
-        device.args_put64(node.args, ARGS_VIEW, handle)
-        device.args_put64(node.args, ARGS_VIEW + 16, MMAP_WB)
+        ioctl_ops.args_clean(node.args, ARGS_VIEW, 32)
+        ioctl_ops.args_put64(node.args, ARGS_VIEW, handle)
+        ioctl_ops.args_put64(node.args, ARGS_VIEW + 16, MMAP_WB)
         device.control(node.fd, GEM_MMAP_OFFSET, node.args + ARGS_VIEW)
-        out descriptor.map(node.fd, bytes, device.args_take64(node.args, ARGS_VIEW + 8))
+        out descriptor.map(node.fd, bytes, ioctl_ops.args_take64(node.args, ARGS_VIEW + 8))
     }
 
     skill gem_close(node, handle) {
-        device.args_clean(node.args, ARGS_CLOSE, 8)
-        device.args_put64(node.args, ARGS_CLOSE, handle)
+        ioctl_ops.args_clean(node.args, ARGS_CLOSE, 8)
+        ioctl_ops.args_put64(node.args, ARGS_CLOSE, handle)
         out device.control(node.fd, GEM_CLOSE, node.args + ARGS_CLOSE)
     }
 
     skill gem_object(node, slot, buffer, flags) {
         @at = ARGS_OBJECTS + slot * OBJECT_BYTES
-        device.args_clean(node.args, at, OBJECT_BYTES)
-        device.args_put64(node.args, at, buffer.handle)
-        device.args_put64(node.args, at + 24, buffer.at)
-        out device.args_put64(node.args, at + 32, flags)
+        ioctl_ops.args_clean(node.args, at, OBJECT_BYTES)
+        ioctl_ops.args_put64(node.args, at, buffer.handle)
+        ioctl_ops.args_put64(node.args, at + 24, buffer.at)
+        out ioctl_ops.args_put64(node.args, at + 32, flags)
     }
 
     skill gem_place(node, bytes) {
@@ -133,11 +135,11 @@ Drm = Box {
     }
 
     skill gem_share(node, buffer) {
-        device.args_clean(node.args, ARGS_PRIME, 16)
-        device.args_put64(node.args, ARGS_PRIME, buffer.handle)
-        device.args_put64(node.args, ARGS_PRIME + 4, PRIME_FLAGS)
+        ioctl_ops.args_clean(node.args, ARGS_PRIME, 16)
+        ioctl_ops.args_put64(node.args, ARGS_PRIME, buffer.handle)
+        ioctl_ops.args_put64(node.args, ARGS_PRIME + 4, PRIME_FLAGS)
         device.control(node.fd, PRIME_HANDLE_TO_FD, node.args + ARGS_PRIME)
-        out device.args_take32(node.args, ARGS_PRIME + 8)
+        out ioctl_ops.args_take32(node.args, ARGS_PRIME + 8)
     }
 
     skill gem_buffer(node, bytes) {
@@ -165,7 +167,7 @@ Drm = Box {
     }
 
     skill node_open() {
-        @sheet = device.args_page("intel-gpu-args")
+        @sheet = ioctl_ops.args_page("intel-gpu-args")
         @page = sheet.fd
         @args = sheet.at
         @found = finder_ops.render_open(args)
@@ -212,20 +214,20 @@ Drm = Box {
             gem_object(node, beat, group.get(node.buffers, beat), OBJECT_PINNED + OBJECT_WRITE)
         }
         gem_object(node, count, node.batch, OBJECT_PINNED)
-        device.args_clean(node.args, ARGS_EXEC, 64)
-        device.args_put64(node.args, ARGS_EXEC, node.args + ARGS_OBJECTS)
-        device.args_put64(node.args, ARGS_EXEC + 8, count + 1)
-        device.args_put64(node.args, ARGS_EXEC + 16, group.count(all) * 4)
-        device.args_put64(node.args, ARGS_EXEC + 40, node.engine + NO_RELOC)
+        ioctl_ops.args_clean(node.args, ARGS_EXEC, 64)
+        ioctl_ops.args_put64(node.args, ARGS_EXEC, node.args + ARGS_OBJECTS)
+        ioctl_ops.args_put64(node.args, ARGS_EXEC + 8, count + 1)
+        ioctl_ops.args_put64(node.args, ARGS_EXEC + 16, group.count(all) * 4)
+        ioctl_ops.args_put64(node.args, ARGS_EXEC + 40, node.engine + NO_RELOC)
         out device.control(node.fd, GEM_EXECBUFFER2, node.args + ARGS_EXEC)
     }
 
     skill gem_wait(node) {
-        device.args_clean(node.args, ARGS_WAIT, 16)
-        device.args_put64(node.args, ARGS_WAIT, node.batch.handle)
-        device.args_put64(node.args, ARGS_WAIT + 8, WAIT_NS)
+        ioctl_ops.args_clean(node.args, ARGS_WAIT, 16)
+        ioctl_ops.args_put64(node.args, ARGS_WAIT, node.batch.handle)
+        ioctl_ops.args_put64(node.args, ARGS_WAIT + 8, WAIT_NS)
         device.control(node.fd, GEM_WAIT, node.args + ARGS_WAIT) rescue |err| {
-            (device.args_take64(node.args, ARGS_WAIT + 8) == 0) {
+            (ioctl_ops.args_take64(node.args, ARGS_WAIT + 8) == 0) {
                 out no
             }
             out err

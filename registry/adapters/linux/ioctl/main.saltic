@@ -1,0 +1,65 @@
+-- ioctl — страница аргументов ioctl для драйверов Linux (решение автора 25.12.2026,
+-- ZEP-316: вынесена из ядра — на 32-битных платах слово в 32 бита не число, а нужна она
+-- только драйверам): структуры ядра ОС лежат в своей странице memfd, поля — слова по
+-- 32 и 64 бита по смещению, младший байт первым; указатель внутри структуры — адрес
+-- страницы плюс смещение. Сам ioctl — core.device.control. Берут intel_gpu и nvidia_gpu.
+--
+-- ArgsPage { fd, at } — страница: fd — memfd (закрыть — core.descriptor.close), at — адрес
+-- Ioctl — хозяин навыков:
+--     args_page(name) -> ArgsPage на PAGE байт (descriptor: memory, resize, map — адрес в
+--         младших 2 ГБ); Socket
+--     args_put32 / args_put64(args, at, value) — слово 32 / 64 бита (value — по модулю)
+--     args_take32 / args_take64(args, at) -> слово 32 / 64 бита без знака
+--     args_clean(args, at, bytes) — нули на bytes байт (кратно 4)
+-- WORD — 2^32; PAGE — байт страницы
+
+use core.mem
+use core.num
+use core.usize
+use core.u32
+use core.address
+use core.descriptor
+
+WORD = 4294967296
+PAGE = 4096
+
+ArgsPage = Box {
+    fd = -1,
+    at = 0
+}
+
+Ioctl = Box {
+    skill args_page(name) {
+        @fd = descriptor.memory(name)
+        descriptor.resize(fd, PAGE)
+        out ArgsPage {
+            fd = fd,
+            at = descriptor.map(fd, PAGE, 0)
+        }
+    }
+
+    skill args_put32(args, at, value) {
+        out mem.store32(address.from(args), usize.from(at), u32.from(value % WORD))
+    }
+
+    skill args_put64(args, at, value) {
+        args_put32(args, at, value % WORD)
+        out args_put32(args, at + 4, value / WORD)
+    }
+
+    skill args_take32(args, at) {
+        out num.from(mem.load32(address.from(args), usize.from(at)))
+    }
+
+    skill args_take64(args, at) {
+        @low = args_take32(args, at)
+        out args_take32(args, at + 4) * WORD + low
+    }
+
+    skill args_clean(args, at, bytes) {
+        drum (bytes / 4) {
+            args_put32(args, at + beat * 4, 0)
+        }
+        out none
+    }
+}

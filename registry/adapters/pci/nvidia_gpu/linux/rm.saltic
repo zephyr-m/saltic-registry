@@ -4,14 +4,14 @@
 -- структуры — open-gpu-kernel-modules 580.142: nv_escape.h (NV_ESC_RM_*),
 -- nv-ioctl-numbers.h (NV_ESC_CARD_INFO, REGISTER_FD), nvos.h (NVOS00 / 21 / 33 /
 -- 46 / 54), nv-unix-nvos-params-wrappers.h (NVOS33 с fd). Номер ioctl — _IOWR('F',
--- nr, размер структуры). Аргументы — в своей странице (core.device.args_page): шапка NVOS* с OS_AT,
+-- nr, размер структуры). Аргументы — в своей странице (core.args_ops.args_page): шапка NVOS* с OS_AT,
 -- параметры объекта или команды — с PARAMS_AT, список карт — с CARDS_AT.
 --
 -- Node { ctl, page, args, root, minor, device, subdevice, virtmem, status, … } — открытый
 --     клиент RM: status — ответ RM последнего отказа (NV_ERR_*, nvstatuscodes.h); прочие
 --     поля заводят card, memory, channel (fds — дескрипторы отображений)
 -- session_open() -> Node с клиентом NV01_ROOT_CLIENT; NoNvidiaGpu — нет /dev/nvidiactl
--- Слова страницы — core.device (args_put32 …); escape(node, fd, number, length,
+-- Слова страницы — пакет ioctl через adapter/ioctl (args_put32 …); escape(node, fd, number, length,
 --     status_at) — ioctl с шапкой NVOS* в OS_AT, status — его поле ответа; RmRefused
 -- alloc(node, parent, class, size) -> ручка объекта; параметры (size байт, 0 — без) уже
 --     лежат с PARAMS_AT; control(node, object, command, size) — команда, параметры там же;
@@ -22,6 +22,7 @@
 --     в virtmem, место выбирает RM, страницы 4 КБ); RmRefused
 -- OS_AT, PARAMS_AT, CARDS_AT — места в странице; ROOT_CLIENT — класс клиента
 
+use adapter.ioctl
 use core.group
 use core.device
 use core.descriptor
@@ -64,10 +65,12 @@ Node = Box {
 }
 
 Rm = Box {
+    args_ops = ioctl.Args {}
+
     skill escape(node, fd, number, length, status_at) {
         @request = IOWR + length * SIZE_STEP + MAGIC + number
         device.control(fd, request, node.args + OS_AT)
-        @status = device.args_take32(node.args, OS_AT + status_at)
+        @status = args_ops.args_take32(node.args, OS_AT + status_at)
         ((status == 0) == no) {
             node.status = status
             out error.RmRefused
@@ -79,52 +82,52 @@ Rm = Box {
         @ctl = device.open(CONTROL_PATH) rescue |err| {
             out error.NoNvidiaGpu
         }
-        @sheet = device.args_page("nvidia-gpu-args")
+        @sheet = args_ops.args_page("nvidia-gpu-args")
         @node = Node {
             ctl = ctl,
             page = sheet.fd,
             args = sheet.at
         }
-        device.args_clean(node.args, OS_AT, NVOS21_BYTES)
-        device.args_put32(node.args, OS_AT + 12, ROOT_CLIENT)
+        args_ops.args_clean(node.args, OS_AT, NVOS21_BYTES)
+        args_ops.args_put32(node.args, OS_AT + 12, ROOT_CLIENT)
         escape(node, ctl, ESC_ALLOC, NVOS21_BYTES, 28)
-        node.root = device.args_take32(node.args, OS_AT + 8)
+        node.root = args_ops.args_take32(node.args, OS_AT + 8)
         out node
     }
 
     skill alloc(node, parent, class, size) {
-        device.args_clean(node.args, OS_AT, NVOS21_BYTES)
-        device.args_put32(node.args, OS_AT, node.root)
-        device.args_put32(node.args, OS_AT + 4, parent)
-        device.args_put32(node.args, OS_AT + 12, class)
+        args_ops.args_clean(node.args, OS_AT, NVOS21_BYTES)
+        args_ops.args_put32(node.args, OS_AT, node.root)
+        args_ops.args_put32(node.args, OS_AT + 4, parent)
+        args_ops.args_put32(node.args, OS_AT + 12, class)
         (size > 0) {
-            device.args_put64(node.args, OS_AT + 16, node.args + PARAMS_AT)
-            device.args_put32(node.args, OS_AT + 24, size)
+            args_ops.args_put64(node.args, OS_AT + 16, node.args + PARAMS_AT)
+            args_ops.args_put32(node.args, OS_AT + 24, size)
         }
         escape(node, node.ctl, ESC_ALLOC, NVOS21_BYTES, 28)
-        out device.args_take32(node.args, OS_AT + 8)
+        out args_ops.args_take32(node.args, OS_AT + 8)
     }
 
     skill control(node, object, command, size) {
-        device.args_clean(node.args, OS_AT, NVOS54_BYTES)
-        device.args_put32(node.args, OS_AT, node.root)
-        device.args_put32(node.args, OS_AT + 4, object)
-        device.args_put32(node.args, OS_AT + 8, command)
-        device.args_put64(node.args, OS_AT + 16, node.args + PARAMS_AT)
-        device.args_put32(node.args, OS_AT + 24, size)
+        args_ops.args_clean(node.args, OS_AT, NVOS54_BYTES)
+        args_ops.args_put32(node.args, OS_AT, node.root)
+        args_ops.args_put32(node.args, OS_AT + 4, object)
+        args_ops.args_put32(node.args, OS_AT + 8, command)
+        args_ops.args_put64(node.args, OS_AT + 16, node.args + PARAMS_AT)
+        args_ops.args_put32(node.args, OS_AT + 24, size)
         out escape(node, node.ctl, ESC_CONTROL, NVOS54_BYTES, 28)
     }
 
     skill free(node, object) {
-        device.args_clean(node.args, OS_AT, NVOS00_BYTES)
-        device.args_put32(node.args, OS_AT, node.root)
-        device.args_put32(node.args, OS_AT + 8, object)
+        args_ops.args_clean(node.args, OS_AT, NVOS00_BYTES)
+        args_ops.args_put32(node.args, OS_AT, node.root)
+        args_ops.args_put32(node.args, OS_AT + 8, object)
         out escape(node, node.ctl, ESC_FREE, NVOS00_BYTES, 12)
     }
 
     skill device_fd(node) {
         @fd = device.open("/dev/nvidia{node.minor}")
-        device.args_put32(node.args, OS_AT, node.ctl)
+        args_ops.args_put32(node.args, OS_AT, node.ctl)
         @request = IOWR + 4 * SIZE_STEP + MAGIC + ESC_REGISTER_FD
         device.control(fd, request, node.args + OS_AT)
         node.fds = group.add(node.fds, fd)
@@ -133,26 +136,26 @@ Rm = Box {
 
     skill map_cpu(node, handle, size, flags) {
         @fd = device_fd(node)
-        device.args_clean(node.args, OS_AT, NVOS33_FD_BYTES)
-        device.args_put32(node.args, OS_AT, node.root)
-        device.args_put32(node.args, OS_AT + 4, node.device)
-        device.args_put32(node.args, OS_AT + 8, handle)
-        device.args_put64(node.args, OS_AT + 24, size)
-        device.args_put32(node.args, OS_AT + 44, flags)
-        device.args_put32(node.args, OS_AT + 48, fd)
+        args_ops.args_clean(node.args, OS_AT, NVOS33_FD_BYTES)
+        args_ops.args_put32(node.args, OS_AT, node.root)
+        args_ops.args_put32(node.args, OS_AT + 4, node.device)
+        args_ops.args_put32(node.args, OS_AT + 8, handle)
+        args_ops.args_put64(node.args, OS_AT + 24, size)
+        args_ops.args_put32(node.args, OS_AT + 44, flags)
+        args_ops.args_put32(node.args, OS_AT + 48, fd)
         escape(node, node.ctl, ESC_MAP_MEMORY, NVOS33_FD_BYTES, 40)
         out descriptor.map(fd, size, 0)
     }
 
     skill map_gpu(node, handle, size) {
-        device.args_clean(node.args, OS_AT, NVOS46_BYTES)
-        device.args_put32(node.args, OS_AT, node.root)
-        device.args_put32(node.args, OS_AT + 4, node.device)
-        device.args_put32(node.args, OS_AT + 8, node.virtmem)
-        device.args_put32(node.args, OS_AT + 12, handle)
-        device.args_put64(node.args, OS_AT + 24, size)
-        device.args_put32(node.args, OS_AT + 32, DMA_PAGE_4KB)
+        args_ops.args_clean(node.args, OS_AT, NVOS46_BYTES)
+        args_ops.args_put32(node.args, OS_AT, node.root)
+        args_ops.args_put32(node.args, OS_AT + 4, node.device)
+        args_ops.args_put32(node.args, OS_AT + 8, node.virtmem)
+        args_ops.args_put32(node.args, OS_AT + 12, handle)
+        args_ops.args_put64(node.args, OS_AT + 24, size)
+        args_ops.args_put32(node.args, OS_AT + 32, DMA_PAGE_4KB)
         escape(node, node.ctl, ESC_MAP_MEMORY_DMA, NVOS46_BYTES, 56)
-        out device.args_take64(node.args, OS_AT + 48)
+        out args_ops.args_take64(node.args, OS_AT + 48)
     }
 }
