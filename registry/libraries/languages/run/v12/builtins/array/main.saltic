@@ -1,23 +1,27 @@
 -- array — Array и Array.prototype V12 (ES5.1 §15.4), часть без колбэков: Array
 -- (n или элементы; дробная или отрицательная длина — RangeError), isArray,
 -- push, pop, shift, unshift, slice, splice, concat, reverse, indexOf,
--- lastIndexOf, join и toString. Методы общие (§15.4.4): читают и пишут
+-- lastIndexOf, join и toString; ES2015 — fill, copyWithin (§22.1.3.3, §22.1.3.6; аргументы —
+-- числа без valueOf, как у slice), Array.from и of — ребёнок array_from. Методы общие (§15.4.4): читают и пишут
 -- через комнату — length и индексы — и работают и с массивом, и с похожим на
 -- него объектом. Дыры (нет индекса) сохраняются. join: элемент-объект
 -- превращает в строку машина (протокол «позови и верни», kind_out
 -- "string"), состояние — кадр ArrayFrame в стеке frames.
 --
 -- ArrayFrame { target, index, total, text, sep } — join на полпути
--- Arrays { kinds, weaving, js, problem, frames, kind_out, callee_out,
---     receiver_out, args_out, value_out, like }
---     array_called(room, name, receiver, args, shape) -> datum.Value или
---         NeedsCall; TypeError, RangeError (shape — Array.prototype)
+-- Arrays { kinds, weaving, js, problem, frames, kind_out, callee_out, receiver_out, args_out,
+--     value_out, like, froms, owners } — owners: чей кадр сверху ("join", "from")
+--     array_called(room, name, receiver, args, shape, boxed) -> datum.Value или NeedsCall;
+--         TypeError, RangeError (shape — Array.prototype, boxed — ToObject первого аргумента)
 --     array_resumed(room, got) -> продолжить верхний кадр с ответом машины;
 --     frame_dropped() — снять кадр (исключение прервало)
---     array_founded(room, global, shape, functions) -> Array.prototype: Array, isArray, METHODS
+--     array_founded(room, global, shape, functions) -> Array.prototype: Array, isArray, from,
+--         of, METHODS; iterator_keyed(key) — ключ Symbol.iterator для Array.from
 -- Внутри (кирпичи — arraylike): clamped(v, size, fallback) -> индекс от
 --     начала или конца; object_target(room, v) -> номер объекта; moved(room, h,
---     from, to) — перенести элемент или дырку; joined_step(room) — join дальше
+--     from, to) — перенести элемент или дырку; joined_step(room) — join дальше;
+--     array_filled, copied_within(room, h, size, args, receiver); from_left(err) — запрос
+--     Array.from — к себе
 
 use core.str
 use core.group
@@ -25,8 +29,9 @@ use matter.datum
 use matter.strand
 use matter.numeric
 use builtins.array.arraylike
+use builtins.array.array_from
 
-METHODS = ["push", "pop", "shift", "unshift", "slice", "splice", "concat", "reverse", "indexOf", "lastIndexOf", "join", "toString", "forEach", "map", "filter", "every", "some", "reduce", "reduceRight", "sort"]
+METHODS = ["push", "pop", "shift", "unshift", "slice", "splice", "concat", "reverse", "indexOf", "lastIndexOf", "join", "toString", "forEach", "map", "filter", "every", "some", "reduce", "reduceRight", "sort", "find", "findIndex", "fill", "copyWithin"]
 
 ArrayFrame = Box {
     target = -1,
@@ -47,7 +52,9 @@ Arrays = Box {
     receiver_out = datum.Value {},
     args_out = [],
     value_out = datum.Value {},
-    like = ArrayLike {}
+    like = ArrayLike {},
+    froms = array_from.ArrayFrom {},
+    owners = []
 
     skill array_founded(room, global, shape, functions) {
         @made = room.created(shape)
@@ -55,6 +62,7 @@ Arrays = Box {
         @maker = functions.native_planted(room, global, "Array", "Array")
         functions.maker_linked(room, maker, made)
         functions.native_planted(room, maker, "isArray", "Array.isArray")
+        functions.planted_each(room, maker, "Array.", ["from", "of"])
         functions.planted_each(room, made, "Array.prototype.", METHODS)
         out made
     }
@@ -94,7 +102,35 @@ Arrays = Box {
         out none
     }
 
-    skill array_called(room, name, receiver, args, shape) {
+    skill iterator_keyed(key) {
+        froms.iterator_key = key
+        out none
+    }
+
+    skill from_left(err) {
+        @steps = froms.steps
+        ((err == error.NeedsCall) == no) {
+            owners = group.slice(owners, 0, group.count(owners) - 1)
+            problem = steps.problem
+            out err
+        }
+        kind_out = steps.kind_out
+        callee_out = kinds.copied(steps.callee_out)
+        receiver_out = kinds.copied(steps.receiver_out)
+        args_out = steps.args_out
+        value_out = kinds.copied(steps.value_out)
+        out err
+    }
+
+    skill array_called(room, name, receiver, args, shape, boxed) {
+        (froms.from_named(name) == yes) {
+            owners = group.add(owners, "from")
+            @made = froms.from_called(room, name, args, boxed, shape) rescue |err| {
+                out from_left(err)
+            }
+            owners = group.slice(owners, 0, group.count(owners) - 1)
+            out made
+        }
         (name == "Array") {
             @made = like.array_made(room, shape)
             @first = kinds.argument_at(args, 0)
@@ -295,12 +331,19 @@ Arrays = Box {
             }
             out kinds.figure_of(js.small(-1))
         }
+        (name == "Array.prototype.fill") {
+            out array_filled(room, h, size, args, receiver)
+        }
+        (name == "Array.prototype.copyWithin") {
+            out copied_within(room, h, size, args, receiver)
+        }
         (((name == "Array.prototype.join") ○○ (name == "Array.prototype.toString")) == yes) {
             @sep = weaving.woven(",")
             @given = kinds.argument_at(args, 0)
             (((name == "Array.prototype.join") ○ ((given.kind == datum.Kind.UNDEFINED) == no)) == yes) {
                 sep = kinds.as_words(given)
             }
+            owners = group.add(owners, "join")
             frames = group.add(frames, ArrayFrame {
                 target = h,
                 total = size,
@@ -310,6 +353,44 @@ Arrays = Box {
         }
         problem = "нет родной функции {name}"
         out error.Unsupported
+    }
+
+    skill array_filled(room, h, size, args, receiver) {
+        @value = kinds.argument_at(args, 0)
+        @from = clamped(kinds.argument_at(args, 1), size, 0)
+        @to = clamped(kinds.argument_at(args, 2), size, size)
+        @count = to - from
+        (count < 0) {
+            count = 0
+        }
+        drum (count) {
+            room.put(h, like.slot_key(from + beat), value)
+        }
+        out kinds.copied(receiver)
+    }
+
+    skill copied_within(room, h, size, args, receiver) {
+        @to = clamped(kinds.argument_at(args, 0), size, 0)
+        @from = clamped(kinds.argument_at(args, 1), size, 0)
+        @last = clamped(kinds.argument_at(args, 2), size, size)
+        @count = last - from
+        (size - to < count) {
+            count = size - to
+        }
+        (count < 0) {
+            count = 0
+        }
+        @step = 1
+        @overlapping = ((from < to) ○ (to < from + count))
+        (overlapping == yes) {
+            step = -1
+            from = from + count - 1
+            to = to + count - 1
+        }
+        drum (count) {
+            moved(room, h, from + beat * step, to + beat * step)
+        }
+        out kinds.copied(receiver)
     }
 
     skill joined_step(room) {
@@ -332,15 +413,30 @@ Arrays = Box {
         }
         @made = kinds.words_of(frame.text)
         frames = group.slice(frames, 0, group.count(frames) - 1)
+        owners = group.slice(owners, 0, group.count(owners) - 1)
         out made
     }
 
     skill frame_dropped() {
+        @owner = group.get(owners, group.count(owners) - 1)
+        owners = group.slice(owners, 0, group.count(owners) - 1)
+        (owner == "from") {
+            froms.frame_dropped()
+            out none
+        }
         frames = group.slice(frames, 0, group.count(frames) - 1)
         out none
     }
 
     skill array_resumed(room, got) {
+        @owner = group.get(owners, group.count(owners) - 1)
+        (owner == "from") {
+            @made = froms.from_resumed(room, got) rescue |err| {
+                out from_left(err)
+            }
+            owners = group.slice(owners, 0, group.count(owners) - 1)
+            out made
+        }
         @frame = group.get(frames, group.count(frames) - 1)
         frame.text = weaving.concatenated(frame.text, kinds.as_words(got))
         out joined_step(room)

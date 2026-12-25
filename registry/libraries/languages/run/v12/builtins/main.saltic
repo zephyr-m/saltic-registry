@@ -3,7 +3,9 @@
 -- callable = -2 и именем в Room.builtin; это имя ведёт к модулю. fundamental (ECMA-262 §19,
 -- Fundamental Objects): object — Object, errors — ошибки как объекты JS, function —
 -- Function.prototype и посадка родных функций, symbol — Symbol (ES2015); array (+ arraylike, array_walks, array_sort,
--- spanning, iterators — итераторы массива и %IteratorPrototype%, ES2015) — Array, string
+-- spanning, iterators — итераторы массива и %IteratorPrototype%, array_from — Array.from и of,
+-- ES2015) — Array, collections — Map, Set, WeakMap, WeakSet (ES2015), iteration — обход
+-- итерируемого из родной функции (берут array_from и collections), string
 -- (+ string_methods, uri, regexp, string_iterator) — String, URI, RegExp, number (+ boolean,
 -- number_text, globals, math) — Number, Boolean, isNaN и parse*, Math, json (+ writing) —
 -- JSON, date — Date. Каждый объект садит себя сам (*_founded по
@@ -52,17 +54,9 @@ use builtins.string.regexp
 use builtins.fundamental.symbol
 use builtins.array.iterators
 use builtins.string.string_iterator
+use builtins.collections
 
-MAKERS = [
-    "RegExp",
-    "Date",
-    "Object",
-    "Function",
-    "Array",
-    "String",
-    "Number",
-    "Boolean"
-]
+MAKERS = ["RegExp", "Date", "Object", "Function", "Array", "String", "Number", "Boolean", "Map", "Set", "WeakMap", "WeakSet"]
 
 Builtins = Box {
     kinds = datum.Values {},
@@ -91,6 +85,7 @@ Builtins = Box {
     symbol_shape = -1,
     iterations = iterators.ArrayIterators {},
     string_steps = string_iterator.StringIterators {},
+    keepers = Collections {},
     number_shape = -1,
     boolean_shape = -1,
     string_shape = -1,
@@ -134,6 +129,8 @@ Builtins = Box {
         symbol_shape = symbols.symbol_founded(room, global, shape, functions)
         iterations.iterator_founded(room, shape, array_shape, functions, symbols)
         string_steps.string_iterator_founded(room, string_shape, iterations, functions, symbols)
+        keepers.collection_founded(room, global, shape, functions, symbols, iterations, array_shape)
+        arrays.iterator_keyed(symbols.known_key(room, "iterator"))
         out shape
     }
 
@@ -228,6 +225,12 @@ Builtins = Box {
                 out deferred(err, "string_iterator", string_steps)
             }
             out walked
+        }
+        (keepers.collection_named(name) == yes) {
+            @kept = keepers.collection_called(room, name, receiver, args, constructing, object_boxed(room, kinds.argument_at(args, 0)), iterations) rescue |err| {
+                out deferred(err, "collection", keepers.steps)
+            }
+            out kept
         }
         (regexps.regexp_named(room, name, args) == yes) {
             @made = regexps.regexp_called(room, name, receiver, args, constructing) rescue |err| {
@@ -339,7 +342,7 @@ Builtins = Box {
             out made
         }
         (str.starts_with(name, "Array") == yes) {
-            @made = arrays.array_called(room, name, target, args, array_shape) rescue |err| {
+            @made = arrays.array_called(room, name, target, args, array_shape, object_boxed(room, first)) rescue |err| {
                 out deferred(err, "array", arrays)
             }
             out made
@@ -441,19 +444,13 @@ Builtins = Box {
             out answered(made)
         }
         (kind == "string_iterator") {
-            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-            answer = string_steps.string_iterator_resumed(room, got)
-            out none
+            out answered(string_steps.string_iterator_resumed(room, got))
         }
         (kind == "symbol") {
-            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-            answer = symbols.symbol_resumed(room, got)
-            out none
+            out answered(symbols.symbol_resumed(room, got))
         }
         (kind == "error") {
-            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-            answer = failures.error_resumed(room, got)
-            out none
+            out answered(failures.error_resumed(room, got))
         }
         (kind == "number") {
             waiting = group.slice(waiting, 0, group.count(waiting) - 1)
@@ -474,6 +471,12 @@ Builtins = Box {
             }
             answer = made
             out none
+        }
+        (kind == "collection") {
+            @made = keepers.collection_resumed(room, got) rescue |err| {
+                out pending_kept(err, keepers.steps)
+            }
+            out answered(made)
         }
         (kind == "walk") {
             @made = walks.walk_resumed(room, got) rescue |err| {
@@ -518,6 +521,7 @@ Builtins = Box {
             dropped_at(kind, "regexp", regexps)
             dropped_at(kind, "uri", addresses)
             dropped_at(kind, "number", figures)
+            dropped_at(kind, "collection", keepers)
             waiting = group.slice(waiting, 0, group.count(waiting) - 1)
         }
         out none
