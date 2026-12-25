@@ -4,34 +4,32 @@
 -- присваивание поля — DUPLICATE_PAIR, GET, действие, SET; литерал массива —
 -- объект с ключами «0», «1»… (дыра — ключа нет) и length. Функция — CLOSURE,
 -- тело докомпилирует stating; вызов — this, f, аргументы, CALL (у o.f() this —
--- o); new — NEW. get / set в литерале — ACCESSOR; регулярка /…/ — образец и флаги
--- строками и REGEXP (новый объект при каждом вычислении, ES5 §7.8.5); шаблон ES2015 — куски
--- строк и подстановки через STRINGIFY и ADD (§12.2.9), у шаблона с тегом — объект шаблона (template_object:
--- массив готовых строк и raw, оба FREEZE; §13.2.8.3); неверный образец или
--- флаги — BadSyntax при компиляции (ранняя ошибка §16; разбор — regexp.instance, решение автора 24.12.2026).
+-- o); new — NEW. get / set в литерале — ACCESSOR; листовые литералы (число, строка,
+-- регулярка, куски объекта шаблона, ключ) — ребёнок literals; шаблон ES2015 — куски строк
+-- и подстановки через STRINGIFY и ADD (§12.2.9), у шаблона с тегом — объект шаблона
+-- (template_object: массив готовых строк и raw, оба FREEZE; §13.2.8.3).
 --
--- Expressing { kinds, js, weaving, strict, problem, literal_check, class_maker } — datum.Values, numeric.Numbers,
---     strand.Strands; строгий ли код сейчас; причина BadSyntax; literal_check — проверка
---     литерала регулярки (regexp.Instance); class_maker — класс (classes.Classes)
+-- Expressing { kinds, js, weaving, strict, problem, literal_ops, class_maker } — datum.Values, numeric.Numbers,
+--     strand.Strands; строгий ли код сейчас; причина BadSyntax; literal_ops — листовые
+--     литералы (literals.Literals); class_maker — класс (classes.Classes)
 --     compiled(code, tree) — команды выражения: на стеке остаётся его значение
 -- Внутри: child(tree, i) -> ребёнок i; name_in(code, text) -> номер имени;
 --     syntax_fault(reason) — BadSyntax; strict_name(name) — eval / arguments;
 --     text_constant(code, s) — CONSTANT строки; simple(code, op) — команда без
---     аргументов; key_of(field) -> strand.Strand ключа литерала объекта;
+--     аргументов;
 --     binary_op(text) -> opcode.Op; unary_of / update_of / assign_of /
 --     logical_of / chosen_of / listing / furnished / sequence_of /
 --     called_of(code, tree); callee_text(callee) -> «f», «o.f», «(…).f», «o[…]» — в CALL (закон 4)
 
 use core.str
 use core.group
-use syntax.node
 use compiling.opcode
 use compiling.bytecode
-use compiling.classes
+use compiling.expressing.classes
+use compiling.expressing.literals
 use matter.datum
 use matter.numeric
 use matter.strand
-use builtins.string.regexp.instance
 
 Expressing = Box {
     kinds = datum.Values {},
@@ -39,7 +37,7 @@ Expressing = Box {
     weaving = strand.Strands {},
     strict = no,
     problem = "",
-    literal_check = Instance {},
+    literal_ops = literals.Literals {},
     class_maker = classes.Classes {}
 
     skill child(tree, i) {
@@ -68,103 +66,35 @@ Expressing = Box {
     }
 
     skill text_constant(code, s) {
-        code.emitted(opcode.Op.CONSTANT, code.constant(kinds.words_of(s)), 0)
-        out none
+        out literal_ops.text_constant(code, s)
     }
 
     skill compiled(code, tree) {
         @kind = tree.kind
         pick {
             (kind == "number") {
-                @legacy = ((str.bytes(tree.text) > 1) ○ ((str.starts_with(tree.text, "0") == yes) ○ (str.contains("0123456789", str.slice(tree.text, 1, 2)) == yes)))
-                ((strict == yes) ○ (legacy == yes)) {
-                    out syntax_fault("строгий режим: восьмеричное число {tree.text}")
+                @numbered = literal_ops.number_compiled(code, tree, strict) rescue |err| {
+                    out syntax_fault(literal_ops.problem)
                 }
-                code.emitted(opcode.Op.CONSTANT, code.constant(kinds.figure_of(js.literal(tree.text))), 0)
                 out none
             }
             (kind == "string") {
-                (strict == yes) {
-                    @raw = tree.text
-                    @escaped = no
-                    @size = str.bytes(raw)
-                    drum (size) {
-                        @mark = str.slice(raw, beat, beat + 1)
-                        pick {
-                            (escaped == yes) {
-                                escaped = no
-                                @following = str.slice(raw, beat + 1, beat + 2)
-                                @nonzero = str.contains("123456789", mark)
-                                @zero_digit = ((mark == "0") ○ (str.contains("0123456789", following) == yes))
-                                (((nonzero == yes) ○○ (zero_digit == yes)) == yes) {
-                                    out syntax_fault("строгий режим: восьмеричный экран в строке {raw}")
-                                }
-                            }
-                            (mark == "\\") {
-                                escaped = yes
-                            }
-                        }
-                    }
+                @stringed = literal_ops.string_compiled(code, tree, strict) rescue |err| {
+                    out syntax_fault(literal_ops.problem)
                 }
-                out text_constant(code, Strand {
-                    units = tree.units
-                })
+                out none
             }
             (kind == "regex") {
-                @written = tree.text
-                @size = str.bytes(written)
-                @close = size - 1
-                drum (size) {
-                    @at = size - 1 - beat
-                    @mark = str.slice(written, at, at + 1)
-                    (mark == "/") {
-                        close = at
-                        leave
-                    }
+                @patterned = literal_ops.regex_compiled(code, tree) rescue |err| {
+                    out syntax_fault(literal_ops.problem)
                 }
-                @body = str.slice(written, 1, close)
-                @flags = str.slice(written, close + 1, size)
-                @body_strand = weaving.woven(body)
-                @flags_strand = weaving.woven(flags)
-                @checked = literal_check.regexp_checked(body_strand, flags_strand) rescue |err| {
-                    out syntax_fault(literal_check.problem)
-                }
-                text_constant(code, body_strand)
-                text_constant(code, flags_strand)
-                out simple(code, opcode.Op.REGEXP)
+                out none
             }
             (kind == "template_object") {
-                @raws = []
-                @carriage = str.from_byte(13)
-                @pair = str.concat(carriage, "\n")
-                drum (tree.items) {
-                    @piece = child(tree, beat)
-                    @written = piece.text
-                    @tail = 1
-                    (str.ends_with(written, "$\{") == yes) {
-                        tail = 2
-                    }
-                    @inner = str.slice(written, 1, str.bytes(written) - tail)
-                    @joined = str.replaced(inner, pair, "\n")
-                    @plain = str.replaced(joined, carriage, "\n")
-                    @raw_strand = weaving.woven(plain)
-                    @raw_piece = node.Node {
-                        kind = "string",
-                        units = raw_strand.units
-                    }
-                    raws = group.add(raws, raw_piece)
-                }
-                @cooked = node.Node {
-                    kind = "array",
-                    items = tree.items
-                }
-                @raw_list = node.Node {
-                    kind = "array",
-                    items = raws
-                }
-                listing(code, cooked)
+                @pieces = literal_ops.template_pieces(tree)
+                listing(code, group.get(pieces, 0))
                 text_constant(code, weaving.woven("raw"))
-                listing(code, raw_list)
+                listing(code, group.get(pieces, 1))
                 simple(code, opcode.Op.FREEZE)
                 simple(code, opcode.Op.DEFINE)
                 out simple(code, opcode.Op.FREEZE)
@@ -253,11 +183,11 @@ Expressing = Box {
                 @statics = child(tree, 2)
                 @inherited = []
                 drum (members.items) {
-                    inherited = group.add(inherited, key_of(group.get(members.items, beat)))
+                    inherited = group.add(inherited, literal_ops.key_of(group.get(members.items, beat)))
                 }
                 @own = []
                 drum (statics.items) {
-                    own = group.add(own, key_of(group.get(statics.items, beat)))
+                    own = group.add(own, literal_ops.key_of(group.get(statics.items, beat)))
                 }
                 out class_maker.class_compiled(code, tree, inherited, own)
             }
@@ -593,26 +523,11 @@ Expressing = Box {
         out simple(code, opcode.Op.DEFINE)
     }
 
-    skill key_of(field) {
-        @first = str.get(field.text, 0)
-        ((first == "'") ○○ (first == "\"")) {
-            out Strand {
-                units = field.units
-            }
-        }
-        @start = str.byte(field.text, 0)
-        @numeric_key = (str.is_digit_code(start) ○○ (start == 46))
-        (numeric_key == yes) {
-            out weaving.phrased(js.literal(field.text))
-        }
-        out weaving.woven(field.text)
-    }
-
     skill furnished(code, tree) {
         simple(code, opcode.Op.OBJECT)
         drum (tree.items) {
             @field = child(tree, beat)
-            text_constant(code, key_of(field))
+            text_constant(code, literal_ops.key_of(field))
             compiled(code, child(field, 0))
             pick {
                 (field.kind == "init") {
