@@ -75,13 +75,90 @@ Blocks = Box {
         out names
     }
 
-    skill block_opened(code, items) {
+    skill block_functions(items, lexical, strict) {
+        @found = []
+        drum (items) {
+            @item = group.get(items, beat)
+            (item.kind == "function") {
+                @taken = no
+                drum (lexical) {
+                    @pair = group.get(lexical, beat)
+                    (group.get(pair, 0) == item.text) {
+                        taken = yes
+                    }
+                }
+                (taken == yes) {
+                    problem = "{item.text} уже объявлено в этом блоке"
+                    out error.BadSyntax
+                }
+                @again = group.contains(found, item.text)
+                (((again == yes) ○ (strict == yes)) == yes) {
+                    problem = "строгий режим: функция {item.text} объявлена в блоке дважды"
+                    out error.BadSyntax
+                }
+                (again == no) {
+                    found = group.add(found, item.text)
+                }
+            }
+        }
+        out found
+    }
+
+    skill annexed(items, found, inside, shadowed) {
+        @names = found
+        drum (items) {
+            @item = group.get(items, beat)
+            pick {
+                (item.kind == "function") {
+                    @fresh = (group.contains(names, item.text) == no)
+                    @hidden = group.contains(shadowed, item.text)
+                    ((((inside == yes) ○ (fresh == yes)) ○ (hidden == no)) == yes) {
+                        names = group.add(names, item.text)
+                    }
+                }
+                ((((item.kind == "lambda") ○○ (item.kind == "arrow")) ○○ ((item.kind == "method") ○○ (item.kind == "class"))) == no) {
+                    @covering = shadowed
+                    @lists = [item.items]
+                    (item.kind == "switch") {
+                        lists = []
+                        drum (item.items) {
+                            @arm = group.get(item.items, beat)
+                            lists = group.add(lists, arm.items)
+                        }
+                    }
+                    drum (lists) {
+                        @declared = lexical_names(group.get(lists, beat))
+                        drum (declared) {
+                            @pair = group.get(declared, beat)
+                            covering = group.add(covering, group.get(pair, 0))
+                        }
+                    }
+                    names = annexed(item.items, names, yes, covering)
+                }
+            }
+        }
+        out names
+    }
+
+    skill block_opened(code, items, nested) {
         @lexical = lexical_names(items)
-        (group.count(lexical) == 0) {
+        @functions = []
+        (nested == yes) {
+            functions = block_functions(items, lexical, code.strict)
+        }
+        @declared_count = group.count(lexical) + group.count(functions)
+        (declared_count == 0) {
             out no
         }
         @names = hoisted(items, [])
         clashed(lexical, names)
+        drum (functions) {
+            @function_name = group.get(functions, beat)
+            (group.contains(names, function_name) == yes) {
+                problem = "{function_name} объявлено и через var, и функцией блока"
+                out error.BadSyntax
+            }
+        }
         code.emitted(opcode.Op.BLOCK_ENTER, 0, 0)
         drum (lexical) {
             @pair = group.get(lexical, beat)
@@ -92,6 +169,21 @@ Blocks = Box {
                 flag = 1
             }
             code.emitted(opcode.Op.LEXICAL, slot, flag)
+        }
+        drum (functions) {
+            @function_text = weaving.woven(group.get(functions, beat))
+            @function_slot = code.named(function_text)
+            code.emitted(opcode.Op.LEXICAL, function_slot, 0)
+        }
+        drum (items) {
+            @item = group.get(items, beat)
+            (((nested == yes) ○ (item.kind == "function")) == yes) {
+                @body = code.closure_index(item.place)
+                @item_text = weaving.woven(item.text)
+                @item_slot = code.named(item_text)
+                code.emitted(opcode.Op.CLOSURE, body, 0)
+                code.emitted(opcode.Op.LEXICAL_INIT, item_slot, 0)
+            }
         }
         out yes
     }
