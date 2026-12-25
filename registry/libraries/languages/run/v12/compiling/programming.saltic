@@ -15,7 +15,8 @@
 --     объявлений function — их замыкания видят let; var и let одного имени — BadSyntax),
 --     функции, инструкции;
 --     functions_in(code, items) — тела всех функций внутри; body_of(tree) ->
---     номер тела (имена var — blocks.hoisted); directed(items) -> yes,
+--     номер тела (имена var — blocks.hoisted); defaults_put(code, fallbacks) — пролог значений
+--     параметров по умолчанию (аргумент undefined — вычислить); directed(items) -> yes,
 --     если "use strict"; params_checked(body, tree) — BadSyntax; reason() -> причина;
 --     eval_compiled(tree, offset, strict) -> тело eval (номера тел — с offset, base)
 
@@ -148,17 +149,34 @@ Programming = Box {
         body.arrow = (tree.kind == "arrow")
         body.constructible = (((tree.kind == "arrow") ○○ (tree.kind == "method")) == no)
         body.classy = (tree.kind == "constructor")
+        body.shown_name = tree.text
         @params = group.get(tree.items, 0)
+        @arity = 0
+        @counting = yes
+        @fallbacks = []
         drum (params.items) {
             @param = group.get(params.items, beat)
             body.params = group.add(body.params, weaving.woven(param.text))
+            (param.kind == "rest") {
+                body.rest = yes
+                counting = no
+            }
+            (group.count(param.items) > 0) {
+                fallbacks = group.add(fallbacks, param)
+                counting = no
+            }
+            (counting == yes) {
+                arity = arity + 1
+            }
         }
+        body.arity = arity
         @saved_loops = rules.loops
         @saved_guards = rules.guards
         @saved_strict = strict_now
         rules.loops = []
         rules.guards = []
         @block = group.get(tree.items, 1)
+        defaults_put(body, fallbacks)
         prepared(body, block.items)
         body.emitted(opcode.Op.UNDEFINED, 0, 0)
         body.emitted(opcode.Op.RETURN, 0, 0)
@@ -189,20 +207,55 @@ Programming = Box {
         out no
     }
 
+    skill defaults_put(code, fallbacks) {
+        functions_in(code, fallbacks)
+        @forms = rules.forms
+        drum (fallbacks) {
+            @param = group.get(fallbacks, beat)
+            @param_name = weaving.woven(param.text)
+            @slot = code.named(param_name)
+            code.emitted(opcode.Op.LOAD, slot, 0)
+            code.emitted(opcode.Op.UNDEFINED, 0, 0)
+            code.emitted(opcode.Op.STRICT_EQUAL, 0, 0)
+            @skip = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
+            forms.compiled(code, group.get(param.items, 0))
+            code.emitted(opcode.Op.STORE, slot, 0)
+            code.emitted(opcode.Op.POP, 0, 0)
+            code.patched(skip, code.here())
+        }
+        out none
+    }
+
     skill params_checked(body, tree) {
-        (body.strict == no) {
+        @params = group.get(tree.items, 0)
+        @simple = yes
+        drum (params.items) {
+            @param = group.get(params.items, beat)
+            ((param.kind == "rest") ○○ (group.count(param.items) > 0)) {
+                simple = no
+            }
+        }
+        @block = group.get(tree.items, 1)
+        @declared_strict = directed(block.items)
+        (((simple == no) ○ (declared_strict == yes)) == yes) {
+            out rules.syntax_said("\"use strict\" в функции с непростыми параметрами")
+        }
+        @duplicates_matter = ((body.strict == yes) ○○ ((simple == no) ○○ (tree.kind == "arrow")))
+        (duplicates_matter == no) {
             out none
         }
         @seen = []
         @names = group.add([], tree.text)
-        @params = group.get(tree.items, 0)
         drum (params.items) {
             @param = group.get(params.items, beat)
             (group.contains(seen, param.text) == yes) {
-                out rules.syntax_said("строгий режим: параметр {param.text} дважды")
+                out rules.syntax_said("параметр {param.text} дважды")
             }
             seen = group.add(seen, param.text)
             names = group.add(names, param.text)
+        }
+        (body.strict == no) {
+            out none
         }
         drum (names) {
             @name = group.get(names, beat)

@@ -1,0 +1,196 @@
+-- functions — функции, стрелки и классы в разборе V12 (ребёнок statements: тот упёрся в
+-- 12 навыков; выделено по правилу автора о здравых правках 25.12.2026): объявление и
+-- выражение function, короткий метод литерала и класса (ES2015 §14.3), стрелка (§14.2),
+-- класс (§14.5), параметры — имена, значение по умолчанию (name = выражение) и остаток
+-- ...name последним (ES2015 §14.1).
+--
+-- Functions { forms, rules } — expressions.Expressions, statements.Statements (тела — блоки)
+--     function_of(flow, kind) — после слова function (или имени get / set): "function"
+--         (объявление, имя обязательно) или "lambda" (выражение) с детьми "params" и
+--         "block"; "method" — короткий метод; "constructor" — конструктор класса
+--     arrow_of(flow) -> "arrow": параметры — имя или (список), тело — блок или выражение
+--         (тогда блок с return)
+--     class_parsed(flow, named) -> "class": дети — "constructor" (свой или пустой), "members"
+--         и "statics" (узлы init / get / set с "method"); extends — пока ошибка
+--     params_of(flow) -> группа узлов: "name" (ребёнок — значение по умолчанию, если есть)
+--         и "rest" — от «(» до «)»
+
+use core.str
+use core.group
+use syntax.token
+use syntax.expressions
+use syntax.statements
+
+Functions = Box {
+    forms = Expressions {},
+    rules = Statements {}
+
+    skill params_of(flow) {
+        flow.required("(")
+        @params = []
+        drum (group.count(flow.tokens)) {
+            (flow.is(token.Kind.PUNCT, ")") == yes) {
+                leave
+            }
+            @spread = flow.is(token.Kind.PUNCT, "...")
+            (spread == yes) {
+                flow.next()
+            }
+            @param = flow.next()
+            ((param.kind == token.Kind.NAME) == no) {
+                out flow.failed("ожидалось имя параметра")
+            }
+            @made = flow.noded("name", param.text, [])
+            pick {
+                (spread == yes) {
+                    made = flow.noded("rest", param.text, [])
+                    (flow.is(token.Kind.PUNCT, ")") == no) {
+                        out flow.failed("после ...{param.text} — только «)»")
+                    }
+                }
+                (flow.is(token.Kind.PUNCT, "=") == yes) {
+                    flow.next()
+                    @fallback = forms.assigned(flow, no)
+                    made = flow.noded("name", param.text, [fallback])
+                }
+            }
+            params = group.add(params, made)
+            (flow.is(token.Kind.PUNCT, ",") == yes) {
+                flow.next()
+            }
+        }
+        flow.required(")")
+        out params
+    }
+
+    skill arrow_of(flow) {
+        @start = flow.at
+        @params = []
+        @here = flow.current()
+        (here.kind == token.Kind.NAME) {
+            flow.next()
+            params = [flow.noded("name", here.text, [])]
+        }
+        (flow.is(token.Kind.PUNCT, "(") == yes) {
+            params = params_of(flow)
+        }
+        flow.required("=>")
+        @body = flow.noded("block", "", [])
+        pick {
+            (flow.is(token.Kind.PUNCT, "\{") == yes) {
+                body = rules.block(flow)
+            }
+            {
+                @value = forms.assigned(flow, no)
+                @given = flow.noded("return", "", [value])
+                body = flow.noded("block", "", [given])
+            }
+        }
+        @made = flow.noded("arrow", "", [flow.noded("params", "", params), body])
+        made.place = start
+        out made
+    }
+
+    skill class_parsed(flow, named) {
+        @start = flow.at - 1
+        @name = ""
+        @here = flow.current()
+        (here.kind == token.Kind.NAME) {
+            flow.next()
+            name = here.text
+        }
+        ((named == yes) ○ (str.bytes(name) == 0)) {
+            out flow.failed("у объявления class нет имени")
+        }
+        (flow.is(token.Kind.KEYWORD, "extends") == yes) {
+            out flow.failed("class … extends — ещё не сделано")
+        }
+        flow.required("\{")
+        @maker = flow.noded("constructor", name, [flow.noded("params", "", []), flow.noded("block", "", [])])
+        maker.place = start
+        @members = []
+        @statics = []
+        drum (group.count(flow.tokens)) {
+            (flow.is(token.Kind.PUNCT, "\}") == yes) {
+                leave
+            }
+            @spare = flow.is(token.Kind.PUNCT, ";")
+            (spare == yes) {
+                flow.next()
+            }
+            (spare == no) {
+                @lone = ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (flow.ahead_text(1) == "("))
+                @fixed = ((flow.is(token.Kind.KEYWORD, "static") == yes) ○ (lone == no))
+                (fixed == yes) {
+                    flow.next()
+                    lone = ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (flow.ahead_text(1) == "("))
+                }
+                @word = flow.current()
+                @kind = "init"
+                (((word.kind == token.Kind.NAME) ○ ((word.text == "get") ○○ (word.text == "set"))) ○ (lone == no)) {
+                    flow.next()
+                    kind = word.text
+                }
+                @computed = flow.is(token.Kind.PUNCT, "[")
+                @key_expression = flow.noded("empty", "", [])
+                @key_text = ""
+                @key_units = []
+                pick {
+                    (computed == yes) {
+                        flow.next()
+                        key_expression = forms.assigned(flow, no)
+                        flow.required("]")
+                    }
+                    {
+                        @sign = forms.key(flow)
+                        key_text = sign.text
+                        key_units = sign.units
+                    }
+                }
+                @building = ((((kind == "init") ○ (fixed == no)) ○ (key_text == "constructor")) ○ (computed == no))
+                pick {
+                    (building == yes) {
+                        maker = function_of(flow, "constructor")
+                        maker.text = name
+                    }
+                    {
+                        @shape = function_of(flow, "method")
+                        @member = flow.noded(kind, key_text, [shape])
+                        member.units = key_units
+                        (computed == yes) {
+                            member.items = [shape, key_expression]
+                        }
+                        pick {
+                            (fixed == yes) {
+                                statics = group.add(statics, member)
+                            }
+                            {
+                                members = group.add(members, member)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        flow.required("\}")
+        out flow.noded("class", name, [maker, flow.noded("members", "", members), flow.noded("statics", "", statics)])
+    }
+
+    skill function_of(flow, kind) {
+        @start = flow.at - 1
+        @name = ""
+        @here = flow.current()
+        (here.kind == token.Kind.NAME) {
+            flow.next()
+            name = here.text
+        }
+        ((kind == "function") ○ (str.bytes(name) == 0)) {
+            out flow.failed("у объявления function нет имени")
+        }
+        @params = params_of(flow)
+        @body = rules.block(flow)
+        @made = flow.noded(kind, name, [flow.noded("params", "", params), body])
+        made.place = start
+        out made
+    }
+}

@@ -20,7 +20,7 @@ use core.str
 use core.dict
 use core.group
 use syntax.token
-use syntax.statements
+use syntax.statements.functions
 
 ASSIGN = ["=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", ">>>=", "&=", "|=", "^="]
 OPS = ["||", "&&", "|", "^", "&", "==", "!=", "===", "!==", "<", ">", "<=", ">=", "instanceof", "in", "<<", ">>", ">>>", "+", "-", "*", "/", "%"]
@@ -63,7 +63,7 @@ Expressions = Box {
 
     skill assigned(flow, no_in) {
         (flow.arrow_ahead() == yes) {
-            @arrows = Statements {}
+            @arrows = Functions {}
             out arrows.arrow_of(flow)
         }
         @left = chosen(flow, no_in)
@@ -274,12 +274,12 @@ Expressions = Box {
                 }
                 (here.text == "function") {
                     flow.next()
-                    @rules = Statements {}
+                    @rules = Functions {}
                     out rules.function_of(flow, "lambda")
                 }
                 (here.text == "class") {
                     flow.next()
-                    @rules = Statements {}
+                    @rules = Functions {}
                     out rules.class_parsed(flow, no)
                 }
             }
@@ -335,41 +335,71 @@ Expressions = Box {
     skill object_of(flow) {
         flow.next()
         @fields = []
+        @closers = [":", "(", ",", "\}"]
         drum (group.count(flow.tokens)) {
             (flow.is(token.Kind.PUNCT, "\}") == yes) {
                 leave
             }
             @here = flow.current()
-            @accessor = ((here.kind == token.Kind.NAME) ○ ((here.text == "get") ○○ (here.text == "set")))
-            @colon = ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (flow.ahead_text(1) == ":"))
-            @method = ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (flow.ahead_text(1) == "("))
+            @named_accessor = ((here.kind == token.Kind.NAME) ○ ((here.text == "get") ○○ (here.text == "set")))
+            @following = flow.ahead_text(1)
+            @next_closes = ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (group.contains(closers, following) == yes))
+            @accessor = ((named_accessor == yes) ○ (next_closes == no))
+            @kind = "init"
+            (accessor == yes) {
+                flow.next()
+                kind = here.text
+            }
+            @computed = flow.is(token.Kind.PUNCT, "[")
+            @key_expression = flow.noded("empty", "", [])
+            @key_text = ""
+            @key_units = []
+            @plain_name = no
             pick {
-                (method == yes) {
-                    @sign = key(flow)
-                    @rules = Statements {}
-                    @shape = rules.function_of(flow, "method")
-                    @field = flow.noded("init", sign.text, [shape])
-                    field.units = sign.units
-                    fields = group.add(fields, field)
-                }
-                ((accessor == yes) ○ (colon == no)) {
+                (computed == yes) {
                     flow.next()
-                    @sign = key(flow)
-                    @rules = Statements {}
-                    @shape = rules.function_of(flow, "lambda")
-                    @accessor_node = flow.noded(here.text, sign.text, [shape])
-                    accessor_node.units = sign.units
-                    fields = group.add(fields, accessor_node)
+                    key_expression = assigned(flow, no)
+                    flow.required("]")
                 }
                 {
                     @sign = key(flow)
-                    flow.required(":")
-                    @field = flow.noded("init", sign.text, [assigned(flow, no)])
-                    field.units = sign.units
-                    fields = group.add(fields, field)
+                    key_text = sign.text
+                    key_units = sign.units
+                    plain_name = (sign.kind == token.Kind.NAME)
                 }
             }
-            (flow.is(token.Kind.PUNCT, ",") == yes) {
+            @rules = Functions {}
+            @value = flow.noded("empty", "", [])
+            pick {
+                (accessor == yes) {
+                    value = rules.function_of(flow, "lambda")
+                }
+                (flow.is(token.Kind.PUNCT, "(") == yes) {
+                    value = rules.function_of(flow, "method")
+                }
+                (flow.is(token.Kind.PUNCT, ":") == yes) {
+                    flow.next()
+                    value = assigned(flow, no)
+                }
+                (plain_name == yes) {
+                    value = flow.noded("name", key_text, [])
+                }
+                {
+                    out flow.failed("ожидалось «:» после имени свойства")
+                }
+            }
+            @field = flow.noded(kind, key_text, [value])
+            field.units = key_units
+            (computed == yes) {
+                field.items = [value, key_expression]
+            }
+            fields = group.add(fields, field)
+            @comma = flow.is(token.Kind.PUNCT, ",")
+            @closing = flow.is(token.Kind.PUNCT, "\}")
+            (((comma == no) ○ (closing == no)) == yes) {
+                out flow.failed("в литерале объекта ожидалась «,» или «\}»")
+            }
+            (comma == yes) {
                 flow.next()
             }
         }
