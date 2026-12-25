@@ -4,14 +4,14 @@
 -- Fundamental Objects): object (+ assign) — Object, errors — ошибки как объекты JS, function —
 -- Function.prototype и посадка родных функций, symbol — Symbol (ES2015); array (+ arraylike, array_walks, array_sort,
 -- spanning, iterators — итераторы массива и %IteratorPrototype%, array_from — Array.from и of,
--- ES2015) — Array, collections — Map, Set, WeakMap, WeakSet (ES2015), iteration — обход
--- итерируемого из родной функции (берут array_from и collections), string
+-- ES2015) — Array, collections — Map, Set, WeakMap, WeakSet (ES2015), asking — протокол
+-- «позови и верни» с машиной (+ iteration — обход итерируемого, берут array_from и collections), string
 -- (+ string_methods, uri, regexp, string_iterator) — String, URI, RegExp, number (+ boolean,
 -- number_text, globals, math) — Number, Boolean, isNaN и parse*, Math, json (+ writing) —
 -- JSON, date — Date. Каждый объект садит себя сам (*_founded по
 -- объектам); глобальный eval — родной, исполняет машина (runner.eval_run).
 --
--- Builtins { kinds, weaving, js, problem, shape, …модули…, *_shape } — прототипы простых
+-- Builtins { kinds, weaving, js, asks, shape, …модули…, *_shape } — прототипы простых
 --     и объектов (string, number, boolean, symbol, function, array, date)
 --     founded(room, global) -> Object.prototype: глобальные undefined, NaN,
 --         Infinity (только чтение, не перечисляются) и все объекты по модулям
@@ -19,16 +19,12 @@
 --         незнакомое имя — Unsupported (Object.getPrototypeOf, keys и т. п. — ToObject, ES2015)
 --     error_made(room, err, reason) -> объект ошибки; uncaught_text(room, v);
 --     object_boxed(room, v) -> обёртка простого (ToObject: строка, число, булево, символ);
---     function_text(args) -> исходник для Function(…); протокол «позови и
---     верни»: NeedsCall — asked_kind "call" (позвать asked_callee), "number",
---     "string" или "primitive" (ToPrimitive с подсказкой Number) у asked_value;
---     ответ — resumed(room, got)
---     (стек waiting), итог — native_answer(); native_depth(), unwound_to(level);
+--     function_text(args) -> исходник для Function(…); протокол «позови и верни» — asks
+--     (asking.Asking: просьба asked_*, причина отказа problem): NeedsCall — машина исполняет
+--     просьбу, ответ — resumed(room, got), итог — native_answer(); native_depth(), unwound_to(level);
 --     unbind(room, callee, args) -> yes у связанной: цель и аргументы — в unbound_*;
 --     constructs(name) -> yes, если родная функция — конструктор (MAKERS и ошибки)
--- Внутри: протокол модуля — deferred(err, kind, module) (у модуля kind_out, callee_out,
---     receiver_out, args_out, value_out, problem), value_asked(err, kind, module, receiver),
---     pending_kept(err, module), answered(made), dropped_at(kind, wanted, module)
+-- Внутри: dropped_at(kind, wanted, module) — снять кадр ждущего модуля при размотке
 
 use core.str
 use core.group
@@ -56,14 +52,28 @@ use builtins.fundamental.symbol
 use builtins.array.iterators
 use builtins.string.string_iterator
 use builtins.collections
+use builtins.asking
 
-MAKERS = ["RegExp", "Date", "Object", "Function", "Array", "String", "Number", "Boolean", "Map", "Set", "WeakMap", "WeakSet"]
+MAKERS = [
+    "RegExp",
+    "Date",
+    "Object",
+    "Function",
+    "Array",
+    "String",
+    "Number",
+    "Boolean",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet"
+]
 
 Builtins = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
     js = numeric.Numbers {},
-    problem = "",
+    asks = Asking {},
     shape = -1,
     objects = object.Objects {},
     merges = assign.Assigns {},
@@ -93,13 +103,6 @@ Builtins = Box {
     string_shape = -1,
     function_shape = -1,
     array_shape = -1,
-    asked_callee = datum.Value {},
-    asked_receiver = datum.Value {},
-    asked_args = [],
-    asked_kind = "call",
-    asked_value = datum.Value {},
-    waiting = [],
-    answer = datum.Value {},
     unbound_callee = datum.Value {},
     unbound_args = []
 
@@ -154,54 +157,6 @@ Builtins = Box {
         out room.created(shape)
     }
 
-    skill request_taken(kind, callee, receiver, args, value) {
-        asked_kind = kind
-        asked_callee = kinds.copied(callee)
-        asked_receiver = kinds.copied(receiver)
-        asked_args = []
-        drum (args) {
-            asked_args = group.add(asked_args, kinds.copied(group.get(args, beat)))
-        }
-        asked_value = kinds.copied(value)
-        out none
-    }
-
-    skill deferred(err, kind, module) {
-        (err == error.NeedsCall) {
-            request_taken(module.kind_out, module.callee_out, module.receiver_out, module.args_out, module.value_out)
-            waiting = group.add(waiting, kind)
-            out error.NeedsCall
-        }
-        problem = module.problem
-        out err
-    }
-
-    skill pending_kept(err, module) {
-        (err == error.NeedsCall) {
-            request_taken(module.kind_out, module.callee_out, module.receiver_out, module.args_out, module.value_out)
-            out error.NeedsCall
-        }
-        waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-        problem = module.problem
-        out err
-    }
-
-    skill value_asked(err, kind, module, receiver) {
-        (err == error.NeedsCall) {
-            request_taken(module.kind_out, receiver, receiver, [], module.value_out)
-            waiting = group.add(waiting, kind)
-            out error.NeedsCall
-        }
-        problem = module.problem
-        out err
-    }
-
-    skill answered(made) {
-        waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-        answer = made
-        out none
-    }
-
     skill dropped_at(kind, wanted, module) {
         (kind == wanted) {
             module.frame_dropped()
@@ -217,26 +172,25 @@ Builtins = Box {
         }
         (iterations.iterator_named(name) == yes) {
             @stepped = iterations.iterator_called(room, name, target) rescue |err| {
-                problem = iterations.problem
-                out err
+                out asks.declined(err, iterations.problem)
             }
             out stepped
         }
         (string_steps.string_iterator_named(name) == yes) {
             @walked = string_steps.string_iterator_called(room, name, receiver, iterations) rescue |err| {
-                out deferred(err, "string_iterator", string_steps)
+                out asks.deferred(err, "string_iterator", string_steps)
             }
             out walked
         }
         (keepers.collection_named(name) == yes) {
             @kept = keepers.collection_called(room, name, receiver, args, constructing, object_boxed(room, kinds.argument_at(args, 0)), iterations) rescue |err| {
-                out deferred(err, "collection", keepers.steps)
+                out asks.deferred(err, "collection", keepers.steps)
             }
             out kept
         }
         (regexps.regexp_named(room, name, args) == yes) {
             @made = regexps.regexp_called(room, name, receiver, args, constructing) rescue |err| {
-                out deferred(err, "regexp", regexps)
+                out asks.deferred(err, "regexp", regexps)
             }
             out made
         }
@@ -247,65 +201,63 @@ Builtins = Box {
         }
         (str.starts_with(name, "Symbol") == yes) {
             @made = symbols.symbol_called(room, name, receiver, args) rescue |err| {
-                out deferred(err, "symbol", symbols)
+                out asks.deferred(err, "symbol", symbols)
             }
             out made
         }
         (str.starts_with(name, "String") == yes) {
             @made = strings.string_called(room, name, receiver, args, constructing, string_shape) rescue |err| {
-                out deferred(err, "string", strings)
+                out asks.deferred(err, "string", strings)
             }
             out made
         }
         (str.starts_with(name, "Number") == yes) {
             @made = figures.figure_called(room, name, receiver, args, constructing, number_shape) rescue |err| {
-                out value_asked(err, "number", figures, receiver)
+                out asks.value_asked(err, "number", figures, receiver)
             }
             out made
         }
         (calendars.date_named(name) == yes) {
             @made = calendars.date_called(room, name, receiver, args, constructing, date_shape) rescue |err| {
-                out deferred(err, "date", calendars)
+                out asks.deferred(err, "date", calendars)
             }
             out made
         }
         (failures.error_named(name) == yes) {
             @made = failures.error_called(room, name, receiver, args) rescue |err| {
-                out value_asked(err, "error", failures, receiver)
+                out asks.value_asked(err, "error", failures, receiver)
             }
             out made
         }
         (str.starts_with(name, "JSON.") == yes) {
             @made = jsons.json_called(room, name, args, shape, array_shape) rescue |err| {
-                problem = jsons.problem
-                out err
+                out asks.declined(err, jsons.problem)
             }
             out made
         }
         (addresses.uri_named(name) == yes) {
             @made = addresses.uri_called(room, name, args) rescue |err| {
-                out value_asked(err, "uri", addresses, receiver)
+                out asks.value_asked(err, "uri", addresses, receiver)
             }
             out made
         }
         (numerals.global_named(name) == yes) {
             @made = numerals.global_called(room, name, args) rescue |err| {
-                out value_asked(err, "global", numerals, receiver)
+                out asks.value_asked(err, "global", numerals, receiver)
             }
             out made
         }
         (str.starts_with(name, "Math.") == yes) {
             @made = maths.math_called(room, name, args) rescue |err| {
-                request_taken("number", receiver, receiver, [], maths.value_out)
-                waiting = group.add(waiting, "math")
+                asks.asked("number", receiver, receiver, [], maths.value_out)
+                asks.pushed("math")
                 out err
             }
             out made
         }
         (str.starts_with(name, "Boolean") == yes) {
             @made = truths.truth_called(room, name, receiver, args, constructing, boolean_shape) rescue |err| {
-                problem = truths.problem
-                out err
+                out asks.declined(err, truths.problem)
             }
             out made
         }
@@ -316,36 +268,35 @@ Builtins = Box {
         (str.starts_with(name, "Function") == yes) {
             @made = functions.function_called(room, name, callee, receiver, args, function_shape) rescue |err| {
                 (err == error.NeedsCall) {
-                    request_taken("call", functions.callee_out, functions.receiver_out, functions.args_out, kinds.undefined_of())
-                    waiting = group.add(waiting, "pass")
+                    asks.asked("call", functions.callee_out, functions.receiver_out, functions.args_out, kinds.undefined_of())
+                    asks.pushed("pass")
                     out error.NeedsCall
                 }
-                problem = functions.problem
-                out err
+                out asks.declined(err, functions.problem)
             }
             out made
         }
         (spans.span_needed(room, name, target) == yes) {
             @begun = spans.span_called(room, callee, receiver, args, constructing, target) rescue |err| {
-                out deferred(err, "span", spans)
+                out asks.deferred(err, "span", spans)
             }
             out native_called(room, callee, receiver, args, constructing)
         }
         (walks.walk_named(name) == yes) {
             @made = walks.walk_called(room, name, target, args, array_shape) rescue |err| {
-                out deferred(err, "walk", walks)
+                out asks.deferred(err, "walk", walks)
             }
             out made
         }
         (name == "Array.prototype.sort") {
             @made = sorts.sort_called(room, target, args) rescue |err| {
-                out deferred(err, "sort", sorts)
+                out asks.deferred(err, "sort", sorts)
             }
             out made
         }
         (str.starts_with(name, "Array") == yes) {
             @made = arrays.array_called(room, name, target, args, array_shape, object_boxed(room, first)) rescue |err| {
-                out deferred(err, "array", arrays)
+                out asks.deferred(err, "array", arrays)
             }
             out made
         }
@@ -356,19 +307,17 @@ Builtins = Box {
         }
         (name == "Object.assign") {
             @merged = merges.assign_called(room, args) rescue |err| {
-                out deferred(err, "assign", merges)
+                out asks.deferred(err, "assign", merges)
             }
             out merged
         }
         (str.starts_with(name, "Object") == yes) {
             @made = objects.object_called(room, name, receiver, args, shape, array_shape) rescue |err| {
-                problem = objects.problem
-                out err
+                out asks.declined(err, objects.problem)
             }
             out made
         }
-        problem = "нет родной функции {name}"
-        out error.Unsupported
+        out asks.declined(error.Unsupported, "нет родной функции {name}")
     }
 
 
@@ -383,128 +332,121 @@ Builtins = Box {
         out was
     }
     skill native_depth() {
-        out group.count(waiting)
+        out asks.depth()
     }
 
     skill resumed(room, got) {
-        @kind = group.get(waiting, group.count(waiting) - 1)
+        @kind = asks.latest()
         (kind == "string") {
             @made = strings.string_resumed(room, got, string_shape) rescue |err| {
-                out pending_kept(err, strings)
+                out asks.pending_kept(err, strings)
             }
-            out answered(made)
+            out asks.answered(made)
         }
         (kind == "math") {
             @made = maths.math_resumed(room, got) rescue |err| {
-                request_taken("number", got, got, [], maths.value_out)
+                asks.asked("number", got, got, [], maths.value_out)
                 out err
             }
-            out answered(made)
+            out asks.answered(made)
         }
         (kind == "uri") {
-            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
             @made = addresses.uri_resumed(room, got) rescue |err| {
-                problem = addresses.problem
-                out err
+                asks.popped()
+                out asks.declined(err, addresses.problem)
             }
-            answer = made
-            out none
+            out asks.answered(made)
         }
         (kind == "regexp") {
             @made = regexps.regexp_resumed(room, got) rescue |err| {
-                out pending_kept(err, regexps)
+                out asks.pending_kept(err, regexps)
             }
-            out answered(made)
+            out asks.answered(made)
         }
         (kind == "date") {
             @made = calendars.date_resumed(room, got, date_shape) rescue |err| {
-                out pending_kept(err, calendars)
+                out asks.pending_kept(err, calendars)
             }
-            out answered(made)
+            out asks.answered(made)
         }
         (kind == "global") {
             @made = numerals.global_resumed(room, got) rescue |err| {
                 (err == error.NeedsCall) {
-                    request_taken(numerals.kind_out, got, got, [], numerals.value_out)
+                    asks.asked(numerals.kind_out, got, got, [], numerals.value_out)
                     out error.NeedsCall
                 }
-                waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-                problem = numerals.problem
-                out err
+                asks.popped()
+                out asks.declined(err, numerals.problem)
             }
-            out answered(made)
+            out asks.answered(made)
         }
         (kind == "string_iterator") {
-            out answered(string_steps.string_iterator_resumed(room, got))
+            out asks.answered(string_steps.string_iterator_resumed(room, got))
         }
         (kind == "symbol") {
-            out answered(symbols.symbol_resumed(room, got))
+            out asks.answered(symbols.symbol_resumed(room, got))
         }
         (kind == "error") {
-            out answered(failures.error_resumed(room, got))
+            out asks.answered(failures.error_resumed(room, got))
         }
         (kind == "number") {
-            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
             @made = figures.figure_resumed(room, got, number_shape) rescue |err| {
-                problem = figures.problem
-                out err
+                asks.popped()
+                out asks.declined(err, figures.problem)
             }
-            answer = made
-            out none
+            out asks.answered(made)
         }
         (kind == "span") {
             @ready = spans.span_resumed(room, got) rescue |err| {
-                out pending_kept(err, spans)
+                out asks.pending_kept(err, spans)
             }
-            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+            asks.popped()
             @made = native_called(room, ready.callee, ready.receiver, ready.args, ready.constructing) rescue |err| {
                 out err
             }
-            answer = made
+            asks.answer = made
             out none
         }
         (kind == "collection") {
             @made = keepers.collection_resumed(room, got) rescue |err| {
-                out pending_kept(err, keepers.steps)
+                out asks.pending_kept(err, keepers.steps)
             }
-            out answered(made)
+            out asks.answered(made)
         }
         (kind == "walk") {
             @made = walks.walk_resumed(room, got) rescue |err| {
-                out pending_kept(err, walks)
+                out asks.pending_kept(err, walks)
             }
-            out answered(made)
+            out asks.answered(made)
         }
         (kind == "sort") {
             @made = sorts.sort_resumed(room, got) rescue |err| {
-                out pending_kept(err, sorts)
+                out asks.pending_kept(err, sorts)
             }
-            out answered(made)
+            out asks.answered(made)
         }
         (kind == "array") {
             @made = arrays.array_resumed(room, got) rescue |err| {
-                out pending_kept(err, arrays)
+                out asks.pending_kept(err, arrays)
             }
-            out answered(made)
+            out asks.answered(made)
         }
         (kind == "assign") {
             @merged = merges.assign_resumed(room, got) rescue |err| {
-                out pending_kept(err, merges)
+                out asks.pending_kept(err, merges)
             }
-            out answered(merged)
+            out asks.answered(merged)
         }
-        waiting = group.slice(waiting, 0, group.count(waiting) - 1)
-        answer = kinds.copied(got)
-        out none
+        out asks.answered(got)
     }
 
     skill native_answer() {
-        out kinds.copied(answer)
+        out asks.given()
     }
 
     skill unwound_to(level) {
-        drum (group.count(waiting) - level + 1) {
-            @kind = group.get(waiting, group.count(waiting) - 1)
+        drum (asks.depth() - level + 1) {
+            @kind = asks.latest()
             dropped_at(kind, "array", arrays)
             dropped_at(kind, "span", spans)
             dropped_at(kind, "walk", walks)
@@ -520,7 +462,7 @@ Builtins = Box {
             dropped_at(kind, "number", figures)
             dropped_at(kind, "collection", keepers)
             dropped_at(kind, "assign", merges)
-            waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+            asks.popped()
         }
         out none
     }

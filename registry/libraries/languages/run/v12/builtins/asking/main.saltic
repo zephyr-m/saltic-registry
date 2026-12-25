@@ -1,0 +1,104 @@
+-- asking — протокол «позови и верни» родных функций V12 с машиной: родная функция не зовёт
+-- JS сама, а отдаёт просьбу (что позвать или во что привести) и ждёт ответа; машина
+-- исполняет просьбу и возвращает итог (builtins.resumed). Здесь — просьба, стек ждущих
+-- (вид модуля на каждую незаконченную родную функцию), готовый ответ и причина отказа.
+-- Модули builtins кладут просьбу в свои *_out (kind_out, callee_out, receiver_out, args_out,
+-- value_out) и текст ошибки в problem. iteration — обход итерируемого по этому протоколу.
+--
+-- Asking { kinds, problem, asked_kind, asked_callee, asked_receiver, asked_args, asked_value,
+--     waiting, answer } — asked_kind "call" (позвать asked_callee), "number", "string" или
+--     "primitive" (ToPrimitive с подсказкой Number) у asked_value
+--     asked(kind, callee, receiver, args, value) — просьба (копии значений)
+--     deferred(err, kind, module) — NeedsCall: просьба модуля, вид kind — в стек; иначе отказ
+--     value_asked(err, kind, module, receiver) — то же, приведение у receiver
+--     pending_kept(err, module) — у ждущего новая просьба; иначе — снят и отказ
+--     pushed(kind), popped(), latest() -> вид верхнего ждущего; depth() -> сколько ждут
+--     answered(made) — ждущий снят, ответ готов; given() -> копия ответа
+--     declined(err, reason) -> err, причина — в problem
+
+use core.group
+use matter.datum
+
+Asking = Box {
+    kinds = datum.Values {},
+    problem = "",
+    asked_kind = "call",
+    asked_callee = datum.Value {},
+    asked_receiver = datum.Value {},
+    asked_args = [],
+    asked_value = datum.Value {},
+    waiting = [],
+    answer = datum.Value {}
+
+    skill asked(kind, callee, receiver, args, value) {
+        asked_kind = kind
+        asked_callee = kinds.copied(callee)
+        asked_receiver = kinds.copied(receiver)
+        asked_args = []
+        drum (args) {
+            asked_args = group.add(asked_args, kinds.copied(group.get(args, beat)))
+        }
+        asked_value = kinds.copied(value)
+        out none
+    }
+
+    skill deferred(err, kind, module) {
+        (err == error.NeedsCall) {
+            asked(module.kind_out, module.callee_out, module.receiver_out, module.args_out, module.value_out)
+            pushed(kind)
+            out error.NeedsCall
+        }
+        out declined(err, module.problem)
+    }
+
+    skill value_asked(err, kind, module, receiver) {
+        (err == error.NeedsCall) {
+            asked(module.kind_out, receiver, receiver, [], module.value_out)
+            pushed(kind)
+            out error.NeedsCall
+        }
+        out declined(err, module.problem)
+    }
+
+    skill pending_kept(err, module) {
+        (err == error.NeedsCall) {
+            asked(module.kind_out, module.callee_out, module.receiver_out, module.args_out, module.value_out)
+            out error.NeedsCall
+        }
+        popped()
+        out declined(err, module.problem)
+    }
+
+    skill pushed(kind) {
+        waiting = group.add(waiting, kind)
+        out none
+    }
+
+    skill popped() {
+        waiting = group.slice(waiting, 0, group.count(waiting) - 1)
+        out none
+    }
+
+    skill latest() {
+        out group.get(waiting, group.count(waiting) - 1)
+    }
+
+    skill depth() {
+        out group.count(waiting)
+    }
+
+    skill answered(made) {
+        popped()
+        answer = kinds.copied(made)
+        out none
+    }
+
+    skill given() {
+        out kinds.copied(answer)
+    }
+
+    skill declined(err, reason) {
+        problem = reason
+        out err
+    }
+}
