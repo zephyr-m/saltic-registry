@@ -6,13 +6,18 @@
 -- (cursor.Cursor) приходит параметром flow.
 --
 -- Expressions { ranks } — ranks — словарь знак → ранг (core.dict, полнится сам)
---     phrase(flow, no_in) -> node.Node; assigned(flow, no_in) — без запятой
+--     phrase(flow, no_in) -> node.Node; assigned(flow, no_in) — без запятой (слева литерал
+--         массива или объекта — образец присваивания, ES2015 §12.14.5); key(flow) -> токен имени
+--         свойства (у строки — с units); chained(flow, calls) — LeftHandSideExpression: new,
+--         «.», «[ ]», вызовы (calls = no — для new), new.target — "newtarget" (§12.3.8), super(…) —
+--         "supercall" ["superconstructor", аргументы…], super.x и super[…] — "member" / "index" над
+--         "super" (§12.3.5)
 -- Внутри: chosen(flow, no_in) — ?:; tiered(flow, rank, no_in) — двоичные не
 --     ниже rank; rank_of(sign) -> ранг или 0; prefixed / suffixed(flow);
---     chained(flow, calls) — new, «.», «[ ]», вызовы (calls = no — для new);
 --     passed(flow) -> аргументы; spread_or_assigned(flow) — элемент или ...выражение (ES2015
---     §12.2.5, §12.3.6: "spread"); basic(flow) — простое; array_of / object_of
---     (flow); key(flow) -> токен имени свойства (у строки — с units)
+--     §12.2.5, §12.3.6: "spread"); basic(flow) — простое; array_of / object_of(flow) (у объекта
+--     ...x — поле "spread", ES2018; у spread text «,» — за ним запятая; {a = 1} — "cover", только
+--     для образца; get / set — "method")
 -- ASSIGN — знаки присваивания; OPS / RANKS — двоичные знаки и их ранги по
 --     порядку (1 — ||, 10 — * / %); UNARY_SIGNS, UNARY_WORDS — префиксные;
 --     TARGETS — чему можно присвоить; VALUES — слова-значения
@@ -70,7 +75,7 @@ Expressions = Box {
         @left = chosen(flow, no_in)
         @here = flow.current()
         ((here.kind == token.Kind.PUNCT) ○ (group.contains(ASSIGN, here.text) == yes)) {
-            @pattern_left = ((left.kind == "array") ○ (here.text == "="))
+            @pattern_left = (((left.kind == "array") ○○ (left.kind == "object")) ○ (here.text == "="))
             (((group.contains(TARGETS, left.kind) == no) ○ (pattern_left == no)) == yes) {
                 out flow.failed("слева от «{here.text}» — не то, чему можно присвоить")
             }
@@ -149,6 +154,27 @@ Expressions = Box {
     skill chained(flow, calls) {
         @value = flow.noded("empty", "", [])
         pick {
+            (((flow.is(token.Kind.KEYWORD, "new") == yes) ○ (flow.ahead_text(1) == ".")) == yes) {
+                flow.next()
+                flow.next()
+                @word = flow.next()
+                ((word.text == "target") == no) {
+                    out flow.failed("после new. ожидалось target")
+                }
+                value = flow.noded("newtarget", "", [])
+            }
+            (flow.is(token.Kind.KEYWORD, "super") == yes) {
+                flow.next()
+                value = flow.noded("super", "", [])
+                (flow.is(token.Kind.PUNCT, "(") == yes) {
+                    @maker = flow.noded("superconstructor", "", [])
+                    value = flow.noded("supercall", "", group.concat([maker], passed(flow)))
+                }
+                @reached = ((flow.is(token.Kind.PUNCT, ".") == yes) ○○ (flow.is(token.Kind.PUNCT, "[") == yes))
+                (((value.kind == "super") ○ (reached == no)) == yes) {
+                    out flow.failed("super — только super(…), super.имя и super[…]")
+                }
+            }
             (flow.is(token.Kind.KEYWORD, "new") == yes) {
                 flow.next()
                 @callee = chained(flow, no)
@@ -322,10 +348,14 @@ Expressions = Box {
                     items = group.add(items, flow.noded("hole", "", []))
                 }
                 {
-                    items = group.add(items, spread_or_assigned(flow))
+                    @item = spread_or_assigned(flow)
                     (flow.is(token.Kind.PUNCT, ",") == yes) {
                         flow.next()
+                        (item.kind == "spread") {
+                            item.text = ","
+                        }
                     }
+                    items = group.add(items, item)
                 }
             }
         }
@@ -345,13 +375,17 @@ Expressions = Box {
     skill object_of(flow) {
         flow.next()
         @fields = []
-        @closers = [":", "(", ",", "\}"]
+        @closers = [":", "(", ",", "=", "\}"]
         drum (group.count(flow.tokens)) {
             (flow.is(token.Kind.PUNCT, "\}") == yes) {
                 leave
             }
+            @spread = flow.is(token.Kind.PUNCT, "...")
+            (spread == yes) {
+                flow.next()
+            }
             @here = flow.current()
-            @named_accessor = ((here.kind == token.Kind.NAME) ○ ((here.text == "get") ○○ (here.text == "set")))
+            @named_accessor = (((here.kind == token.Kind.NAME) ○ (spread == no)) ○ ((here.text == "get") ○○ (here.text == "set")))
             @following = flow.ahead_text(1)
             @next_closes = ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (group.contains(closers, following) == yes))
             @accessor = ((named_accessor == yes) ○ (next_closes == no))
@@ -360,12 +394,15 @@ Expressions = Box {
                 flow.next()
                 kind = here.text
             }
-            @computed = flow.is(token.Kind.PUNCT, "[")
+            @computed = ((flow.is(token.Kind.PUNCT, "[") == yes) ○ (spread == no))
             @key_expression = flow.noded("empty", "", [])
             @key_text = ""
             @key_units = []
             @plain_name = no
             pick {
+                (spread == yes) {
+                    kind = "spread"
+                }
                 (computed == yes) {
                     flow.next()
                     key_expression = assigned(flow, no)
@@ -381,8 +418,12 @@ Expressions = Box {
             @rules = Functions {}
             @value = flow.noded("empty", "", [])
             pick {
+                (spread == yes) {
+                    value = assigned(flow, no)
+                }
                 (accessor == yes) {
-                    value = rules.function_of(flow, "lambda")
+                    value = rules.function_of(flow, "method")
+                    rules.accessor_checked(flow, kind, value)
                 }
                 (flow.is(token.Kind.PUNCT, "(") == yes) {
                     value = rules.function_of(flow, "method")
@@ -393,6 +434,11 @@ Expressions = Box {
                 }
                 (plain_name == yes) {
                     value = flow.noded("name", key_text, [])
+                    (flow.is(token.Kind.PUNCT, "=") == yes) {
+                        flow.next()
+                        kind = "cover"
+                        value = flow.noded("assign", "=", [value, assigned(flow, no)])
+                    }
                 }
                 {
                     out flow.failed("ожидалось «:» после имени свойства")
@@ -411,6 +457,9 @@ Expressions = Box {
             }
             (comma == yes) {
                 flow.next()
+                (field.kind == "spread") {
+                    field.text = ","
+                }
             }
         }
         flow.required("\}")

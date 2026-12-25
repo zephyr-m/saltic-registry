@@ -1,17 +1,30 @@
--- classes — компилятор определения класса ES2015 в коде V12, ребёнок expressing (§14.5.14
--- ClassDefinitionEvaluation): конструктор — CLOSURE (код помечен classy: вызов без
--- new — TypeError, машина); методы и get / set — на prototype конструктора, static — на
--- сам конструктор, все неперечисляемые (DEFINE b = 1, ACCESSOR a = 1, §14.3.8). Тело
--- класса — строгий код (§10.2.1; строгость ставит programming). Ключи выпускает expressing
--- (строкой — key_of, как у литерала объекта, или вычисляемый). Нет: extends и super.
+-- classes — компилятор классов ES2015 в коде V12, ребёнок expressing (§14.5.14
+-- ClassDefinitionEvaluation): extends — наследуемое проверяет HERITAGE (null или конструктор,
+-- иначе TypeError), его prototype — GET (объект или null — проверяет CLASS_EXTEND); конструктор
+-- — CLOSURE (код помечен classy: вызов без new — TypeError, машина), с extends — CLASS_EXTEND:
+-- [[Prototype]] конструктора — наследуемое (у null — Function.prototype), prototype — от его
+-- prototype; методы и get / set — на prototype, static — на сам конструктор, все неперечисляемые
+-- (DEFINE b = 1, ACCESSOR a = 1, §14.3.8); у каждого метода [[HomeObject]] — HOME_SET (§14.3.8,
+-- для super.x; у конструктора — prototype). Тело класса — строгий код (§10.2.1; строгость ставит
+-- programming). Ключи выпускает expressing. Здесь же super и new.target (§12.3.5, §12.3.8):
+-- где их можно — флаги контекста (ставит programming на каждое тело; у стрелки — снаружи).
 --
--- Classes { weaving, kinds } — порядок ведёт expressing (ключ члена — строка или вычисляемый
---     [выражение], §14.5.14 шаг 21: по порядку записи)
---     class_opened(code, tree) — CLOSURE конструктора (на стеке — конструктор)
---     prototype_taken(code) — конструктор → конструктор и его prototype
+-- Classes { weaving, kinds, problem, super_calls, super_props, targets } — причина BadSyntax;
+--     можно ли super(…) (производный конструктор), super.x (метод), new.target (функция)
+--     scope_opened / scope_closed(code, tree) — окружение класса с именем (§14.5.14 шаги 4, 22:
+--         const-привязка имени внутри, в мёртвой зоне до конца определения)
+--     class_opened(code, tree) — CLOSURE конструктора (на стеке — конструктор; с extends под
+--         ним — наследуемое и его prototype: CLASS_EXTEND)
+--     heritage_put(code) — (наследуемое → наследуемое, его prototype): HERITAGE и GET
+--     prototype_taken(code) — конструктор → конструктор и его prototype (HOME_SET конструктора)
 --     member_put(code, member, name, named) — (o k → o): метод, get или set члена на o;
 --         named — дать функции имя name (SetFunctionName, §9.2.11)
+--     special(kind) -> yes у "super", "superconstructor", "newtarget", "superforward";
+--     special_compiled(code, kind) — их команды (super — SUPER_BASE, superforward — super(…)
+--         аргументов как есть); вне своего места — BadSyntax
+--     reading(base) -> b команды GET: 1 — над super (getter с this вызова)
 
+use core.str
 use core.group
 use compiling.opcode
 use matter.datum
@@ -19,11 +32,52 @@ use matter.strand
 
 Classes = Box {
     weaving = strand.Strands {},
-    kinds = datum.Values {}
+    kinds = datum.Values {},
+    problem = "",
+    super_calls = no,
+    super_props = no,
+    targets = no
 
     skill class_opened(code, tree) {
         @maker = group.get(tree.items, 0)
         code.emitted(opcode.Op.CLOSURE, code.closure_index(maker.place), 0)
+        (group.count(tree.items) > 3) {
+            code.emitted(opcode.Op.CLASS_EXTEND, 0, 0)
+        }
+        out none
+    }
+
+    skill scope_opened(code, tree) {
+        (str.bytes(tree.text) > 0) {
+            code.emitted(opcode.Op.BLOCK_ENTER, 0, 0)
+            code.emitted(opcode.Op.LEXICAL, code.named(weaving.woven(tree.text)), 1)
+        }
+        out none
+    }
+
+    skill scope_closed(code, tree) {
+        (str.bytes(tree.text) > 0) {
+            code.emitted(opcode.Op.DUPLICATE, 0, 0)
+            code.emitted(opcode.Op.LEXICAL_INIT, code.named(weaving.woven(tree.text)), 0)
+            code.emitted(opcode.Op.CATCH_EXIT, 0, 0)
+        }
+        out none
+    }
+
+    skill heritage_put(code) {
+        code.emitted(opcode.Op.HERITAGE, 0, 0)
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        code.emitted(opcode.Op.NULL, 0, 0)
+        code.emitted(opcode.Op.STRICT_EQUAL, 0, 0)
+        @empty = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        @prototype_key = weaving.woven("prototype")
+        code.emitted(opcode.Op.CONSTANT, code.constant(kinds.words_of(prototype_key)), 0)
+        code.emitted(opcode.Op.GET, 0, 0)
+        @over = code.emitted(opcode.Op.JUMP, 0, 0)
+        code.patched(empty, code.here())
+        code.emitted(opcode.Op.NULL, 0, 0)
+        code.patched(over, code.here())
         out none
     }
 
@@ -32,6 +86,7 @@ Classes = Box {
         @prototype_key = weaving.woven("prototype")
         code.emitted(opcode.Op.CONSTANT, code.constant(kinds.words_of(prototype_key)), 0)
         code.emitted(opcode.Op.GET, 0, 0)
+        code.emitted(opcode.Op.HOME_SET, 1, 0)
         out none
     }
 
@@ -41,6 +96,7 @@ Classes = Box {
         (named == yes) {
             code.emitted(opcode.Op.NAME_SET, code.constant(kinds.words_of(name)), 0)
         }
+        code.emitted(opcode.Op.HOME_SET, 0, 2)
         pick {
             (member.kind == "init") {
                 code.emitted(opcode.Op.DEFINE, 0, 1)
@@ -51,6 +107,50 @@ Classes = Box {
             {
                 code.emitted(opcode.Op.ACCESSOR, 1, 1)
             }
+        }
+        out none
+    }
+
+    skill special(kind) {
+        out group.contains(["super", "superconstructor", "newtarget", "superforward"], kind)
+    }
+
+    skill reading(base) {
+        (base.kind == "super") {
+            out 1
+        }
+        out 0
+    }
+
+    skill special_compiled(code, kind) {
+        @allowed = targets
+        pick {
+            (kind == "super") {
+                allowed = super_props
+            }
+            (((kind == "superconstructor") ○○ (kind == "superforward")) == yes) {
+                allowed = super_calls
+            }
+        }
+        (allowed == no) {
+            problem = "«{kind}» здесь нельзя: super(…) — в конструкторе класса с extends, super.x — в методе, new.target — в функции"
+            out error.BadSyntax
+        }
+        pick {
+            (kind == "super") {
+                code.emitted(opcode.Op.SUPER_BASE, 0, 0)
+            }
+            (kind == "newtarget") {
+                code.emitted(opcode.Op.NEW_TARGET, 0, 0)
+            }
+            {
+                code.emitted(opcode.Op.SUPER_CONSTRUCTOR, 0, 0)
+            }
+        }
+        (kind == "superforward") {
+            code.emitted(opcode.Op.LOAD, code.named(weaving.woven("arguments")), 0)
+            code.emitted(opcode.Op.NEW_SPREAD, 0, 1)
+            code.emitted(opcode.Op.THIS_BIND, 0, 0)
         }
         out none
     }

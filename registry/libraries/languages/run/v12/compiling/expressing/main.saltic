@@ -4,30 +4,32 @@
 -- присваивание поля — DUPLICATE_PAIR, GET, действие, SET; литерал массива —
 -- объект с ключами «0», «1»… (дыра — ключа нет) и length. Функция — CLOSURE,
 -- тело докомпилирует stating; вызов — this, f, аргументы, CALL (у o.f() this —
--- o); new — NEW. get / set в литерале — ACCESSOR; листовые литералы (число, строка,
--- регулярка, куски объекта шаблона, ключ) — ребёнок literals; шаблон ES2015 — куски строк
--- и подстановки через STRINGIFY и ADD (§12.2.9), у шаблона с тегом — объект шаблона
--- (template_object: массив готовых строк и raw, оба FREEZE; §13.2.8.3).
+-- o); new — NEW. get / set в литерале — ACCESSOR, у метода — HOME_SET; ...x в литерале —
+-- copier (ES2018); листовые литералы (число, строка, регулярка, куски объекта шаблона, ключ)
+-- — ребёнок literals; шаблон ES2015 — куски строк и подстановки через STRINGIFY и ADD
+-- (§12.2.9), у шаблона с тегом — объект шаблона (FREEZE; §13.2.8.3). Класс, super и
+-- new.target — classes: super.x — GET b 1 над SUPER_BASE (у вызова this — THIS), super.x = v
+-- и ++ — пока как this.x (без [[Set]] с получателем); super(…) — NEW b 1 и THIS_BIND.
 --
--- Expressing { kinds, js, weaving, strict, problem, literal_ops, class_maker, operator_ops } — datum.Values, numeric.Numbers,
---     strand.Strands; строгий ли код сейчас; причина BadSyntax; literal_ops — листовые
---     литералы (literals.Literals); class_maker — класс (classes.Classes); operator_ops — знаки (operators.Operators)
---     compiled(code, tree) — команды выражения: на стеке остаётся его значение
--- Внутри: child(tree, i) -> ребёнок i; name_in(code, text) -> номер имени;
---     syntax_fault(reason) — BadSyntax; strict_name(name) — eval / arguments;
---     text_constant(code, s) — CONSTANT строки; simple(code, op) — команда без
---     аргументов;
---     unary_of / update_of / assign_of /
---     logical_of / chosen_of / listing / furnished / members_put / sequence_of /
---     called_of(code, tree) (вызываемое текстом — node.described, в CALL); arguments_put(code,
---     items) -> yes, если со spread (тогда — массивом); spread_listed(code, items) — элементы в
---     массив на стеке (APPEND, …spread — iterating.iterator_spread)
+-- Expressing { kinds, js, weaving, strict, problem, literal_ops, class_maker, operator_ops,
+--     copier, iterators } — строгий ли код сейчас; причина BadSyntax; дети literals, classes,
+--     operators, copying (CopyDataProperties — его берёт и stating.binding)
+--     compiled(code, tree) — команды выражения: на стеке остаётся его значение;
+--     named_compiled(code, tree, name) — и имя безымянной функции; text_constant(code, s),
+--     name_in(code, text), syntax_fault(reason), strict_name(name) — для binding
+-- Внутри: child(tree, i) -> ребёнок i; simple(code, op) — команда без аргументов;
+--     reference_put(code, target, writing) — (→ основа ключ) у a.b и a[b] (super для записи — this);
+--     unary_of / update_of / assign_of / logical_of / chosen_of / listing / furnished /
+--     members_put / sequence_of / called_of(code, tree) (вызываемое текстом — node.described,
+--     в CALL); arguments_put(code, items) -> yes, если со spread (тогда — массивом);
+--     spread_listed(code, items) — элементы в массив на стеке (APPEND, …spread — iterating)
 
 use core.str
 use core.group
 use compiling.opcode
 use compiling.bytecode
 use compiling.expressing.classes
+use compiling.expressing.copying
 use compiling.expressing.literals
 use compiling.expressing.operators
 use compiling.iterating
@@ -44,6 +46,7 @@ Expressing = Box {
     literal_ops = literals.Literals {},
     class_maker = classes.Classes {},
     operator_ops = operators.Operators {},
+    copier = copying.Copying {},
     iterators = Iterating {}
 
     skill child(tree, i) {
@@ -77,6 +80,12 @@ Expressing = Box {
 
     skill compiled(code, tree) {
         @kind = tree.kind
+        (class_maker.special(kind) == yes) {
+            @specially = class_maker.special_compiled(code, kind) rescue |err| {
+                out syntax_fault(class_maker.problem)
+            }
+            out none
+        }
         (literal_ops.leaf(kind) == yes) {
             @leafed = literal_ops.leaf_compiled(code, tree, strict) rescue |err| {
                 out syntax_fault(literal_ops.problem)
@@ -95,9 +104,7 @@ Expressing = Box {
             }
             (kind == "template") {
                 @first = child(tree, 0)
-                text_constant(code, Strand {
-                    units = first.units
-                })
+                literal_ops.units_put(code, first)
                 @pairs = (group.count(tree.items) - 1) / 2
                 drum (pairs) {
                     @substitution = child(tree, beat * 2 + 1)
@@ -105,9 +112,7 @@ Expressing = Box {
                     compiled(code, substitution)
                     code.emitted(opcode.Op.STRINGIFY, 0, 0)
                     code.emitted(opcode.Op.ADD, 0, 0)
-                    text_constant(code, Strand {
-                        units = following.units
-                    })
+                    literal_ops.units_put(code, following)
                     code.emitted(opcode.Op.ADD, 0, 0)
                 }
                 out none
@@ -116,15 +121,10 @@ Expressing = Box {
                 code.emitted(opcode.Op.LOAD, name_in(code, tree.text), 0)
                 out none
             }
-            (kind == "member") {
-                compiled(code, child(tree, 0))
-                text_constant(code, weaving.woven(tree.text))
-                out simple(code, opcode.Op.GET)
-            }
-            (kind == "index") {
-                compiled(code, child(tree, 0))
-                compiled(code, child(tree, 1))
-                out simple(code, opcode.Op.GET)
+            (((kind == "member") ○○ (kind == "index")) == yes) {
+                reference_put(code, tree, no)
+                code.emitted(opcode.Op.GET, 0, class_maker.reading(child(tree, 0)))
+                out none
             }
             (kind == "binary") {
                 @op = operator_ops.binary_op(tree.text) rescue |err| {
@@ -167,27 +167,36 @@ Expressing = Box {
                 out none
             }
             (kind == "class") {
-                @members = child(tree, 1)
-                @statics = child(tree, 2)
-                class_maker.class_opened(code, tree)
-                (group.count(members.items) > 0) {
-                    class_maker.prototype_taken(code)
-                    members_put(code, members)
-                    simple(code, opcode.Op.POP)
+                class_maker.scope_opened(code, tree)
+                (group.count(tree.items) > 3) {
+                    compiled(code, child(tree, 3))
+                    class_maker.heritage_put(code)
                 }
-                out members_put(code, statics)
+                class_maker.class_opened(code, tree)
+                class_maker.prototype_taken(code)
+                members_put(code, child(tree, 1))
+                simple(code, opcode.Op.POP)
+                members_put(code, child(tree, 2))
+                out class_maker.scope_closed(code, tree)
             }
             (kind == "call") {
                 out called_of(code, tree)
             }
-            (kind == "new") {
+            (((kind == "new") ○○ (kind == "supercall")) == yes) {
                 compiled(code, child(tree, 0))
                 @count = group.count(tree.items) - 1
                 @making = opcode.Op.NEW
                 (arguments_put(code, group.slice(tree.items, 1, count + 1)) == yes) {
                     making = opcode.Op.NEW_SPREAD
                 }
-                code.emitted(making, count, 0)
+                @super_call = 0
+                (kind == "supercall") {
+                    super_call = 1
+                }
+                code.emitted(making, count, super_call)
+                (super_call == 1) {
+                    simple(code, opcode.Op.THIS_BIND)
+                }
                 out none
             }
         }
@@ -207,17 +216,25 @@ Expressing = Box {
     skill called_of(code, tree) {
         @callee = child(tree, 0)
         pick {
-            (callee.kind == "member") {
-                compiled(code, child(callee, 0))
-                simple(code, opcode.Op.DUPLICATE)
-                text_constant(code, weaving.woven(callee.text))
-                simple(code, opcode.Op.GET)
-            }
-            (callee.kind == "index") {
-                compiled(code, child(callee, 0))
-                simple(code, opcode.Op.DUPLICATE)
-                compiled(code, child(callee, 1))
-                simple(code, opcode.Op.GET)
+            (((callee.kind == "member") ○○ (callee.kind == "index")) == yes) {
+                @base = child(callee, 0)
+                @reading = class_maker.reading(base)
+                (reading == 1) {
+                    simple(code, opcode.Op.THIS)
+                }
+                compiled(code, base)
+                (reading == 0) {
+                    simple(code, opcode.Op.DUPLICATE)
+                }
+                pick {
+                    (callee.kind == "member") {
+                        text_constant(code, weaving.woven(callee.text))
+                    }
+                    {
+                        compiled(code, child(callee, 1))
+                    }
+                }
+                code.emitted(opcode.Op.GET, 0, reading)
             }
             (callee.kind == "name") {
                 code.emitted(opcode.Op.THIS_OF_NAME, name_in(code, callee.text), 0)
@@ -236,14 +253,31 @@ Expressing = Box {
         @described = callee.described()
         @label = 0
         (str.bytes(described) > 0) {
-            @spelled = weaving.woven(described)
-            label = code.named(spelled) + 1
+            label = code.named(weaving.woven(described)) + 1
         }
         @calling = opcode.Op.CALL
         (spread == yes) {
             calling = opcode.Op.CALL_SPREAD
         }
         code.emitted(calling, count, label)
+        out none
+    }
+
+    skill reference_put(code, target, writing) {
+        @base = child(target, 0)
+        compiled(code, base)
+        (((writing == yes) ○ (base.kind == "super")) == yes) {
+            simple(code, opcode.Op.POP)
+            simple(code, opcode.Op.THIS)
+        }
+        pick {
+            (target.kind == "member") {
+                text_constant(code, weaving.woven(target.text))
+            }
+            {
+                compiled(code, child(target, 1))
+            }
+        }
         out none
     }
 
@@ -291,14 +325,8 @@ Expressing = Box {
             }
             (sign == "delete") {
                 pick {
-                    (target.kind == "member") {
-                        compiled(code, child(target, 0))
-                        text_constant(code, weaving.woven(target.text))
-                        out simple(code, opcode.Op.DELETE)
-                    }
-                    (target.kind == "index") {
-                        compiled(code, child(target, 0))
-                        compiled(code, child(target, 1))
+                    (((target.kind == "member") ○○ (target.kind == "index")) == yes) {
+                        reference_put(code, target, yes)
                         out simple(code, opcode.Op.DELETE)
                     }
                     (target.kind == "name") {
@@ -313,33 +341,16 @@ Expressing = Box {
                 out simple(code, opcode.Op.TRUE)
             }
         }
-        compiled(code, target)
-        pick {
-            (sign == "-") {
-                out simple(code, opcode.Op.NEGATE)
-            }
-            (sign == "+") {
-                out simple(code, opcode.Op.POSITIVE)
-            }
-            (sign == "!") {
-                out simple(code, opcode.Op.NOT)
-            }
-            (sign == "~") {
-                out simple(code, opcode.Op.INVERT)
-            }
+        @unary = operator_ops.unary_op(sign) rescue |err| {
+            problem = operator_ops.problem
+            out err
         }
-        problem = "не сделано: унарный знак «{sign}»"
-        out error.Unsupported
+        compiled(code, target)
+        out simple(code, unary)
     }
 
     skill update_of(code, tree) {
-        @mode = 0
-        (str.starts_with(tree.text, "x") == yes) {
-            mode = 1
-        }
-        (str.contains(tree.text, "--") == yes) {
-            mode = mode + 2
-        }
+        @mode = operator_ops.update_mode(tree.text)
         @target = child(tree, 0)
         pick {
             (target.kind == "name") {
@@ -347,15 +358,8 @@ Expressing = Box {
                 code.emitted(opcode.Op.UPDATE_NAME, name_in(code, target.text), mode)
                 out none
             }
-            (target.kind == "member") {
-                compiled(code, child(target, 0))
-                text_constant(code, weaving.woven(target.text))
-                code.emitted(opcode.Op.UPDATE_MEMBER, 0, mode)
-                out none
-            }
-            (target.kind == "index") {
-                compiled(code, child(target, 0))
-                compiled(code, child(target, 1))
+            (((target.kind == "member") ○○ (target.kind == "index")) == yes) {
+                reference_put(code, target, yes)
                 code.emitted(opcode.Op.UPDATE_MEMBER, 0, mode)
                 out none
             }
@@ -366,8 +370,13 @@ Expressing = Box {
 
     skill assign_of(code, tree) {
         @target = child(tree, 0)
-        (target.kind == "array") {
-            problem = "не сделано: образец [ ] = … внутри выражения (только инструкцией и в for-of)"
+        (((target.kind == "array") ○○ (target.kind == "object")) == yes) {
+            @pattern = target.as_pattern()
+            @fault = pattern.pattern_fault(strict)
+            (str.bytes(fault) > 0) {
+                out syntax_fault(fault)
+            }
+            problem = "не сделано: образец [ ] = … и \{ \} = … внутри выражения (только инструкцией и в for-of)"
             out error.Unsupported
         }
         @value = child(tree, 1)
@@ -388,8 +397,7 @@ Expressing = Box {
             }
             pick {
                 (plain == yes) {
-                    @target_name = weaving.woven(target.text)
-                    named_compiled(code, value, target_name)
+                    named_compiled(code, value, weaving.woven(target.text))
                 }
                 {
                     compiled(code, value)
@@ -401,13 +409,7 @@ Expressing = Box {
             code.emitted(opcode.Op.STORE, name, 0)
             out none
         }
-        compiled(code, child(target, 0))
-        (target.kind == "member") {
-            text_constant(code, weaving.woven(target.text))
-        }
-        (target.kind == "index") {
-            compiled(code, child(target, 1))
-        }
+        reference_put(code, target, yes)
         (plain == no) {
             simple(code, opcode.Op.DUPLICATE_PAIR)
             simple(code, opcode.Op.GET)
@@ -509,31 +511,37 @@ Expressing = Box {
         simple(code, opcode.Op.OBJECT)
         drum (tree.items) {
             @field = child(tree, beat)
+            (field.kind == "cover") {
+                out syntax_fault("\{a = 1\} — только образец присваивания")
+            }
+            @spread = (field.kind == "spread")
+            @value = child(field, 0)
             pick {
+                (spread == yes) {
+                    compiled(code, value)
+                }
                 (group.count(field.items) > 1) {
                     compiled(code, child(field, 1))
-                }
-                {
-                    text_constant(code, literal_ops.key_of(field))
-                }
-            }
-            @computed_key = (group.count(field.items) > 1)
-            pick {
-                (computed_key == yes) {
-                    compiled(code, child(field, 0))
-                }
-                (field.kind == "init") {
-                    @field_name = literal_ops.key_of(field)
-                    named_compiled(code, child(field, 0), field_name)
+                    compiled(code, value)
                 }
                 {
                     @field_key = literal_ops.key_of(field)
-                    @prefix = weaving.woven("{field.kind} ")
-                    @accessor_name = weaving.concatenated(prefix, field_key)
-                    named_compiled(code, child(field, 0), accessor_name)
+                    text_constant(code, field_key)
+                    @field_name = field_key
+                    ((field.kind == "init") == no) {
+                        @prefix = weaving.woven("{field.kind} ")
+                        field_name = weaving.concatenated(prefix, field_key)
+                    }
+                    named_compiled(code, value, field_name)
                 }
             }
+            (value.kind == "method") {
+                code.emitted(opcode.Op.HOME_SET, 0, 2)
+            }
             pick {
+                (spread == yes) {
+                    copier.properties_copied(code, no)
+                }
                 (field.kind == "init") {
                     simple(code, opcode.Op.DEFINE)
                 }

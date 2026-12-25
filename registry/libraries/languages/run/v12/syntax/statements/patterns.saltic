@@ -1,0 +1,164 @@
+-- patterns — образцы привязки в разборе V12 (ребёнок statements, ES2015 §13.3.3
+-- BindingPattern): образец-массив [a, , b = 1, ...r] и образец объекта
+-- {a, b: c, d = 1, [k]: e, ...r} (остаток объекта — ES2018 §13.3.3, object-rest), вложенные.
+-- Берут var / let / const, параметры, голова for-in / for-of и catch.
+--
+-- Patterns { forms } — expressions.Expressions (значения по умолчанию и вычисляемые ключи)
+--     pattern_ahead(flow) -> yes, если впереди «[» или «\{»
+--     pattern_of(flow) -> "arraypattern" (дети — "hole", цель, "default" [цель, значение],
+--         "rest" [цель]) или "objectpattern" (дети — "prop" с ключом text / units: [цель] или
+--         [цель, ключ-выражение] у вычисляемого; "rest" [имя] последним); цель — "name" или образец
+-- Внутри: array_pattern_of / object_pattern_of(flow); target_of(flow) -> цель, с «= значение» —
+--     "default"; prop_of(flow) -> "prop" (короткая запись {a} и {a = 1} — цель-имя ключа)
+
+use core.group
+use syntax.token
+use syntax.expressions
+
+Patterns = Box {
+    forms = Expressions {}
+
+    skill pattern_ahead(flow) {
+        out ((flow.is(token.Kind.PUNCT, "[") == yes) ○○ (flow.is(token.Kind.PUNCT, "\{") == yes))
+    }
+
+    skill pattern_of(flow) {
+        (flow.is(token.Kind.PUNCT, "[") == yes) {
+            out array_pattern_of(flow)
+        }
+        out object_pattern_of(flow)
+    }
+
+    skill target_of(flow) {
+        @target = flow.noded("empty", "", [])
+        pick {
+            (pattern_ahead(flow) == yes) {
+                target = pattern_of(flow)
+            }
+            {
+                @here = flow.next()
+                ((here.kind == token.Kind.NAME) == no) {
+                    out flow.failed("в образце ожидалось имя, [ или \{")
+                }
+                target = flow.noded("name", here.text, [])
+            }
+        }
+        (flow.is(token.Kind.PUNCT, "=") == yes) {
+            flow.next()
+            @fallback = forms.assigned(flow, no)
+            out flow.noded("default", "", [target, fallback])
+        }
+        out target
+    }
+
+    skill array_pattern_of(flow) {
+        flow.required("[")
+        @items = []
+        drum (group.count(flow.tokens)) {
+            pick {
+                (flow.is(token.Kind.PUNCT, "]") == yes) {
+                    leave
+                }
+                (flow.is(token.Kind.PUNCT, ",") == yes) {
+                    flow.next()
+                    items = group.add(items, flow.noded("hole", "", []))
+                }
+                (flow.is(token.Kind.PUNCT, "...") == yes) {
+                    flow.next()
+                    @rest_target = target_of(flow)
+                    (rest_target.kind == "default") {
+                        out flow.failed("у ...остатка не бывает значения по умолчанию")
+                    }
+                    items = group.add(items, flow.noded("rest", "", [rest_target]))
+                    (flow.is(token.Kind.PUNCT, "]") == no) {
+                        out flow.failed("после ...остатка — только «]»")
+                    }
+                }
+                {
+                    items = group.add(items, target_of(flow))
+                    (flow.is(token.Kind.PUNCT, ",") == yes) {
+                        flow.next()
+                    }
+                }
+            }
+        }
+        flow.required("]")
+        out flow.noded("arraypattern", "", items)
+    }
+
+    skill prop_of(flow) {
+        @computed = flow.is(token.Kind.PUNCT, "[")
+        @key_expression = flow.noded("empty", "", [])
+        @key_token = flow.current()
+        pick {
+            (computed == yes) {
+                flow.next()
+                key_expression = forms.assigned(flow, no)
+                flow.required("]")
+            }
+            {
+                key_token = forms.key(flow)
+            }
+        }
+        @target = flow.noded("empty", "", [])
+        pick {
+            (flow.is(token.Kind.PUNCT, ":") == yes) {
+                flow.next()
+                target = target_of(flow)
+            }
+            (((computed == no) ○ (key_token.kind == token.Kind.NAME)) == yes) {
+                target = flow.noded("name", key_token.text, [])
+                (flow.is(token.Kind.PUNCT, "=") == yes) {
+                    flow.next()
+                    @fallback = forms.assigned(flow, no)
+                    target = flow.noded("default", "", [target, fallback])
+                }
+            }
+            {
+                out flow.failed("в образце объекта ожидалось «:» после ключа")
+            }
+        }
+        @made = flow.noded("prop", key_token.text, [target])
+        made.units = key_token.units
+        (computed == yes) {
+            made.text = ""
+            made.items = [target, key_expression]
+        }
+        out made
+    }
+
+    skill object_pattern_of(flow) {
+        flow.required("\{")
+        @items = []
+        drum (group.count(flow.tokens)) {
+            (flow.is(token.Kind.PUNCT, "\}") == yes) {
+                leave
+            }
+            pick {
+                (flow.is(token.Kind.PUNCT, "...") == yes) {
+                    flow.next()
+                    @here = flow.next()
+                    ((here.kind == token.Kind.NAME) == no) {
+                        out flow.failed("после ... в образце объекта ожидалось имя")
+                    }
+                    items = group.add(items, flow.noded("rest", "", [flow.noded("name", here.text, [])]))
+                    (flow.is(token.Kind.PUNCT, "\}") == no) {
+                        out flow.failed("после ...остатка — только «\}»")
+                    }
+                }
+                {
+                    items = group.add(items, prop_of(flow))
+                    @comma = flow.is(token.Kind.PUNCT, ",")
+                    (((comma == no) ○ (flow.is(token.Kind.PUNCT, "\}") == no)) == yes) {
+                        out flow.failed("в образце объекта ожидалась «,» или «\}»")
+                    }
+                    (comma == yes) {
+                        flow.next()
+                    }
+                }
+            }
+        }
+        flow.required("\}")
+        out flow.noded("objectpattern", "", items)
+    }
+}

@@ -9,12 +9,13 @@
 --
 -- Runner { room, regs, kinds, ops, weaving, js, global, result, problem,
 --     calls, names, natives_ops, object_shape, last_thrown, direct_eval,
---     evals, quiet, calling_name } — комната, регистры, значения, команды, строки, числа,
+--     evals, quiet, makers, calling_name } — комната, регистры, значения, команды, строки, числа,
 --     глобальное окружение, итог, что не так, вызовы, имена, родные функции,
---     Object.prototype, брошенное, «CALL — прямой eval», компиляция eval,
---     тихие команды (stepping), что вызывает CALL (из второго операнда — для причины «не функция»)
+--     Object.prototype, брошенное, «CALL — прямой eval», компиляция eval, тихие команды
+--     (stepping), классы (classing), что вызывает CALL (из второго операнда — для причины)
 --     executed(code) -> datum.Value — исполнить программу
--- Внутри: key_of(v) -> ключ (ToPropertyKey: символ — свой ключ, иначе ToString); named_value / property /
+-- Внутри: key_of(v) -> ключ (ToPropertyKey: символ — свой ключ, иначе ToString; TO_KEY); named_value /
+--     property / received(o, key, receiver) (геттер с this receiver — у GET b 1, super.x) /
 --     property_set / name_set — над scoping (отказ → fault с причиной);
 --     fault(kind, reason) — ошибка; called(f, this, args, constructing, made)
 --     — вход по ответу calling; advanced(code, step) -> yes / no (HALT);
@@ -23,8 +24,8 @@
 --     команды; driven(depth) / sheltered(depth) — крутить машину (без внешних
 --     ловушек), пока кадров больше depth; eval_run(args, direct) — eval: тела
 --     копией в программу (evaluating), свой кадр, итог — RESULT_PUSH;
---     serviced() — протокол «позови и верни» родных функций (builtins); ES2015 — WELL_KNOWN
---     (Symbol.iterator) и REQUIRE_OBJECT для итераторов в коде (compiling.iterating)
+--     serviced() — протокол «позови и верни» родных функций (builtins); ES2015 — REQUIRE_OBJECT
+--     (итераторы, образец объекта); NEW b 1 — super(…): new.target — свой (calling.aimed)
 
 use core.str
 use core.group
@@ -41,6 +42,7 @@ use builtins
 use compiling.evaluating
 use machine.registers
 use machine.stepping
+use machine.classing
 
 Runner = Box {
     room = Heap {},
@@ -60,6 +62,7 @@ Runner = Box {
     direct_eval = no,
     evals = Evaluating {},
     quiet = Stepping {},
+    makers = Classing {},
     calling_name = ""
 
     skill fault(kind, reason) {
@@ -83,9 +86,13 @@ Runner = Box {
     }
 
     skill property(o, key) {
+        out received(o, key, o)
+    }
+
+    skill received(o, key, receiver) {
         @found = names.fetched(room, o, key) rescue |err| {
             (err == error.NeedsCall) {
-                out invoked(kinds.handle_of(names.pending), o, [])
+                out invoked(kinds.handle_of(names.pending), receiver, [])
             }
             out fault(err, names.problem)
         }
@@ -115,6 +122,7 @@ Runner = Box {
     }
 
     skill called(callee, receiver, args, constructing, made) {
+        @target = calls.target_taken()
         @named_call = calling_name
         calling_name = ""
         @direct = direct_eval
@@ -143,7 +151,7 @@ Runner = Box {
             regs.stacked(answer)
             out none
         }
-        @entry = calls.entered(room, regs.plan, callee, receiver, args, global, object_shape) rescue |err| {
+        @entry = calls.entered(room, regs.plan, callee, receiver, args, global, object_shape, target) rescue |err| {
             @reason = calls.problem
             (str.bytes(named_call) > 0) {
                 reason = "{named_call} — не функция"
@@ -156,7 +164,7 @@ Runner = Box {
             out fault(error.TypeError, "конструктор класса без new")
         }
         regs.framed(constructing, made)
-        regs.went_to(entry.body, entry.scope, entry.this_value)
+        regs.went_into(entry)
         @entered_code = regs.current_code()
         (entered_code.strict == no) {
             regs.this_now = natives_ops.object_boxed(room, regs.this_now)
@@ -311,6 +319,12 @@ Runner = Box {
         (carried == yes) {
             out yes
         }
+        @classed = makers.classed(regs, room, step, shapes) rescue |err| {
+            out fault(err, makers.problem)
+        }
+        (classed == yes) {
+            out yes
+        }
         @op = step.op
         pick {
             (op == opcode.Op.HALT) {
@@ -359,7 +373,11 @@ Runner = Box {
             (op == opcode.Op.GET) {
                 @k = regs.unstacked()
                 @o = regs.unstacked()
-                regs.stacked(property(o, key_of(k)))
+                @receiver = o
+                (step.b == 1) {
+                    receiver = regs.this_now
+                }
+                regs.stacked(received(o, key_of(k), receiver))
             }
             (op == opcode.Op.SET) {
                 @v = regs.unstacked()
@@ -401,15 +419,16 @@ Runner = Box {
             (op == opcode.Op.EVAL_MARK) {
                 direct_eval = yes
             }
-            (op == opcode.Op.WELL_KNOWN) {
-                @symbols = natives_ops.symbols
-                regs.stacked(symbols.iterator)
-            }
             (op == opcode.Op.REQUIRE_OBJECT) {
                 @checked = regs.peeked(0)
-                ((checked.kind == datum.Kind.OBJECT) == no) {
-                    out fault(error.TypeError, "итератор: ждали объект, а пришло простое значение")
+                @empty = ((checked.kind == datum.Kind.UNDEFINED) ○○ (checked.kind == datum.Kind.NULL))
+                @fit = ((checked.kind == datum.Kind.OBJECT) ○○ ((step.a == 1) ○ (empty == no)))
+                (fit == no) {
+                    out fault(error.TypeError, "ждали объект (у образца объекта — не null и не undefined)")
                 }
+            }
+            (op == opcode.Op.TO_KEY) {
+                regs.stacked(kinds.words_of(key_of(regs.unstacked())))
             }
             (op == opcode.Op.RESULT_PUSH) {
                 regs.stacked(result)
@@ -440,11 +459,7 @@ Runner = Box {
                 regs.stacked(kinds.handle_of(made))
             }
             (((op == opcode.Op.CALL) ○○ (op == opcode.Op.CALL_SPREAD)) == yes) {
-                calling_name = ""
-                (step.b > 0) {
-                    @label = code_now.name_at(step.b - 1)
-                    calling_name = weaving.unwoven(label)
-                }
+                calling_name = code_now.label_of(step.b)
                 @args = quiet.arguments_taken(regs, room, step)
                 @callee = kinds.copied(regs.unstacked())
                 @receiver = kinds.copied(regs.unstacked())
@@ -457,7 +472,7 @@ Runner = Box {
                     callee = kinds.copied(natives_ops.unbound_callee)
                     args = natives_ops.unbound_args
                 }
-                @made = calls.instance_made(room, callee, object_shape) rescue |err| {
+                @made = calls.instance_made(room, callee, calls.aimed(callee, step.b, regs.target_now), object_shape) rescue |err| {
                     out fault(err, calls.problem)
                 }
                 called(callee, kinds.handle_of(made), args, yes, made)
@@ -468,7 +483,9 @@ Runner = Box {
                     result = value
                     out no
                 }
-                regs.returned(value)
+                regs.returned(value) rescue |err| {
+                    out fault(err, regs.problem)
+                }
             }
             (op == opcode.Op.INSTANCEOF) {
                 @maker = kinds.copied(regs.unstacked())
@@ -516,15 +533,8 @@ Runner = Box {
     skill executed(code) {
         global = room.created(-1)
         object_shape = natives_ops.founded(room, global)
-        names.string_shape = natives_ops.string_shape
-        names.number_shape = natives_ops.number_shape
-        names.boolean_shape = natives_ops.boolean_shape
-        names.symbol_shape = natives_ops.symbol_shape
-        @symbols = natives_ops.symbols
-        calls.iterator_key = kinds.symbol_key(symbols.iterator)
-        calls.array_shape = natives_ops.array_shape
-        @iterations = natives_ops.iterations
-        calls.values_maker = iterations.values_maker
+        names.shapes_taken(natives_ops)
+        calls.wired(natives_ops)
         result = kinds.undefined_of()
         regs.booted(code, global, kinds.handle_of(global))
         always {

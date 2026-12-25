@@ -1,0 +1,153 @@
+-- classing — классы ES2015 в машине V12 (ребёнок runner): команды, которые не зовут JS, но
+-- могут отказать — this производного конструктора (HOLE до super(), §9.2.2, §12.2.2), super
+-- (§12.3.5: база — [[HomeObject]] активной функции, конструктор — её [[Prototype]]),
+-- new.target (§12.3.8), наследование (§14.5.14). Регистры и комнату получает параметрами, как
+-- stepping; отказ — ошибка, причина — в problem.
+--     THIS (→ this; HOLE — ReferenceError); THIS_BIND (v → v: this = v; уже связан —
+--         ReferenceError; у родного наследуемого — прототип v от new.target, как
+--         OrdinaryCreateFromConstructor); NEW_TARGET (→ new.target или undefined)
+--     HOME_SET a b (… → …: у функции под a — [[HomeObject]] = объект под b, слот HOME)
+--     SUPER_BASE (→ прототип [[HomeObject]] или null); SUPER_CONSTRUCTOR (→ [[Prototype]]
+--         активной функции; проверку «конструктор ли» делает NEW)
+--     HERITAGE (p → p: null или конструктор, иначе TypeError); CLASS_EXTEND (p pp c → c: pp —
+--         объект или null, иначе TypeError; [[Prototype]] c — p, у null — Function.prototype;
+--         [[Prototype]] c.prototype — pp)
+--
+-- Classing { kinds, weaving, problem }
+--     classed(regs, room, step, shapes) -> yes, если команда — отсюда и сделана; shapes —
+--         [Object.prototype, Function.prototype, Array.prototype]; ReferenceError, TypeError
+-- Внутри: declined(kind, reason) -> ошибка с причиной; constructor(room, v) -> yes у функции,
+--     которую можно new (не стрелка и не метод)
+-- HOME — служебный слот [[HomeObject]]
+
+use core.str
+use core.group
+use compiling.opcode
+use matter.datum
+use matter.strand
+use machine.calling
+
+HOME = "%home"
+
+Classing = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    problem = ""
+
+    skill declined(kind, reason) {
+        problem = reason
+        out kind
+    }
+
+    skill constructor(room, v) {
+        ((v.kind == datum.Kind.OBJECT) == no) {
+            out no
+        }
+        (room.callable_of(v.handle) == -1) {
+            out no
+        }
+        @refused_key = weaving.woven(calling.NOT_CONSTRUCTOR)
+        out (room.engine_has(v.handle, refused_key) == no)
+    }
+
+    skill classed(regs, room, step, shapes) {
+        @op = step.op
+        @active = regs.function_now
+        pick {
+            (op == opcode.Op.THIS) {
+                @self = regs.this_now
+                (self.kind == datum.Kind.HOLE) {
+                    out declined(error.ReferenceError, "this до super() в конструкторе производного класса")
+                }
+                regs.stacked(self)
+            }
+            (op == opcode.Op.THIS_BIND) {
+                @made = regs.peeked(0)
+                @self = regs.this_now
+                ((self.kind == datum.Kind.HOLE) == no) {
+                    out declined(error.ReferenceError, "super() второй раз: this уже связан")
+                }
+                regs.this_now = kinds.copied(made)
+                @parent = room.prototype_of(active.handle)
+                @target = regs.target_now
+                @inherited_native = ((parent >= 0) ○ (made.kind == datum.Kind.OBJECT))
+                (inherited_native == yes) {
+                    inherited_native = (str.bytes(room.native_of(parent)) > 0)
+                }
+                ((inherited_native == yes) ○ (target.kind == datum.Kind.OBJECT)) {
+                    @shape = room.looked(target.handle, weaving.woven("prototype"))
+                    (shape.kind == datum.Kind.OBJECT) {
+                        room.prototype_set(made.handle, shape.handle)
+                    }
+                }
+            }
+            (op == opcode.Op.NEW_TARGET) {
+                regs.stacked(regs.target_now)
+            }
+            (op == opcode.Op.HOME_SET) {
+                @maker = regs.peeked(step.a)
+                room.engine_put(maker.handle, weaving.woven(HOME), regs.peeked(step.b))
+            }
+            (op == opcode.Op.SUPER_BASE) {
+                @self = regs.this_now
+                (self.kind == datum.Kind.HOLE) {
+                    out declined(error.ReferenceError, "super.x до super() в конструкторе производного класса")
+                }
+                @base = kinds.null_of()
+                @home_key = weaving.woven(HOME)
+                @homed = (active.kind == datum.Kind.OBJECT)
+                (homed == yes) {
+                    homed = room.engine_has(active.handle, home_key)
+                }
+                (homed == yes) {
+                    @home = room.engine_get(active.handle, home_key)
+                    @above = room.prototype_of(home.handle)
+                    (above >= 0) {
+                        base = kinds.handle_of(above)
+                    }
+                }
+                regs.stacked(base)
+            }
+            (op == opcode.Op.SUPER_CONSTRUCTOR) {
+                @parent = kinds.null_of()
+                @above = room.prototype_of(active.handle)
+                (above >= 0) {
+                    parent = kinds.handle_of(above)
+                }
+                regs.stacked(parent)
+            }
+            (op == opcode.Op.HERITAGE) {
+                @parent = regs.peeked(0)
+                @fit = ((parent.kind == datum.Kind.NULL) ○○ (constructor(room, parent) == yes))
+                (fit == no) {
+                    out declined(error.TypeError, "class extends: наследуемое — не конструктор и не null")
+                }
+            }
+            (op == opcode.Op.CLASS_EXTEND) {
+                @maker = kinds.copied(regs.unstacked())
+                @above = kinds.copied(regs.unstacked())
+                @parent = kinds.copied(regs.unstacked())
+                @fit = ((above.kind == datum.Kind.NULL) ○○ (above.kind == datum.Kind.OBJECT))
+                (fit == no) {
+                    out declined(error.TypeError, "class extends: prototype наследуемого — не объект и не null")
+                }
+                @maker_parent = group.get(shapes, 1)
+                (parent.kind == datum.Kind.OBJECT) {
+                    maker_parent = parent.handle
+                }
+                room.prototype_set(maker.handle, maker_parent)
+                @shape = room.own(maker.handle, weaving.woven("prototype"))
+                @shape_parent = -1
+                (above.kind == datum.Kind.OBJECT) {
+                    shape_parent = above.handle
+                }
+                room.prototype_set(shape.handle, shape_parent)
+                regs.stacked(maker)
+            }
+            {
+                out no
+            }
+        }
+        out yes
+    }
+}

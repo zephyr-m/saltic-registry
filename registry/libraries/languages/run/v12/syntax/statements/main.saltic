@@ -5,16 +5,16 @@
 -- expressions; курсор (cursor.Cursor) приходит параметром flow.
 --
 -- Statements { forms } — forms — expressions.Expressions
---     sentence(flow) -> node.Node инструкции; block(flow) -> "block"; функции, стрелки,
---         классы и параметры — ребёнок functions
+--     sentence(flow) -> node.Node инструкции; block(flow) -> "block"; дети: patterns — образцы,
+--         functions — функции, стрелки, классы и параметры
 -- Внутри: declarations_of(flow, no_in, word) — var -> "var"; let / const (ES2015 §13.3.1) ->
 --     "lexical" с text let или const (const и образец без значения — ошибка, кроме for-in и
 --     for-of; образец — "destructure" [образец, значение]); no_in —
 --     в начале for; body_of(flow) — тело if, while, do, for, with, метки: let / const там —
 --     ранняя ошибка (Statement, не StatementListItem, ES2015 §13); looped(flow) —
 --     for, for-in и for-of (ES2015 §13.7.5: "forof" — левая часть, итерируемое, тело);
---     pattern_of(flow) -> "arraypattern" (§13.3.3: дети — "hole", цель, "default" [цель,
---     значение], "rest" [цель]; цель — "name" или образец, target_of); tried(flow) — try; switched(flow) — switch; jumped(flow,
+--     tried(flow) — try ("catch" — имя в text, дети [блок] или [блок, образец]; без «(…)» —
+--     ES2019 optional catch binding, имя пусто); switched(flow) — switch; jumped(flow,
 --     word) — continue / break; returned(flow) — return
 
 use core.str
@@ -22,6 +22,7 @@ use core.group
 use syntax.token
 use syntax.expressions
 use syntax.statements.functions
+use syntax.statements.patterns
 
 Statements = Box {
     forms = Expressions {}
@@ -199,13 +200,14 @@ Statements = Box {
 
     skill declarations_of(flow, no_in, word) {
         @items = []
+        @shapes = Patterns {}
         drum (group.count(flow.tokens)) {
-            @patterned = flow.is(token.Kind.PUNCT, "[")
+            @patterned = shapes.pattern_ahead(flow)
             @pattern = flow.noded("empty", "", [])
             @name = ""
             pick {
                 (patterned == yes) {
-                    pattern = pattern_of(flow)
+                    pattern = shapes.pattern_of(flow)
                 }
                 {
                     @here = flow.next()
@@ -240,54 +242,6 @@ Statements = Box {
             out flow.noded("var", "", items)
         }
         out flow.noded("lexical", word, items)
-    }
-
-    skill pattern_of(flow) {
-        flow.required("[")
-        @items = []
-        drum (group.count(flow.tokens)) {
-            pick {
-                (flow.is(token.Kind.PUNCT, "]") == yes) {
-                    leave
-                }
-                (flow.is(token.Kind.PUNCT, ",") == yes) {
-                    flow.next()
-                    items = group.add(items, flow.noded("hole", "", []))
-                }
-                (flow.is(token.Kind.PUNCT, "...") == yes) {
-                    flow.next()
-                    items = group.add(items, flow.noded("rest", "", [target_of(flow)]))
-                    (flow.is(token.Kind.PUNCT, "]") == no) {
-                        out flow.failed("после ...остатка — только «]»")
-                    }
-                }
-                {
-                    @target = target_of(flow)
-                    (flow.is(token.Kind.PUNCT, "=") == yes) {
-                        flow.next()
-                        @fallback = forms.assigned(flow, no)
-                        target = flow.noded("default", "", [target, fallback])
-                    }
-                    items = group.add(items, target)
-                    (flow.is(token.Kind.PUNCT, ",") == yes) {
-                        flow.next()
-                    }
-                }
-            }
-        }
-        flow.required("]")
-        out flow.noded("arraypattern", "", items)
-    }
-
-    skill target_of(flow) {
-        (flow.is(token.Kind.PUNCT, "[") == yes) {
-            out pattern_of(flow)
-        }
-        @here = flow.next()
-        ((here.kind == token.Kind.NAME) == no) {
-            out flow.failed("в образце ожидалось имя или [ (образец объекта — следующий шаг)")
-        }
-        out flow.noded("name", here.text, [])
     }
 
     skill looped(flow) {
@@ -358,13 +312,26 @@ Statements = Box {
         @parts = [block(flow)]
         (flow.is(token.Kind.KEYWORD, "catch") == yes) {
             flow.next()
-            flow.required("(")
-            @here = flow.next()
-            ((here.kind == token.Kind.NAME) == no) {
-                out flow.failed("в catch ожидалось имя")
+            @caught = []
+            @name = ""
+            @shapes = Patterns {}
+            (flow.is(token.Kind.PUNCT, "(") == yes) {
+                flow.next()
+                pick {
+                    (shapes.pattern_ahead(flow) == yes) {
+                        caught = [shapes.pattern_of(flow)]
+                    }
+                    {
+                        @here = flow.next()
+                        ((here.kind == token.Kind.NAME) == no) {
+                            out flow.failed("в catch ожидалось имя или образец")
+                        }
+                        name = here.text
+                    }
+                }
+                flow.required(")")
             }
-            flow.required(")")
-            parts = group.add(parts, flow.noded("catch", here.text, [block(flow)]))
+            parts = group.add(parts, flow.noded("catch", name, group.concat([block(flow)], caught)))
         }
         (flow.is(token.Kind.KEYWORD, "finally") == yes) {
             flow.next()
