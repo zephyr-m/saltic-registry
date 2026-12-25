@@ -21,6 +21,12 @@ checks:
     {{compiler}} workbench/check/checks.saltic .cache/build/tools/checks 268435456 x86_64
     .cache/build/tools/checks
 
+# Долгие проверки (workbench/check/long.txt, решение автора 25.12.2026, ZEP-334) — только они, все
+checks-long:
+    mkdir -p .cache/build/tools
+    {{compiler}} workbench/check/checks.saltic .cache/build/tools/checks 268435456 x86_64
+    CHECKS_LONG=1 CHECKS_ALL=1 .cache/build/tools/checks
+
 # Проверки железа (registry/**/hardware/*.saltic): нужна своя машина — видеокарта
 # Intel, окно Wayland; нет железа — «пропущено: причина». Страж checks их не берёт
 hardware:

@@ -13,7 +13,8 @@
 -- журнала (решения автора 05.12.2026 и 07.12.2026); вывод сборки и прогона —
 -- в журнал .cache/build/checks/<имя>.log; в конце — общее время, упавшие
 -- списком и журнал каждой упавшей целиком. Какие гонять — решает selection
--- (задетые пакеты и зависимые; всё — при смене компилятора, CHECKS_ALL).
+-- (задетые пакеты и зависимые; всё — при смене компилятора, CHECKS_ALL). Долгие (список LONG,
+-- решение автора 25.12.2026, ZEP-334) — не здесь: только при CHECKS_LONG=1 (just checks-long), и тогда — только они.
 -- Компилятор и tarantul — из дома Saltic (SALTIC_HOME, его задаёт justfile).
 -- Перед публикацией (git push) его зовёт хук .githooks/pre-push.
 --
@@ -28,7 +29,7 @@
 --     seconds_of(from, to) -> «с.д» между отсчётами time.now (полночь учтена)
 -- BUILD — папка собранного; RUN — чистые папки проверок (SALTIC_SCRATCH, у каждой своя,
 --     прошлый прогон не подмешивает файлы); HEAP — куча проверки; SLOT — память на одно место;
---     PULSE — секунд тишины до строки «идут»; HOME_KEY, LOCAL — переменные дома
+--     PULSE — секунд тишины до строки «идут»; LONG — список долгих; HOME_KEY, LOCAL — переменные дома
 --     Saltic и каталога tarantul
 
 use io
@@ -48,6 +49,7 @@ SLOT = 268435456
 PULSE = 10
 HOME_KEY = "SALTIC_HOME"
 LOCAL = "TARANTUL_CATALOG"
+LONG = "workbench/check/long.txt"
 MANIFEST = "tarantul.json"
 
 program() {
@@ -66,11 +68,29 @@ program() {
         logs = group.add(logs, "")
     }
     @listed = picker.selected(kit.sources(), saltic, compiler)
+    @long_text = file.read(LONG) rescue |err| {
+        ""
+    }
+    @long_lines = str.filled_lines(long_text)
+    @long_mode = process.variable("CHECKS_LONG") rescue |err| {
+        ""
+    }
+    @want_long = (long_mode == "1")
     @runnable = []
+    @put_aside = 0
     drum (listed) {
-        (kit.runnable(group.get(listed, beat)) == yes) {
-            runnable = group.add(runnable, group.get(listed, beat))
+        @candidate = group.get(listed, beat)
+        @is_long = group.contains(long_lines, candidate)
+        @fitting = (is_long == want_long)
+        (fitting == no) {
+            put_aside = put_aside + 1
         }
+        (((kit.runnable(candidate) == yes) ○ (fitting == yes)) == yes) {
+            runnable = group.add(runnable, candidate)
+        }
+    }
+    (((put_aside > 0) ○ (want_long == no)) == yes) {
+        io.show("checks: долгих {put_aside} — не здесь, отдельно: just checks-long")
     }
     @clock = Durations {}
     @paths = clock.ordered(runnable)
