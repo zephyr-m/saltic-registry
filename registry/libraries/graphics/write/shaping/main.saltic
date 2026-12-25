@@ -20,9 +20,16 @@
 --     guessed(items, setup) -> [письменность ISO, «ltr» или «rtl»]
 --     itemized(font, codes) -> буфер: свойства, кластеры
 --     hidden(run, font, remove) — default ignorables: шаг 0, буква пробела или убрать
+--     shaper_of(script, gsub_script, direction) -> «arabic», «hebrew», «indic», «use» или
+--     «default» (hb_ot_shaper_categorize); gsub_script — выбранная письменность GSUB
+--     («» — никакой): арабская — всегда, сирийская — если не DFLT, только горизонталь;
+--     индийские INDIC — если не DFLT и не latn (тег на 3 — «use»), USE — так же «use»;
+--     у indic и use пока только сборка без матр (normalize) и нет kern без GPOS
+-- INDIC / USE — письменности индийского и универсального (USE) шейперов HarfBuzz
 -- Дети: glyphrun (данные), plan, apply (lookup, kern), charinfo (свойства букв), arabic,
 --     normalize; adapter — fonts, ucd, bidi
 
+use core.str
 use core.num
 use core.group
 use glyphrun
@@ -34,6 +41,18 @@ use adapter.fonts
 use adapter.bidi
 use arabic
 use normalize
+
+INDIC = ["Beng", "Deva", "Gujr", "Guru", "Knda", "Mlym", "Orya", "Taml", "Telu"]
+USE = [
+    "Tibt", "Mong", "Sinh", "Buhd", "Hano", "Tglg", "Tagb", "Limb", "Tale", "Bugi", "Khar", "Sylo",
+    "Tfng", "Bali", "Nkoo", "Phag", "Cham", "Kali", "Lepc", "Rjng", "Saur", "Sund", "Egyp", "Java",
+    "Kthi", "Mtei", "Lana", "Tavt", "Batk", "Brah", "Mand", "Cakm", "Plrd", "Shrd", "Takr", "Dupl",
+    "Gran", "Khoj", "Sind", "Mahj", "Mani", "Modi", "Hmng", "Phlp", "Sidd", "Tirh", "Ahom", "Mult",
+    "Adlm", "Bhks", "Marc", "Newa", "Gonm", "Soyo", "Zanb", "Dogr", "Gong", "Rohg", "Maka", "Medf",
+    "Sogo", "Sogd", "Elym", "Nand", "Hmnp", "Wcho", "Chrs", "Diak", "Kits", "Yezi", "Cpmn", "Ougr",
+    "Tnsa", "Toto", "Vith", "Kawi", "Nagm", "Gara", "Gukh", "Krai", "Onao", "Sunu", "Todr", "Tutg",
+    "Berf", "Sidt", "Tayo", "Tols", "Jurc", "Pcun", "Seal"
+]
 
 Prepared = Box {
     font = none,
@@ -152,6 +171,28 @@ Shaping = Box {
         out none
     }
 
+    skill shaper_of(script, gsub_script, direction) {
+        @horizontal = (direction == "ltr") ○○ (direction == "rtl")
+        @own = (script == "Arab") ○○ ((script == "Syrc") ○ ((gsub_script == "DFLT") == no))
+        ((horizontal ○ own) == yes) {
+            out "arabic"
+        }
+        (script == "Hebr") {
+            out "hebrew"
+        }
+        @designed = (gsub_script == "DFLT") ○○ (gsub_script == "latn")
+        ((group.contains(INDIC, script) ○ (designed == no)) == yes) {
+            (str.ends_with(gsub_script, "3") == yes) {
+                out "use"
+            }
+            out "indic"
+        }
+        ((group.contains(USE, script) ○ (designed == no)) == yes) {
+            out "use"
+        }
+        out "default"
+    }
+
     skill shaped(ready, codes, setup) {
         @font = ready.font
         @items = itemized(font, codes)
@@ -186,7 +227,7 @@ Shaping = Box {
                 mirrored = no
             }
         }
-        @shaper = joiner.shaper_of(script, scripted, group.get(guess, 1))
+        @shaper = shaper_of(script, scripted, group.get(guess, 1))
         @wanted = planner.wanted(group.get(guess, 1), setup.features, shaper, script, rclt)
         @substitutions = planner.lookups(gsub, tag, setup.language, wanted, yes)
         @applied = gpos.present
