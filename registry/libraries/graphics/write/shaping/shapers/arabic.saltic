@@ -1,0 +1,102 @@
+-- arabic — правила арабского шейпера (как hb-ot-shaper-arabic.cc у HarfBuzz; Unicode,
+-- глава 9.2): соединение букв — машина из 7 состояний по столбцам соединения
+-- (charinfo.joining: U, L, R, D, ALAPH, DALATH RISH; T прозрачна) даёт каждой букве форму
+-- — isol, fina, fin2, fin3, medi, med2, init или ничего; форма — в Item.masks, по ней план
+-- включает особенность у буквы. Контекста до и после текста нет.
+--
+-- Arabic { letters, planner } — хозяин:
+--     joined(items) — формы соединения в masks у букв буфера по порядку логическому
+--     arabic_features(wanted, script, rclt) — особенности и паузы арабского шейпера
+--     (collect_features_arabic): stch | ccmp, locl | isol | fina | fin2 | fin3 | medi |
+--     med2 | init | | rlig | (у арабской письменности) calt | (если в шрифте нет rclt)
+--     liga, clig, mset; все — без пропуска ZWJ
+-- STATES — [[действие предыдущей, действие этой, следующее состояние]] по столбцам;
+--     ACTIONS — теги действий по номерам (7 — нет); JOINING — теги форм
+-- JOINED — письменности с соединением букв (has_arabic_joining)
+
+use core.group
+use charinfo
+use plan
+
+ACTIONS = ["isol", "fina", "fin2", "fin3", "medi", "med2", "init", ""]
+JOINING = ["isol", "fina", "fin2", "fin3", "medi", "med2", "init"]
+JOINED = ["Adlm", "Arab", "Chrs", "Rohg", "Mand", "Mani", "Mong", "Nkoo", "Ougr", "Phag", "Phlp", "Sogd", "Syrc"]
+STATES = [
+    [[7, 7, 0], [7, 0, 2], [7, 0, 1], [7, 0, 2], [7, 0, 1], [7, 0, 6]],
+    [[7, 7, 0], [7, 0, 2], [7, 0, 1], [7, 0, 2], [7, 2, 5], [7, 0, 6]],
+    [[7, 7, 0], [7, 0, 2], [6, 1, 1], [6, 1, 3], [6, 1, 4], [6, 1, 6]],
+    [[7, 7, 0], [7, 0, 2], [4, 1, 1], [4, 1, 3], [4, 1, 4], [4, 1, 6]],
+    [[7, 7, 0], [7, 0, 2], [5, 0, 1], [5, 0, 2], [5, 2, 5], [5, 0, 6]],
+    [[7, 7, 0], [7, 0, 2], [0, 0, 1], [0, 0, 2], [0, 2, 5], [0, 0, 6]],
+    [[7, 7, 0], [7, 0, 2], [7, 0, 1], [7, 0, 2], [7, 3, 5], [7, 0, 6]]
+]
+
+Arabic = Box {
+    letters = Charinfo {},
+    planner = Plan {}
+
+    skill formed(item, form) {
+        @kept = []
+        drum (item.masks) {
+            @tag = group.get(item.masks, beat)
+            (group.contains(JOINING, tag) == no) {
+                kept = group.add(kept, tag)
+            }
+        }
+        ((form == "") == no) {
+            kept = group.add(kept, form)
+        }
+        item.masks = kept
+        out none
+    }
+
+    skill joined(items) {
+        @state = 0
+        @previous = -1
+        drum (items) {
+            @item = group.get(items, beat)
+            @found = letters.properties(item.code)
+            @type = letters.joining(found)
+            formed(item, "")
+            ((type == 6) == no) {
+                @row = group.get(STATES, state)
+                @entry = group.get(row, type)
+                @prior = group.get(entry, 0)
+                @has_prior = ((prior == 7) == no) ○ (previous >= 0)
+                (has_prior == yes) {
+                    formed(group.get(items, previous), group.get(ACTIONS, prior))
+                }
+                formed(item, group.get(ACTIONS, group.get(entry, 1)))
+                previous = beat
+                state = group.get(entry, 2)
+            }
+        }
+        out none
+    }
+
+    skill arabic_features(wanted, script, rclt) {
+        @manual = plan.MANUAL_ZWJ
+        planner.added(wanted, "stch", 1, 0)
+        planner.paused(wanted, "")
+        planner.added(wanted, "ccmp", 1, manual)
+        planner.added(wanted, "locl", 1, manual)
+        planner.paused(wanted, "")
+        drum (JOINING) {
+            planner.added(wanted, group.get(JOINING, beat), -1, manual)
+            planner.paused(wanted, "")
+        }
+        planner.paused(wanted, "")
+        planner.added(wanted, "rlig", 1, manual)
+        (script == "Arab") {
+            planner.paused(wanted, "")
+        }
+        planner.added(wanted, "calt", 1, manual)
+        (rclt == no) {
+            planner.paused(wanted, "")
+        }
+        planner.added(wanted, "liga", 1, manual)
+        planner.added(wanted, "clig", 1, manual)
+        planner.added(wanted, "mset", 1, manual)
+        out none
+    }
+}

@@ -1,108 +1,119 @@
 -- plan — какие lookup применять, где и в каком порядке (как hb_ot_map_builder у
--- HarfBuzz и collect_features у шейперов: hb-ot-shape.cc, hb-ot-shaper-arabic.cc).
--- Особенности добавляются по порядку HarfBuzz, пауза GSUB начинает новую ступень;
--- повтор тега остаётся в первой ступени. Простой шейпер: rvrn | ltra, ltrm (или rtla,
--- rtlm), frac, numr, dnom, rand, общие (abvm, blwm, ccmp, locl, mark, mkmk, rlig) и
--- горизонтальные (calt, clig, curs, dist, kern, liga, rclt). Арабский: после rand —
--- stch | ccmp, locl | isol | fina | fin2 | fin3 | medi | med2 | init | | rlig | (у
--- арабской письменности) calt | (если в шрифте нет rclt) liga, clig, mset. isol…init
--- включаются по букве — по её соединению (Item.joining). Поверх — особенности
--- пользователя отрезками кластеров (последний покрывший отрезок решает). Lookup GSUB идут
--- по ступеням, внутри — по номеру; GPOS — одной ступенью.
+-- HarfBuzz, hb-ot-map.cc и hb_ot_shape_collect_features). План собирается в Wanted по
+-- порядку HarfBuzz: opening — rvrn | ltra, ltrm (или rtla, rtlm), frac, numr, dnom, rand;
+-- потом особенности шейпера письменности (их правила — у шейпера); closing — общие (abvm,
+-- blwm, ccmp, locl, mark, mkmk, rlig), горизонтальные (calt, clig, curs, dist, kern, liga,
+-- rclt) и особенности пользователя отрезками кластеров (последний покрывший решает).
+-- Пауза (paused) кончает ступень GSUB; повтор тега остаётся в первой ступени со своими
+-- флагами. Значение 1 — у всех букв, 0 — выключено, -1 — по букве (тег в Item.masks).
+-- Lookup GSUB идут по ступеням, внутри — по номеру; GPOS — одной ступенью.
 --
+-- Wanted { features, pauses, stage } — план в сборке: [[тег, ступень, отрезки, флаги]],
+--     отрезок — [начало, конец (-1 — до конца), значение]; паузы [[ступень, имя]]
 -- Plan { face } — хозяин:
---     wanted(direction, features, shaper, script, rclt) -> [[тег, ступень, отрезки]];
---     отрезок — [начало, конец (-1 — до конца), значение (-1 — по соединению)]; shaper —
---     «default» или «arabic»; rclt — есть ли rclt в шрифте
---     lookups(table, script, language, wanted, staged) -> [[номер lookup, [[тег,
---     отрезки]]]]; staged — по ступеням (GSUB) или одной (GPOS)
---     added(made, tag, stage, value) -> made с особенностью (повтор — к первой)
+--     opening(direction) -> Wanted; closing(wanted, features) — общие и пользователя
+--     added(wanted, tag, value, flags) — особенность в текущей ступени; paused(wanted,
+--     name) — пауза с именем («» — без действия) и новая ступень
+--     lookups(table, script, language, wanted, staged) -> [[номер lookup, [[тег, отрезки,
+--     флаги]], ступень]]; staged — по ступеням (GSUB) или одной (GPOS); placed — вставка
+--     found_tags(table, script, language) -> теги особенностей письменности и языка
 --     value_at(ranges, cluster) -> значение у кластера (последний покрывший отрезок) или 0
 --     enabled(entry, item) -> значение первой включённой особенности lookup у буквы или 0
--- COMMON / HORIZONTAL / JOINING — теги
+-- MANUAL_ZWJ / MANUAL_ZWNJ / PER_SYLLABLE — флаги (F_MANUAL_ZWJ, F_MANUAL_ZWNJ,
+--     F_PER_SYLLABLE); COMMON / HORIZONTAL / FRACTIONS — теги
 
 use core.group
 use adapter.fonts
 
+MANUAL_ZWJ = 1
+MANUAL_ZWNJ = 2
+PER_SYLLABLE = 4
 COMMON = ["abvm", "blwm", "ccmp", "locl", "mark", "mkmk", "rlig"]
 HORIZONTAL = ["calt", "clig", "curs", "dist", "kern", "liga", "rclt"]
-JOINING = ["isol", "fina", "fin2", "fin3", "medi", "med2", "init"]
 FRACTIONS = ["frac", "numr", "dnom"]
+
+Wanted = Box {
+    features = [],
+    pauses = [],
+    stage = 0
+}
 
 Plan = Box {
     face = fonts.Typeface {}
 
-    skill added(made, tag, stage, value) {
+    skill added(wanted, tag, value, flags) {
+        @made = wanted.features
         drum (made) {
             @entry = group.get(made, beat)
             (group.get(entry, 0) == tag) {
                 @ranges = group.add(group.get(entry, 2), [0, -1, value])
-                out group.replaced(made, beat, [tag, group.get(entry, 1), ranges])
+                wanted.features = group.replaced(made, beat, [tag, group.get(entry, 1), ranges, group.get(entry, 3)])
+                out none
             }
         }
-        out group.add(made, [tag, stage, [[0, -1, value]]])
+        wanted.features = group.add(made, [tag, wanted.stage, [[0, -1, value]], flags])
+        out none
     }
 
-    skill wanted(direction, features, shaper, script, rclt) {
-        @made = added([], "rvrn", 0, 1)
-        @stage = 1
+    skill paused(wanted, name) {
+        wanted.pauses = group.add(wanted.pauses, [wanted.stage, name])
+        wanted.stage = wanted.stage + 1
+        out none
+    }
+
+    skill opening(direction) {
+        @wanted = Wanted {}
+        added(wanted, "rvrn", 1, 0)
+        paused(wanted, "")
         (direction == "rtl") {
-            made = added(made, "rtla", stage, 1)
-            made = added(made, "rtlm", stage, 0)
+            added(wanted, "rtla", 1, 0)
+            added(wanted, "rtlm", 0, 0)
         }
         ((direction == "rtl") == no) {
-            made = added(made, "ltra", stage, 1)
-            made = added(made, "ltrm", stage, 1)
+            added(wanted, "ltra", 1, 0)
+            added(wanted, "ltrm", 1, 0)
         }
         drum (FRACTIONS) {
-            made = added(made, group.get(FRACTIONS, beat), stage, 0)
+            added(wanted, group.get(FRACTIONS, beat), 0, 0)
         }
-        made = added(made, "rand", stage, 1)
-        (shaper == "arabic") {
-            made = added(made, "stch", stage, 1)
-            stage = stage + 1
-            made = added(made, "ccmp", stage, 1)
-            made = added(made, "locl", stage, 1)
-            stage = stage + 1
-            drum (JOINING) {
-                made = added(made, group.get(JOINING, beat), stage, -1)
-                stage = stage + 1
-            }
-            stage = stage + 1
-            made = added(made, "rlig", stage, 1)
-            (script == "Arab") {
-                stage = stage + 1
-            }
-            made = added(made, "calt", stage, 1)
-            (rclt == no) {
-                stage = stage + 1
-            }
-            made = added(made, "liga", stage, 1)
-            made = added(made, "clig", stage, 1)
-            made = added(made, "mset", stage, 1)
-        }
+        added(wanted, "rand", 1, 0)
+        out wanted
+    }
+
+    skill closing(wanted, features) {
         @defaults = group.concat(COMMON, HORIZONTAL)
         drum (defaults) {
-            made = added(made, group.get(defaults, beat), stage, 1)
+            added(wanted, group.get(defaults, beat), 1, 0)
         }
         drum (features) {
             @asked = group.get(features, beat)
             @range = [asked.start, asked.end, asked.value]
             @place = -1
-            drum (made) {
-                @entry = group.get(made, beat)
+            drum (wanted.features) {
+                @entry = group.get(wanted.features, beat)
                 (group.get(entry, 0) == asked.tag) {
                     place = beat
                 }
             }
             (place >= 0) {
-                @entry = group.get(made, place)
+                @entry = group.get(wanted.features, place)
                 @ranges = group.add(group.get(entry, 2), range)
-                made = group.replaced(made, place, [asked.tag, group.get(entry, 1), ranges])
+                wanted.features = group.replaced(wanted.features, place, [asked.tag, group.get(entry, 1), ranges, group.get(entry, 3)])
             }
             (place < 0) {
-                made = group.add(made, [asked.tag, stage, [range]])
+                wanted.features = group.add(wanted.features, [asked.tag, wanted.stage, [range], 0])
             }
+        }
+        out none
+    }
+
+    skill found_tags(table, script, language) {
+        @system = face.language(table, script, language)
+        @indices = group.get(system, 1)
+        @made = []
+        drum (indices) {
+            @feature = group.get(table.features, group.get(indices, beat))
+            made = group.add(made, group.get(feature, 0))
         }
         out made
     }
@@ -113,20 +124,20 @@ Plan = Box {
         @required = group.get(system, 0)
         @chosen = []
         (required >= 0) {
-            chosen = group.add(chosen, [required, 0, [[0, -1, 1]]])
+            chosen = group.add(chosen, [required, 0, [[0, -1, 1]], 0])
         }
         drum (indices) {
             @index = group.get(indices, beat)
             @feature = group.get(table.features, index)
             @tag = group.get(feature, 0)
-            drum (wanted) {
-                @entry = group.get(wanted, beat)
+            drum (wanted.features) {
+                @entry = group.get(wanted.features, beat)
                 ((group.get(entry, 0) == tag) ○ ((index == required) == no)) {
                     @stage = group.get(entry, 1)
                     (staged == no) {
                         stage = 0
                     }
-                    chosen = group.add(chosen, [index, stage, group.get(entry, 2)])
+                    chosen = group.add(chosen, [index, stage, group.get(entry, 2), group.get(entry, 3)])
                 }
             }
         }
@@ -145,38 +156,43 @@ Plan = Box {
                 @choice = group.get(chosen, beat)
                 (group.get(choice, 1) == stage) {
                     @feature = group.get(table.features, group.get(choice, 0))
-                    @named = [group.get(feature, 0), group.get(choice, 2)]
-                    @numbers = group.get(feature, 1)
-                    drum (numbers) {
-                        @number = group.get(numbers, beat)
-                        @place = -1
-                        drum (step) {
-                            @existing = group.get(step, beat)
-                            (group.get(existing, 0) == number) {
-                                place = beat
-                            }
-                        }
-                        (place >= 0) {
-                            @entry = group.get(step, place)
-                            step = group.replaced(step, place, [number, group.add(group.get(entry, 1), named)])
-                        }
-                        (place < 0) {
-                            @at = group.count(step)
-                            drum (group.count(step)) {
-                                @index = group.count(step) - 1 - beat
-                                @existing = group.get(step, index)
-                                (group.get(existing, 0) > number) {
-                                    at = index
-                                }
-                            }
-                            @head = group.slice(step, 0, at)
-                            @tail = group.slice(step, at, group.count(step))
-                            step = group.concat(group.add(head, [number, [named]]), tail)
-                        }
-                    }
+                    @named = [group.get(feature, 0), group.get(choice, 2), group.get(choice, 3)]
+                    step = placed(step, group.get(feature, 1), named, stage)
                 }
             }
             made = group.concat(made, step)
+        }
+        out made
+    }
+
+    skill placed(step, numbers, named, stage) {
+        @made = step
+        drum (numbers) {
+            @number = group.get(numbers, beat)
+            @place = -1
+            drum (made) {
+                @existing = group.get(made, beat)
+                (group.get(existing, 0) == number) {
+                    place = beat
+                }
+            }
+            (place >= 0) {
+                @entry = group.get(made, place)
+                made = group.replaced(made, place, [number, group.add(group.get(entry, 1), named), stage])
+            }
+            (place < 0) {
+                @at = group.count(made)
+                drum (group.count(made)) {
+                    @index = group.count(made) - 1 - beat
+                    @existing = group.get(made, index)
+                    (group.get(existing, 0) > number) {
+                        at = index
+                    }
+                }
+                @head = group.slice(made, 0, at)
+                @tail = group.slice(made, at, group.count(made))
+                made = group.concat(group.add(head, [number, [named], stage]), tail)
+            }
         }
         out made
     }
@@ -201,7 +217,7 @@ Plan = Box {
             @value = value_at(group.get(feature, 1), item.cluster)
             (value < 0) {
                 value = 0
-                (item.joining == group.get(feature, 0)) {
+                (group.contains(item.masks, group.get(feature, 0)) == yes) {
                     value = 1
                 }
             }

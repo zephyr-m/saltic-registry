@@ -1,25 +1,28 @@
 -- charinfo — свойства букв Юникода, нужные шейпингу (как hb-unicode у HarfBuzz): общая
 -- категория, письменность ISO 15924, Default_Ignorable_Code_Point и
 -- Extended_Pictographic, соединение арабских букв, класс сочетания, канонические
--- разложения и сборки (generated/table, собирает build.saltic; поиск — adapter/ucd);
--- тег письменности OpenType и направление письма (hb_ot_old_tag_from_script,
--- hb_script_get_horizontal_direction).
+-- разложения и сборки, категории шейперов indic и USE, запрещённые гласные
+-- (generated/table, собирает build; поиск — adapter/ucd); теги письменности OpenType и
+-- направление письма (hb_ot_all_tags_from_script, hb_script_get_horizontal_direction).
 --
 -- Charinfo { database } — хозяин:
 --     properties(code) -> [категория, письменность, биты, соединение]; вне 0…10FFFF —
 --     ["Cn", "Zzzz", 0, 7]
 --     joining(found) -> столбец машины соединения HarfBuzz по properties: 0 U, 1 L, 2 R,
 --     3 D, 4 ALAPH, 5 DALATH RISH, 6 T (X — T у Mn, Me, Cf, иначе U)
---     opentype_tag(script) -> тег OpenType («Latn» → «latn», «Laoo» → «lao »…); «» — «DFLT»
---     rtl(script) -> yes, если письменность пишется справа налево
---     mark(category) -> yes у Mn, Mc, Me
---     combining(code) -> класс сочетания (Canonical_Combining_Class, 0 — нет)
+--     opentype_tags(script) -> теги OpenType по порядку: новые индийские («dev3», «dev2»),
+--     потом старый («Latn» → «latn», «Laoo» → «lao »…); «» — ["DFLT"]
+--     rtl(script) -> yes, если письменность пишется справа налево; mark(category) -> yes у
+--     Mn, Mc, Me; combining(code) -> класс сочетания (Canonical_Combining_Class, 0 — нет)
 --     decomposition(code) -> [a, b] — каноническое разложение в одну ступень (b = 0 — в
 --     одну букву) или []; хангыль — алгоритмом (Unicode, глава 3.12)
 --     composition(a, b) -> сборка a и b или 0 (без Full_Composition_Exclusion; хангыль —
 --     алгоритмом)
--- IGNORABLE / PICTOGRAPHIC — биты; RTL — письменности справа налево; TAGS — особые теги;
--- HANGUL, LEAD, VOWEL, TRAIL, LEADS, VOWELS, TRAILS, SYLLABLES — числа хангыля (SBase…)
+--     indic(code) -> [категория, позиция] индийского шейпера; universal(code) -> категория
+--     USE; constraints(script) -> [[коды]] запрещённых последовательностей гласных
+-- IGNORABLE / PICTOGRAPHIC — биты; RTL — письменности справа налево; TAGS / NEW_TAGS —
+-- особые и новые индийские теги; HANGUL, LEAD, VOWEL, TRAIL, LEADS, VOWELS, TRAILS,
+-- SYLLABLES — числа хангыля (SBase…)
 
 use core.str
 use core.num
@@ -39,6 +42,7 @@ VOWELS = 21
 TRAILS = 28
 SYLLABLES = 11172
 RTL = ["Arab", "Hebr", "Syrc", "Thaa", "Cprt", "Khar", "Phnx", "Nkoo", "Lydi", "Avst", "Armi", "Phli", "Prti", "Sarb", "Orkh", "Samr", "Mand", "Merc", "Mero", "Mani", "Mend", "Nbat", "Narb", "Palm", "Phlp", "Hatr", "Adlm", "Rohg", "Sogo", "Sogd", "Elym", "Chrs", "Yezi", "Ougr", "Gara", "Sidt"]
+NEW_TAGS = [["Beng", "bng2"], ["Deva", "dev2"], ["Gujr", "gjr2"], ["Guru", "gur2"], ["Knda", "knd2"], ["Mlym", "mlm2"], ["Orya", "ory2"], ["Taml", "tml2"], ["Telu", "tel2"], ["Mymr", "mym2"]]
 TAGS = [["Hira", "kana"], ["Kana", "kana"], ["Hrkt", "kana"], ["Laoo", "lao "], ["Yiii", "yi  "], ["Nkoo", "nko "], ["Vaii", "vai "], ["Zmth", "math"]]
 
 Charinfo = Box {
@@ -65,17 +69,58 @@ Charinfo = Box {
         out 0
     }
 
-    skill opentype_tag(script) {
+    skill opentype_tags(script) {
         (script == "") {
-            out "DFLT"
+            out ["DFLT"]
         }
+        @made = []
+        drum (NEW_TAGS) {
+            @pair = group.get(NEW_TAGS, beat)
+            (group.get(pair, 0) == script) {
+                @fresh = group.get(pair, 1)
+                ((script == "Mymr") == no) {
+                    @third = str.concat(str.slice(fresh, 0, 3), "3")
+                    made = group.add(made, third)
+                }
+                made = group.add(made, fresh)
+            }
+        }
+        @old = str.lower_latin(script)
         drum (TAGS) {
             @pair = group.get(TAGS, beat)
             (group.get(pair, 0) == script) {
-                out group.get(pair, 1)
+                old = group.get(pair, 1)
             }
         }
-        out str.lower_latin(script)
+        out group.add(made, old)
+    }
+
+    skill indic(code) {
+        @place = database.found(table.INDIC, code)
+        (place < 0) {
+            out ["X", 14]
+        }
+        @range = group.get(table.INDIC, place)
+        out [group.get(range, 2), group.get(range, 3)]
+    }
+
+    skill universal(code) {
+        @place = database.found(table.UNIVERSAL, code)
+        (place < 0) {
+            out "O"
+        }
+        out group.get(group.get(table.UNIVERSAL, place), 2)
+    }
+
+    skill constraints(script) {
+        @made = []
+        drum (table.CONSTRAINTS) {
+            @row = group.get(table.CONSTRAINTS, beat)
+            (group.get(row, 0) == script) {
+                made = group.add(made, group.get(row, 1))
+            }
+        }
+        out made
     }
 
     skill rtl(script) {

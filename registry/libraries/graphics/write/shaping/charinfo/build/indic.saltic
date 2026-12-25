@@ -1,0 +1,269 @@
+-- build/indic — строки INDIC таблицы charinfo: категория и позиция буквы для индийского
+-- шейпера, по правилам gen-indic-table.py HarfBuzz 2e15f061: IndicSyllabicCategory и
+-- IndicPositionalCategory только в блоках ALLOWED (и 00A0, 25CC), категории и позиции
+-- через CATEGORIES / POSITIONS, SM без позиции — SMPst, правки OVERRIDES, позиция только
+-- у POSITIONED, согласные — BASE_C, матры — по блоку (matra_position), SM, A и
+-- символы — SMVD, правки PLACES. Позиции — числа ot_position_t (POS_START 0 … POS_END 14).
+--
+-- Indic { syllabic, positional, blocks, syllabic_names, positional_names } — хозяин:
+--     indic_rows(folder, builder) -> строки «[первая, последняя, "категория", позиция]» без X и
+--     END; builder — Builder (file_entries, filled, numbered)
+--     classified(code, block) -> [категория, позиция] по данным файлов
+--     matra_position(code, position, block) -> позиция матры (indic_matra_position)
+--     block_at(ranges, code) -> имя блока или «No_Block»
+-- ALLOWED — блоки; CATEGORIES / POSITIONS — [имя Юникода, имя HarfBuzz]; OVERRIDES /
+--     PLACES — [код, категория] / [код, позиция]; NUMBERS — позиции по порядку
+
+use core.str
+use core.group
+use core.bytes
+
+TOP = 1114111
+ALLOWED = ["Basic Latin", "Latin-1 Supplement", "Devanagari", "Bengali", "Gurmukhi", "Gujarati", "Oriya", "Tamil", "Telugu", "Kannada", "Malayalam", "Myanmar", "Khmer", "Vedic Extensions", "General Punctuation", "Superscripts and Subscripts", "Devanagari Extended", "Myanmar Extended-B", "Myanmar Extended-A", "Myanmar Extended-C", "Devanagari Extended-A", "Bengali Supplement"]
+SINGLES = [160, 9676]
+NUMBERS = ["START", "RA_TO_BECOME_REPH", "PRE_M", "PRE_C", "BASE_C", "AFTER_MAIN", "ABOVE_C", "BEFORE_SUB", "BELOW_C", "AFTER_SUB", "BEFORE_POST", "POST_C", "AFTER_POST", "SMVD", "END"]
+CATEGORIES = [
+    ["Other", "X"], ["Avagraha", "Symbol"], ["Bindu", "SM"], ["Brahmi_Joining_Number", "PLACEHOLDER"],
+    ["Cantillation_Mark", "A"], ["Consonant", "C"], ["Consonant_Dead", "C"], ["Consonant_Final", "CM"],
+    ["Consonant_Head_Letter", "C"], ["Consonant_Initial_Postfixed", "C"], ["Consonant_Killer", "M"],
+    ["Consonant_Medial", "CM"], ["Consonant_Placeholder", "PLACEHOLDER"], ["Consonant_Preceding_Repha", "Repha"],
+    ["Consonant_Prefixed", "X"], ["Consonant_Subjoined", "CM"], ["Consonant_Succeeding_Repha", "CM"],
+    ["Consonant_With_Stacker", "CS"], ["Gemination_Mark", "SM"], ["Invisible_Stacker", "H"], ["Joiner", "ZWJ"],
+    ["Modifying_Letter", "X"], ["Non_Joiner", "ZWNJ"], ["Nukta", "N"], ["Number", "PLACEHOLDER"],
+    ["Number_Joiner", "PLACEHOLDER"], ["Pure_Killer", "M"], ["Register_Shifter", "RS"], ["Syllable_Modifier", "SM"],
+    ["Tone_Letter", "X"], ["Tone_Mark", "N"], ["Virama", "H"], ["Visarga", "SM"], ["Vowel", "V"],
+    ["Vowel_Dependent", "M"], ["Vowel_Independent", "V"]
+]
+POSITIONS = [
+    ["Not_Applicable", "END"], ["Left", "PRE_C"], ["Top", "ABOVE_C"], ["Bottom", "BELOW_C"], ["Right", "POST_C"],
+    ["Bottom_And_Right", "POST_C"], ["Left_And_Right", "POST_C"], ["Top_And_Bottom", "BELOW_C"],
+    ["Top_And_Bottom_And_Left", "BELOW_C"], ["Top_And_Bottom_And_Right", "POST_C"], ["Top_And_Left", "ABOVE_C"],
+    ["Top_And_Left_And_Right", "POST_C"], ["Top_And_Right", "POST_C"], ["Overstruck", "AFTER_MAIN"],
+    ["Visual_order_left", "PRE_M"]
+]
+OVERRIDES = [
+    [65024, "VS"], [65025, "VS"], [65026, "VS"], [65027, "VS"], [65028, "VS"], [65029, "VS"], [65030, "VS"],
+    [65031, "VS"], [65032, "VS"], [65033, "VS"], [65034, "VS"], [65035, "VS"], [65036, "VS"], [65037, "VS"],
+    [65038, "VS"], [65039, "VS"], [8213, "PLACEHOLDER"], [8226, "PLACEHOLDER"], [9723, "PLACEHOLDER"],
+    [9724, "PLACEHOLDER"], [9725, "PLACEHOLDER"], [9726, "PLACEHOLDER"], [2352, "Ra"], [2480, "Ra"], [2544, "Ra"],
+    [2608, "Ra"], [2736, "Ra"], [2864, "Ra"], [2992, "Ra"], [3120, "Ra"], [3248, "Ra"], [3376, "Ra"], [2387, "SM"],
+    [2388, "SM"], [2624, "MPst"], [2674, "C"], [2675, "C"], [7394, "A"], [7395, "A"], [7396, "A"], [7397, "A"],
+    [7398, "A"], [7399, "A"], [7400, "A"], [7405, "A"], [43250, "Symbol"], [43251, "Symbol"], [43252, "Symbol"],
+    [43253, "Symbol"], [43254, "Symbol"], [43255, "Symbol"], [7401, "Symbol"], [7402, "Symbol"], [7403, "Symbol"],
+    [7404, "Symbol"], [7406, "Symbol"], [7407, "Symbol"], [7408, "Symbol"], [7409, "Symbol"], [2641, "M"],
+    [70401, "SM"], [70402, "SM"], [70403, "SM"], [70459, "N"], [70460, "N"], [2811, "N"], [2901, "N"],
+    [2556, "PLACEHOLDER"], [3200, "PLACEHOLDER"], [3332, "PLACEHOLDER"], [9676, "DOTTEDCIRCLE"], [6042, "Ra"],
+    [6092, "Robatic"], [6089, "Robatic"], [6090, "Robatic"], [6086, "Xgroup"], [6091, "Xgroup"], [6093, "Xgroup"],
+    [6094, "Xgroup"], [6095, "Xgroup"], [6096, "Xgroup"], [6097, "Xgroup"], [6087, "Ygroup"], [6088, "Ygroup"],
+    [6109, "Ygroup"], [6099, "Ygroup"], [6105, "PLACEHOLDER"], [4174, "C"], [4100, "Ra"], [4123, "Ra"], [4186, "Ra"],
+    [4146, "A"], [4150, "A"], [4154, "As"], [4158, "MH"], [4192, "ML"], [4156, "MR"], [4157, "MW"], [4226, "MW"],
+    [4155, "MY"], [4190, "MY"], [4191, "MY"], [4195, "PT"], [4196, "PT"], [4201, "PT"], [4202, "PT"], [4203, "PT"],
+    [4204, "PT"], [4205, "PT"], [43643, "PT"], [4152, "SM"], [4231, "SM"], [4232, "SM"], [4233, "SM"], [4234, "SM"],
+    [4235, "SM"], [4236, "SM"], [4237, "SM"], [4239, "SM"], [4250, "SM"], [4251, "SM"], [4252, "SM"], [4170, "PLACEHOLDER"]
+]
+PLACES = [[2641, "BELOW_C"], [2817, "BEFORE_SUB"]]
+POSITIONED = ["CM", "SM", "RS", "H", "M", "MPst"]
+CONSONANTS = ["C", "CS", "Ra", "CM", "V", "PLACEHOLDER", "DOTTEDCIRCLE"]
+MATRAS = ["M", "MPst"]
+SMVD = ["SM", "SMPst", "VD", "A", "Symbol"]
+
+Indic = Box {
+    syllabic = bytes.new(0),
+    positional = bytes.new(0),
+    blocks = [],
+    syllabic_names = ["Other"],
+    positional_names = ["Not_Applicable"]
+
+    skill block_at(ranges, code) {
+        drum (ranges) {
+            @range = group.get(ranges, beat)
+            @inside = (code >= group.get(range, 0)) ○ (code <= group.get(range, 1))
+            (inside == yes) {
+                out group.get(range, 2)
+            }
+        }
+        out "No_Block"
+    }
+
+    skill matra_position(code, position, block) {
+        (position == "PRE_C") {
+            out "PRE_M"
+        }
+        @late = ["Bengali", "Gurmukhi", "Gujarati", "Oriya", "Tamil", "Malayalam"]
+        (position == "POST_C") {
+            (group.contains(late, block) == yes) {
+                out "AFTER_POST"
+            }
+            (block == "Telugu") {
+                (code <= 3138) {
+                    out "BEFORE_SUB"
+                }
+                out "AFTER_SUB"
+            }
+            (block == "Kannada") {
+                ((code < 3267) ○○ (code > 3286)) {
+                    out "BEFORE_SUB"
+                }
+            }
+            out "AFTER_SUB"
+        }
+        (position == "ABOVE_C") {
+            (block == "Gurmukhi") {
+                out "AFTER_POST"
+            }
+            (block == "Oriya") {
+                out "AFTER_MAIN"
+            }
+            ((block == "Telugu") ○○ (block == "Kannada")) {
+                out "BEFORE_SUB"
+            }
+            out "AFTER_SUB"
+        }
+        (position == "BELOW_C") {
+            @post = ["Gurmukhi", "Gujarati", "Tamil", "Malayalam"]
+            (group.contains(post, block) == yes) {
+                out "AFTER_POST"
+            }
+            ((block == "Telugu") ○○ (block == "Kannada")) {
+                out "BEFORE_SUB"
+            }
+            out "AFTER_SUB"
+        }
+        out position
+    }
+
+    skill classified(code, block) {
+        @syllabic_name = group.get(syllabic_names, bytes.get(syllabic, code))
+        @positional_name = group.get(positional_names, bytes.get(positional, code))
+        @category = "X"
+        drum (CATEGORIES) {
+            @pair = group.get(CATEGORIES, beat)
+            (group.get(pair, 0) == syllabic_name) {
+                category = group.get(pair, 1)
+            }
+        }
+        ((category == "SM") ○ (positional_name == "Not_Applicable")) {
+            category = "SMPst"
+        }
+        @position = "END"
+        drum (POSITIONS) {
+            @pair = group.get(POSITIONS, beat)
+            (group.get(pair, 0) == positional_name) {
+                position = group.get(pair, 1)
+            }
+        }
+        out [category, position]
+    }
+
+    skill indic_rows(folder, builder) {
+        syllabic = bytes.new(TOP + 1)
+        positional = bytes.new(TOP + 1)
+        syllabic_names = builder.filled(syllabic, "{folder}/IndicSyllabicCategory.txt", syllabic_names, [])
+        positional_names = builder.filled(positional, "{folder}/IndicPositionalCategory.txt", positional_names, [])
+        @block_ranges = builder.file_entries("{folder}/Blocks.txt")
+        @codes = []
+        @values = []
+        @overridden = bytes.new(TOP + 1)
+        drum (OVERRIDES) {
+            bytes.set(overridden, group.get(group.get(OVERRIDES, beat), 0), 1)
+        }
+        drum (TOP + 1) {
+            @code = beat
+            @listed = (bytes.get(syllabic, code) > 0) ○○ (bytes.get(positional, code) > 0)
+            @wanted = listed ○○ (bytes.get(overridden, code) > 0)
+            (wanted == yes) {
+                @block = block_at(block_ranges, code)
+                @allowed = listed ○ (group.contains(ALLOWED, block) ○○ group.contains(SINGLES, code))
+                @found = ["X", "END"]
+                (allowed == yes) {
+                    found = classified(code, block)
+                }
+                @category = group.get(found, 0)
+                @position = group.get(found, 1)
+                @kept = allowed
+                drum (OVERRIDES) {
+                    @pair = group.get(OVERRIDES, beat)
+                    (group.get(pair, 0) == code) {
+                        category = group.get(pair, 1)
+                        kept = yes
+                    }
+                }
+                (kept == yes) {
+                    (group.contains(POSITIONED, category) == no) {
+                        position = "END"
+                    }
+                    pick {
+                        (group.contains(CONSONANTS, category) == yes) {
+                            position = "BASE_C"
+                        }
+                        (group.contains(MATRAS, category) == yes) {
+                            @foreign = str.starts_with(block, "Khmer") ○○ str.starts_with(block, "Myanmar")
+                            (foreign == yes) {
+                                category = vowel_of(position)
+                            }
+                            (foreign == no) {
+                                position = matra_position(code, position, block)
+                            }
+                        }
+                        (group.contains(SMVD, category) == yes) {
+                            position = "SMVD"
+                        }
+                    }
+                    drum (PLACES) {
+                        @pair = group.get(PLACES, beat)
+                        (group.get(pair, 0) == code) {
+                            position = group.get(pair, 1)
+                        }
+                    }
+                    codes = group.add(codes, code)
+                    values = group.add(values, [category, position])
+                }
+            }
+        }
+        out spans(codes, values)
+    }
+
+    skill vowel_of(position) {
+        @pairs = [["PRE_C", "VPre"], ["ABOVE_C", "VAbv"], ["BELOW_C", "VBlw"], ["POST_C", "VPst"]]
+        drum (pairs) {
+            @pair = group.get(pairs, beat)
+            (group.get(pair, 0) == position) {
+                out group.get(pair, 1)
+            }
+        }
+        out "M"
+    }
+
+    skill spans(codes, values) {
+        @made = []
+        @start = -1
+        @last = -2
+        @open = ["X", "END"]
+        drum (group.count(codes) + 1) {
+            @code = -1
+            @value = ["X", "END"]
+            (beat < group.count(codes)) {
+                code = group.get(codes, beat)
+                value = group.get(values, beat)
+            }
+            @same = (code == last + 1) ○ (group.get(value, 0) == group.get(open, 0)) ○ (group.get(value, 1) == group.get(open, 1))
+            (same == no) {
+                @plain = (group.get(open, 0) == "X") ○ (group.get(open, 1) == "END")
+                ((start >= 0) ○ (plain == no)) {
+                    @category = group.get(open, 0)
+                    @place = 0
+                    drum (NUMBERS) {
+                        (group.get(NUMBERS, beat) == group.get(open, 1)) {
+                            place = beat
+                        }
+                    }
+                    made = group.add(made, "    [{start}, {last}, \"{category}\", {place}]")
+                }
+                start = code
+                open = value
+            }
+            last = code
+        }
+        out made
+    }
+}

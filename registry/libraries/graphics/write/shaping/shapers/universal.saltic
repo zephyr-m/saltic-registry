@@ -1,0 +1,362 @@
+-- universal — правила универсального шейпера, Universal Shaping Engine (USE;
+-- hb-ot-shaper-use.cc HarfBuzz 2e15f061, спецификация Microsoft USE). Категория буквы —
+-- charinfo.universal (Item.syllabic); слоги — машина RULES по буквам без CGJ и без ZWNJ
+-- перед меткой; маски rphf (до трёх букв слога, репха — одна) и топографические формы
+-- isol, init, medi, fina по слогам (у письменностей с арабским соединением — его формы);
+-- после rphf и pref — запись репхи (R) и pref (VPre) по заменённым буквам; перестановка —
+-- пунктирный круг в сломанный слог, репха после базы, левые гласные — к халанту.
+--
+-- Universal { planner, scanner, letters, joiner, engine } — хозяин:
+--     universal_features(wanted) — особенности и паузы (collect_features_use)
+--     universal_masks(items, script) — категории букв (и соединение арабских письменностей)
+--     universal_syllables(items, setting) — слоги машиной, маски rphf и форм
+--     universal_paused(name, run, setting) — пауза «use-syllables», «use-clear»,
+--     «use-rphf», «use-pref» или «use-reorder»
+--     filtered(items) -> места букв, которые видит машина (CGJ и ZWNJ перед меткой — нет)
+--     topographical(items, setting) — формы isol, init, medi, fina по слогам
+--     reordered_use(items, start, end) -> буфер со слогом после перестановки
+--     halant_use(item) -> yes у H, HVM, IS (не лигатура)
+-- RULES — правила слога [узел, тип, действие]: 0 вирама в конце, 1 сакот, 2 обычный,
+--     3 числовой с соединителем, 4 числовой, 5 символ, 6 иероглиф, 7 сломанный, 8 не
+--     слог; POST_BASE — категории после базы; FORMS — топографические формы
+
+use core.group
+use plan
+use charinfo
+use shapers.arabic
+use apply
+use shapers.syllables
+
+ZWJ_SYLLABLE = plan.MANUAL_ZWJ + plan.PER_SYLLABLE
+FORMS = ["isol", "init", "medi", "fina"]
+BASIC = ["rkrf", "abvf", "blwf", "half", "pstf", "vatu", "cjct"]
+OTHER = ["abvs", "blws", "haln", "pres", "psts"]
+POST_BASE = ["FAbv", "FBlw", "FPst", "FMAbv", "FMBlw", "FMPst", "MAbv", "MBlw", "MPst", "MPre", "VAbv", "VBlw", "VPst", "VPre", "VMAbv", "VMBlw", "VMPst", "VMPre"]
+H_ = ["one", ["H", "HVM", "IS", "Sk"]]
+B_ = ["one", ["B"]]
+N_ = ["one", ["N"]]
+HN_ = ["one", ["HN"]]
+CMS = ["seq", [["star", ["one", ["CMAbv"]]], ["star", ["one", ["CMBlw"]]]]]
+CONSONANT_MODIFIERS = ["seq", [CMS, ["star", ["seq", [["alt", [["seq", [H_, B_]], ["one", ["SUB"]]]], CMS]]]]]
+MEDIAL = ["seq", [["opt", ["one", ["MPre"]]], ["opt", ["one", ["MAbv"]]], ["opt", ["one", ["MBlw"]]], ["opt", ["one", ["MPst"]]]]]
+VOWELS = ["alt", [["seq", [["star", ["one", ["VPre"]]], ["star", ["one", ["VAbv"]]], ["star", ["one", ["VBlw"]]], ["star", ["one", ["VPst"]]]]], ["one", ["H"]]]]
+VOWEL_MODIFIERS = ["seq", [["opt", ["one", ["HVM"]]], ["star", ["one", ["VMPre"]]], ["star", ["one", ["VMAbv"]]], ["star", ["one", ["VMBlw"]]], ["star", ["one", ["VMPst"]]]]]
+FINALS = ["seq", [["star", ["one", ["FAbv"]]], ["star", ["one", ["FBlw"]]], ["star", ["one", ["FPst"]]]]]
+FINAL_MODIFIERS = ["alt", [["seq", [["star", ["one", ["FMAbv"]]], ["star", ["one", ["FMBlw"]]]]], ["opt", ["one", ["FMPst"]]]]]
+START = ["seq", [["opt", ["one", ["R", "CS"]]], ["one", ["B", "GB"]]]]
+MIDDLE = ["seq", [CONSONANT_MODIFIERS, MEDIAL, VOWELS, VOWEL_MODIFIERS, ["star", ["seq", [["one", ["Sk"]], B_]]]]]
+TAIL = ["seq", [MIDDLE, FINALS, FINAL_MODIFIERS]]
+NUMBER_JOINER_TAIL = ["seq", [["star", ["seq", [HN_, N_]]], HN_]]
+NUMERAL_TAIL = ["plus", ["seq", [HN_, N_]]]
+SYMBOL_TAIL = ["alt", [["seq", [["plus", ["one", ["SMAbv"]]], ["star", ["one", ["SMBlw"]]]]], ["plus", ["one", ["SMBlw"]]]]]
+VIRAMA_TAIL = ["seq", [CONSONANT_MODIFIERS, ["one", ["IS", "RK"]]]]
+SAKOT_TAIL = ["seq", [MIDDLE, ["one", ["Sk"]]]]
+ANY_TAIL = ["alt", [TAIL, SAKOT_TAIL, SYMBOL_TAIL, VIRAMA_TAIL]]
+ZWNJ_ = ["opt", ["one", ["ZWNJ"]]]
+HIEROGLYPH_UNIT = ["seq", [["one", ["G"]], ["opt", ["one", ["HR"]]], ["opt", ["one", ["HM"]]], ["star", ["one", ["SE"]]]]]
+SB_ = ["star", ["one", ["SB"]]]
+HIEROGLYPH = ["seq", [SB_, HIEROGLYPH_UNIT, ["star", ["seq", [["one", ["J"]], SB_, ["opt", HIEROGLYPH_UNIT]]]]]]
+RULES = [
+    [["seq", [START, VIRAMA_TAIL, ZWNJ_]], 0, ""],
+    [["seq", [START, SAKOT_TAIL, ZWNJ_]], 1, ""],
+    [["seq", [START, TAIL, ZWNJ_]], 2, ""],
+    [["seq", [N_, NUMBER_JOINER_TAIL, ZWNJ_]], 3, ""],
+    [["seq", [N_, ["opt", NUMERAL_TAIL], ZWNJ_]], 4, ""],
+    [["seq", [["alt", [["one", ["O", "GB"]], ["plus", ["one", ["SB"]]]]], ["opt", ANY_TAIL], ZWNJ_]], 5, ""],
+    [["seq", [HIEROGLYPH, ZWNJ_]], 6, ""],
+    [["one", ["FMPst"]], 8, ""],
+    [["seq", [["opt", ["one", ["R"]]], ["alt", [ANY_TAIL, NUMBER_JOINER_TAIL, NUMERAL_TAIL]], ZWNJ_]], 7, ""],
+    [["any"], 8, ""]
+]
+
+Universal = Box {
+    planner = Plan {},
+    scanner = Syllables {},
+    letters = Charinfo {},
+    joiner = Arabic {},
+    engine = Apply {}
+
+    skill universal_features(wanted) {
+        planner.paused(wanted, "use-syllables")
+        planner.added(wanted, "locl", 1, plan.PER_SYLLABLE)
+        planner.added(wanted, "ccmp", 1, plan.PER_SYLLABLE)
+        planner.added(wanted, "nukt", 1, plan.PER_SYLLABLE)
+        planner.added(wanted, "akhn", 1, ZWJ_SYLLABLE)
+        planner.paused(wanted, "use-clear")
+        planner.added(wanted, "rphf", -1, ZWJ_SYLLABLE)
+        planner.paused(wanted, "use-rphf")
+        planner.paused(wanted, "use-clear")
+        planner.added(wanted, "pref", 1, ZWJ_SYLLABLE)
+        planner.paused(wanted, "use-pref")
+        drum (BASIC) {
+            planner.added(wanted, group.get(BASIC, beat), 1, ZWJ_SYLLABLE)
+        }
+        planner.paused(wanted, "use-reorder")
+        planner.paused(wanted, "")
+        drum (FORMS) {
+            planner.added(wanted, group.get(FORMS, beat), -1, 0)
+        }
+        planner.paused(wanted, "")
+        drum (OTHER) {
+            planner.added(wanted, group.get(OTHER, beat), 1, plan.MANUAL_ZWJ)
+        }
+        out none
+    }
+
+    skill universal_masks(items, script) {
+        (group.contains(arabic.JOINED, script) == yes) {
+            joiner.joined(items)
+        }
+        drum (items) {
+            @item = group.get(items, beat)
+            item.syllabic = letters.universal(item.code)
+        }
+        out none
+    }
+
+    skill filtered(items) {
+        @size = group.count(items)
+        @made = []
+        drum (items) {
+            @at = beat
+            @item = group.get(items, at)
+            @seen = ((item.syllabic == "CGJ") == no)
+            ((seen ○ (item.syllabic == "ZWNJ")) == yes) {
+                @searching = yes
+                drum (size - at - 1) {
+                    @next = group.get(items, at + 1 + beat)
+                    ((searching ○ ((next.syllabic == "CGJ") == no)) == yes) {
+                        searching = no
+                        seen = (letters.mark(next.category) == no)
+                    }
+                }
+            }
+            (seen == yes) {
+                made = group.add(made, at)
+            }
+        }
+        out made
+    }
+
+    skill universal_syllables(items, setting) {
+        @places = filtered(items)
+        @categories = []
+        drum (places) {
+            @item = group.get(items, group.get(places, beat))
+            categories = group.add(categories, item.syllabic)
+        }
+        @found = scanner.scanned(categories, RULES)
+        @spans = []
+        @count = group.count(places)
+        drum (found) {
+            @span = group.get(found, beat)
+            @start = group.get(places, group.get(span, 0))
+            @end = group.count(items)
+            (group.get(span, 1) < count) {
+                end = group.get(places, group.get(span, 1))
+            }
+            spans = group.add(spans, [start, end, group.get(span, 2)])
+        }
+        scanner.marked(items, spans)
+        @pieces = scanner.spans(items)
+        drum (pieces) {
+            @span = group.get(pieces, beat)
+            @start = group.get(span, 0)
+            @first = group.get(items, start)
+            @limit = group.get(span, 1) - start
+            (limit > 3) {
+                limit = 3
+            }
+            (first.syllabic == "R") {
+                limit = 1
+            }
+            drum (limit) {
+                @item = group.get(items, start + beat)
+                item.masks = group.add(item.masks, "rphf")
+            }
+        }
+        topographical(items, setting)
+        out none
+    }
+
+    skill topographical(items, setting) {
+        (group.contains(arabic.JOINED, setting.script) == yes) {
+            out none
+        }
+        @present = []
+        drum (FORMS) {
+            @form = group.get(FORMS, beat)
+            (group.contains(setting.found, form) == yes) {
+                present = group.add(present, form)
+            }
+        }
+        (group.count(present) == 0) {
+            out none
+        }
+        @last_start = 0
+        @last_form = ""
+        @pieces = scanner.spans(items)
+        drum (pieces) {
+            @span = group.get(pieces, beat)
+            @start = group.get(span, 0)
+            @end = group.get(span, 1)
+            @first = group.get(items, start)
+            @type = first.syllable % 16
+            @base = start
+            (group.contains(["R", "CS"], first.syllabic) == yes) {
+                base = base + 1
+            }
+            (base < end) {
+                @based = group.get(items, base)
+                (based.syllabic == "GB") {
+                    type = 8
+                }
+            }
+            pick {
+                (group.contains([5, 6, 8], type) == yes) {
+                    last_form = ""
+                }
+                {
+                    @join = (last_form == "fina") ○○ (last_form == "isol")
+                    (join == yes) {
+                        @joined_form = "init"
+                        (last_form == "fina") {
+                            joined_form = "medi"
+                        }
+                        last_form = joined_form
+                        drum (start - last_start) {
+                            topo_formed(group.get(items, last_start + beat), last_form, present)
+                        }
+                    }
+                    last_form = "isol"
+                    (join == yes) {
+                        last_form = "fina"
+                    }
+                    drum (end - start) {
+                        topo_formed(group.get(items, start + beat), last_form, present)
+                    }
+                }
+            }
+            last_start = start
+            drum (end - start) {
+                @item = group.get(items, start + beat)
+                (item.syllabic == "ZWNJ") {
+                    last_form = ""
+                }
+            }
+        }
+        out none
+    }
+
+    skill topo_formed(item, form, present) {
+        @kept = []
+        drum (item.masks) {
+            @tag = group.get(item.masks, beat)
+            (group.contains(FORMS, tag) == no) {
+                kept = group.add(kept, tag)
+            }
+        }
+        (group.contains(present, form) == yes) {
+            kept = group.add(kept, form)
+        }
+        item.masks = kept
+        out none
+    }
+
+    skill halant_use(item) {
+        out scanner.one_of(item, ["H", "HVM", "IS"])
+    }
+
+    skill reordered_use(items, start, end) {
+        @made = items
+        @first = group.get(made, start)
+        @type = first.syllable % 16
+        (group.contains([0, 1, 2, 5, 7], type) == no) {
+            out made
+        }
+        ((first.syllabic == "R") ○ (end - start > 1)) {
+            @done = no
+            drum (end - start - 1) {
+                @at = start + 1 + beat
+                @item = group.get(made, at)
+                @post = group.contains(POST_BASE, item.syllabic) ○○ halant_use(item)
+                @last = (at == end - 1)
+                ((done == no) ○ (post ○○ last)) {
+                    @target = at
+                    (post == yes) {
+                        target = at - 1
+                    }
+                    engine.merged(made, start, target + 1)
+                    made = scanner.shifted(made, start, target)
+                    done = yes
+                }
+            }
+        }
+        @j = start
+        drum (end - start) {
+            @at = start + beat
+            @item = group.get(made, at)
+            pick {
+                (halant_use(item) == yes) {
+                    j = at + 1
+                }
+                (((item.syllabic == "VPre") ○○ (item.syllabic == "VMPre")) ○ (item.lig_comp == 0) ○ (j < at)) {
+                    engine.merged(made, j, at + 1)
+                    made = scanner.shifted(made, at, j)
+                }
+            }
+        }
+        out made
+    }
+
+    skill universal_paused(name, run, setting) {
+        @pieces = scanner.spans(run.items)
+        pick {
+            (name == "use-syllables") {
+                universal_syllables(run.items, setting)
+            }
+            (name == "use-clear") {
+                drum (run.items) {
+                    @item = group.get(run.items, beat)
+                    item.substituted = no
+                }
+            }
+            (name == "use-rphf") {
+                drum (pieces) {
+                    @span = group.get(pieces, beat)
+                    @searching = yes
+                    drum (group.get(span, 1) - group.get(span, 0)) {
+                        @item = group.get(run.items, group.get(span, 0) + beat)
+                        searching = searching ○ group.contains(item.masks, "rphf")
+                        ((searching ○ item.substituted) == yes) {
+                            item.syllabic = "R"
+                            searching = no
+                        }
+                    }
+                }
+            }
+            (name == "use-pref") {
+                drum (pieces) {
+                    @span = group.get(pieces, beat)
+                    @searching = yes
+                    drum (group.get(span, 1) - group.get(span, 0)) {
+                        @item = group.get(run.items, group.get(span, 0) + beat)
+                        ((searching ○ item.substituted) == yes) {
+                            item.syllabic = "VPre"
+                            searching = no
+                        }
+                    }
+                }
+            }
+            (name == "use-reorder") {
+                run.items = scanner.dotted(run.items, setting.circle, 7, ["B", -1, "R", "", ""])
+                @spans = scanner.spans(run.items)
+                drum (spans) {
+                    @span = group.get(spans, beat)
+                    run.items = reordered_use(run.items, group.get(span, 0), group.get(span, 1))
+                }
+            }
+        }
+        out none
+    }
+}

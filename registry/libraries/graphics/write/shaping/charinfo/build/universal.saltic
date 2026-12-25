@@ -1,0 +1,207 @@
+-- build/universal — строки UNIVERSAL таблицы charinfo: категория буквы для
+-- универсального шейпера (USE), по правилам gen-use-table.py HarfBuzz 2e15f061. Берутся
+-- буквы из IndicSyllabicCategory и IndicPositionalCategory (поверх — правки Microsoft
+-- IndicSyllabicCategory-Additional и IndicPositionalCategory-Additional из ms-use),
+-- ArabicShaping, Default_Ignorable_Code_Point и пробелы Zs; письменности DISABLED — нет.
+-- Категория — первое сработавшее правило категорий USE (category_of), у категорий с
+-- позицией — суффикс Abv, Blw, Pst или Pre по IndicPositionalCategory (SIDES).
+--
+-- Universal { syllabic, positional, syllabic_names, positional_names } — хозяин:
+--     universal_rows(folder, additional, builder) -> строки «[первая, последняя, "категория"]» без
+--     «O»; folder — UCD, additional — папка ms-use; builder — Builder (его буферы
+--     categories, scripts, flags, joinings уже заполнены)
+--     category_of(code, uisc, ugc, ignorable, joins) -> категория без позиции
+--     sided(category, uipc) -> категория с позицией
+-- DISABLED — ISO 15924; SIDES — [категория, [[суффикс, [позиции]]]]; PLACEHOLDERS — коды,
+--     у которых HarfBuzz ставит Other
+
+use core.num
+use core.group
+use core.bytes
+
+TOP = 1114111
+IGNORABLE = 1
+DISABLED = ["Arab", "Laoo", "Samr", "Syrc", "Thai"]
+PLACEHOLDERS = [8213, 8226, 9723, 9724, 9725, 9726]
+HANGUL_FILLERS = [4447, 4448, 12644, 65440, 113824, 113825, 113826, 113827]
+SIDES = [
+    ["F", [["Abv", ["Top"]], ["Blw", ["Bottom"]], ["Pst", ["Right"]]]],
+    ["M", [["Abv", ["Top"]], ["Blw", ["Bottom", "Bottom_And_Left", "Bottom_And_Right"]], ["Pst", ["Right"]], ["Pre", ["Left", "Top_And_Bottom_And_Left"]]]],
+    ["CM", [["Abv", ["Top"]], ["Blw", ["Bottom", "Overstruck"]]]],
+    ["V", [["Abv", ["Top", "Top_And_Bottom", "Top_And_Bottom_And_Right", "Top_And_Right"]], ["Blw", ["Bottom", "Overstruck", "Bottom_And_Right"]], ["Pst", ["Right"]], ["Pre", ["Left", "Top_And_Left", "Top_And_Left_And_Right", "Left_And_Right"]]]],
+    ["VM", [["Abv", ["Top"]], ["Blw", ["Bottom", "Overstruck"]], ["Pst", ["Right"]], ["Pre", ["Left"]]]],
+    ["SM", [["Abv", ["Top"]], ["Blw", ["Bottom"]]]],
+    ["FM", [["Abv", ["Top"]], ["Blw", ["Bottom"]], ["Pst", ["Not_Applicable"]]]]
+]
+
+Universal = Box {
+    syllabic = bytes.new(0),
+    positional = bytes.new(0),
+    syllabic_names = ["Other"],
+    positional_names = ["Not_Applicable"]
+
+    skill category_of(code, uisc, ugc, ignorable, joins) {
+        @lettered = (ugc == "Lo")
+        @based = group.contains(["Number", "Consonant", "Consonant_Head_Letter", "Tone_Letter", "Vowel_Independent"], uisc)
+        @joined = joins ○ ((uisc == "Joiner") == no)
+        @lettered_base = lettered ○ group.contains(["Avagraha", "Bindu", "Consonant_Final", "Consonant_Medial", "Consonant_Subjoined", "Vowel", "Vowel_Dependent"], uisc)
+        @marked = group.contains(["Mc", "Me", "Mn"], ugc)
+        @placeholder = (uisc == "Consonant_Placeholder") ○○ group.contains(PLACEHOLDERS, code)
+        @grapheme_joiner = (uisc == "Joiner") ○○ (ignorable ○ marked)
+        pick {
+            (code == 3530) {
+                out "HVM"
+            }
+            (code == 6752) {
+                out "Sk"
+            }
+            (based ○○ joined ○○ lettered_base) {
+                out "B"
+            }
+            (uisc == "Brahmi_Joining_Number") {
+                out "N"
+            }
+            (placeholder == yes) {
+                out "GB"
+            }
+            (grapheme_joiner == yes) {
+                out "CGJ"
+            }
+            (((uisc == "Consonant_Final") ○ (lettered == no)) ○○ (uisc == "Consonant_Succeeding_Repha")) {
+                out "F"
+            }
+            (uisc == "Syllable_Modifier") {
+                out "FM"
+            }
+            (((uisc == "Consonant_Medial") ○ (lettered == no)) ○○ (uisc == "Consonant_Initial_Postfixed")) {
+                out "M"
+            }
+            (group.contains(["Nukta", "Gemination_Mark", "Consonant_Killer"], uisc) == yes) {
+                out "CM"
+            }
+            ((uisc == "Consonant_Subjoined") ○ (lettered == no)) {
+                out "SUB"
+            }
+        }
+        out category_rest(code, uisc, ugc, ignorable)
+    }
+
+    skill category_rest(code, uisc, ugc, ignorable) {
+        @lettered = (ugc == "Lo")
+        @pairs = [["Consonant_With_Stacker", "CS"], ["Virama", "H"], ["Number_Joiner", "HN"], ["Invisible_Stacker", "IS"], ["Hieroglyph", "G"], ["Hieroglyph_Modifier", "HM"], ["Hieroglyph_Mirror", "HR"], ["Hieroglyph_Joiner", "J"], ["Hieroglyph_Mark_Begin", "SB"], ["Hieroglyph_Segment_Begin", "SB"], ["Hieroglyph_Mark_End", "SE"], ["Hieroglyph_Segment_End", "SE"], ["Non_Joiner", "ZWNJ"], ["Reordering_Killer", "RK"], ["Consonant_Preceding_Repha", "R"], ["Consonant_Prefixed", "R"], ["Symbol_Modifier", "SM"], ["Pure_Killer", "V"]]
+        drum (pairs) {
+            @pair = group.get(pairs, beat)
+            (group.get(pair, 0) == uisc) {
+                out group.get(pair, 1)
+            }
+        }
+        (ugc == "Zs") {
+            out "SP"
+        }
+        ((lettered == no) ○ ((uisc == "Vowel") ○○ (uisc == "Vowel_Dependent"))) {
+            out "V"
+        }
+        @modifier = group.contains(["Tone_Mark", "Cantillation_Mark", "Register_Shifter", "Visarga"], uisc)
+        (modifier ○○ ((lettered == no) ○ (uisc == "Bindu"))) {
+            out "VM"
+        }
+        @joiner = ignorable ○ (group.contains(HANGUL_FILLERS, code) == no) ○ (uisc == "Other")
+        (joiner ○○ (ugc == "Cn")) {
+            out "WJ"
+        }
+        out "O"
+    }
+
+    skill sided(category, uipc) {
+        drum (SIDES) {
+            @side = group.get(SIDES, beat)
+            (group.get(side, 0) == category) {
+                @options = group.get(side, 1)
+                drum (options) {
+                    @option = group.get(options, beat)
+                    (group.contains(group.get(option, 1), uipc) == yes) {
+                        @suffix = group.get(option, 0)
+                        out "{category}{suffix}"
+                    }
+                }
+            }
+        }
+        out category
+    }
+
+    skill universal_rows(folder, additional, builder) {
+        syllabic = bytes.new(TOP + 1)
+        positional = bytes.new(TOP + 1)
+        syllabic_names = ["(none)", "Other"]
+        positional_names = ["(none)", "Not_Applicable"]
+        syllabic_names = builder.filled(syllabic, "{folder}/IndicSyllabicCategory.txt", syllabic_names, [])
+        syllabic_names = builder.filled(syllabic, "{additional}/IndicSyllabicCategory-Additional.txt", syllabic_names, [["Consonant_Final_Modifier", "Syllable_Modifier"]])
+        positional_names = builder.filled(positional, "{folder}/IndicPositionalCategory.txt", positional_names, [])
+        positional_names = builder.filled(positional, "{additional}/IndicPositionalCategory-Additional.txt", positional_names, [["NA", "Not_Applicable"]])
+        drum (PLACEHOLDERS) {
+            bytes.set(syllabic, group.get(PLACEHOLDERS, beat), 1)
+        }
+        @made = []
+        @start = -1
+        @open = "O"
+        drum (TOP + 2) {
+            @code = beat
+            @category = "O"
+            (code <= TOP) {
+                category = classified(code, builder)
+            }
+            ((category == open) == no) {
+                ((open == "O") == no) {
+                    @last = code - 1
+                    made = group.add(made, "    [{start}, {last}, \"{open}\"]")
+                }
+                start = code
+                open = category
+            }
+        }
+        out made
+    }
+
+    skill classified(code, builder) {
+        @isc = bytes.get(syllabic, code)
+        @ipc = bytes.get(positional, code)
+        @kind = bytes.get(builder.categories, code)
+        @ugc = group.get(builder.kinds, kind)
+        @flags = bytes.get(builder.flags, code)
+        @ignorable = (num.and(flags, IGNORABLE) > 0)
+        @joining = bytes.get(builder.joinings, code)
+        @member = (isc > 0) ○○ (ipc > 0) ○○ ((joining == 7) == no) ○○ ignorable ○○ (ugc == "Zs")
+        (member == no) {
+            out "O"
+        }
+        @script = group.get(builder.codes, bytes.get(builder.scripts, code))
+        (group.contains(DISABLED, script) == yes) {
+            out "O"
+        }
+        @uisc = "Other"
+        (isc > 0) {
+            uisc = group.get(syllabic_names, isc)
+        }
+        @uipc = "Not_Applicable"
+        (ipc > 0) {
+            uipc = group.get(positional_names, ipc)
+        }
+        @cantillation = (code >= 7394) ○ (code <= 7400)
+        (cantillation == yes) {
+            uisc = "Cantillation_Mark"
+        }
+        @tibetan = ((code >= 3864) ○ (code <= 3865)) ○○ ((code >= 3902) ○ (code <= 3903))
+        (tibetan == yes) {
+            uisc = "Vowel_Dependent"
+        }
+        (code == 7405) {
+            uisc = "Tone_Mark"
+        }
+        (group.contains([70402, 70403, 70849], code) == yes) {
+            uipc = "Top"
+        }
+        @joins = (joining >= 1) ○ (joining <= 5)
+        @category = category_of(code, uisc, ugc, ignorable, joins)
+        out sided(category, uipc)
+    }
+}

@@ -4,7 +4,9 @@
 -- пользователя -kern снимает кернинг, лигатура -> у JetBrains Mono (GSUB 6 и 4) — меньше
 -- букв, чем кодов; формы соединения арабских букв и выбор шейпера (без шрифта);
 -- нормализация: A и U+0301 у Inter — одна буква Á, разложения и сборки charinfo (хангыль,
--- исключения), запасной пробел. Весь судья (тесты HarfBuzz) — conformance/
+-- исключения), запасной пробел; категории indic и USE, слоги деванагари, круг в
+-- запрещённой паре гласных, самое длинное совпадение машины слогов. Весь судья (тесты
+-- HarfBuzz) — conformance/
 --
 -- program() -> none; TestsFailed
 
@@ -14,7 +16,9 @@ use craft.mantis
 use shaping
 use glyphrun
 use adapter.fonts
-use arabic
+use shapers.arabic
+use shapers.indic
+use shapers.syllables
 use charinfo
 use normalize
 
@@ -89,7 +93,11 @@ program() {
     @forms = []
     drum (word) {
         @letter = group.get(word, beat)
-        forms = group.add(forms, letter.joining)
+        @form = ""
+        (group.count(letter.masks) > 0) {
+            form = group.get(letter.masks, 0)
+        }
+        forms = group.add(forms, form)
     }
     exam.equal("shaping: بيت با ا — формы соединения", forms, ["init", "medi", "fina", "", "init", "fina", "isol"])
     exam.equal("shaping: арабская письменность — арабский шейпер", shaper.shaper_of("Arab", "DFLT", "rtl"), "arabic")
@@ -98,5 +106,37 @@ program() {
     exam.equal("shaping: деванагари под свой тег — индийский", shaper.shaper_of("Deva", "deva", "ltr"), "indic")
     exam.equal("shaping: деванагари в DFLT — простой", shaper.shaper_of("Deva", "DFLT", "ltr"), "default")
     exam.equal("shaping: чакма — USE", shaper.shaper_of("Cakm", "cakm", "ltr"), "use")
+    exam.equal("charinfo: теги деванагари — dev3, dev2, deva", letters.opentype_tags("Deva"), ["dev3", "dev2", "deva"])
+    exam.equal("charinfo: U+093F — левая матра (indic)", letters.indic(2367), ["M", 2])
+    exam.equal("charinfo: U+0930 — Ra, база (indic)", letters.indic(2352), ["Ra", 4])
+    exam.equal("charinfo: U+1B34 — CMAbv (USE)", letters.universal(6964), "CMAbv")
+    exam.equal("charinfo: латинская A — O (USE)", letters.universal(65), "O")
+    @brahmic = Indic {}
+    @conjunct = []
+    drum ([2367, 2325, 2381, 2359, 2367]) {
+        conjunct = group.add(conjunct, glyphrun.Item {
+            code = group.get([2367, 2325, 2381, 2359, 2367], beat),
+            cluster = beat
+        })
+    }
+    brahmic.indic_masks(conjunct)
+    brahmic.indic_syllables(conjunct)
+    @types = []
+    drum (conjunct) {
+        @letter = group.get(conjunct, beat)
+        types = group.add(types, letter.syllable)
+    }
+    exam.equal("indic: и без согласной — сломанный слог, क्षि — согласный", types, [20, 32, 32, 32, 32])
+    @scanner = Syllables {}
+    @spoofed = scanner.constrained([glyphrun.Item {
+        code = 2309
+    }, glyphrun.Item {
+        code = 2366,
+        cluster = 1
+    }], "Deva")
+    @circled = group.get(spoofed, 1)
+    exam.equal("syllables: अ + ा — пунктирный круг между", [group.count(spoofed), circled.code, circled.cluster], [3, 9676, 1])
+    @grammar = [[["seq", [["one", ["B"]], ["star", ["one", ["VAbv"]]]]], 2, ""], [["any"], 8, ""]]
+    exam.equal("syllables: самое длинное совпадение", scanner.scanned(["B", "VAbv", "VAbv", "O"], grammar), [[0, 3, 2], [3, 4, 8]])
     out exam.done()
 }

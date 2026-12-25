@@ -2,30 +2,40 @@
 -- apply_string у HarfBuzz): каждый lookup плана проходит буфер целиком — слева направо
 -- (GSUB 8 — справа налево); у буквы, где особенность включена и флаг её не прячет,
 -- пробуются подтаблицы по порядку до первой сработавшей. Вложенные lookup контекста —
--- nested, в одной позиции.
+-- nested, в одной позиции. Флаги особенностей lookup (plan): ZWJ и ZWNJ без пропуска,
+-- сличение в пределах слога (GSUB).
 --
--- Run { items, defs, lookups, rtl, cursor, ligatures, placing, depth, operations } — буфер
---     (группа glyphrun.Item), GDEF, lookup таблицы, справа налево ли, откуда продолжать,
---     счётчик лигатур, GPOS ли, глубина вложенных lookup и запас шагов (как max_ops у
---     HarfBuzz: зацикленный шрифт не вешает шейпинг); DEPTH — 64 (HB_MAX_NESTING_LEVEL)
--- Apply { substituting, positioning, contexts, matcher, planner, kerner } — хозяин:
+-- Run { items, defs, lookups, rtl, cursor, ligatures, placing, depth, operations, entry,
+--     auto_zwj, auto_zwnj, per_syllable } — буфер (группа glyphrun.Item), GDEF, lookup
+--     таблицы, справа налево ли, откуда продолжать, счётчик лигатур, GPOS ли, глубина
+--     вложенных lookup и запас шагов (как max_ops у HarfBuzz: зацикленный шрифт не вешает
+--     шейпинг); entry — lookup плана, который идёт сейчас (маски его особенностей),
+--     auto_zwj / auto_zwnj / per_syllable — его флаги; DEPTH — 64 (HB_MAX_NESTING_LEVEL)
+-- Apply { substituting, positioning, contexts, matcher, planner, kerner, face } — хозяин:
 --     substitute_all(run, entries) / position_all(run, entries) — все lookup плана (Plan)
 --     kern_all(run, font, table, ranges, gpos) — таблица kern без кернинга GPOS (kerning)
 --     passed(run, entry) — один lookup плана по буферу
 --     tried(run, lookup, at, value) -> yes, если сработала подтаблица у буквы at
 --     nested(run, index, at) — lookup index в позиции at (для контекста)
 --     acted(run, places, actions) -> yes — действия контекста по местам входа (после
---     замены, менявшей длину, места дальше сдвигаются)
+--     замены, менявшей длину, места входа после текущего сдвигаются, вставленные — новые
+--     места, удалённые — пропадают, как apply_lookup у HarfBuzz; CONTEXT — 64)
+--     would_substitute(lookups, numbers, glyphs, zero_context) -> yes, если один из lookup
+--     numbers заменил бы ровно эти буквы (hb_ot_layout_lookup_would_substitute)
+--     merged(items, start, end) — кластеры [start, end) в наименьший (merge_clusters)
 
+use core.num
 use core.group
 
 DEPTH = 64
+CONTEXT = 64
 use plan
 use apply.matching
 use apply.substitute
 use apply.position
 use apply.context
 use apply.kerning
+use adapter.fonts
 
 Run = Box {
     items = [],
@@ -36,16 +46,20 @@ Run = Box {
     ligatures = 0,
     placing = no,
     depth = 0,
-    operations = 0
+    operations = 0,
+    entry = none,
+    auto_zwj = yes,
+    auto_zwnj = yes,
+    per_syllable = no
 }
-
 Apply = Box {
     substituting = Substitute {},
     positioning = Position {},
     contexts = Context {},
     matcher = Matching {},
     planner = Plan {},
-    kerner = Kerning {}
+    kerner = Kerning {},
+    face = fonts.Typeface {}
 
     skill tried(run, lookup, at, value) {
         drum (lookup.subtables) {
@@ -101,6 +115,21 @@ Apply = Box {
             out none
         }
         @lookup = group.get(run.lookups, index)
+        @features = group.get(entry, 1)
+        run.entry = entry
+        run.auto_zwj = yes
+        run.auto_zwnj = yes
+        drum (features) {
+            @flags = group.get(group.get(features, beat), 2)
+            (num.and(flags, plan.MANUAL_ZWJ) > 0) {
+                run.auto_zwj = no
+            }
+            (num.and(flags, plan.MANUAL_ZWNJ) > 0) {
+                run.auto_zwnj = no
+            }
+        }
+        @first_flags = group.get(group.get(features, 0), 2)
+        run.per_syllable = (num.and(first_flags, plan.PER_SYLLABLE) > 0) ○ (run.placing == no)
         @backward = (lookup.kind == 8) ○ (run.placing == no)
         @at = 0
         (backward == yes) {
@@ -142,25 +171,52 @@ Apply = Box {
     skill acted(run, places, actions) {
         @spots = places
         @end = group.get(places, group.count(places) - 1) + 1
+        @going = yes
         drum (actions) {
             @action = group.get(actions, beat)
             @order = group.get(action, 0)
-            (order < group.count(spots)) {
+            @count = group.count(spots)
+            @before = group.count(run.items)
+            @ready = going ○ (order < count)
+            (ready == yes) {
+                ready = (group.get(spots, order) < before)
+            }
+            (ready == yes) {
                 @spot = group.get(spots, order)
-                @before = group.count(run.items)
                 nested(run, group.get(action, 1), spot)
                 @delta = group.count(run.items) - before
                 ((delta == 0) == no) {
-                    @moved = []
-                    drum (spots) {
-                        @place = group.get(spots, beat)
-                        (place > spot) {
-                            place = place + delta
-                        }
-                        moved = group.add(moved, place)
-                    }
-                    spots = moved
                     end = end + delta
+                    (end < spot) {
+                        delta = delta + spot - end
+                        end = spot
+                    }
+                    @head = group.slice(spots, 0, order + 1)
+                    @rest = []
+                    pick {
+                        (delta > 0) {
+                            (delta + count > CONTEXT) {
+                                going = no
+                            }
+                            drum (delta) {
+                                head = group.add(head, spot + beat + 1)
+                            }
+                            rest = group.slice(spots, order + 1, count)
+                        }
+                        {
+                            @lowest = order + 1 - count
+                            (delta < lowest) {
+                                delta = lowest
+                            }
+                            rest = group.slice(spots, order + 1 - delta, count)
+                        }
+                    }
+                    (going == yes) {
+                        drum (rest) {
+                            head = group.add(head, group.get(rest, beat) + delta)
+                        }
+                        spots = head
+                    }
                 }
             }
         }
@@ -188,5 +244,44 @@ Apply = Box {
         run.placing = yes
         kerner.kerned(run, font, table, ranges, gpos)
         out none
+    }
+
+    skill merged(items, start, end) {
+        substituting.merged(items, start, end)
+        out none
+    }
+
+    skill would_substitute(lookups, numbers, glyphs, zero_context) {
+        @first = group.get(glyphs, 0)
+        drum (numbers) {
+            @index = group.get(numbers, beat)
+            (index < group.count(lookups)) {
+                @lookup = group.get(lookups, index)
+                @touched = no
+                drum (lookup.subtables) {
+                    @part = group.get(lookup.subtables, beat)
+                    (face.covered(part.coverage, first) >= 0) {
+                        touched = yes
+                    }
+                }
+                (touched == yes) {
+                    drum (lookup.subtables) {
+                        @part = group.get(lookup.subtables, beat)
+                        @context_kind = (part.kind == 5) ○○ (part.kind == 6)
+                        @fits = no
+                        (context_kind == yes) {
+                            fits = contexts.context_would(part, glyphs, zero_context)
+                        }
+                        (context_kind == no) {
+                            fits = substituting.would_apply(part, glyphs)
+                        }
+                        (fits == yes) {
+                            out yes
+                        }
+                    }
+                }
+            }
+        }
+        out no
     }
 }

@@ -6,7 +6,7 @@
 -- сличение берёт, если они подходят, иначе пропускает (SKIP_MAYBE у HarfBuzz), но не
 -- первой буквой.
 --
--- Matching { face } — хозяин:
+-- Matching { face, planner } — хозяин:
 --     skipped(run, item, lookup) -> yes, если флаг lookup прячет букву
 --     next_index / prev_index(run, at, lookup) -> место следующей / предыдущей видимой
 --     буквы или -1
@@ -15,7 +15,8 @@
 --     stepped(run, at, lookup, mode, value, classes, forward, context) -> место следующей
 --     (forward) или предыдущей подходящей буквы или -1; context — контекст (backtrack,
 --     lookahead): там ZWNJ пропускается; в GSUB скрытые (CGJ, теги, FVS) и ZWNJ входа —
---     только буквой
+--     только буквой; без auto_zwj / auto_zwnj у run — ZWJ / ZWNJ входа не пропускаются;
+--     вход сличается с маской особенности (plan.enabled), per_syllable — в пределах слога
 --     input(run, at, lookup, mode, values, classes) -> места входа (с at) или []
 --     backtrack / lookahead(run, at, lookup, mode, values, classes) -> yes, если буквы
 --     до at (назад, ближняя первой) / после at подходят
@@ -23,9 +24,11 @@
 use core.num
 use core.group
 use adapter.fonts
+use plan
 
 Matching = Box {
-    face = fonts.Typeface {}
+    face = fonts.Typeface {},
+    planner = Plan {}
 
     skill skipped(run, item, lookup) {
         @flag = lookup.flag
@@ -93,6 +96,10 @@ Matching = Box {
     skill stepped(run, at, lookup, mode, value, classes, forward, context) {
         @place = at
         @size = group.count(run.items)
+        @opening = group.get(run.items, at)
+        @syllable = opening.syllable
+        @guarded = run.per_syllable ○ (syllable > 0)
+        @masked = (context == no) ○ ((run.entry == none) == no)
         always {
             @step = -1
             (forward == yes) {
@@ -103,17 +110,24 @@ Matching = Box {
                 out -1
             }
             @item = group.get(run.items, place)
+            (guarded ○ ((item.syllable == syllable) == no)) {
+                out -1
+            }
             (skipped(run, item, lookup) == no) {
-                (fits(run, item.glyph, mode, value, classes) == yes) {
+                @fit = fits(run, item.glyph, mode, value, classes)
+                ((fit ○ masked) == yes) {
+                    fit = (planner.enabled(run.entry, item) > 0)
+                }
+                (fit == yes) {
                     out place
                 }
                 @code = item.code
-                @joiner = (code == 8204)
                 @tag = (code >= 917536) ○ (code <= 917631)
                 @selector = (code >= 6155) ○ (code <= 6159) ○ ((code == 6158) == no)
                 @hidden = (code == 847) ○○ tag ○○ selector
-                @joiner_loose = run.placing ○○ context ○○ (joiner == no)
-                @loose = joiner_loose ○ (run.placing ○○ (hidden == no))
+                @zwnj_loose = run.placing ○○ (context ○ run.auto_zwnj) ○○ ((code == 8204) == no)
+                @zwj_loose = context ○○ run.auto_zwj ○○ ((code == 8205) == no)
+                @loose = zwnj_loose ○ zwj_loose ○ (run.placing ○○ (hidden == no))
                 ((item.ignorable ○ loose) == no) {
                     out -1
                 }

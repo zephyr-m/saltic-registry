@@ -1,0 +1,536 @@
+-- indic/initial — начальная перестановка индийского слога (initial_reordering_indic у
+-- HarfBuzz 2e15f061, правила Microsoft для деванагари): позиции согласных по шрифту
+-- (blwf, vatu, pstf, pref), база слога, репха, матры и метки по позициям, устойчивая
+-- сортировка слога, слияние кластеров после базы, маски rphf, half, blwf, abvf, pstf,
+-- pref и действие ZWJ / ZWNJ. Позиции — числа ot_position_t.
+--
+-- Initial { engine, scanner } — хозяин:
+--     config(script) -> [письменность, есть ли старая схема, вирама, место репхи, вид
+--     репхи («implicit», «explicit», «repha»), вид blwf («both», «post»)]
+--     old_spec(setting) -> yes у старой схемы (тег письменности GSUB не на «2»)
+--     would(setting, tag, glyphs) -> yes, если lookup ступени особенности tag заменили бы
+--     glyphs (без контекста — у новой схемы, кроме малаялам)
+--     consonant_positions(items, setting) — позиции согласных по шрифту
+--     (update_consonant_positions_indic)
+--     initial(items, start, end, setting) -> буфер со слогом [start, end) после перестановки
+--     base_of(items, start, end, setting) -> [база, есть ли репха]
+--     attached(items, start, end, base) — позиции меток по соседям (misc marks, post-base)
+--     sorted(items, start, end) -> [буфер, исходные места] — слог по позициям, устойчиво
+--     masks_set(items, start, end, base, setting) — маски особенностей букв слога
+--     halant_moved(items, base, end, setting) -> старая схема: халант после последней
+--     согласной; left_flipped(items, origins, start, end) -> [буфер, места, база] — левые матры
+--     в обратном порядке; turned(items, origins, start, from, until) -> [буфер, места]
+-- CONFIGS — indic_configs; CONSONANTS / JOINERS — категории
+
+use core.str
+use core.group
+use apply
+use shapers.syllables
+
+CONSONANTS = ["C", "CS", "Ra", "CM", "V", "PLACEHOLDER", "DOTTEDCIRCLE"]
+JOINERS = ["ZWJ", "ZWNJ"]
+CONFIGS = [
+    ["", no, 0, 10, "implicit", "both"],
+    ["Deva", yes, 2381, 10, "implicit", "both"],
+    ["Beng", yes, 2509, 9, "implicit", "both"],
+    ["Guru", yes, 2637, 7, "implicit", "both"],
+    ["Gujr", yes, 2765, 10, "implicit", "both"],
+    ["Orya", yes, 2893, 5, "implicit", "both"],
+    ["Taml", yes, 3021, 12, "implicit", "both"],
+    ["Telu", yes, 3149, 12, "explicit", "post"],
+    ["Knda", yes, 3277, 12, "implicit", "post"],
+    ["Mlym", yes, 3405, 5, "repha", "both"]
+]
+
+Initial = Box {
+    engine = Apply {},
+    scanner = Syllables {}
+
+    skill config(script) {
+        drum (CONFIGS) {
+            @row = group.get(CONFIGS, beat)
+            (group.get(row, 0) == script) {
+                out row
+            }
+        }
+        out group.get(CONFIGS, 0)
+    }
+
+    skill old_spec(setting) {
+        @row = config(setting.script)
+        out group.get(row, 1) ○ (str.ends_with(setting.chosen, "2") == no)
+    }
+
+    skill would(setting, tag, glyphs) {
+        @stage = -1
+        drum (setting.entries) {
+            @entry = group.get(setting.entries, beat)
+            @named = group.get(entry, 1)
+            drum (named) {
+                (group.get(group.get(named, beat), 0) == tag) {
+                    stage = group.get(entry, 2)
+                }
+            }
+        }
+        @numbers = []
+        drum (setting.entries) {
+            @entry = group.get(setting.entries, beat)
+            (group.get(entry, 2) == stage) {
+                numbers = group.add(numbers, group.get(entry, 0))
+            }
+        }
+        @zero_context = (old_spec(setting) == no) ○ ((setting.script == "Mlym") == no)
+        out engine.would_substitute(setting.lookups, numbers, glyphs, zero_context)
+    }
+
+    skill consonant_positions(items, setting) {
+        @virama = setting.virama
+        (virama <= 0) {
+            out none
+        }
+        drum (items) {
+            @item = group.get(items, beat)
+            (item.place == 4) {
+                @pairs = [[virama, item.glyph], [item.glyph, virama]]
+                @below = no
+                @post = no
+                drum (pairs) {
+                    @pair = group.get(pairs, beat)
+                    below = below ○○ would(setting, "blwf", pair) ○○ would(setting, "vatu", pair)
+                }
+                drum (pairs) {
+                    @pair = group.get(pairs, beat)
+                    post = post ○○ would(setting, "pstf", pair) ○○ would(setting, "pref", pair)
+                }
+                pick {
+                    (below == yes) {
+                        item.place = 8
+                    }
+                    (post == yes) {
+                        item.place = 11
+                    }
+                }
+            }
+        }
+        out none
+    }
+
+    skill base_of(items, start, end, setting) {
+        @row = config(setting.script)
+        @mode = group.get(row, 4)
+        @base = end
+        @has_reph = no
+        @limit = start
+        @third = group.get(items, start)
+        (start + 3 <= end) {
+            third = group.get(items, start + 2)
+        }
+        @candidate = group.contains(setting.found, "rphf") ○ (start + 3 <= end)
+        (candidate == yes) {
+            @implicit_ok = (mode == "implicit") ○ (scanner.one_of(third, JOINERS) == no)
+            @explicit_ok = (mode == "explicit") ○ (third.syllabic == "ZWJ")
+            candidate = implicit_ok ○○ explicit_ok
+        }
+        @first = group.get(items, start)
+        pick {
+            (candidate == yes) {
+                @second = group.get(items, start + 1)
+                @formed = would(setting, "rphf", [first.glyph, second.glyph])
+                ((formed == no) ○ (mode == "explicit")) {
+                    formed = would(setting, "rphf", [first.glyph, second.glyph, third.glyph])
+                }
+                (formed == yes) {
+                    limit = start + 2
+                    base = start
+                    has_reph = yes
+                }
+            }
+            ((mode == "repha") ○ (first.syllabic == "Repha")) {
+                limit = start + 1
+                base = start
+                has_reph = yes
+            }
+        }
+        (has_reph == yes) {
+            always {
+                @more = (limit < end)
+                (more == yes) {
+                    more = scanner.one_of(group.get(items, limit), JOINERS)
+                }
+                (more == no) {
+                    leave
+                }
+                limit = limit + 1
+            }
+        }
+        @at = end
+        @seen_below = no
+        always {
+            at = at - 1
+            @item = group.get(items, at)
+            @stop = no
+            pick {
+                (scanner.one_of(item, CONSONANTS) == yes) {
+                    @below = (item.place == 8)
+                    @post = (item.place == 11)
+                    ((below == no) ○ ((post == no) ○○ seen_below)) {
+                        base = at
+                        stop = yes
+                    }
+                    (below == yes) {
+                        seen_below = yes
+                    }
+                    base = at
+                }
+                (start < at) {
+                    @before = group.get(items, at - 1)
+                    stop = (item.syllabic == "ZWJ") ○ (before.syllabic == "H")
+                }
+            }
+            ((stop ○○ (at <= limit)) == yes) {
+                leave
+            }
+        }
+        ((has_reph ○ (base == start)) ○ (limit - base <= 2)) {
+            has_reph = no
+        }
+        out [base, has_reph]
+    }
+
+    skill attached(items, start, end, base) {
+        @last_place = 0
+        drum (end - start) {
+            @at = start + beat
+            @item = group.get(items, at)
+            @category = item.syllabic
+            pick {
+                (group.contains(["ZWJ", "ZWNJ", "N", "RS", "CM", "H"], category) == yes) {
+                    item.place = last_place
+                    ((category == "H") ○ (item.place == 2)) {
+                        @found = no
+                        drum (at - start) {
+                            @earlier = group.get(items, at - 1 - beat)
+                            ((found == no) ○ ((earlier.place == 2) == no)) {
+                                item.place = earlier.place
+                                found = yes
+                            }
+                        }
+                    }
+                }
+                ((item.place == 13) == no) {
+                    ((category == "MPst") ○ (at > start)) {
+                        @before = group.get(items, at - 1)
+                        (before.syllabic == "SM") {
+                            before.place = item.place
+                        }
+                    }
+                    last_place = item.place
+                }
+            }
+        }
+        @last = base
+        @span_count = end - base - 1
+        (span_count < 0) {
+            span_count = 0
+        }
+        drum (span_count) {
+            @at = base + 1 + beat
+            @item = group.get(items, at)
+            pick {
+                (scanner.one_of(item, CONSONANTS) == yes) {
+                    drum (at - last - 1) {
+                        @owned = group.get(items, last + 1 + beat)
+                        (owned.place < 13) {
+                            owned.place = item.place
+                        }
+                    }
+                    last = at
+                }
+                ((item.syllabic == "M") ○○ (item.syllabic == "MPst")) {
+                    last = at
+                }
+            }
+        }
+        out none
+    }
+
+    skill sorted(items, start, end) {
+        @slice = group.slice(items, start, end)
+        @order = []
+        drum (15) {
+            @place = beat
+            drum (slice) {
+                @item = group.get(slice, beat)
+                (item.place == place) {
+                    order = group.add(order, beat)
+                }
+            }
+        }
+        drum (slice) {
+            @item = group.get(slice, beat)
+            ((item.place < 0) ○○ (item.place > 14)) {
+                order = group.add(order, beat)
+            }
+        }
+        @arranged = []
+        drum (order) {
+            arranged = group.add(arranged, group.get(slice, group.get(order, beat)))
+        }
+        @made = group.concat(group.concat(group.slice(items, 0, start), arranged), group.slice(items, end, group.count(items)))
+        out [made, order]
+    }
+
+    skill masks_set(items, start, end, base, setting) {
+        @row = config(setting.script)
+        @old = old_spec(setting)
+        @at = start
+        always {
+            @reph = (at < end)
+            (reph == yes) {
+                @item = group.get(items, at)
+                reph = (item.place == 1)
+            }
+            (reph == no) {
+                leave
+            }
+            @item = group.get(items, at)
+            item.masks = group.add(item.masks, "rphf")
+            at = at + 1
+        }
+        @before = ["half"]
+        (((old == no) ○ (group.get(row, 5) == "both")) == yes) {
+            before = ["half", "blwf"]
+        }
+        drum (base - start) {
+            @item = group.get(items, start + beat)
+            item.masks = group.concat(item.masks, before)
+        }
+        @span_count = end - base - 1
+        (span_count < 0) {
+            span_count = 0
+        }
+        drum (span_count) {
+            @item = group.get(items, base + 1 + beat)
+            item.masks = group.concat(item.masks, ["blwf", "abvf", "pstf"])
+        }
+        @eyelash = old ○ (setting.script == "Deva")
+        (eyelash == yes) {
+            @pair_count = base - start - 1
+            (pair_count < 0) {
+                pair_count = 0
+            }
+            drum (pair_count) {
+                @at_ra = start + beat
+                @ra = group.get(items, at_ra)
+                @halant = group.get(items, at_ra + 1)
+                @open = (at_ra + 2 == base)
+                (open == no) {
+                    @next = group.get(items, at_ra + 2)
+                    open = ((next.syllabic == "ZWJ") == no)
+                }
+                ((ra.syllabic == "Ra") ○ (halant.syllabic == "H") ○ open) {
+                    ra.masks = group.add(ra.masks, "blwf")
+                    halant.masks = group.add(halant.masks, "blwf")
+                }
+            }
+        }
+        @pref = group.contains(setting.found, "pref") ○ (base + 2 < end)
+        (pref == yes) {
+            @done = no
+            drum (end - base - 2) {
+                @first = group.get(items, base + 1 + beat)
+                @second = group.get(items, base + 2 + beat)
+                ((done == no) ○ would(setting, "pref", [first.glyph, second.glyph])) {
+                    first.masks = group.add(first.masks, "pref")
+                    second.masks = group.add(second.masks, "pref")
+                    done = yes
+                }
+            }
+        }
+        drum (end - start - 1) {
+            @at_joiner = start + 1 + beat
+            @item = group.get(items, at_joiner)
+            (scanner.one_of(item, JOINERS) == yes) {
+                @non_joiner = (item.syllabic == "ZWNJ")
+                @back = at_joiner
+                always {
+                    back = back - 1
+                    @earlier = group.get(items, back)
+                    (non_joiner == yes) {
+                        earlier.masks = group.without(earlier.masks, "half")
+                    }
+                    (((back > start) ○ (scanner.one_of(earlier, CONSONANTS) == no)) == no) {
+                        leave
+                    }
+                }
+            }
+        }
+        out none
+    }
+
+    skill initial(items, start, end, setting) {
+        @made = items
+        @kannada = (setting.script == "Knda") ○ (start + 3 <= end)
+        (kannada == yes) {
+            @ra = group.get(made, start)
+            @halant = group.get(made, start + 1)
+            @zwj = group.get(made, start + 2)
+            kannada = scanner.one_of(ra, ["Ra"]) ○ scanner.one_of(halant, ["H"]) ○ scanner.one_of(zwj, ["ZWJ"])
+        }
+        (kannada == yes) {
+            engine.merged(made, start + 1, start + 3)
+            made = scanner.shifted(made, start + 2, start + 1)
+        }
+        @found = base_of(made, start, end, setting)
+        @base = group.get(found, 0)
+        drum (base - start) {
+            @item = group.get(made, start + beat)
+            (item.place > 3) {
+                item.place = 3
+            }
+        }
+        (base < end) {
+            @base_item = group.get(made, base)
+            base_item.place = 4
+        }
+        (group.get(found, 1) == yes) {
+            @reph = group.get(made, start)
+            reph.place = 1
+        }
+        @old = old_spec(setting)
+        (old == yes) {
+            made = halant_moved(made, base, end, setting)
+        }
+        attached(made, start, end, base)
+        @result = sorted(made, start, end)
+        made = group.get(result, 0)
+        @origins = group.get(result, 1)
+        @flipped = left_flipped(made, origins, start, end)
+        made = group.get(flipped, 0)
+        origins = group.get(flipped, 1)
+        base = group.get(flipped, 2)
+        pick {
+            ((old ○○ (end - start > 127)) == yes) {
+                engine.merged(made, base, end)
+            }
+            {
+                drum (end - base) {
+                    @at = base + beat
+                    @offset = group.get(origins, at - start)
+                    (offset >= 0) {
+                        @low = at
+                        @high = at
+                        @next = start + offset
+                        @cycling = yes
+                        drum (end - start) {
+                            cycling = cycling ○ ((next == at) == no)
+                            (cycling == yes) {
+                                (next < low) {
+                                    low = next
+                                }
+                                (next > high) {
+                                    high = next
+                                }
+                                @following = start + group.get(origins, next - start)
+                                origins = group.replaced(origins, next - start, -1)
+                                next = following
+                            }
+                        }
+                        (low < base) {
+                            low = base
+                        }
+                        engine.merged(made, low, high + 1)
+                    }
+                }
+            }
+        }
+        masks_set(made, start, end, base, setting)
+        out made
+    }
+
+    skill halant_moved(items, base, end, setting) {
+        @strict = (setting.script == "Knda")
+        @span_count = end - base - 1
+        (span_count < 0) {
+            span_count = 0
+        }
+        drum (span_count) {
+            @at = base + 1 + beat
+            @item = group.get(items, at)
+            (item.syllabic == "H") {
+                @target = end - 1
+                always {
+                    (target <= at) {
+                        leave
+                    }
+                    @candidate = group.get(items, target)
+                    ((scanner.one_of(candidate, CONSONANTS) ○○ (strict ○ (candidate.syllabic == "H"))) == yes) {
+                        leave
+                    }
+                    target = target - 1
+                }
+                @landing = group.get(items, target)
+                (((landing.syllabic == "H") == no) ○ (target > at)) {
+                    out scanner.shifted(items, at, target)
+                }
+                out items
+            }
+        }
+        out items
+    }
+
+    skill left_flipped(items, origins, start, end) {
+        @made = items
+        @kept = origins
+        @first_left = end
+        @last_left = end
+        @base = end
+        @searching = yes
+        drum (end - start) {
+            @at = start + beat
+            @item = group.get(made, at)
+            (searching == yes) {
+                pick {
+                    (item.place == 4) {
+                        base = at
+                        searching = no
+                    }
+                    (item.place == 2) {
+                        (first_left == end) {
+                            first_left = at
+                        }
+                        last_left = at
+                    }
+                }
+            }
+        }
+        (first_left < last_left) {
+            @turned = turned(made, kept, start, first_left, last_left + 1)
+            made = group.get(turned, 0)
+            kept = group.get(turned, 1)
+            @from = first_left
+            drum (last_left - first_left + 1) {
+                @at = first_left + beat
+                @item = group.get(made, at)
+                ((item.syllabic == "M") ○○ (item.syllabic == "MPst")) {
+                    @back = turned(made, kept, start, from, at + 1)
+                    made = group.get(back, 0)
+                    kept = group.get(back, 1)
+                    from = at + 1
+                }
+            }
+        }
+        out [made, kept, base]
+    }
+
+    skill turned(items, origins, start, from, until) {
+        @made = items
+        @kept = origins
+        drum (until - from) {
+            @source = until - 1 - beat
+            made = group.replaced(made, from + beat, group.get(items, source))
+            kept = group.replaced(kept, from + beat - start, group.get(origins, source - start))
+        }
+        out [made, kept]
+    }
+}

@@ -1,0 +1,148 @@
+-- indic — правила индийского шейпера (hb-ot-shaper-indic.cc HarfBuzz 2e15f061):
+-- деванагари, бенгальская, гурмукхи, гуджарати, ория, тамильская, телугу, каннада,
+-- малаялам. Категория и позиция буквы — charinfo.indic (Item.syllabic, Item.place);
+-- слоги — машина RULES; начальная перестановка (initial) — после locl и ccmp, базовые
+-- особенности по одной ступени, конечная перестановка (final) — перед init, pres, abvs,
+-- blws, psts, haln. Позиции — числа ot_position_t (POS_START 0 … POS_END 14).
+--
+-- Indic { planner, scanner, letters, starting, finishing } — хозяин:
+--     indic_features(wanted) / indic_overrides(wanted) — особенности и паузы
+--     (collect_features_indic, override_features_indic)
+--     indic_masks(items) — категории и позиции букв (setup_masks_indic)
+--     indic_syllables(items) — слоги машиной (setup_syllables_indic)
+--     indic_paused(name, run, setting) — пауза «indic-initial» (позиции согласных,
+--     пунктирный круг, начальная перестановка) или «indic-final» (конечная)
+--     indic_virama(script) -> код вирамы письменности (0 — нет)
+-- RULES — правила слога [узел, тип, действие]: 0 согласный, 1 гласный, 2 отдельный,
+--     3 символ, 4 сломанный, 5 не индийский; BASIC / OTHER — особенности до и после
+--     конечной перестановки [тег, значение]; JOINERS — их флаги
+-- Дети: initial (начальная перестановка, indic_configs), final (конечная)
+
+use core.group
+use plan
+use charinfo
+use shapers.syllables
+use shapers.indic.initial
+use shapers.indic.final
+
+JOINERS = plan.MANUAL_ZWJ + plan.MANUAL_ZWNJ + plan.PER_SYLLABLE
+BASIC = [["nukt", 1], ["akhn", 1], ["rphf", -1], ["rkrf", 1], ["pref", -1], ["blwf", -1], ["abvf", -1], ["half", -1], ["pstf", -1], ["vatu", 1], ["cjct", 1]]
+OTHER = [["init", -1], ["pres", 1], ["abvs", 1], ["blws", 1], ["psts", 1], ["haln", 1]]
+C_ = ["one", ["C", "Ra"]]
+ZWJ_ = ["one", ["ZWJ"]]
+ZWNJ_ = ["one", ["ZWNJ"]]
+H_ = ["one", ["H"]]
+N_ = ["one", ["N"]]
+Z_ = ["one", ["ZWJ", "ZWNJ"]]
+SM_ = ["one", ["SM", "SMPst"]]
+REPHA_CS = ["one", ["Repha", "CS"]]
+REPH = ["alt", [["seq", [["one", ["Ra"]], H_]], ["one", ["Repha"]]]]
+CN_N = ["seq", [["opt", ["seq", [["opt", ZWNJ_], ["one", ["RS"]]]]], ["opt", ["seq", [N_, ["opt", N_]]]]]]
+CN = ["seq", [C_, ["opt", ZWJ_], ["opt", CN_N]]]
+MATRA_GROUP = ["seq", [["star", Z_], ["alt", [["one", ["M"]], ["seq", [["opt", SM_], ["one", ["MPst"]]]]]], ["opt", N_], ["opt", H_]]]
+SYLLABLE_TAIL = ["seq", [["opt", ["seq", [["opt", Z_], SM_, ["opt", SM_], ["opt", ZWNJ_]]]], ["star", ["one", ["A"]]]]]
+HALANT_GROUP = ["seq", [["opt", Z_], H_, ["opt", ["seq", [ZWJ_, ["opt", N_]]]]]]
+FINAL_HALANT_GROUP = ["alt", [HALANT_GROUP, ["seq", [H_, ZWNJ_]]]]
+HALANT_OR_MATRA = ["alt", [FINAL_HALANT_GROUP, ["star", MATRA_GROUP]]]
+COMPLEX_TAIL = ["seq", [["star", ["seq", [HALANT_GROUP, CN]]], ["opt", ["one", ["CM"]]], HALANT_OR_MATRA, SYLLABLE_TAIL]]
+CONSONANT_SYLLABLE = ["seq", [["opt", REPHA_CS], CN, COMPLEX_TAIL]]
+VOWEL_SYLLABLE = ["seq", [["opt", REPH], ["one", ["V"]], ["opt", CN_N], ["alt", [ZWJ_, COMPLEX_TAIL]]]]
+STANDALONE_HEAD = ["alt", [["seq", [["opt", REPHA_CS], ["one", ["PLACEHOLDER"]]]], ["seq", [["opt", REPH], ["one", ["DOTTEDCIRCLE"]]]]]]
+STANDALONE = ["seq", [STANDALONE_HEAD, ["opt", CN_N], COMPLEX_TAIL]]
+SYMBOL_CLUSTER = ["seq", [["one", ["Symbol"]], ["opt", N_], SYLLABLE_TAIL]]
+BROKEN = ["seq", [["opt", REPH], ["opt", CN_N], COMPLEX_TAIL]]
+RULES = [
+    [CONSONANT_SYLLABLE, 0, ""],
+    [VOWEL_SYLLABLE, 1, ""],
+    [STANDALONE, 2, ""],
+    [SYMBOL_CLUSTER, 3, ""],
+    [["one", ["SMPst"]], 5, ""],
+    [BROKEN, 4, ""],
+    [["seq", [Z_, ["plus", Z_]]], 5, "run"],
+    [["any"], 5, ""]
+]
+
+Indic = Box {
+    planner = Plan {},
+    scanner = Syllables {},
+    letters = Charinfo {},
+    starting = Initial {},
+    finishing = Final {}
+
+    skill indic_features(wanted) {
+        planner.paused(wanted, "indic-syllables")
+        planner.added(wanted, "locl", 1, plan.PER_SYLLABLE)
+        planner.added(wanted, "ccmp", 1, plan.PER_SYLLABLE)
+        planner.paused(wanted, "indic-initial")
+        drum (BASIC) {
+            @feature = group.get(BASIC, beat)
+            planner.added(wanted, group.get(feature, 0), group.get(feature, 1), JOINERS)
+            planner.paused(wanted, "")
+        }
+        planner.paused(wanted, "indic-final")
+        drum (OTHER) {
+            @feature = group.get(OTHER, beat)
+            planner.added(wanted, group.get(feature, 0), group.get(feature, 1), JOINERS)
+        }
+        out none
+    }
+
+    skill indic_overrides(wanted) {
+        planner.added(wanted, "half", -1, 0)
+        planner.added(wanted, "liga", 0, 0)
+        planner.paused(wanted, "")
+        out none
+    }
+
+    skill indic_masks(items) {
+        drum (items) {
+            @item = group.get(items, beat)
+            @found = letters.indic(item.code)
+            item.syllabic = group.get(found, 0)
+            item.place = group.get(found, 1)
+        }
+        out none
+    }
+
+    skill indic_syllables(items) {
+        @categories = []
+        drum (items) {
+            @item = group.get(items, beat)
+            categories = group.add(categories, item.syllabic)
+        }
+        scanner.marked(items, scanner.scanned(categories, RULES))
+        out none
+    }
+
+    skill indic_paused(name, run, setting) {
+        (name == "indic-initial") {
+            starting.consonant_positions(run.items, setting)
+            run.items = scanner.dotted(run.items, setting.circle, 4, ["DOTTEDCIRCLE", 14, "Repha", "Ra", "H"])
+            @spans = scanner.spans(run.items)
+            drum (spans) {
+                @span = group.get(spans, beat)
+                @start = group.get(span, 0)
+                @first = group.get(run.items, start)
+                @type = first.syllable % 16
+                @reordered = (((type == 3) ○○ (type == 5)) == no)
+                (reordered == yes) {
+                    run.items = starting.initial(run.items, start, group.get(span, 1), setting)
+                }
+            }
+        }
+        (name == "indic-final") {
+            @row = starting.config(setting.script)
+            @spans = scanner.spans(run.items)
+            drum (spans) {
+                @span = group.get(spans, beat)
+                run.items = finishing.final(run.items, group.get(span, 0), group.get(span, 1), setting, row)
+            }
+        }
+        out none
+    }
+
+    skill indic_virama(script) {
+        @row = starting.config(script)
+        out group.get(row, 2)
+    }
+}

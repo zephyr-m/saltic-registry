@@ -1,0 +1,131 @@
+-- shapers — шейперы письменностей: свои правила письма поверх общего шейпинга (как
+-- таблица hb_ot_shaper_t у HarfBuzz). Лицо обходит шейпер по имени из shaping.shaper_of:
+-- «arabic», «indic», «use», иначе — без своих правил («default», «hebrew»).
+--
+-- Setting { font, script, chosen, entries, lookups, found, virama, circle } — что
+-- шейперу нужно в паузах: шрифт, письменность ISO, выбранный тег письменности GSUB,
+-- lookup плана GSUB ([[номер, особенности, ступень]]), lookup таблицы GSUB, теги
+-- особенностей шрифта у письменности (GSUB и GPOS), буквы вирамы и пунктирного круга
+-- (0 — нет)
+-- Shapers { face, joiner, brahmic, generic, scanner } — хозяин:
+--     shaper_features(shaper, wanted, script, rclt) — особенности и паузы шейпера в план
+--     shaper_overrides(shaper, wanted) — поправки шейпера после особенностей пользователя
+--     preprocessed(shaper, items, script) -> буфер до нормализации (indic, use: круг в
+--     запрещённых последовательностях гласных)
+--     shaper_masks(shaper, items, script) — свойства букв шейпера после нормализации
+--     (setup_masks: формы соединения, категории слогов)
+--     shaper_paused(shaper, name, run, setting) — пауза между ступенями GSUB
+--     zero_marks(shaper) -> «early», «late» или «none» — когда метки GDEF без шага
+--     setting_of(shaper, font, script) -> Setting с вирамой и кругом
+-- Дети: arabic, indic, universal (USE), syllables (общее у indic и universal)
+
+use core.str
+use core.group
+use adapter.fonts
+use shapers.arabic
+use shapers.indic
+use shapers.universal
+use shapers.syllables
+
+Setting = Box {
+    font = none,
+    script = "",
+    chosen = "",
+    entries = [],
+    lookups = [],
+    found = [],
+    virama = 0,
+    circle = 0
+}
+
+Shapers = Box {
+    face = fonts.Typeface {},
+    joiner = Arabic {},
+    brahmic = Indic {},
+    generic = Universal {},
+    scanner = Syllables {}
+
+    skill shaper_features(shaper, wanted, script, rclt) {
+        pick {
+            (shaper == "arabic") {
+                joiner.arabic_features(wanted, script, rclt)
+            }
+            (shaper == "indic") {
+                brahmic.indic_features(wanted)
+            }
+            (shaper == "use") {
+                generic.universal_features(wanted)
+            }
+        }
+        out none
+    }
+
+    skill shaper_overrides(shaper, wanted) {
+        (shaper == "indic") {
+            brahmic.indic_overrides(wanted)
+        }
+        out none
+    }
+
+    skill preprocessed(shaper, items, script) {
+        ((shaper == "indic") ○○ (shaper == "use")) {
+            out scanner.constrained(items, script)
+        }
+        out items
+    }
+
+    skill shaper_masks(shaper, items, script) {
+        pick {
+            (shaper == "arabic") {
+                joiner.joined(items)
+            }
+            (shaper == "indic") {
+                brahmic.indic_masks(items)
+            }
+            (shaper == "use") {
+                generic.universal_masks(items, script)
+            }
+        }
+        out none
+    }
+
+    skill shaper_paused(shaper, name, run, setting) {
+        pick {
+            (name == "indic-syllables") {
+                brahmic.indic_syllables(run.items)
+            }
+            (str.starts_with(name, "indic-") == yes) {
+                brahmic.indic_paused(name, run, setting)
+            }
+            (str.starts_with(name, "use-") == yes) {
+                generic.universal_paused(name, run, setting)
+            }
+        }
+        out none
+    }
+
+    skill zero_marks(shaper) {
+        (shaper == "indic") {
+            out "none"
+        }
+        (shaper == "use") {
+            out "early"
+        }
+        out "late"
+    }
+
+    skill setting_of(shaper, font, script) {
+        @made = Setting {
+            font = font,
+            script = script,
+            circle = face.glyph_of(font, syllables.CIRCLE)
+        }
+        (shaper == "indic") {
+            @virama = brahmic.indic_virama(script)
+            (virama > 0) {
+                made.virama = face.glyph_of(font, virama)
+            }
+        }
+        out made
+    }
+}

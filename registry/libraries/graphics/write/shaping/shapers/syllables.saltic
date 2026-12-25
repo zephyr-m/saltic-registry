@@ -1,0 +1,356 @@
+-- syllables — общее у шейперов слогов indic и universal (как hb-ot-shaper-syllabic.cc и
+-- hb-ot-shaper-vowel-constraints.cc у HarfBuzz; машина слогов — как сканер Ragel).
+-- Грамматика слога — данные: узел ["one", [категории]], ["any"], ["seq", [узлы]], ["alt",
+-- [узлы]], ["opt", узел], ["star", узел], ["plus", узел]. Сканер берёт самое длинное
+-- совпадение из правил (равные — первое правило), не короче одной буквы.
+--
+-- Syllables { letters } — хозяин:
+--     scanned(categories, rules) -> [[начало, конец, тип]]; rules — [[узел, тип,
+--     действие]]; действие «run» — ряд соединителей: по слогу на каждую букву, кроме
+--     последней, с неё — заново (found_joiner_run)
+--     ends(node, categories, starts) -> концы совпадений узла от starts; united(a, b) ->
+--     объединение мест
+--     marked(items, spans) — Item.syllable = номер × 16 + тип (номера 1…15 по кругу)
+--     spans(items) -> [[начало, конец]] слогов буфера (foreach_syllable)
+--     dotted(items, glyph, broken, roles) -> буфер с пунктирным кругом U+25CC в начале
+--     каждого сломанного слога (после репхи и Ra + халанта); roles — [категория круга,
+--     позиция или -1, категория репхи или «», Ra или «», халант или «»] (как
+--     hb_syllabic_insert_dotted_circles); glyph — буква круга, 0 — не вставлять
+--     constrained(items, script) -> буфер с кругом U+25CC перед последней буквой
+--     запрещённой последовательности гласных (charinfo.constraints; default ignorables
+--     прозрачны; из подходящих — кратчайшая)
+--     circle(item) -> glyphrun.Item пунктирного круга в кластере item; visible_after(items,
+--     at) -> место следующей буквы после at, не default ignorable (или конец)
+--     one_of(item, categories) -> yes, если категория слога буквы из списка (лигатура — нет)
+--     shifted(items, from, to) -> буфер, где буква from стоит на месте to (остальные
+--     сдвинуты)
+-- CIRCLE — U+25CC
+
+use core.group
+use glyphrun
+use charinfo
+
+CIRCLE = 9676
+
+Syllables = Box {
+    letters = Charinfo {}
+
+    skill united(a, b) {
+        @made = a
+        drum (b) {
+            @place = group.get(b, beat)
+            (group.contains(made, place) == no) {
+                made = group.add(made, place)
+            }
+        }
+        out made
+    }
+
+    skill ends(node, categories, starts) {
+        @kind = group.get(node, 0)
+        @size = group.count(categories)
+        pick {
+            ((kind == "one") ○○ (kind == "any")) {
+                @made = []
+                drum (starts) {
+                    @at = group.get(starts, beat)
+                    @fits = (at < size)
+                    ((fits ○ (kind == "one")) == yes) {
+                        fits = group.contains(group.get(node, 1), group.get(categories, at))
+                    }
+                    ((fits ○ (group.contains(made, at + 1) == no)) == yes) {
+                        made = group.add(made, at + 1)
+                    }
+                }
+                out made
+            }
+            (kind == "seq") {
+                @current = starts
+                @parts = group.get(node, 1)
+                drum (parts) {
+                    (group.count(current) > 0) {
+                        current = ends(group.get(parts, beat), categories, current)
+                    }
+                }
+                out current
+            }
+            (kind == "alt") {
+                @made = []
+                @parts = group.get(node, 1)
+                drum (parts) {
+                    made = united(made, ends(group.get(parts, beat), categories, starts))
+                }
+                out made
+            }
+            (kind == "opt") {
+                out united(starts, ends(group.get(node, 1), categories, starts))
+            }
+        }
+        @child = group.get(node, 1)
+        @result = starts
+        @frontier = starts
+        (kind == "plus") {
+            result = ends(child, categories, starts)
+            frontier = result
+        }
+        drum (size + 2) {
+            (group.count(frontier) > 0) {
+                @next = ends(child, categories, frontier)
+                @fresh = []
+                drum (next) {
+                    @place = group.get(next, beat)
+                    (group.contains(result, place) == no) {
+                        fresh = group.add(fresh, place)
+                    }
+                }
+                result = group.concat(result, fresh)
+                frontier = fresh
+            }
+        }
+        out result
+    }
+
+    skill scanned(categories, rules) {
+        @size = group.count(categories)
+        @made = []
+        @at = 0
+        drum (size) {
+            (at < size) {
+                @best = 0
+                @best_end = at
+                drum (rules) {
+                    @rule = group.get(rules, beat)
+                    @found = ends(group.get(rule, 0), categories, [at])
+                    @longest = at
+                    drum (found) {
+                        (group.get(found, beat) > longest) {
+                            longest = group.get(found, beat)
+                        }
+                    }
+                    (longest > best_end) {
+                        best = beat
+                        best_end = longest
+                    }
+                }
+                @chosen = group.get(rules, best)
+                @type = group.get(chosen, 1)
+                pick {
+                    (group.get(chosen, 2) == "run") {
+                        drum (best_end - at - 1) {
+                            made = group.add(made, [at + beat, at + beat + 1, type])
+                        }
+                        at = best_end - 1
+                    }
+                    {
+                        made = group.add(made, [at, best_end, type])
+                        at = best_end
+                    }
+                }
+            }
+        }
+        out made
+    }
+
+    skill marked(items, spans) {
+        @serial = 1
+        drum (spans) {
+            @span = group.get(spans, beat)
+            @start = group.get(span, 0)
+            drum (group.get(span, 1) - start) {
+                @item = group.get(items, start + beat)
+                item.syllable = serial * 16 + group.get(span, 2)
+            }
+            serial = serial + 1
+            (serial == 16) {
+                serial = 1
+            }
+        }
+        out none
+    }
+
+    skill spans(items) {
+        @made = []
+        @start = 0
+        @size = group.count(items)
+        drum (size) {
+            @here = group.get(items, beat)
+            @last = (beat + 1 == size)
+            (last == no) {
+                @next = group.get(items, beat + 1)
+                last = ((next.syllable == here.syllable) == no)
+            }
+            (last == yes) {
+                made = group.add(made, [start, beat + 1])
+                start = beat + 1
+            }
+        }
+        out made
+    }
+
+    skill circle(item) {
+        @found = letters.properties(CIRCLE)
+        out glyphrun.Item {
+            code = CIRCLE,
+            cluster = item.cluster,
+            category = group.get(found, 0),
+            masks = item.masks,
+            syllable = item.syllable
+        }
+    }
+
+    skill dotted(items, glyph, broken, roles) {
+        @size = group.count(items)
+        @has_broken = no
+        drum (items) {
+            @item = group.get(items, beat)
+            ((item.syllable % 16) == broken) {
+                has_broken = yes
+            }
+        }
+        ((has_broken ○ (glyph > 0)) == no) {
+            out items
+        }
+        @repha = group.get(roles, 2)
+        @ra = group.get(roles, 3)
+        @halant = group.get(roles, 4)
+        @made = []
+        @last_syllable = 0
+        @at = 0
+        drum (size * 2 + 1) {
+            (at < size) {
+                @item = group.get(items, at)
+                @syllable = item.syllable
+                @starts = ((last_syllable == syllable) == no) ○ ((syllable % 16) == broken)
+                pick {
+                    (starts == yes) {
+                        last_syllable = syllable
+                        @dot = circle(item)
+                        dot.glyph = glyph
+                        dot.category = "Cc"
+                        dot.syllabic = group.get(roles, 0)
+                        (group.get(roles, 1) >= 0) {
+                            dot.place = group.get(roles, 1)
+                        }
+                        @inside = yes
+                        drum (size) {
+                            inside = inside ○ (at < size)
+                            (inside == yes) {
+                                @current = group.get(items, at)
+                                inside = ((repha == "") == no) ○ (current.syllable == syllable) ○ (current.syllabic == repha)
+                            }
+                            (inside == yes) {
+                                made = group.add(made, group.get(items, at))
+                                at = at + 1
+                            }
+                        }
+                        @paired = ((ra == "") == no) ○ (at + 1 < size)
+                        (paired == yes) {
+                            @first = group.get(items, at)
+                            @second = group.get(items, at + 1)
+                            paired = (first.syllabic == ra) ○ (second.syllable == syllable) ○ (second.syllabic == halant)
+                        }
+                        (paired == yes) {
+                            made = group.add(group.add(made, group.get(items, at)), group.get(items, at + 1))
+                            at = at + 2
+                        }
+                        made = group.add(made, dot)
+                    }
+                    {
+                        made = group.add(made, item)
+                        at = at + 1
+                    }
+                }
+            }
+        }
+        out made
+    }
+
+    skill constrained(items, script) {
+        @rules = letters.constraints(script)
+        @size = group.count(items)
+        ((group.count(rules) == 0) ○○ (size < 2)) {
+            out items
+        }
+        @made = []
+        @at = 0
+        drum (size) {
+            (at + 1 < size) {
+                @shortest = 0
+                drum (rules) {
+                    @rule = group.get(rules, beat)
+                    @length = group.count(rule)
+                    @fits = (at + length - 1 < size)
+                    @place = at
+                    drum (length) {
+                        (fits == yes) {
+                            (beat > 0) {
+                                place = visible_after(items, place)
+                            }
+                            fits = (place < size)
+                            (fits == yes) {
+                                @letter = group.get(items, place)
+                                fits = (letter.code == group.get(rule, beat))
+                            }
+                        }
+                    }
+                    @better = fits ○ ((shortest == 0) ○○ (length < shortest))
+                    (better == yes) {
+                        shortest = length
+                    }
+                }
+                @steps = 1
+                (shortest > 0) {
+                    steps = shortest
+                }
+                drum (steps) {
+                    @circled = (shortest > 0) ○ (beat == steps - 1) ○ (at < size)
+                    (circled == yes) {
+                        made = group.add(made, circle(group.get(items, at)))
+                    }
+                    @next = visible_after(items, at)
+                    drum (next - at) {
+                        made = group.add(made, group.get(items, at + beat))
+                    }
+                    at = next
+                }
+            }
+        }
+        drum (size - at) {
+            made = group.add(made, group.get(items, at + beat))
+        }
+        out made
+    }
+
+    skill visible_after(items, at) {
+        @size = group.count(items)
+        @place = at + 1
+        @hidden = yes
+        drum (size) {
+            hidden = hidden ○ (place < size)
+            (hidden == yes) {
+                @skipped = group.get(items, place)
+                hidden = skipped.ignorable
+            }
+            (hidden == yes) {
+                place = place + 1
+            }
+        }
+        (place > size) {
+            place = size
+        }
+        out place
+    }
+
+    skill one_of(item, categories) {
+        (item.ligated == yes) {
+            out no
+        }
+        out group.contains(categories, item.syllabic)
+    }
+
+    skill shifted(items, from, to) {
+        @item = group.get(items, from)
+        @without = group.concat(group.slice(items, 0, from), group.slice(items, from + 1, group.count(items)))
+        out group.concat(group.add(group.slice(without, 0, to), item), group.slice(without, to, group.count(without)))
+    }
+}

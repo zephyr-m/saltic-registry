@@ -1,18 +1,18 @@
 -- shaping — шейпинг OpenType: коды Юникода в буквы шрифта с позициями, по устройству
 -- HarfBuzz (hb-ot-shape.cc): свойства букв и кластеры (метки, ZWJ, эмодзи после ZWJ,
--- модификаторы, пары флагов — к предыдущему), письменность и направление, зеркала
--- справа налево (если в шрифте нет rtlm), нормализация с cmap (normalize: разложение,
--- перестановка меток, сборка, запасные пробелы), классы GDEF (без GDEF — Mn метки), GSUB
--- по плану, ширины, GPOS и kern без кернинга GPOS, шаг 0 у меток GDEF, сдвиги
--- присоединённых, default ignorables — невидимой буквой пробела без шага (или убрать),
--- справа налево — обратный порядок. Таблицы раскладки читает fonts (решение автора
--- 25.12.2026, ZEP-320). Шейперы: простой, арабский (arabic — соединение букв, ступени
--- особенностей) и иврит (сборка форм с точками без GPOS mark, перестановка меток; GPOS —
--- только с письменностью hebr). Нет пока: шейперов индийских, USE и других, вертикали.
+-- модификаторы, пары флагов — к предыдущему), письменность и направление, теги
+-- письменности GSUB и GPOS, план (plan + особенности шейпера), запрещённые гласные,
+-- зеркала справа налево (если в шрифте нет rtlm), нормализация с cmap (normalize),
+-- классы GDEF (без GDEF — Mn метки), свойства букв шейпера, GSUB по ступеням с паузами
+-- шейпера, ширины, GPOS и kern без кернинга GPOS, шаг 0 у меток GDEF (у шейпера — рано,
+-- поздно или никогда), сдвиги присоединённых, default ignorables — невидимой буквой
+-- пробела без шага (или убрать), справа налево — обратный порядок. Таблицы раскладки
+-- читает fonts (решение автора 25.12.2026, ZEP-320). Шейперы — shapers: арабский,
+-- индийский, USE; иврит — в normalize. Нет пока: кхмерского, бирманского, вертикали.
 --
 -- Prepared { font, gsub, gpos, defs, names, kern } — шрифт и его таблицы раскладки и kern
 -- Shaped { items, names } — буквы в порядке показа (glyphrun.Item) и имена букв шрифта
--- Shaping { face, unicode_ops, mirror, engine, planner, finisher, joiner, normalizer } —
+-- Shaping { face, unicode_ops, mirror, engine, planner, finisher, scripted, normalizer } —
 --     хозяин:
 --     prepared(font) -> Prepared — шрифт с разобранными GSUB, GPOS, GDEF, kern и именами
 --     (один раз на шрифт); shaped(ready, codes, setup) -> Shaped; ready — Prepared,
@@ -23,11 +23,12 @@
 --     shaper_of(script, gsub_script, direction) -> «arabic», «hebrew», «indic», «use» или
 --     «default» (hb_ot_shaper_categorize); gsub_script — выбранная письменность GSUB
 --     («» — никакой): арабская — всегда, сирийская — если не DFLT, только горизонталь;
---     индийские INDIC — если не DFLT и не latn (тег на 3 — «use»), USE — так же «use»;
---     у indic и use пока только сборка без матр (normalize) и нет kern без GPOS
+--     индийские INDIC — если не DFLT и не latn (тег на 3 — «use»), USE — так же «use»
+--     chosen_script(table, tags) -> тег письменности таблицы (теги, DFLT, dflt, latn) или «»
+--     substituted_staged(run, entries, pauses, shaper, setting) — GSUB по ступеням и паузы шейпера
 -- INDIC / USE — письменности индийского и универсального (USE) шейперов HarfBuzz
--- Дети: glyphrun (данные), plan, apply (lookup, kern), charinfo (свойства букв), arabic,
---     normalize; adapter — fonts, ucd, bidi
+-- Дети: glyphrun (данные), plan, apply (lookup, kern), charinfo (свойства букв), shapers
+--     (шейперы письменностей), normalize; adapter — fonts, ucd, bidi
 
 use core.str
 use core.num
@@ -39,7 +40,7 @@ use apply.finish
 use charinfo
 use adapter.fonts
 use adapter.bidi
-use arabic
+use shapers
 use normalize
 
 INDIC = ["Beng", "Deva", "Gujr", "Guru", "Knda", "Mlym", "Orya", "Taml", "Telu"]
@@ -75,7 +76,7 @@ Shaping = Box {
     engine = Apply {},
     planner = Plan {},
     finisher = Finish {},
-    joiner = Arabic {},
+    scripted = Shapers {},
     normalizer = Normalize {}
 
     skill itemized(font, codes) {
@@ -193,30 +194,65 @@ Shaping = Box {
         out "default"
     }
 
+    skill chosen_script(table, tags) {
+        @present = []
+        drum (table.scripts) {
+            present = group.add(present, group.get(group.get(table.scripts, beat), 0))
+        }
+        @candidates = group.concat(tags, ["DFLT", "dflt", "latn"])
+        drum (candidates) {
+            @candidate = group.get(candidates, beat)
+            (group.contains(present, candidate) == yes) {
+                out candidate
+            }
+        }
+        out ""
+    }
+
+    skill substituted_staged(run, entries, pauses, shaper, setting) {
+        @done = 0
+        @total = group.count(entries)
+        @ending = group.add(pauses, [-1, ""])
+        drum (ending) {
+            @pause = group.get(ending, beat)
+            @stage = group.get(pause, 0)
+            @chunk = []
+            @more = yes
+            drum (total) {
+                more = more ○ (done < total)
+                (more == yes) {
+                    @entry = group.get(entries, done)
+                    more = (stage < 0) ○○ (group.get(entry, 2) <= stage)
+                }
+                (more == yes) {
+                    chunk = group.add(chunk, group.get(entries, done))
+                    done = done + 1
+                }
+            }
+            engine.substitute_all(run, chunk)
+            @name = group.get(pause, 1)
+            ((name == "") == no) {
+                scripted.shaper_paused(shaper, name, run, setting)
+            }
+        }
+        out none
+    }
+
     skill shaped(ready, codes, setup) {
         @font = ready.font
         @items = itemized(font, codes)
         @guess = guessed(items, setup)
         @script = group.get(guess, 0)
-        @rtl = (group.get(guess, 1) == "rtl")
+        @direction = group.get(guess, 1)
+        @rtl = (direction == "rtl")
         @gsub = ready.gsub
         @gpos = ready.gpos
         @defs = ready.defs
-        @tag = unicode_ops.opentype_tag(script)
+        @tags = unicode_ops.opentype_tags(script)
+        @gsub_script = chosen_script(gsub, tags)
+        @gpos_script = chosen_script(gpos, tags)
         @rclt = no
         @mirrored = yes
-        @present = []
-        drum (gsub.scripts) {
-            present = group.add(present, group.get(group.get(gsub.scripts, beat), 0))
-        }
-        @scripted = ""
-        drum ([tag, "DFLT", "dflt", "latn"]) {
-            @candidate = group.get([tag, "DFLT", "dflt", "latn"], beat)
-            @chosen = (scripted == "") ○ group.contains(present, candidate)
-            (chosen == yes) {
-                scripted = candidate
-            }
-        }
         drum (gsub.features) {
             @entry = group.get(gsub.features, beat)
             @name = group.get(entry, 0)
@@ -227,22 +263,27 @@ Shaping = Box {
                 mirrored = no
             }
         }
-        @shaper = shaper_of(script, scripted, group.get(guess, 1))
-        @wanted = planner.wanted(group.get(guess, 1), setup.features, shaper, script, rclt)
-        @substitutions = planner.lookups(gsub, tag, setup.language, wanted, yes)
+        @shaper = shaper_of(script, gsub_script, direction)
+        @wanted = planner.opening(direction)
+        scripted.shaper_features(shaper, wanted, script, rclt)
+        planner.closing(wanted, setup.features)
+        scripted.shaper_overrides(shaper, wanted)
+        @gsub_tag = gsub_script
+        (gsub_tag == "") {
+            gsub_tag = group.get(tags, 0)
+        }
+        @gpos_tag = gpos_script
+        (gpos_tag == "") {
+            gpos_tag = group.get(tags, 0)
+        }
+        @substitutions = planner.lookups(gsub, gsub_tag, setup.language, wanted, yes)
         @applied = gpos.present
         (shaper == "hebrew") {
-            @own = no
-            drum (gpos.scripts) {
-                (group.get(group.get(gpos.scripts, beat), 0) == "hebr") {
-                    own = yes
-                }
-            }
-            applied = applied ○ own
+            applied = applied ○ (gpos_script == "hebr")
         }
         @positions = []
         (applied == yes) {
-            positions = planner.lookups(gpos, tag, setup.language, wanted, no)
+            positions = planner.lookups(gpos, gpos_tag, setup.language, wanted, no)
         }
         @gpos_mark = no
         @gpos_kern = no
@@ -258,6 +299,7 @@ Shaping = Box {
                 }
             }
         }
+        items = scripted.preprocessed(shaper, items, script)
         ((rtl ○ mirrored) == yes) {
             drum (items) {
                 @item = group.get(items, beat)
@@ -284,20 +326,21 @@ Shaping = Box {
             rtl = rtl,
             operations = 8192 + group.count(items) * 64
         }
-        (shaper == "arabic") {
-            joiner.joined(run.items)
-        }
-        engine.substitute_all(run, substitutions)
+        scripted.shaper_masks(shaper, run.items, script)
+        @setting = scripted.setting_of(shaper, font, script)
+        setting.chosen = gsub_script
+        setting.entries = substitutions
+        setting.lookups = gsub.lookups
+        setting.found = group.concat(planner.found_tags(gsub, gsub_tag, setup.language), planner.found_tags(gpos, gpos_tag, setup.language))
+        substituted_staged(run, substitutions, wanted.pauses, shaper, setting)
         drum (run.items) {
             @item = group.get(run.items, beat)
             item.x_advance = face.advance(font, item.glyph)
         }
         normalizer.widened(run.items, font)
-        run.lookups = gpos.lookups
-        engine.position_all(run, positions)
         @kern_ranges = []
-        drum (wanted) {
-            @entry = group.get(wanted, beat)
+        drum (wanted.features) {
+            @entry = group.get(wanted.features, beat)
             (group.get(entry, 0) == "kern") {
                 kern_ranges = group.get(entry, 2)
             }
@@ -305,11 +348,19 @@ Shaping = Box {
         @kerning = ready.kern
         @positioned = (((shaper == "indic") ○○ (shaper == "use")) == no)
         @kerned = kerning.present ○ positioned ○ ((gpos_kern == no) ○○ (applied == no))
+        @adjust = (applied == no) ○ (rtl == no) ○ ((kerned == no) ○○ (kerning.cross == no))
+        @zeroing = scripted.zero_marks(shaper)
+        (zeroing == "early") {
+            finisher.zeroed(run, adjust)
+        }
+        run.lookups = gpos.lookups
+        engine.position_all(run, positions)
         (kerned == yes) {
             engine.kern_all(run, font, kerning, kern_ranges, applied)
         }
-        @adjust = (applied == no) ○ (rtl == no) ○ ((kerned == no) ○○ (kerning.cross == no))
-        finisher.zeroed(run, adjust)
+        (zeroing == "late") {
+            finisher.zeroed(run, adjust)
+        }
         finisher.offsets(run)
         hidden(run, font, setup.remove_ignorables)
         @ordered = run.items

@@ -3,18 +3,20 @@
 -- коды ISO 15924 — из PropertyValueAliases.txt), DerivedCoreProperties.txt
 -- (Default_Ignorable_Code_Point), emoji/emoji-data.txt (Extended_Pictographic),
 -- ArabicShaping.txt (тип соединения и группы ALAPH, DALATH RISH — столбцы HarfBuzz),
--- UnicodeData.txt (класс сочетания, канонические разложения) и
--- DerivedNormalizationProps.txt (Full_Composition_Exclusion — что не собирается).
+-- UnicodeData.txt (класс сочетания, канонические разложения),
+-- DerivedNormalizationProps.txt (Full_Composition_Exclusion — что не собирается),
+-- IndicSyllabicCategory, IndicPositionalCategory и Blocks (дети indic и universal), и из
+-- папки ms-use HarfBuzz 2e15f061 (правки Microsoft к USE и IndicShapingInvalidCluster).
 -- Запуск — из папки пакета, вручную, когда выходит новая версия Юникода:
---     saltic charinfo/build.saltic build; ./build <папка UCD> charinfo/generated/table.saltic
+--     saltic charinfo/build/main.saltic build; ./build <папка UCD> <папка ms-use>
+--     charinfo/generated/table.saltic
 -- Таблица — данные Юникода, не код: руками её не правят, только этим сборщиком.
 --
--- program(folder, output) — прочитать UCD из folder, записать output
--- Builder { categories, scripts, flags, joinings, kinds, codes, excluded, database } —
---     хозяин: буферы по
---     байту на точку (номер категории, письменности, биты, соединение); kinds, codes —
---     имена категорий и коды письменностей по номерам
---     file_entries(path) -> строки файла (adapter/ucd)
+-- program(folder, additional, output) — UCD из folder и ms-use из additional в output
+-- Builder { categories, scripts, flags, joinings, kinds, codes, excluded, database } — хозяин:
+--     буферы по байту на точку (номер категории, письменности, биты, соединение); kinds,
+--     codes — имена категорий и коды письменностей по номерам
+--     file_entries(path) -> строки файла (adapter/ucd; NBSP — пробел, как strip у HarfBuzz)
 --     numbered(names, name) -> [имена, номер] — номер имени, новое — в конец
 --     filled(buffer, path, names, aliases) -> имена после разноски файла
 --     marked(path, property, bit) — бит у точек свойства
@@ -24,7 +26,9 @@
 --     normalization(folder) -> [COMBINING, DECOMPOSITIONS, COMPOSITIONS] строками таблицы:
 --     отрезки класса сочетания ≠ 0, канонические разложения [код, a, b] (b = 0 — в одну),
 --     сборки [a, [[b, код]]] без Full_Composition_Exclusion; excluded — байт на точку
--- TOP — 0x10FFFF; IGNORABLE / PICTOGRAPHIC — биты (как у charinfo)
+--     constraints(path) -> строки CONSTRAINTS: [письменность, [коды]] запрещённых
+--     последовательностей гласных (IndicShapingInvalidCluster, gen-vowel-constraints.py)
+-- TOP — 0x10FFFF; IGNORABLE / PICTOGRAPHIC — биты (как у charinfo); дети: indic, universal
 
 use io
 use io.file
@@ -33,6 +37,8 @@ use core.num
 use core.group
 use core.bytes
 use adapter.ucd
+use charinfo.build.indic
+use charinfo.build.universal
 
 TOP = 1114111
 IGNORABLE = 1
@@ -130,8 +136,31 @@ Builder = Box {
         out [combined, decompositions, compositions]
     }
 
+    skill constraints(path) {
+        @lines = str.lines(file.read(path))
+        @rows = []
+        drum (lines) {
+            @line = group.get(lines, beat)
+            @cut = str.find(line, ";", 0)
+            @commented = str.starts_with(str.trimmed(line), "#")
+            ((cut > 0) ○ (commented == no)) {
+                @words = str.spaced(str.slice(line, 0, cut))
+                @numbers = []
+                drum (words) {
+                    @value = num.from_hex(group.get(words, beat))
+                    numbers = group.add(numbers, "{value}")
+                }
+                @first = num.from_hex(group.get(words, 0))
+                @iso = group.get(codes, bytes.get(scripts, first))
+                @list = str.join(numbers, ", ")
+                rows = group.add(rows, "    [\"{iso}\", [{list}]]")
+            }
+        }
+        out rows
+    }
+
     skill file_entries(path) {
-        @written = file.read(path)
+        @written = str.replaced(file.read(path), " ", " ")
         out database.entries(written, no)
     }
 
@@ -270,7 +299,7 @@ Builder = Box {
     }
 }
 
-program(folder, output) {
+program(folder, additional, output) {
     @builder = Builder {
         categories = bytes.new(TOP + 1),
         scripts = bytes.new(TOP + 1),
@@ -290,6 +319,11 @@ program(folder, output) {
     builder.joined("{folder}/ArabicShaping.txt")
     @made = builder.rows()
     @normal = builder.normalization(folder)
+    @indic_table = Indic {}
+    @indic_rows = str.join(indic_table.indic_rows(folder, builder), ",\n")
+    @universal_table = Universal {}
+    @universal_rows = str.join(universal_table.universal_rows(folder, additional, builder), ",\n")
+    @constraints = str.join(builder.constraints("{additional}/IndicShapingInvalidCluster.txt"), ",\n")
     @reader = ucd.Database {}
     @edition = reader.version(file.read(general))
     @body = str.join(made, ",\n")
@@ -297,8 +331,8 @@ program(folder, output) {
     @combining = str.join(group.get(normal, 0), ",\n")
     @decompositions = str.join(group.get(normal, 1), ",\n")
     @compositions = str.join(group.get(normal, 2), ",\n")
-    @head = "-- charinfo/generated/table — СГЕНЕРИРОВАНО charinfo/build.saltic из базы символов\n-- Юникода {edition} (DerivedGeneralCategory, Scripts, PropertyValueAliases,\n-- DerivedCoreProperties, emoji-data, ArabicShaping, UnicodeData,\n-- DerivedNormalizationProps); руками не править.\n-- VERSION — версия Юникода; RANGES — [первая, последняя, общая категория, письменность\n-- ISO 15924, биты: 1 — Default_Ignorable_Code_Point, 2 — Extended_Pictographic,\n-- соединение (0 U, 1 L, 2 R, 3 D, 4 ALAPH, 5 DALATH RISH, 6 T, 7 X)] по возрастанию,\n-- без дыр от 0 до 10FFFF. COMBINING — [первая, последняя, класс сочетания] (только\n-- не 0); DECOMPOSITIONS — [код, a, b] канонические (b = 0 — в одну букву), по коду;\n-- COMPOSITIONS — [a, [[b, код]]] сборки без Full_Composition_Exclusion, по a.\n\nVERSION = \"{edition}\"\n\nRANGES = [\n"
-    @rest = "\n]\n\nCOMBINING = [\n{combining}\n]\n\nDECOMPOSITIONS = [\n{decompositions}\n]\n\nCOMPOSITIONS = [\n{compositions}\n]\n"
+    @head = "-- charinfo/generated/table — СГЕНЕРИРОВАНО charinfo/build из базы символов\n-- Юникода {edition} (DerivedGeneralCategory, Scripts, PropertyValueAliases,\n-- DerivedCoreProperties, emoji-data, ArabicShaping, UnicodeData,\n-- DerivedNormalizationProps, IndicSyllabicCategory, IndicPositionalCategory, Blocks) и\n-- ms-use HarfBuzz; руками не править.\n-- VERSION — версия Юникода; RANGES — [первая, последняя, общая категория, письменность\n-- ISO 15924, биты: 1 — Default_Ignorable_Code_Point, 2 — Extended_Pictographic,\n-- соединение (0 U, 1 L, 2 R, 3 D, 4 ALAPH, 5 DALATH RISH, 6 T, 7 X)] по возрастанию,\n-- без дыр от 0 до 10FFFF. COMBINING — [первая, последняя, класс сочетания] (только\n-- не 0); DECOMPOSITIONS — [код, a, b] канонические (b = 0 — в одну букву), по коду;\n-- COMPOSITIONS — [a, [[b, код]]] сборки без Full_Composition_Exclusion, по a.\n-- INDIC — [первая, последняя, категория, позиция] индийского шейпера (нет — X, 14);\n-- UNIVERSAL — [первая, последняя, категория] USE (нет — O); CONSTRAINTS —\n-- [письменность, [коды]] запрещённых последовательностей гласных.\n\nVERSION = \"{edition}\"\n\nRANGES = [\n"
+    @rest = "\n]\n\nCOMBINING = [\n{combining}\n]\n\nDECOMPOSITIONS = [\n{decompositions}\n]\n\nCOMPOSITIONS = [\n{compositions}\n]\n\nINDIC = [\n{indic_rows}\n]\n\nUNIVERSAL = [\n{universal_rows}\n]\n\nCONSTRAINTS = [\n{constraints}\n]\n"
     file.write(output, "{head}{body}{rest}")
     io.show("build: Юникод {edition}, {count} отрезков → {output}")
     out none
