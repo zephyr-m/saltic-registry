@@ -13,10 +13,9 @@
 -- аргументов — попарно (округление на каждом шаге, как у V8 — не точно).
 --
 -- MathFrame { name, given, at } — функция, аргументы, кого ждём
--- Maths { kinds, js, sizes, exact, whole, growth, powers, angles, order,
---     encoder, curves, roots, frames, value_out } — значения, числа V12, ieee754
---     (формат, действия, целая часть, exp/log, pow, тригонометрия, сравнения,
---     биты, гиперболические, корни)
+-- Maths { kinds, js, weaving, floats, frames, value_out } — значения, числа V12, ieee754
+--     через переходник adapter/ieee754 (хозяева пакета — у витрины: sums, wholes_made(),
+--     growth, powers, angles, curves, radicals, order, encoder)
 --     math_constants(room, holder) — константы Math
 --     math_called(room, name, args) -> итог или NeedsCall (объект — в value_out)
 --     math_resumed(room, got) -> дальше с числом got; frame_dropped()
@@ -31,17 +30,7 @@ use core.bytes
 use core.process
 use matter.datum
 use matter.numeric
-use tarantul.ieee754
-use tarantul.ieee754.float
-use tarantul.ieee754.arithmetic
-use tarantul.ieee754.arithmetic.whole
-use tarantul.ieee754.elementary
-use tarantul.ieee754.elementary.power
-use tarantul.ieee754.elementary.trigonometry
-use tarantul.ieee754.elementary.hyperbolic
-use tarantul.ieee754.elementary.roots
-use tarantul.ieee754.comparison
-use tarantul.ieee754.coder
+use adapter.ieee754
 use matter.strand
 
 UNIT = 4503599627370496
@@ -60,16 +49,7 @@ Maths = Box {
     kinds = datum.Values {},
     js = numeric.Numbers {},
     weaving = strand.Strands {},
-    sizes = Ieee754 {},
-    exact = Arithmetic {},
-    whole = Whole {},
-    growth = Elementary {},
-    powers = Power {},
-    angles = Trigonometry {},
-    order = Comparison {},
-    encoder = Coder {},
-    curves = Hyperbolic {},
-    roots = Roots {},
+    floats = ieee754.Floats {},
     frames = [],
     value_out = datum.Value {}
 
@@ -143,6 +123,9 @@ Maths = Box {
     }
 
     skill math_run(name, numbers) {
+        @ieee = floats.package
+        @encoder = ieee.encoder
+        @exact = ieee.sums
         @short = str.slice(name, 5, str.bytes(name))
         (short == "max") {
             out kinds.figure_of(extreme(numbers, yes))
@@ -167,12 +150,14 @@ Maths = Box {
             }
             @y = js.wide_of(second)
             @one = (js.same_value(js.small(1), first) ○○ js.same_value(js.small(-1), first))
-            ((one == yes) ○ (y.kind == float.Kind.INFINITE)) {
+            ((one == yes) ○ (ieee.kind_of(y) == "infinite")) {
                 out kinds.figure_of(js.nan())
             }
+            @powers = ieee.powers_made()
             out kinds.figure_of(js.floating(powers.powered(js.wide_of(first), y)))
         }
         (short == "atan2") {
+            @angles = ieee.angles_made()
             out kinds.figure_of(js.floating(angles.arctangent_of(js.wide_of(first), js.wide_of(second))))
         }
         (short == "hypot") {
@@ -195,54 +180,68 @@ Maths = Box {
         @f = js.wide_of(first)
         pick {
             (short == "trunc") {
-                f = whole.truncated(f)
+                @wholes = ieee.wholes_made()
+                f = wholes.truncated(f)
             }
             (short == "cbrt") {
-                f = roots.cube_root(f)
+                @radicals = ieee.radicals_made()
+                f = radicals.cube_root(f)
             }
             (short == "log2") {
+                @growth = ieee.growth_made()
                 f = growth.binary_logarithm(f)
             }
             (short == "log10") {
+                @growth = ieee.growth_made()
                 f = growth.decimal_logarithm(f)
             }
             (short == "log1p") {
+                @growth = ieee.growth_made()
                 f = growth.logarithm_one_plus(f)
             }
             (short == "expm1") {
+                @growth = ieee.growth_made()
                 f = growth.exponential_minus_one(f)
             }
             (short == "fround") {
                 f = single_rounded(f)
             }
             (short == "sinh") {
+                @curves = ieee.curves_made()
                 f = curves.hyperbolic_sine(f)
             }
             (short == "cosh") {
+                @curves = ieee.curves_made()
                 f = curves.hyperbolic_cosine(f)
             }
             (short == "tanh") {
+                @curves = ieee.curves_made()
                 f = curves.hyperbolic_tangent(f)
             }
             (short == "asinh") {
+                @curves = ieee.curves_made()
                 f = curves.area_sine(f)
             }
             (short == "acosh") {
+                @curves = ieee.curves_made()
                 f = curves.area_cosine(f)
             }
             (short == "atanh") {
+                @curves = ieee.curves_made()
                 f = curves.area_tangent(f)
             }
             (short == "abs") {
                 (f.negative == yes) {
-                    f = f.negated()
+                    f = encoder.sign_flipped(f)
                 }
             }
             (short == "floor") {
-                f = whole.floored(f)
+                @wholes = ieee.wholes_made()
+                f = wholes.floored(f)
             }
             (short == "ceil") {
-                f = whole.ceiled(f)
+                @wholes = ieee.wholes_made()
+                f = wholes.ceiled(f)
             }
             (short == "round") {
                 f = rounded_js(f)
@@ -251,27 +250,35 @@ Maths = Box {
                 f = exact.square_root(f)
             }
             (short == "exp") {
+                @growth = ieee.growth_made()
                 f = growth.exponential(f)
             }
             (short == "log") {
+                @growth = ieee.growth_made()
                 f = growth.natural_logarithm(f)
             }
             (short == "sin") {
+                @angles = ieee.angles_made()
                 f = angles.sine(f)
             }
             (short == "cos") {
+                @angles = ieee.angles_made()
                 f = angles.cosine(f)
             }
             (short == "tan") {
+                @angles = ieee.angles_made()
                 f = angles.tangent(f)
             }
             (short == "asin") {
+                @angles = ieee.angles_made()
                 f = angles.arcsine(f)
             }
             (short == "acos") {
+                @angles = ieee.angles_made()
                 f = angles.arccosine(f)
             }
             (short == "atan") {
+                @angles = ieee.angles_made()
                 f = angles.arctangent(f)
             }
         }
@@ -312,56 +319,67 @@ Maths = Box {
     }
 
     skill hypot_of(numbers) {
+        @ieee = floats.package
+        @exact = ieee.sums
+        @radicals = ieee.radicals_made()
         @endless = no
         drum (numbers) {
             @w = js.wide_of(group.get(numbers, beat))
-            (w.kind == float.Kind.INFINITE) {
+            (ieee.kind_of(w) == "infinite") {
                 endless = yes
             }
         }
         (endless == yes) {
             out js.infinite(no)
         }
-        @made = exact.integer(sizes.double(), 0)
+        @made = exact.integer(ieee.double(), 0)
         drum (numbers) {
-            made = roots.hypotenuse(made, js.wide_of(group.get(numbers, beat)))
+            made = radicals.hypotenuse(made, js.wide_of(group.get(numbers, beat)))
         }
         out js.floating(made)
     }
 
     skill single_rounded(f) {
-        ((f.kind == float.Kind.FINITE) == no) {
+        @ieee = floats.package
+        @encoder = ieee.encoder
+        ((ieee.kind_of(f) == "finite") == no) {
             out f
         }
-        @narrow = encoder.floated(sizes.single(), f.negative, f.significand, f.exponent)
-        (narrow.kind == float.Kind.FINITE) {
+        @narrow = encoder.floated(ieee.single(), f.negative, f.significand, f.exponent)
+        (ieee.kind_of(narrow) == "finite") {
             out encoder.floated(f.layout, narrow.negative, narrow.significand, narrow.exponent)
         }
-        (narrow.kind == float.Kind.INFINITE) {
+        (ieee.kind_of(narrow) == "infinite") {
             out encoder.endless(f.layout, f.negative)
         }
         out encoder.zero_of(f.layout, f.negative)
     }
 
     skill rounded_js(f) {
-        ((f.kind == float.Kind.FINITE) == no) {
+        @ieee = floats.package
+        @exact = ieee.sums
+        @wholes = ieee.wholes_made()
+        @order = ieee.order
+        @encoder = ieee.encoder
+        ((ieee.kind_of(f) == "finite") == no) {
             out f
         }
-        @low = whole.floored(f)
+        @low = wholes.floored(f)
         @rest = exact.difference(f, low)
         @half = encoder.unhexed(f.layout, "3FE0000000000000")
         @result = low
         (order.less(rest, half) == no) {
             result = exact.sum(low, exact.integer(f.layout, 1))
         }
-        (((result.kind == float.Kind.ZERO) ○ (f.negative == yes)) == yes) {
+        (((ieee.kind_of(result) == "zero") ○ (f.negative == yes)) == yes) {
             @zero = exact.integer(f.layout, 0)
-            out zero.negated()
+            out encoder.sign_flipped(zero)
         }
         out result
     }
 
     skill extreme(numbers, most) {
+        @ieee = floats.package
         @best = js.infinite(most)
         drum (numbers) {
             @n = group.get(numbers, beat)
@@ -374,9 +392,9 @@ Maths = Box {
             }
             (js.same_value(best, n) == yes) {
                 @w = js.wide_of(n)
-                better = ((w.kind == float.Kind.ZERO) ○ (w.negative == no))
+                better = ((ieee.kind_of(w) == "zero") ○ (w.negative == no))
                 (most == no) {
-                    better = ((w.kind == float.Kind.ZERO) ○ (w.negative == yes))
+                    better = ((ieee.kind_of(w) == "zero") ○ (w.negative == yes))
                 }
             }
             (better == yes) {

@@ -6,9 +6,9 @@
 -- округление x · 10^k к ближайшему целому (при равенстве — большее) на цифрах
 -- bignum, как в спецификации.
 --
--- NumberTexts { js, formats, tens, math, numbers, power } — numeric.Numbers,
---     ieee754, decimal (кратчайшие цифры, 10^k), magnitude, bignum; power —
---     порядок последнего significant
+-- NumberTexts { js, floats, bigs, power } — numeric.Numbers, ieee754 и bignum через
+--     переходники adapter/ieee754 (tens — кратчайшие цифры, 10^k; encoder) и adapter/bignum
+--     (цифры — bigs.package.math); power — порядок последнего significant
 --     radix_text(x, radix) -> запись x по основанию radix (10 — обычная)
 --     fixed_text(x, count) -> toFixed (0 ≤ count ≤ 20; ≥ 1e21 — как ToString)
 --     exponential_text(x, count, given) -> toExponential (given = no —
@@ -26,69 +26,75 @@
 use core.str
 use core.group
 use matter.numeric
-use tarantul.ieee754.float
-use tarantul.ieee754
-use tarantul.ieee754.decimal
-use tarantul.bignum.magnitude
-use tarantul.bignum
+use adapter.ieee754
+use adapter.bignum
 
 RADIX = "0123456789abcdefghijklmnopqrstuvwxyz"
 LIMIT = 1100
 
 NumberTexts = Box {
     js = numeric.Numbers {},
-    formats = Ieee754 {},
-    tens = Decimal {},
-    math = Magnitude {},
-    numbers = bignum.Big {},
+    floats = ieee754.Floats {},
+    bigs = bignum.Bigs {},
     power = 0
 
     skill fraction_of(f, k) {
+        @integers = bigs.package
+        @longs = integers.math
+        @ieee = floats.package
+        @tens = ieee.tens
         @top = f.significand
-        @bottom = math.of(1)
+        @bottom = longs.of(1)
         (f.exponent >= 0) {
-            top = math.shifted_bits(top, f.exponent)
+            top = longs.shifted_bits(top, f.exponent)
         }
         (f.exponent < 0) {
-            bottom = math.two_to(0 - f.exponent)
+            bottom = longs.two_to(0 - f.exponent)
         }
         (k >= 0) {
-            top = math.product(top, tens.ten_power(k))
+            top = longs.product(top, tens.ten_power(k))
         }
         (k < 0) {
-            bottom = math.product(bottom, tens.ten_power(0 - k))
+            bottom = longs.product(bottom, tens.ten_power(0 - k))
         }
         out [top, bottom]
     }
 
     skill scaled_rounded(f, k) {
+        @integers = bigs.package
+        @longs = integers.math
         @pair = fraction_of(f, k)
         @bottom = group.get(pair, 1)
-        @top = math.sum(math.scaled(group.get(pair, 0), 2), bottom)
-        @parts = math.split(top, math.scaled(bottom, 2))
+        @top = longs.sum(longs.scaled(group.get(pair, 0), 2), bottom)
+        @parts = longs.split(top, longs.scaled(bottom, 2))
         out group.get(parts, 0)
     }
 
     skill written(n) {
-        @big = numbers.made(n, no)
+        @integers = bigs.package
+        @big = integers.made(n, no)
         out big.decimal()
     }
 
     skill significant(f, count) {
+        @integers = bigs.package
+        @longs = integers.math
+        @ieee = floats.package
+        @tens = ieee.tens
         @guess = tens.shortest_digits(f)
         @e = guess.point - 1
         @low = fraction_of(f, 0 - e)
-        (math.order(group.get(low, 0), group.get(low, 1)) < 0) {
+        (longs.order(group.get(low, 0), group.get(low, 1)) < 0) {
             e = e - 1
         }
         @high = fraction_of(f, 0 - e - 1)
-        (math.order(group.get(high, 0), group.get(high, 1)) >= 0) {
+        (longs.order(group.get(high, 0), group.get(high, 1)) >= 0) {
             e = e + 1
         }
         @n = scaled_rounded(f, count - 1 - e)
-        (math.order(n, tens.ten_power(count)) >= 0) {
+        (longs.order(n, tens.ten_power(count)) >= 0) {
             e = e + 1
-            n = group.get(math.split_small(n, 10), 0)
+            n = group.get(longs.split_small(n, 10), 0)
         }
         power = e
         out written(n)
@@ -103,11 +109,12 @@ NumberTexts = Box {
     }
 
     skill radix_text(x, radix) {
+        @ieee = floats.package
         (((radix == 10) ○○ (js.is_nan(x) == yes)) == yes) {
             out js.spelled(x)
         }
         @f = js.wide_of(x)
-        (f.kind == float.Kind.ZERO) {
+        (ieee.kind_of(f) == "zero") {
             out "0"
         }
         @sign = ""
@@ -116,7 +123,7 @@ NumberTexts = Box {
             sign = "-"
             value = js.opposite(x)
         }
-        (f.kind == float.Kind.INFINITE) {
+        (ieee.kind_of(f) == "infinite") {
             out "{sign}Infinity"
         }
         @integer = value
@@ -135,17 +142,16 @@ NumberTexts = Box {
     }
 
     skill fraction_digits(value, start, radix) {
+        @integers = bigs.package
+        @longs = integers.math
+        @ieee = floats.package
+        @encoder = ieee.encoder
         @g = js.wide_of(value)
-        @gap = g.exponent + math.bits(g.significand) - 54
+        @gap = g.exponent + longs.bits(g.significand) - 54
         (gap < -1074) {
             gap = -1074
         }
-        @delta = js.floating(Float {
-            layout = formats.double(),
-            kind = float.Kind.FINITE,
-            significand = math.of(1),
-            exponent = gap
-        })
+        @delta = js.floating(encoder.floated(ieee.double(), no, longs.of(1), gap))
         @fraction = start
         @half = js.divided(js.small(1), js.small(2))
         @base = js.small(radix)
@@ -214,13 +220,14 @@ NumberTexts = Box {
     }
 
     skill fixed_text(x, count) {
+        @ieee = floats.package
         (js.is_nan(x) == yes) {
             out "NaN"
         }
         @f = js.wide_of(x)
         @sign = ""
         @size_of = x
-        (((f.negative == yes) ○ ((f.kind == float.Kind.ZERO) == no)) == yes) {
+        (((f.negative == yes) ○ ((ieee.kind_of(f) == "zero") == no)) == yes) {
             sign = "-"
             size_of = js.opposite(x)
         }
@@ -244,13 +251,15 @@ NumberTexts = Box {
     }
 
     skill exponential_text(x, count, given) {
+        @ieee = floats.package
+        @tens = ieee.tens
         @f = js.wide_of(x)
-        ((f.kind == float.Kind.FINITE) == no) {
-            (((f.kind == float.Kind.ZERO) ○ (given == no)) == yes) {
+        ((ieee.kind_of(f) == "finite") == no) {
+            (((ieee.kind_of(f) == "zero") ○ (given == no)) == yes) {
                 out "0e+0"
             }
-            (f.kind == float.Kind.ZERO) {
-                @zeros = str.slice(decimal.ZEROS, 0, count)
+            (ieee.kind_of(f) == "zero") {
+                @zeros = str.slice(ieee754.ZERO_DIGITS, 0, count)
                 (count == 0) {
                     out "0e+0"
                 }
@@ -285,13 +294,14 @@ NumberTexts = Box {
     }
 
     skill precision_text(x, count) {
+        @ieee = floats.package
         @f = js.wide_of(x)
-        ((f.kind == float.Kind.FINITE) == no) {
-            (((f.kind == float.Kind.ZERO) ○ (count > 1)) == yes) {
-                @zeros = str.slice(decimal.ZEROS, 0, count - 1)
+        ((ieee.kind_of(f) == "finite") == no) {
+            (((ieee.kind_of(f) == "zero") ○ (count > 1)) == yes) {
+                @zeros = str.slice(ieee754.ZERO_DIGITS, 0, count - 1)
                 out "0.{zeros}"
             }
-            (f.kind == float.Kind.ZERO) {
+            (ieee.kind_of(f) == "zero") {
                 out "0"
             }
             out js.spelled(x)
@@ -319,7 +329,7 @@ NumberTexts = Box {
             @b = str.slice(m, e + 1, count)
             out "{sign}{a}.{b}"
         }
-        @lead = str.slice(decimal.ZEROS, 0, 0 - e - 1)
+        @lead = str.slice(ieee754.ZERO_DIGITS, 0, 0 - e - 1)
         out "{sign}0.{lead}{m}"
     }
 }

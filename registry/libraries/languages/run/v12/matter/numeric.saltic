@@ -3,10 +3,9 @@
 -- через пакет ieee754 бит в бит (решение автора 05.12.2026: смешанный путь).
 -- Быстрый путь не держит −0: он рождается только в ieee754 (0 · −5, −6 % 3).
 --
--- Number { exact, whole, wide } — exact = yes — целое whole (|whole| ≤ SAFE, не
---     −0); иначе wide — float.Float
--- Numbers { kinds, reading, math, order, digits, code, encoder, sizes } —
---     действия над Number (ieee754, разбор чисел, hex, округление, цифры bignum):
+-- Number (adapter/ieee754) { exact, whole, wide } — целое whole или float64 wide
+-- Numbers { floats, bigs, hexes, digits } — действия над Number через переходники
+--     adapter/ieee754, bignum, hex (хозяева пакета — полями витрины) и разбор чисел:
 --     small(n) -> целое; nan(); is_nan(n); infinite(negative); decimal_value(text) ->
 --         из десятичной записи (без старой восьмеричной — для Number("…"));
 --     literal(text) -> из записи JS в коде: десятичной, 0x… любой
@@ -22,7 +21,7 @@
 --         anded / ored / xored(a, b), inverted(a) — & | ^ ~; pushed_left /
 --         pushed_right / pushed_unsigned(a, b) — << >> >>> (сдвиг по модулю 32)
 -- Только 64-битные цели: целые до 2^53 (на 32-битных обычное число — до 2^28)
--- Внутри: wide_of(a) -> float.Float; floating(f) -> Number; sixteen(body) ->
+-- Внутри: wide_of(a) -> float64 ieee754; floating(f) -> Number; sixteen(body) ->
 --     число из шестнадцатеричных цифр; octal_hex(text) -> те же биты в hex;
 --     magnitude_value(digits) -> целое из цифр bignum; WRAP, HALF_WRAP — 2^32, 2^31;
 --     SAFE — 2^53; HALF — 2^26 (произведение двух — ещё целое); OCTETS — тройки
@@ -31,16 +30,11 @@
 use core.str
 use core.num
 use core.group
-use tarantul.ieee754.float
-use tarantul.ieee754
-use tarantul.ieee754.decimal
-use tarantul.ieee754.comparison
-use tarantul.ieee754.arithmetic
+use adapter.ieee754
+use adapter.bignum
+use adapter.hex
 use core.bytes
 use craft.text.parse
-use tarantul.hex
-use tarantul.ieee754.coder
-use tarantul.bignum.magnitude
 
 SAFE = 9007199254740992
 HALF = 67108864
@@ -49,30 +43,20 @@ WRAP = 4294967296
 HALF_WRAP = 2147483648
 HEX = "0123456789abcdef"
 
-Number = Box {
-    exact = yes,
-    whole = 0,
-    wide = Float {}
-}
-
 Numbers = Box {
-    kinds = Ieee754 {},
-    reading = Decimal {},
-    math = Arithmetic {},
-    order = Comparison {},
-    digits = Parse {},
-    code = Hex {},
-    encoder = Coder {},
-    sizes = Magnitude {}
+    floats = ieee754.Floats {},
+    bigs = bignum.Bigs {},
+    hexes = hex.Hexes {},
+    digits = Parse {}
 
     skill small(n) {
-        out Number {
+        out ieee754.Number {
             whole = n
         }
     }
 
     skill floating(f) {
-        out Number {
+        out ieee754.Number {
             exact = no,
             wide = f
         }
@@ -80,22 +64,29 @@ Numbers = Box {
 
 
     skill is_nan(n) {
+        @ieee = floats.package
         (n.exact == yes) {
             out no
         }
         @f = n.wide
-        out (f.kind == float.Kind.NAN)
+        out (ieee.kind_of(f) == "nan")
     }
 
     skill nan() {
-        out floating(encoder.nan_of(kinds.double()))
+        @ieee = floats.package
+        @encoder = ieee.encoder
+        out floating(encoder.nan_of(ieee.double()))
     }
 
     skill infinite(negative) {
-        out floating(encoder.endless(kinds.double(), negative))
+        @ieee = floats.package
+        @encoder = ieee.encoder
+        out floating(encoder.endless(ieee.double(), negative))
     }
 
     skill decimal_value(text) {
+        @ieee = floats.package
+        @tens = ieee.tens
         @digits_only = (str.bytes(text) > 0)
         drum (str.bytes(text)) {
             @c = str.byte(text, beat)
@@ -106,17 +97,21 @@ Numbers = Box {
         ((digits_only == yes) ○ (str.bytes(text) < 16)) {
             out small(digits.parse_number(text))
         }
-        out floating(reading.decimal_of(kinds.double(), text))
+        out floating(tens.decimal_of(ieee.double(), text))
     }
 
     skill wide_of(a) {
+        @ieee = floats.package
+        @sums = ieee.sums
         (a.exact == yes) {
-            out math.integer(kinds.double(), a.whole)
+            out sums.integer(ieee.double(), a.whole)
         }
         out a.wide
     }
 
     skill literal(text) {
+        @ieee = floats.package
+        @tens = ieee.tens
         @hexed = ((str.starts_with(text, "0x") == yes) ○○ (str.starts_with(text, "0X") == yes))
         (hexed == yes) {
             out sixteen(str.slice(text, 2, str.bytes(text)))
@@ -129,10 +124,14 @@ Numbers = Box {
         ((dotless == yes) ○ (str.bytes(text) < 16)) {
             out small(digits.parse_number(text))
         }
-        out floating(reading.decimal_of(kinds.double(), text))
+        out floating(tens.decimal_of(ieee.double(), text))
     }
 
     skill sixteen(body) {
+        @integers = bigs.package
+        @longs = integers.math
+        @ieee = floats.package
+        @encoder = ieee.encoder
         (str.bytes(body) <= 13) {
             out small(digits.parse_hex(body))
         }
@@ -140,9 +139,9 @@ Numbers = Box {
         (str.bytes(body) % 2 == 1) {
             even = "0{body}"
         }
-        @buffer = code.decode(even)
-        @significand = sizes.bytes_number(buffer, 0, bytes.count(buffer), yes)
-        out floating(encoder.floated(kinds.double(), no, significand, 0))
+        @buffer = hexes.decode(even)
+        @significand = longs.bytes_number(buffer, 0, bytes.count(buffer), yes)
+        out floating(encoder.floated(ieee.double(), no, significand, 0))
     }
 
     skill octal_hex(text) {
@@ -172,23 +171,29 @@ Numbers = Box {
     }
 
     skill summed(a, b) {
+        @ieee = floats.package
+        @sums = ieee.sums
         ((a.exact == yes) ○ (b.exact == yes)) {
             @total = a.whole + b.whole
             (((total <= SAFE) ○ (total >= 0 - SAFE)) == yes) {
                 out small(total)
             }
         }
-        out floating(math.sum(wide_of(a), wide_of(b)))
+        out floating(sums.sum(wide_of(a), wide_of(b)))
     }
 
     skill subtracted(a, b) {
+        @ieee = floats.package
+        @sums = ieee.sums
         ((a.exact == yes) ○ (b.exact == yes)) {
             out summed(a, small(0 - b.whole))
         }
-        out floating(math.difference(wide_of(a), wide_of(b)))
+        out floating(sums.difference(wide_of(a), wide_of(b)))
     }
 
     skill multiplied(a, b) {
+        @ieee = floats.package
+        @sums = ieee.sums
         ((a.exact == yes) ○ (b.exact == yes)) {
             @fit = ((((a.whole < HALF) ○ (a.whole > 0 - HALF)) ○ (b.whole < HALF)) ○ (b.whole > 0 - HALF))
             @product = a.whole * b.whole
@@ -197,10 +202,12 @@ Numbers = Box {
                 out small(product)
             }
         }
-        out floating(math.product(wide_of(a), wide_of(b)))
+        out floating(sums.product(wide_of(a), wide_of(b)))
     }
 
     skill divided(a, b) {
+        @ieee = floats.package
+        @sums = ieee.sums
         ((a.exact == yes) ○ (b.exact == yes)) {
             ((b.whole == 0) == no) {
                 @signed_zero = ((a.whole == 0) ○ (b.whole < 0))
@@ -209,22 +216,27 @@ Numbers = Box {
                 }
             }
         }
-        out floating(math.ratio(wide_of(a), wide_of(b)))
+        out floating(sums.ratio(wide_of(a), wide_of(b)))
     }
 
     skill remaindered(a, b) {
+        @ieee = floats.package
+        @sums = ieee.sums
+        @encoder = ieee.encoder
         (((a.exact == yes) ○ ((b.exact == yes) ○ ((b.whole == 0) == no))) == no) {
-            out floating(math.modulo(wide_of(a), wide_of(b)))
+            out floating(sums.modulo(wide_of(a), wide_of(b)))
         }
         @rest = a.whole % b.whole
         ((rest == 0) ○ (a.whole < 0)) {
-            @zero = math.integer(kinds.double(), 0)
-            out floating(zero.negated())
+            @zero = sums.integer(ieee.double(), 0)
+            out floating(encoder.sign_flipped(zero))
         }
         out small(rest)
     }
 
     skill lesser(a, b) {
+        @ieee = floats.package
+        @order = ieee.order
         ((a.exact == yes) ○ (b.exact == yes)) {
             out (a.whole < b.whole)
         }
@@ -232,6 +244,8 @@ Numbers = Box {
     }
 
     skill same_value(a, b) {
+        @ieee = floats.package
+        @order = ieee.order
         ((a.exact == yes) ○ (b.exact == yes)) {
             out (a.whole == b.whole)
         }
@@ -239,18 +253,22 @@ Numbers = Box {
     }
 
     skill spelled(a) {
+        @ieee = floats.package
+        @tens = ieee.tens
         (a.exact == yes) {
             out "{a.whole}"
         }
-        out reading.number_text(a.wide)
+        out tens.number_text(a.wide)
     }
 
     skill opposite(a) {
+        @ieee = floats.package
+        @encoder = ieee.encoder
         ((a.exact == yes) ○ ((a.whole == 0) == no)) {
             out small(0 - a.whole)
         }
         @f = wide_of(a)
-        out floating(f.negated())
+        out floating(encoder.sign_flipped(f))
     }
 
     skill magnitude_value(digits_low_first) {
@@ -263,6 +281,9 @@ Numbers = Box {
     }
 
     skill unsigned32(a) {
+        @integers = bigs.package
+        @longs = integers.math
+        @ieee = floats.package
         (a.exact == yes) {
             @rest = a.whole % WRAP
             (rest < 0) {
@@ -271,7 +292,7 @@ Numbers = Box {
             out rest
         }
         @f = a.wide
-        ((f.kind == float.Kind.FINITE) == no) {
+        ((ieee.kind_of(f) == "finite") == no) {
             out 0
         }
         (f.exponent >= 32) {
@@ -279,13 +300,13 @@ Numbers = Box {
         }
         @bits = f.significand
         (f.exponent > 0) {
-            bits = sizes.shifted_bits(bits, f.exponent)
+            bits = longs.shifted_bits(bits, f.exponent)
         }
         (f.exponent < 0) {
-            @parts = sizes.cut_bits(bits, 0 - f.exponent)
+            @parts = longs.cut_bits(bits, 0 - f.exponent)
             bits = group.get(parts, 0)
         }
-        @low = group.get(sizes.cut_bits(bits, 32), 1)
+        @low = group.get(longs.cut_bits(bits, 32), 1)
         @value = magnitude_value(low)
         ((f.negative == yes) ○ (value > 0)) {
             out WRAP - value
@@ -295,6 +316,9 @@ Numbers = Box {
 
 
     skill integral(a) {
+        @integers = bigs.package
+        @longs = integers.math
+        @ieee = floats.package
         (a.exact == yes) {
             out a.whole
         }
@@ -302,22 +326,22 @@ Numbers = Box {
             out 0
         }
         @f = a.wide
-        (f.kind == float.Kind.ZERO) {
+        (ieee.kind_of(f) == "zero") {
             out 0
         }
         @limit = SAFE
         (f.negative == yes) {
             limit = 0 - SAFE
         }
-        ((f.kind == float.Kind.FINITE) == no) {
+        ((ieee.kind_of(f) == "finite") == no) {
             out limit
         }
         @bits = f.significand
         (f.exponent > 0) {
-            bits = sizes.shifted_bits(bits, f.exponent)
+            bits = longs.shifted_bits(bits, f.exponent)
         }
         (f.exponent < 0) {
-            @parts = sizes.cut_bits(bits, 0 - f.exponent)
+            @parts = longs.cut_bits(bits, 0 - f.exponent)
             bits = group.get(parts, 0)
         }
         (group.count(bits) > 53) {
