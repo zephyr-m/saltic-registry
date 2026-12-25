@@ -7,7 +7,8 @@
 -- может: отвечает NeedsCall, а что позвать — в полях callee_out,
 -- receiver_out, args_out (протокол «позови и верни», builtins).
 --
--- Functions { kinds, weaving, js, problem, callee_out, receiver_out, args_out, function_shape }
+-- Functions { kinds, weaving, js, problem, callee_out, receiver_out, args_out, function_shape,
+--     unbound_callee, unbound_args }
 --     function_founded(room, shape) -> Function.prototype (call, apply, bind,
 --         toString); native_made(room, name) -> родная функция (length —
 --         native_length); native_planted(room, holder, key, name) — она же неперечисляемым свойством; planted_each(room, holder, prefix, names) — по
@@ -17,6 +18,8 @@
 --     native_length(name) -> length родной функции (LENGTHS; нет строки — 0, §15)
 --     function_called(room, name, callee, receiver, args, shape) -> datum.Value или
 --         NeedsCall (позвать); TypeError (shape — Function.prototype)
+--     unbound(room, callee, args) -> yes у связанной (bind): цель и все аргументы —
+--         в unbound_callee, unbound_args (раскрывает и цепочку bind)
 -- LENGTHS — [имя, length] родных функций по ES5.1 §15 (число названных параметров)
 -- Внутри: callable(room, v) -> yes, если функция; list_of(room, v) ->
 --     аргументы из массива
@@ -81,11 +84,21 @@ LENGTHS = [
     ["String.prototype.replace", 2],
     ["String.prototype.match", 1],
     ["String.prototype.search", 1],
+    ["String.fromCodePoint", 1],
+    ["String.prototype.codePointAt", 1],
+    ["String.prototype.includes", 1],
+    ["String.prototype.startsWith", 1],
+    ["String.prototype.endsWith", 1],
+    ["String.prototype.repeat", 1],
     ["Number", 1],
     ["Number.prototype.toString", 1],
     ["Number.prototype.toFixed", 1],
     ["Number.prototype.toExponential", 1],
     ["Number.prototype.toPrecision", 1],
+    ["Number.isInteger", 1],
+    ["Number.isSafeInteger", 1],
+    ["Number.isFinite", 1],
+    ["Number.isNaN", 1],
     ["Boolean", 1],
     ["Math.abs", 1],
     ["Math.acos", 1],
@@ -104,6 +117,23 @@ LENGTHS = [
     ["Math.sin", 1],
     ["Math.sqrt", 1],
     ["Math.tan", 1],
+    ["Math.sign", 1],
+    ["Math.trunc", 1],
+    ["Math.cbrt", 1],
+    ["Math.log2", 1],
+    ["Math.log10", 1],
+    ["Math.log1p", 1],
+    ["Math.expm1", 1],
+    ["Math.hypot", 2],
+    ["Math.clz32", 1],
+    ["Math.imul", 2],
+    ["Math.fround", 1],
+    ["Math.sinh", 1],
+    ["Math.cosh", 1],
+    ["Math.tanh", 1],
+    ["Math.asinh", 1],
+    ["Math.acosh", 1],
+    ["Math.atanh", 1],
     ["JSON.parse", 2],
     ["JSON.stringify", 3],
     ["isNaN", 1],
@@ -142,6 +172,9 @@ LENGTHS = [
     ["Symbol.keyFor", 1],
     ["Symbol.prototype[Symbol.toPrimitive]", 1],
     ["Object.getOwnPropertySymbols", 1],
+    ["Object.assign", 2],
+    ["Object.is", 2],
+    ["Object.setPrototypeOf", 2],
     ["Error", 1],
     ["EvalError", 1],
     ["RangeError", 1],
@@ -159,7 +192,9 @@ Functions = Box {
     callee_out = datum.Value {},
     receiver_out = datum.Value {},
     args_out = [],
-    function_shape = -1
+    function_shape = -1,
+    unbound_callee = datum.Value {},
+    unbound_args = []
 
     skill native_made(room, name) {
         @made = room.created(function_shape)
@@ -312,6 +347,34 @@ Functions = Box {
         }
         problem = "нет родной функции {name}"
         out error.Unsupported
+    }
+
+    skill unbound(room, callee, args) {
+        @target = kinds.copied(callee)
+        @given = []
+        drum (args) {
+            given = group.add(given, kinds.copied(group.get(args, beat)))
+        }
+        @was = no
+        drum (group.count(room.rooms) + 1) {
+            (((target.kind == datum.Kind.OBJECT) ○ (room.native_of(target.handle) == "Function.bound")) == no) {
+                leave
+            }
+            @inner = room.slots_of(target.handle)
+            @front = []
+            drum (group.count(inner) - 2) {
+                front = group.add(front, kinds.copied(group.get(inner, beat + 2)))
+            }
+            drum (given) {
+                front = group.add(front, kinds.copied(group.get(given, beat)))
+            }
+            given = front
+            target = kinds.copied(group.get(inner, 0))
+            was = yes
+        }
+        unbound_callee = target
+        unbound_args = given
+        out was
     }
 
     skill native_length(name) {

@@ -7,24 +7,37 @@
 -- латиница, латиница-1, греческий, кириллица; ß → SS и прочие особые случаи
 -- Юникода — нет), trim (пробелы и концы строк ES5), replace со строкой-образцом
 -- и строкой-заменой ($$, $&, $`, $'); замена-функция — у string (зовёт
--- машина); match, search и replace / split с регуляркой — regexp.
+-- машина); match, search и replace / split с регуляркой — regexp. ES2015 (§21.1.3):
+-- codePointAt (пара суррогатов — один код), includes, startsWith, endsWith (искомое-
+-- регулярка — TypeError у string), repeat (вне 0…+∞ — RangeError; длиннее LONGEST —
+-- RangeError, как у V8); String.fromCodePoint — code_points.
 --
 -- StringMethods { kinds, weaving, js, problem }
---     method_spec(name) -> описание прохода: s, n, «-», «?» (функция — как
+--     method_spec(name) -> описание прохода: s, n, r, «-», «?» (функция — как
 --         есть), «+»
 --     method_run(room, name, receiver, args, shape) -> итог; Unsupported
 --         (shape — Array.prototype для split)
 --     replaced_text(s, at, match, replacement) -> строка с заменой по
 --         шаблону $
+--     code_points(args) -> строка из кодов (уже числа); RangeError — не целое, вне 0…10FFFF
 -- Внутри: text_at(args, n) -> строка аргумента; position_of(args, n) ->
 --     ToInteger аргумента; found_last(s, needle, from) -> индекс или -1;
---     case_unit(u, upper) -> код в другом регистре; case_mapped(s, upper)
+--     case_unit(u, upper) -> код в другом регистре; case_mapped(s, upper);
+--     searched(short, s, args) -> yes / no — includes, startsWith, endsWith;
+--     repeated(s, n) -> строка; RangeError
 
 use core.str
 use core.group
 use matter.datum
 use matter.strand
 use matter.numeric
+
+LEAD = 55296
+TRAIL = 56320
+LAST_TRAIL = 57343
+PLANE = 65536
+TOP = 1114111
+LONGEST = 536870888
 
 StringMethods = Box {
     kinds = datum.Values {},
@@ -51,6 +64,12 @@ StringMethods = Box {
         }
         (short == "split") {
             out "ssn"
+        }
+        (((short == "codePointAt") ○○ (short == "repeat")) == yes) {
+            out "sn"
+        }
+        (((short == "includes") ○○ (short == "startsWith")) ○○ (short == "endsWith")) {
+            out "srn"
         }
         (short == "replace") {
             out "ss?"
@@ -184,6 +203,92 @@ StringMethods = Box {
         }
     }
 
+    skill code_points(args) {
+        @units = []
+        drum (args) {
+            @n = kinds.as_number(group.get(args, beat))
+            @point = js.integral(n)
+            @whole = js.same_value(js.small(point), n)
+            ((((whole == yes) ○ (point >= 0)) ○ (point <= TOP)) == no) {
+                problem = "fromCodePoint: не код Юникода"
+                out error.RangeError
+            }
+            pick {
+                (point < PLANE) {
+                    units = group.add(units, point)
+                }
+                {
+                    @rest = point - PLANE
+                    units = group.add(units, LEAD + rest / 1024)
+                    units = group.add(units, TRAIL + rest % 1024)
+                }
+            }
+        }
+        out Strand {
+            units = units
+        }
+    }
+
+    skill searched(short, s, args) {
+        @size = weaving.extent(s)
+        @needle = text_at(args, 0)
+        @length = weaving.extent(needle)
+        @bound = kinds.argument_at(args, 1)
+        @at = position_of(args, 1)
+        (((short == "endsWith") ○ (bound.kind == datum.Kind.UNDEFINED)) == yes) {
+            at = size
+        }
+        (at < 0) {
+            at = 0
+        }
+        (at > size) {
+            at = size
+        }
+        (short == "includes") {
+            out (weaving.sought(s, needle, at) >= 0)
+        }
+        @start = at
+        (short == "endsWith") {
+            start = at - length
+        }
+        (((start < 0) ○○ (start + length > size)) == yes) {
+            out no
+        }
+        out weaving.alike(weaving.sliced(s, start, start + length), needle)
+    }
+
+    skill repeated(s, n) {
+        @endless = ((js.is_nan(n) == no) ○ (js.is_nan(js.subtracted(n, n)) == yes))
+        @count = js.integral(n)
+        (((count < 0) ○○ (endless == yes)) == yes) {
+            problem = "repeat: число повторов вне 0…+∞"
+            out error.RangeError
+        }
+        @size = weaving.extent(s)
+        (((count == 0) ○○ (size == 0)) == yes) {
+            out kinds.words_of(weaving.woven(""))
+        }
+        (count > LONGEST / size) {
+            problem = "repeat: строка длиннее предела"
+            out error.RangeError
+        }
+        @made = weaving.woven("")
+        @piece = s
+        drum (64) {
+            (count == 0) {
+                leave
+            }
+            (count % 2 == 1) {
+                made = weaving.concatenated(made, piece)
+            }
+            count = count / 2
+            (count > 0) {
+                piece = weaving.concatenated(piece, piece)
+            }
+        }
+        out kinds.words_of(made)
+    }
+
     skill method_run(room, name, receiver, args, shape) {
         @s = kinds.as_words(receiver)
         @size = weaving.extent(s)
@@ -201,6 +306,27 @@ StringMethods = Box {
                 out kinds.figure_of(js.nan())
             }
             out kinds.figure_of(js.small(weaving.unit_at(s, at)))
+        }
+        (short == "codePointAt") {
+            @at = position_of(args, 0)
+            (((at < 0) ○○ (at >= size)) == yes) {
+                out kinds.undefined_of()
+            }
+            @lead = weaving.unit_at(s, at)
+            @paired = ((((lead >= LEAD) ○ (lead < TRAIL)) ○ (at + 1 < size)) == yes)
+            (paired == yes) {
+                @trail = weaving.unit_at(s, at + 1)
+                (((trail >= TRAIL) ○ (trail <= LAST_TRAIL)) == yes) {
+                    out kinds.figure_of(js.small((lead - LEAD) * 1024 + (trail - TRAIL) + PLANE))
+                }
+            }
+            out kinds.figure_of(js.small(lead))
+        }
+        (((short == "includes") ○○ (short == "startsWith")) ○○ (short == "endsWith")) {
+            out kinds.truth_of(searched(short, s, args))
+        }
+        (short == "repeat") {
+            out repeated(s, kinds.as_number(kinds.argument_at(args, 0)))
         }
         (short == "concat") {
             @made = s

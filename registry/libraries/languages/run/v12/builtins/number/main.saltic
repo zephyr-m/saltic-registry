@@ -2,8 +2,10 @@
 -- (без аргумента — 0; объект превращает машина — протокол «позови и верни»,
 -- просьба "number"), new Number(v) — обёртка ([[Class]] Number, значение — во
 -- внутреннем слоте); MAX_VALUE, MIN_VALUE, NaN, NEGATIVE_INFINITY,
---     figure_founded(room, global, shape, functions) -> Number.prototype (и константы Number)
--- POSITIVE_INFINITY — только чтение, не перечисляются. Методы прототипа:
+-- POSITIVE_INFINITY, ES2015 (§20.1.2): EPSILON, MAX_SAFE_INTEGER,
+-- MIN_SAFE_INTEGER — только чтение, не перечисляются; isFinite, isInteger,
+-- isNaN, isSafeInteger — без ToNumber (не число — false); parseFloat и
+-- parseInt — те же функции, что глобальные (их садят раньше). Методы прототипа:
 -- toString (основание 2–36), toLocaleString (как toString), valueOf, toFixed
 -- (0–20), toExponential (0–20), toPrecision (1–21); вне пределов —
 -- RangeError, this не число и не обёртка числа — TypeError. Запись — у
@@ -11,13 +13,16 @@
 --
 -- FigureFrame { name, receiver, constructing }
 -- Figures { kinds, weaving, js, texts, problem, frames, kind_out, value_out }
+--     figure_founded(room, global, shape, functions) -> Number.prototype (и
+--         константы и функции Number; глобальные parseInt, parseFloat — уже есть)
 --     figure_called(room, name, receiver, args, constructing, shape) ->
 --         NeedsCall или итог; TypeError, RangeError (shape — Number.prototype)
 --     figure_resumed(room, got, shape) — дальше; frame_dropped()
 --     figure_wrapped(room, v, shape) -> номер обёртки числа v
 --     figure_constants(room, maker) — свойства Number
 -- Внутри: figure_run(room, name, receiver, given, constructing, shape);
---     this_figure(room, name, receiver) -> число this; TypeError
+--     this_figure(room, name, receiver) -> число this; TypeError;
+--     figure_judged(name, v) -> isFinite / isInteger / isNaN / isSafeInteger
 
 use core.str
 use core.group
@@ -25,6 +30,10 @@ use matter.datum
 use matter.strand
 use matter.numeric
 use builtins.number.number_text
+
+SAFE = 9007199254740992
+JUDGES = ["isFinite", "isInteger", "isNaN", "isSafeInteger"]
+SHARED = ["parseFloat", "parseInt"]
 
 FigureFrame = Box {
     name = "",
@@ -49,6 +58,11 @@ Figures = Box {
         @maker = functions.native_planted(room, global, "Number", "Number")
         functions.maker_linked(room, maker, made)
         figure_constants(room, maker)
+        functions.planted_each(room, maker, "Number.", JUDGES)
+        drum (SHARED) {
+            @key = weaving.woven(group.get(SHARED, beat))
+            room.put_hidden(maker, key, room.own(global, key))
+        }
         functions.planted_each(room, made, "Number.prototype.", ["toString", "toLocaleString", "valueOf", "toFixed", "toExponential", "toPrecision"])
         out made
     }
@@ -61,8 +75,9 @@ Figures = Box {
     }
 
     skill figure_constants(room, maker) {
-        @names = ["MAX_VALUE", "MIN_VALUE", "NaN", "NEGATIVE_INFINITY", "POSITIVE_INFINITY"]
-        @values = [js.decimal_value("1.7976931348623157e308"), js.decimal_value("5e-324"), js.nan(), js.infinite(yes), js.infinite(no)]
+        @names = ["MAX_VALUE", "MIN_VALUE", "NaN", "NEGATIVE_INFINITY", "POSITIVE_INFINITY", "EPSILON", "MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER"]
+        @epsilon = js.decimal_value("2.220446049250313e-16")
+        @values = [js.decimal_value("1.7976931348623157e308"), js.decimal_value("5e-324"), js.nan(), js.infinite(yes), js.infinite(no), epsilon, js.small(SAFE - 1), js.small(1 - SAFE)]
         drum (names) {
             @key = weaving.woven(group.get(names, beat))
             room.put(maker, key, kinds.figure_of(group.get(values, beat)))
@@ -83,8 +98,34 @@ Figures = Box {
         out error.TypeError
     }
 
+    skill figure_judged(name, v) {
+        ((v.kind == datum.Kind.NUMBER) == no) {
+            out kinds.truth_of(no)
+        }
+        @n = v.figure
+        (name == "Number.isNaN") {
+            out kinds.truth_of(js.is_nan(n))
+        }
+        @finite = (js.is_nan(js.subtracted(n, n)) == no)
+        (name == "Number.isFinite") {
+            out kinds.truth_of(finite)
+        }
+        @rest = js.remaindered(n, js.small(1))
+        @zero = js.small(0)
+        @integer = ((finite == yes) ○ (js.same_value(rest, zero) == yes))
+        (name == "Number.isInteger") {
+            out kinds.truth_of(integer)
+        }
+        @inside = ((js.lesser(n, js.small(SAFE)) == yes) ○ (js.lesser(js.small(0 - SAFE), n) == yes))
+        @safe = ((integer == yes) ○ (inside == yes))
+        out kinds.truth_of(safe)
+    }
+
     skill figure_called(room, name, receiver, args, constructing, shape) {
         @given = kinds.argument_at(args, 0)
+        (str.starts_with(name, "Number.is") == yes) {
+            out figure_judged(name, given)
+        }
         (((name == "Number") ○ (group.count(args) == 0)) == yes) {
             given = kinds.figure_of(js.small(0))
         }

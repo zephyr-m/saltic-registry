@@ -1,8 +1,7 @@
 -- heap — комната объектов JavaScript на один запуск (идеальная память Saltic,
 -- «арена на запуск», решение автора 05.12.2026): объект — номер в комнате
--- (datum.Value с handle), хозяин один — комната. Свойства — по порядку
--- добавления (for-in), поиск — словарь, значение — копией; прототип — номер
--- или -1 (§8.6.2). Массив (§15.4.5.1): индекс растит length, length режет.
+-- (datum.Value с handle), хозяин один — комната. Свойства — по добавлению, поиск — словарь,
+-- копия; прототип — номер или -1 (§8.6.2); массив (§15.4.5.1): индекс растит length, length режет.
 --
 -- Room { prototype, callable, closure, builtin, keys, cells, places, alive,
 --     hidden, accessors, getters, setters, locked, fixed, bound, slots, engine,
@@ -21,13 +20,13 @@
 --     accessor_put(h, key, which, maker) — "get" или "set"; is_accessor,
 --     getter_of, setter_of, writable, configurable, enumerable(h, key);
 --     marked(h, key, shown, open, loose) — признаки; erased(h, key) -> yes / no
---     (delete; не configurable — no); own_keys / shown_keys(h) (shown — перечисляемые строки, без символов); prototype_of;
+--     (delete; не configurable — no); own_keys / shown_keys(h) — индексы по возрастанию,
+--     строки, символы (§9.1.12; shown — перечисляемые строки); prototype_of / prototype_set;
 --     extensible(h) -> yes / no; closed_off(h) — [[Extensible]] = false (preventExtensions);
 --     made_callable / callable_of / closure_of; made_native / native_of;
 --     bound_made(h, target) / bound_of(h) — окружение with; slots_put(h, values)
 --     / slots_of(h) — внутренние слоты (не свойства, JS их не видит);
---     engine_has / get / put(h, key…) — служебные имена движка в слотах
---     окружения (engine — «имя → слот»)
+--     engine_has / get / put(h, key…) — служебные имена движка в слотах окружения («имя → слот»)
 -- Внутри: spot(h, key) -> место или -1 (ключ — strand.keyed); array_index(key)
 --     -> индекс массива или -1; array_length(h); length_set(h, v); MAX_INDEX
 
@@ -78,6 +77,12 @@ Heap = Box {
     skill prototype_of(h) {
         @room = group.get(rooms, h)
         out room.prototype
+    }
+
+    skill prototype_set(h, parent) {
+        @room = group.get(rooms, h)
+        room.prototype = parent
+        out none
     }
 
     skill made_callable(h, body, closure_scope) {
@@ -342,16 +347,53 @@ Heap = Box {
 
     skill own_keys(h) {
         @room = group.get(rooms, h)
-        @made = []
+        @indices = []
+        @numbers = []
+        @names = []
+        @symbols = []
         drum (room.keys) {
             (group.get(room.alive, beat) == yes) {
                 @key = group.get(room.keys, beat)
-                made = group.add(made, Strand {
+                @copy = Strand {
                     units = key.units
-                })
+                }
+                @index = array_index(key)
+                pick {
+                    (index >= 0) {
+                        @size = group.count(numbers)
+                        @at = size
+                        drum (size) {
+                            (at == 0) {
+                                leave
+                            }
+                            (group.get(numbers, at - 1) < index) {
+                                leave
+                            }
+                            at = at - 1
+                        }
+                        pick {
+                            (at == size) {
+                                indices = group.add(indices, copy)
+                                numbers = group.add(numbers, index)
+                            }
+                            {
+                                @tail = group.slice(indices, at, size)
+                                indices = group.concat(group.add(group.slice(indices, 0, at), copy), tail)
+                                @rest = group.slice(numbers, at, size)
+                                numbers = group.concat(group.add(group.slice(numbers, 0, at), index), rest)
+                            }
+                        }
+                    }
+                    (kinds.keyed_symbol(key) == yes) {
+                        symbols = group.add(symbols, copy)
+                    }
+                    {
+                        names = group.add(names, copy)
+                    }
+                }
             }
         }
-        out made
+        out group.concat(group.concat(indices, names), symbols)
     }
 
     skill put_hidden(h, key, v) {
@@ -450,12 +492,11 @@ Heap = Box {
     }
 
     skill shown_keys(h) {
-        @room = group.get(rooms, h)
+        @keys = own_keys(h)
         @made = []
-        drum (room.keys) {
-            @key = group.get(room.keys, beat)
-            @shown = ((group.get(room.alive, beat) == yes) ○ (group.get(room.hidden, beat) == no))
-            (((shown == yes) ○ (kinds.keyed_symbol(key) == no)) == yes) {
+        drum (keys) {
+            @key = group.get(keys, beat)
+            (((enumerable(h, key) == yes) ○ (kinds.keyed_symbol(key) == no)) == yes) {
                 made = group.add(made, Strand {
                     units = key.units
                 })

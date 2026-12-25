@@ -1,7 +1,7 @@
 -- builtins — встроенные объекты V12 (шаг 10; решение автора 05.12.2026: только
 -- на Saltic, без JS внутри движка). Родная функция — объект комнаты с
 -- callable = -2 и именем в Room.builtin; это имя ведёт к модулю. fundamental (ECMA-262 §19,
--- Fundamental Objects): object — Object, errors — ошибки как объекты JS, function —
+-- Fundamental Objects): object (+ assign) — Object, errors — ошибки как объекты JS, function —
 -- Function.prototype и посадка родных функций, symbol — Symbol (ES2015); array (+ arraylike, array_walks, array_sort,
 -- spanning, iterators — итераторы массива и %IteratorPrototype%, ES2015) — Array, string
 -- (+ string_methods, uri, regexp, string_iterator) — String, URI, RegExp, number (+ boolean,
@@ -34,6 +34,7 @@ use matter.datum
 use matter.strand
 use matter.numeric
 use builtins.fundamental.object
+use builtins.fundamental.object.assign
 use builtins.fundamental.errors
 use builtins.fundamental.function
 use builtins.array
@@ -71,6 +72,7 @@ Builtins = Box {
     problem = "",
     shape = -1,
     objects = object.Objects {},
+    merges = assign.Assigns {},
     failures = Errors {},
     functions = function.Functions {},
     arrays = array.Arrays {},
@@ -119,11 +121,11 @@ Builtins = Box {
         objects.object_founded(room, global, shape, functions)
         array_shape = arrays.array_founded(room, global, shape, functions)
         string_shape = strings.string_founded(room, global, shape, functions, array_shape)
+        functions.planted_each(room, global, "", globals.NAMES)
         number_shape = figures.figure_founded(room, global, shape, functions)
         boolean_shape = truths.truth_founded(room, global, shape, functions)
         maths.math_founded(room, global, shape, functions)
         jsons.json_founded(room, global, shape, functions)
-        functions.planted_each(room, global, "", globals.NAMES)
         functions.planted_each(room, global, "", uri.NAMES)
         date_shape = calendars.date_founded(room, global, shape, functions)
         regexps.regexp_founded(room, global, shape, functions, array_shape)
@@ -344,10 +346,16 @@ Builtins = Box {
             }
             out made
         }
-        @boxing = group.contains(["Object.getPrototypeOf", "Object.keys", "Object.getOwnPropertyNames", "Object.getOwnPropertySymbols", "Object.getOwnPropertyDescriptor"], name)
+        @boxing = group.contains(["Object.assign", "Object.getPrototypeOf", "Object.keys", "Object.getOwnPropertyNames", "Object.getOwnPropertySymbols", "Object.getOwnPropertyDescriptor"], name)
         @given = object_boxed(room, first)
         (((boxing == yes) ○ (given.kind == datum.Kind.OBJECT)) == yes) {
             args = group.replaced(args, 0, given)
+        }
+        (name == "Object.assign") {
+            @merged = merges.assign_called(room, args) rescue |err| {
+                out deferred(err, "assign", merges)
+            }
+            out merged
         }
         (str.starts_with(name, "Object") == yes) {
             @made = objects.object_called(room, name, receiver, args, shape, array_shape) rescue |err| {
@@ -362,30 +370,13 @@ Builtins = Box {
 
 
     skill unbind(room, callee, args) {
-        @target = kinds.copied(callee)
-        @given = []
-        drum (args) {
-            given = group.add(given, kinds.copied(group.get(args, beat)))
+        @was = functions.unbound(room, callee, args)
+        unbound_callee = kinds.copied(functions.unbound_callee)
+        @given = functions.unbound_args
+        unbound_args = []
+        drum (given) {
+            unbound_args = group.add(unbound_args, kinds.copied(group.get(given, beat)))
         }
-        @was = no
-        drum (group.count(room.rooms) + 1) {
-            (((target.kind == datum.Kind.OBJECT) ○ (room.native_of(target.handle) == "Function.bound")) == no) {
-                leave
-            }
-            @inner = room.slots_of(target.handle)
-            @front = []
-            drum (group.count(inner) - 2) {
-                front = group.add(front, kinds.copied(group.get(inner, beat + 2)))
-            }
-            drum (given) {
-                front = group.add(front, kinds.copied(group.get(given, beat)))
-            }
-            given = front
-            target = kinds.copied(group.get(inner, 0))
-            was = yes
-        }
-        unbound_callee = target
-        unbound_args = given
         out was
     }
     skill native_depth() {
@@ -493,6 +484,12 @@ Builtins = Box {
             }
             out answered(made)
         }
+        (kind == "assign") {
+            @merged = merges.assign_resumed(room, got) rescue |err| {
+                out pending_kept(err, merges)
+            }
+            out answered(merged)
+        }
         waiting = group.slice(waiting, 0, group.count(waiting) - 1)
         answer = kinds.copied(got)
         out none
@@ -518,6 +515,7 @@ Builtins = Box {
             dropped_at(kind, "regexp", regexps)
             dropped_at(kind, "uri", addresses)
             dropped_at(kind, "number", figures)
+            dropped_at(kind, "assign", merges)
             waiting = group.slice(waiting, 0, group.count(waiting) - 1)
         }
         out none

@@ -7,17 +7,23 @@
 -- (просьба "number", кадр MathFrame ждёт ответа). pow — как ES, не как IEEE:
 -- y = NaN — NaN, |x| = 1 и y = ±∞ — NaN. round — floor(x + 0.5) точно, без
 -- двойного округления; от −0.5 до −0 — −0. random — 52 случайных бита ядра ОС.
+-- ES2015 (§20.2.2): sign, trunc, cbrt, log2, log10, log1p, expm1, sinh, cosh,
+-- tanh, asinh, acosh, atanh — точно округлённо (ieee754); fround — к float32 и
+-- обратно; clz32, imul — по ToUint32; hypot — ±∞ сильнее NaN, больше двух
+-- аргументов — попарно (округление на каждом шаге, как у V8 — не точно).
 --
 -- MathFrame { name, given, at } — функция, аргументы, кого ждём
 -- Maths { kinds, js, sizes, exact, whole, growth, powers, angles, order,
---     encoder, frames, value_out } — значения, числа V12, ieee754 (формат,
---     действия, целая часть, exp/log, pow, тригонометрия, сравнения, биты)
+--     encoder, curves, roots, frames, value_out } — значения, числа V12, ieee754
+--     (формат, действия, целая часть, exp/log, pow, тригонометрия, сравнения,
+--     биты, гиперболические, корни)
 --     math_constants(room, holder) — константы Math
 --     math_called(room, name, args) -> итог или NeedsCall (объект — в value_out)
 --     math_resumed(room, got) -> дальше с числом got; frame_dropped()
 --     math_founded(room, global, shape, functions) -> объект Math (константы и функции)
 -- Внутри: math_run(name, numbers) -> datum.Value; rounded_js(f) — round по ES;
---     extreme(numbers, most) — max / min; random_value()
+--     extreme(numbers, most) — max / min; random_value(); bits_run(short, first,
+--     second) — clz32, imul, sign; hypot_of(numbers); single_rounded(f) — fround
 
 use core.str
 use core.group
@@ -32,11 +38,17 @@ use tarantul.ieee754.arithmetic.whole
 use tarantul.ieee754.elementary
 use tarantul.ieee754.elementary.power
 use tarantul.ieee754.elementary.trigonometry
+use tarantul.ieee754.elementary.hyperbolic
+use tarantul.ieee754.elementary.roots
 use tarantul.ieee754.comparison
 use tarantul.ieee754.coder
 use matter.strand
 
 UNIT = 4503599627370496
+WRAP = 4294967296
+HALF_WRAP = 2147483648
+SIXTEEN = 65536
+FUNCTIONS = ["abs", "acos", "asin", "atan", "atan2", "ceil", "cos", "exp", "floor", "log", "max", "min", "pow", "random", "round", "sin", "sqrt", "tan", "sign", "trunc", "cbrt", "log2", "log10", "log1p", "expm1", "hypot", "clz32", "imul", "fround", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh"]
 
 MathFrame = Box {
     name = "",
@@ -56,6 +68,8 @@ Maths = Box {
     angles = Trigonometry {},
     order = Comparison {},
     encoder = Coder {},
+    curves = Hyperbolic {},
+    roots = Roots {},
     frames = [],
     value_out = datum.Value {}
 
@@ -64,7 +78,7 @@ Maths = Box {
         room.class_set(made, "Math")
         room.put_hidden(global, weaving.woven("Math"), kinds.handle_of(made))
         math_constants(room, made)
-        functions.planted_each(room, made, "Math.", ["abs", "acos", "asin", "atan", "atan2", "ceil", "cos", "exp", "floor", "log", "max", "min", "pow", "random", "round", "sin", "sqrt", "tan"])
+        functions.planted_each(room, made, "Math.", FUNCTIONS)
         out made
     }
 
@@ -161,14 +175,64 @@ Maths = Box {
         (short == "atan2") {
             out kinds.figure_of(js.floating(angles.arctangent_of(js.wide_of(first), js.wide_of(second))))
         }
-        (((short == "abs") ○ (first.exact == yes)) == yes) {
-            out kinds.figure_of(js.small(num_abs(first.whole)))
+        (short == "hypot") {
+            out kinds.figure_of(hypot_of(numbers))
         }
-        ((((short == "floor") ○○ (short == "ceil")) ○○ (short == "round")) ○ (first.exact == yes)) {
+        (((short == "clz32") ○○ (short == "imul")) ○○ (short == "sign")) {
+            out kinds.figure_of(bits_run(short, first, second))
+        }
+        (((short == "abs") ○ (first.exact == yes)) == yes) {
+            @size = first.whole
+            (size < 0) {
+                size = 0 - size
+            }
+            out kinds.figure_of(js.small(size))
+        }
+        @integral = (((short == "floor") ○○ (short == "ceil")) ○○ ((short == "round") ○○ (short == "trunc")))
+        (((integral == yes) ○ (first.exact == yes)) == yes) {
             out kinds.figure_of(js.small(first.whole))
         }
         @f = js.wide_of(first)
         pick {
+            (short == "trunc") {
+                f = whole.truncated(f)
+            }
+            (short == "cbrt") {
+                f = roots.cube_root(f)
+            }
+            (short == "log2") {
+                f = growth.binary_logarithm(f)
+            }
+            (short == "log10") {
+                f = growth.decimal_logarithm(f)
+            }
+            (short == "log1p") {
+                f = growth.logarithm_one_plus(f)
+            }
+            (short == "expm1") {
+                f = growth.exponential_minus_one(f)
+            }
+            (short == "fround") {
+                f = single_rounded(f)
+            }
+            (short == "sinh") {
+                f = curves.hyperbolic_sine(f)
+            }
+            (short == "cosh") {
+                f = curves.hyperbolic_cosine(f)
+            }
+            (short == "tanh") {
+                f = curves.hyperbolic_tangent(f)
+            }
+            (short == "asinh") {
+                f = curves.area_sine(f)
+            }
+            (short == "acosh") {
+                f = curves.area_cosine(f)
+            }
+            (short == "atanh") {
+                f = curves.area_tangent(f)
+            }
             (short == "abs") {
                 (f.negative == yes) {
                     f = f.negated()
@@ -214,11 +278,69 @@ Maths = Box {
         out kinds.figure_of(js.floating(f))
     }
 
-    skill num_abs(n) {
-        (n < 0) {
-            out 0 - n
+    skill bits_run(short, first, second) {
+        (short == "sign") {
+            @zero = js.small(0)
+            @nothing = ((js.is_nan(first) == yes) ○○ (js.same_value(first, zero) == yes))
+            (nothing == yes) {
+                out first
+            }
+            (js.lesser(first, zero) == yes) {
+                out js.small(-1)
+            }
+            out js.small(1)
         }
-        out n
+        @a = js.unsigned32(first)
+        (short == "clz32") {
+            @count = 32
+            drum (32) {
+                (a > 0) {
+                    a = a / 2
+                    count = count - 1
+                }
+            }
+            out js.small(count)
+        }
+        @b = js.unsigned32(second)
+        @low = (a * (b % SIXTEEN)) % WRAP
+        @high = ((a * (b / SIXTEEN)) % SIXTEEN) * SIXTEEN
+        @product = (low + high) % WRAP
+        (product >= HALF_WRAP) {
+            product = product - WRAP
+        }
+        out js.small(product)
+    }
+
+    skill hypot_of(numbers) {
+        @endless = no
+        drum (numbers) {
+            @w = js.wide_of(group.get(numbers, beat))
+            (w.kind == float.Kind.INFINITE) {
+                endless = yes
+            }
+        }
+        (endless == yes) {
+            out js.infinite(no)
+        }
+        @made = exact.integer(sizes.double(), 0)
+        drum (numbers) {
+            made = roots.hypotenuse(made, js.wide_of(group.get(numbers, beat)))
+        }
+        out js.floating(made)
+    }
+
+    skill single_rounded(f) {
+        ((f.kind == float.Kind.FINITE) == no) {
+            out f
+        }
+        @narrow = encoder.floated(sizes.single(), f.negative, f.significand, f.exponent)
+        (narrow.kind == float.Kind.FINITE) {
+            out encoder.floated(f.layout, narrow.negative, narrow.significand, narrow.exponent)
+        }
+        (narrow.kind == float.Kind.INFINITE) {
+            out encoder.endless(f.layout, f.negative)
+        }
+        out encoder.zero_of(f.layout, f.negative)
     }
 
     skill rounded_js(f) {
