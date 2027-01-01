@@ -1,0 +1,195 @@
+-- evdev — геймпад в Linux: сам замечает подключение и отключение, читает кнопки, стики и
+-- курки из узла ядра /dev/input/eventN (закон 0017 «геймпад», §3 и G-31 «адаптер evdev»).
+-- Не ждёт и не держит программу: она зовёт pad_polled в своём кадре.
+--
+-- Evdev { attached, name, trouble, pad } — attached — геймпад подключён; name — имя от ядра;
+--     trouble — почему подключённый геймпад не читается ("" — всё хорошо): нет прав на узел,
+--     отказ ядра; попытка повторяется каждые LOOK мс (сразу после подключения прав ещё
+--     может не быть: их выдаёт udev); pad — что зажато (evdev/presses: pad_pressed, stick_at, trigger_at)
+--     pad_polled(now) -> yes, если что-то изменилось (подключение, отключение, кнопка,
+--         ось, trouble); now — core.time.now(). Ошибок не бросает: причина — в trouble
+--     pad_dropped() — отпустить геймпад и закрыть узел
+-- Берётся первый геймпад списка; второй — когда первый отключат.
+-- Внутри: pads_sought() — найти и открыть; pad_opened(found) — узел, пределы осей, что уже
+--     зажато; pad_synced() — всё состояние заново (EVIOCGABS, EVIOCGKEY): при открытии и
+--     когда ядро потеряло события (SYN_DROPPED); pad_read() — события, что уже пришли
+-- list_path, folder — список ядра и папка узлов (проверка ставит свои); EVENT_BYTES — struct input_event (64 бита): время 16,
+--     тип 2, код 2, значение 4; BATCH — событий за чтение; ROUNDS — чтений за кадр, не больше
+-- EVIOCGABS + ось, EVIOCGKEY — номера ioctl (linux/input.h); KEY_BYTES — маска кнопок
+
+use io.file
+use core.bytes
+use core.group
+use core.num
+use core.time
+use core.device
+use core.descriptor
+use listing
+use presses
+use adapter.ioctl
+
+LOOK = 500
+EVENT_BYTES = 24
+BATCH = 64
+ROUNDS = 8
+EV_SYN = 0
+SYN_DROPPED = 3
+EVIOCGABS = 2149074240
+EVIOCGKEY = 2153792792
+KEY_BYTES = 96
+WORD = 4294967296
+HALF = 2147483648
+
+Evdev = Box {
+    attached = no,
+    name = "",
+    trouble = "",
+    pad = Presses {},
+    list_path = "/proc/bus/input/devices",
+    folder = "/dev/input",
+    fd = -1,
+    axes = "",
+    page = -1,
+    args = 0,
+    looked = -1,
+    listing_ops = Listing {},
+    args_ops = ioctl.Args {}
+
+    skill pad_polled(now) {
+        (attached == yes) {
+            out pad_read()
+        }
+        @passed = (now - looked + time.DAY_MILLISECONDS) % time.DAY_MILLISECONDS
+        ((looked >= 0) ○ (passed < LOOK)) {
+            out no
+        }
+        looked = now
+        @before = trouble
+        pads_sought()
+        out ((attached == yes) ○○ ((trouble == before) == no))
+    }
+
+    skill pads_sought() {
+        trouble = ""
+        @text = file.read(list_path) rescue |err| {
+            trouble = "список устройств {list_path} не читается: {err}"
+            ""
+        }
+        @pads = listing_ops.pads_found(text)
+        (group.count(pads) == 0) {
+            out none
+        }
+        @found = group.get(pads, 0)
+        pad_opened(found) rescue |err| {
+            pad_dropped()
+            trouble = "геймпад «{found.name}» есть, но {folder}/{found.event} не читается: {err}"
+            none
+        }
+        out none
+    }
+
+    skill pad_opened(found) {
+        (page < 0) {
+            @fresh = args_ops.args_page("evdev")
+            page = fresh.fd
+            args = fresh.at
+        }
+        fd = device.open("{folder}/{found.event}")
+        pad.pad_laid(found.vendor, found.axes)
+        axes = found.axes
+        pad_synced()
+        name = found.name
+        attached = yes
+        out none
+    }
+
+    skill pad_synced() {
+        pad.held = []
+        drum (presses.AXES) {
+            @code = group.get(presses.AXES, beat)
+            (listing_ops.mask_has(axes, code) == yes) {
+                device.control(fd, EVIOCGABS + code, args)
+                pad.axis_ranged(code, value_signed(args_ops.args_take32(args, 4)), value_signed(args_ops.args_take32(args, 8)))
+                pad.pad_event(presses.EV_ABS, code, value_signed(args_ops.args_take32(args, 0)))
+            }
+        }
+        args_ops.args_clean(args, 0, KEY_BYTES)
+        device.control(fd, EVIOCGKEY, args)
+        drum (presses.CODES) {
+            @code = group.get(presses.CODES, beat)
+            (num.bit(args_ops.args_take32(args, code / 32 * 4), code % 32) == yes) {
+                pad.pad_event(presses.EV_KEY, code, 1)
+            }
+        }
+        out none
+    }
+
+    skill pad_read() {
+        @moved = no
+        @going = yes
+        drum (ROUNDS) {
+            (going == yes) {
+                @data = bytes.new(EVENT_BYTES * BATCH)
+                @got = events_got(data) rescue |err| { -1 }
+                (got < 0) {
+                    pad_dropped()
+                    out yes
+                }
+                (got < EVENT_BYTES * BATCH) {
+                    going = no
+                }
+                (got > 0) {
+                    moved = yes
+                    events_put(data, got / EVENT_BYTES) rescue |err| {
+                        pad_dropped()
+                        out yes
+                    }
+                }
+            }
+        }
+        out moved
+    }
+
+    skill events_got(data) {
+        (descriptor.poll(fd, 0) == no) {
+            out 0
+        }
+        out descriptor.read(fd, data)
+    }
+
+    skill events_put(data, count) {
+        @lost = no
+        drum (count) {
+            @at = beat * EVENT_BYTES + 16
+            @kind = bytes.get(data, at) + bytes.get(data, at + 1) * 256
+            @code = bytes.get(data, at + 2) + bytes.get(data, at + 3) * 256
+            @value = bytes.get(data, at + 4) + bytes.get(data, at + 5) * 256 + bytes.get(data, at + 6) * 65536 + bytes.get(data, at + 7) * 16777216
+            pad.pad_event(kind, code, value_signed(value))
+            ((kind == EV_SYN) ○ (code == SYN_DROPPED)) {
+                lost = yes
+            }
+        }
+        (lost == yes) {
+            pad_synced()
+        }
+        out none
+    }
+
+    skill value_signed(value) {
+        (value >= HALF) {
+            out value - WORD
+        }
+        out value
+    }
+
+    skill pad_dropped() {
+        (fd >= 0) {
+            descriptor.close(fd)
+        }
+        fd = -1
+        attached = no
+        name = ""
+        pad.pad_laid(0, "")
+        out none
+    }
+}
