@@ -1,6 +1,9 @@
 -- flow — раскладка дерева JTML (ребёнок jtml, 29.11.2026: jtml перерос 512 строк).
 -- Flow — хозяин: layers_layout — слои поверх друг друга; children_layout(node, x, y,
 --     width, height) — дети узла по оси row/column с gap, padding и align;
+--     layout_slotted(node, x, y, width, height, order) — цель узла; layout_targeted(layout, slot) — раскладка с ещё
+--     одной целью; layout_ordered(layout) — со следующей очередью
+--     рисования (order): её узел с id берёт до своих детей, поэтому дети и слои позже — выше
 --     layout_node — один узел и его дети; mount(screen, root) -> Runtime с раскладкой
 --     и слотами полей и ползунков. В jtml — переходники mount и children_layout.
 --     Окно прокрутки (scroll, atom): дети — во всю ширину/высоту содержимого
@@ -76,7 +79,8 @@ Flow = Box {
                     x = left,
                     y = top,
                     width = right - left,
-                    height = bottom - top
+                    height = bottom - top,
+                    order = slot.order
                 })
             }
         }
@@ -239,21 +243,42 @@ Flow = Box {
         out items
     }
 
+    skill layout_slotted(node, x, y, width, height, order) {
+        out jtml.TargetSlot {
+            id = node.id,
+            x = x,
+            y = y,
+            width = width,
+            height = height,
+            order = order
+        }
+    }
+
+    skill layout_targeted(layout, slot) {
+        out jtml.LayoutState {
+            fields = layout.fields,
+            sliders = layout.sliders,
+            targets = group.add(layout.targets, slot),
+            order = layout.order
+        }
+    }
+
+    skill layout_ordered(layout) {
+        out jtml.LayoutState {
+            fields = layout.fields,
+            sliders = layout.sliders,
+            targets = layout.targets,
+            order = layout.order + 1
+        }
+    }
+
     skill layout_node(node, x, y, width, height, layout) {
         pick {
             (node.kind == atom.Kind.TEXT) {
                 (str.bytes(node.id) > 0) {
-                    out jtml.LayoutState {
-                        fields = layout.fields,
-                        sliders = layout.sliders,
-                        targets = group.add(layout.targets, jtml.TargetSlot {
-                            id = node.id,
-                            x = x,
-                            y = y - 6,
-                            width = width,
-                            height = height + 12
-                        })
-                    }
+                    @turn = layout_ordered(layout)
+                    @slot = layout_slotted(node, x, y - 6, width, height + 12, turn.order)
+                    out layout_targeted(turn, slot)
                 }
                 out layout
             }
@@ -271,7 +296,8 @@ Flow = Box {
                         field = field_state
                     }),
                     sliders = layout.sliders,
-                    targets = layout.targets
+                    targets = layout.targets,
+                    order = layout.order
                 }
             }
             (node.kind == atom.Kind.SLIDER) {
@@ -287,12 +313,17 @@ Flow = Box {
                 out jtml.LayoutState {
                     fields = layout.fields,
                     sliders = group.add(layout.sliders, slot),
-                    targets = layout.targets
+                    targets = layout.targets,
+                    order = layout.order
                 }
             }
         }
         (atom_ops.atom_holds(node) == yes) {
             @next = layout
+            (str.bytes(node.id) > 0) {
+                next = layout_ordered(layout)
+            }
+            @order = next.order
             @before = group.count(layout.targets)
             @placements = children_layout(node, x, y, width, height)
             @index = 0
@@ -316,17 +347,8 @@ Flow = Box {
                 next.targets = boxed(next.targets, before, x, y, width, height)
             }
             (str.bytes(node.id) > 0) {
-                out jtml.LayoutState {
-                    fields = next.fields,
-                    sliders = next.sliders,
-                    targets = group.add(next.targets, jtml.TargetSlot {
-                        id = node.id,
-                        x = x,
-                        y = y,
-                        width = width,
-                        height = height
-                    })
-                }
+                @slot = layout_slotted(node, x, y, width, height, order)
+                out layout_targeted(next, slot)
             }
             out next
         }
