@@ -1,15 +1,15 @@
 -- flow — раскладка дерева JTML (ребёнок jtml, 29.11.2026: jtml перерос 512 строк).
 -- Flow — хозяин: layers_layout — слои поверх друг друга; children_layout(node, x, y,
 --     width, height) — дети узла по оси row/column с gap, padding и align;
---     layout_slotted(node, x, y, width, height, order) — цель узла; layout_targeted(layout, slot) — раскладка с ещё
---     одной целью; layout_ordered(layout) — со следующей очередью
---     рисования (order): её узел с id берёт до своих детей, поэтому дети и слои позже — выше
 --     layout_node — один узел и его дети; mount(screen, root) -> Runtime с раскладкой
 --     и слотами полей и ползунков. В jtml — переходники mount и children_layout.
 --     Окно прокрутки (scroll, atom): дети — во всю ширину/высоту содержимого
---     (measure.natural_*), сдвинуты на offset (reined — от 0 до лишнего), их цели
---     срезаны краями окна (boxed) — только если дети дали новые цели: иначе next —
+--     (measure.natural_*), сдвинуты на offset (slots.reined), их цели
+--     срезаны краями окна (slots.boxed) — только если дети дали новые цели: иначе next —
 --     раскладка вызывающего (параметр), её не трогать (OwnerTaken, 03.12.2026)
+--     Цели узлов, их очередь и окна прокрутки ведёт flow/slots
+--     Узел из памяти (settled): места детей считаются один раз на размер — laid = [[ширина, высота],
+--     места от угла узла], дальше только сдвиг (children_placed — счёт, seated — дети в том же порядке)
 --     Полоска-доля (share / whole, 04.12.2026): в ряду — свободное место × share /
 --     whole (не длиннее места), в «fixed» не идёт; shared(node, child) -> yes, если
 --     ребёнок — доля; portion(room, child) -> её длина
@@ -21,12 +21,14 @@ use registry.libraries.graphics.draw.uiengine.jtml
 use registry.libraries.graphics.draw.uiengine.jtml.atom
 use registry.libraries.graphics.draw.uiengine.jtml.slider
 use registry.libraries.graphics.draw.uiengine.jtml.measure
+use registry.libraries.graphics.draw.uiengine.jtml.flow.slots
 
 Flow = Box {
     measure_ops = Measure {},
     text_field_ops = text_field.TextFieldKit {},
     atom_ops = Atom {},
-    slider_ops = Slider {}
+    slider_ops = Slider {},
+    slots_ops = Slots {}
 
     skill layers_layout(node, x, y, width, height) {
         @items = []
@@ -43,50 +45,6 @@ Flow = Box {
         out items
     }
 
-    skill reined(value, most) {
-        (value > most) {
-            out most
-        }
-        (value < 0) {
-            out 0
-        }
-        out value
-    }
-
-    skill boxed(targets, from, x, y, width, height) {
-        @kept = group.slice(targets, 0, from)
-        drum (group.count(targets) - from) {
-            @slot = group.get(targets, from + beat)
-            @left = slot.x
-            (left < x) {
-                left = x
-            }
-            @top = slot.y
-            (top < y) {
-                top = y
-            }
-            @right = slot.x + slot.width
-            (right > x + width) {
-                right = x + width
-            }
-            @bottom = slot.y + slot.height
-            (bottom > y + height) {
-                bottom = y + height
-            }
-            ((right > left) ○ (bottom > top)) {
-                kept = group.add(kept, jtml.TargetSlot {
-                    id = slot.id,
-                    x = left,
-                    y = top,
-                    width = right - left,
-                    height = bottom - top,
-                    order = slot.order
-                })
-            }
-        }
-        out kept
-    }
-
     skill shared(node, child) {
         out ((child.whole > 0) ○ (node.flow == atom.Flow.ROW))
     }
@@ -98,7 +56,54 @@ Flow = Box {
         out room * child.share / child.whole
     }
 
+    skill seated(node) {
+        (group.count(node.layers) > 0) {
+            out node.layers
+        }
+        @free = []
+        drum (node.children) {
+            @child = group.get(node.children, beat)
+            (group.count(child.at) == 2) {
+                free = group.add(free, child)
+            }
+        }
+        (group.count(free) == 0) {
+            out node.children
+        }
+        out group.concat(measure_ops.flowing(node), free)
+    }
+
     skill children_layout(node, x, y, width, height) {
+        (node.settled == no) {
+            out children_placed(node, x, y, width, height)
+        }
+        @size = [width, height]
+        ((group.count(node.laid) == 0) ○○ ((group.get(node.laid, 0) == size) == no)) {
+            @fresh = children_placed(node, 0, 0, width, height)
+            @rects = []
+            drum (fresh) {
+                @each = group.get(fresh, beat)
+                rects = group.add(rects, [each.x, each.y, each.width, each.height])
+            }
+            node.laid = [size, rects]
+        }
+        @seats = group.get(node.laid, 1)
+        @nodes = seated(node)
+        @items = []
+        drum (seats) {
+            @seat = group.get(seats, beat)
+            items = group.add(items, jtml.Placement {
+                node = group.get(nodes, beat),
+                x = x + group.get(seat, 0),
+                y = y + group.get(seat, 1),
+                width = group.get(seat, 2),
+                height = group.get(seat, 3)
+            })
+        }
+        out items
+    }
+
+    skill children_placed(node, x, y, width, height) {
         (group.count(node.layers) > 0) {
             out layers_layout(node, x, y, width, height)
         }
@@ -112,7 +117,7 @@ Flow = Box {
             (wide > inner_width) {
                 inner_width = wide
             }
-            inner_x = inner_x - reined(node.offset_x, inner_width - room_x)
+            inner_x = inner_x - slots_ops.reined(node.offset_x, inner_width - room_x)
         }
         (str.contains(node.scroll, "y") == yes) {
             @room_y = inner_height
@@ -120,7 +125,7 @@ Flow = Box {
             (tall > inner_height) {
                 inner_height = tall
             }
-            inner_y = inner_y - reined(node.offset_y, inner_height - room_y)
+            inner_y = inner_y - slots_ops.reined(node.offset_y, inner_height - room_y)
         }
         @children = measure_ops.flowing(node)
         @count = group.count(children)
@@ -243,42 +248,13 @@ Flow = Box {
         out items
     }
 
-    skill layout_slotted(node, x, y, width, height, order) {
-        out jtml.TargetSlot {
-            id = node.id,
-            x = x,
-            y = y,
-            width = width,
-            height = height,
-            order = order
-        }
-    }
-
-    skill layout_targeted(layout, slot) {
-        out jtml.LayoutState {
-            fields = layout.fields,
-            sliders = layout.sliders,
-            targets = group.add(layout.targets, slot),
-            order = layout.order
-        }
-    }
-
-    skill layout_ordered(layout) {
-        out jtml.LayoutState {
-            fields = layout.fields,
-            sliders = layout.sliders,
-            targets = layout.targets,
-            order = layout.order + 1
-        }
-    }
-
     skill layout_node(node, x, y, width, height, layout) {
         pick {
             (node.kind == atom.Kind.TEXT) {
                 (str.bytes(node.id) > 0) {
-                    @turn = layout_ordered(layout)
-                    @slot = layout_slotted(node, x, y - 6, width, height + 12, turn.order)
-                    out layout_targeted(turn, slot)
+                    @turn = slots_ops.layout_ordered(layout)
+                    @slot = slots_ops.layout_slotted(node, x, y - 6, width, height + 12, turn.order)
+                    out slots_ops.layout_targeted(turn, slot)
                 }
                 out layout
             }
@@ -296,6 +272,7 @@ Flow = Box {
                         field = field_state
                     }),
                     sliders = layout.sliders,
+                    scrolls = layout.scrolls,
                     targets = layout.targets,
                     order = layout.order
                 }
@@ -313,6 +290,7 @@ Flow = Box {
                 out jtml.LayoutState {
                     fields = layout.fields,
                     sliders = group.add(layout.sliders, slot),
+                    scrolls = layout.scrolls,
                     targets = layout.targets,
                     order = layout.order
                 }
@@ -321,10 +299,15 @@ Flow = Box {
         (atom_ops.atom_holds(node) == yes) {
             @next = layout
             (str.bytes(node.id) > 0) {
-                next = layout_ordered(layout)
+                next = slots_ops.layout_ordered(layout)
             }
             @order = next.order
             @before = group.count(layout.targets)
+            @windows = group.count(layout.scrolls)
+            (((node.scroll == "") ○○ (node.id == "")) == no) {
+                next = slots_ops.window_noted(node, x, y, width, height, next)
+                windows = windows + 1
+            }
             @placements = children_layout(node, x, y, width, height)
             @index = 0
             @count = group.count(placements)
@@ -344,11 +327,14 @@ Flow = Box {
                 index = index + 1
             }
             (((node.scroll == "") == no) ○ (group.count(next.targets) > before)) {
-                next.targets = boxed(next.targets, before, x, y, width, height)
+                next.targets = slots_ops.boxed(next.targets, before, x, y, width, height)
+            }
+            (((node.scroll == "") == no) ○ (group.count(next.scrolls) > windows)) {
+                next.scrolls = slots_ops.boxed(next.scrolls, windows, x, y, width, height)
             }
             (str.bytes(node.id) > 0) {
-                @slot = layout_slotted(node, x, y, width, height, order)
-                out layout_targeted(next, slot)
+                @slot = slots_ops.layout_slotted(node, x, y, width, height, order)
+                out slots_ops.layout_targeted(next, slot)
             }
             out next
         }
@@ -370,6 +356,7 @@ Flow = Box {
             root = root,
             fields = layout.fields,
             sliders = layout.sliders,
+            scrolls = layout.scrolls,
             targets = layout.targets,
             focused = focused,
             width = screen.width,

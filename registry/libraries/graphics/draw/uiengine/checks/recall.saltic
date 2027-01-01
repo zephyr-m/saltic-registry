@@ -1,0 +1,116 @@
+-- recall — проверка памяти узлов страницы (jtml/read/recall, ZEP-448): кадр с памятью даёт ту же
+-- раскладку, что разбор заново, — когда строки те же, сдвинулись, изменились, окно сузилось и
+-- сменились шрифты; узел неизменившейся строки — тот же самый, второй раз не разбирается.
+-- Заодно окна прокрутки раскладки (Runtime.scrolls): внутреннее раньше внешнего, сдвиг — до
+-- лишнего, по другой оси — мимо. Текста на страницах нет: шрифт для проверки не нужен.
+-- Собирать из корня реестра.
+--
+-- program() -> none; TestsFailed
+-- Pane { width, height } — размеры окна: раскладке от холста нужны только они
+-- RecallTrial — хозяин навыков файла: page(names) -> страница со строкой на каждое имя;
+--     places(runtime) -> цели словами; remembered(names, width, fonts) -> Runtime кадра с памятью;
+--     fresh(names, width) -> Runtime той же страницы заново
+
+use core.str
+use core.group
+use craft.mantis
+use registry.libraries.graphics.draw.uiengine.jtml
+use registry.libraries.graphics.draw.uiengine.jtml.read
+use registry.libraries.graphics.draw.uiengine.jtml.scrolls
+use registry.libraries.graphics.draw.uiengine.draw.fit
+
+HIGH = 400
+WINDOWS = "\{\"box\": \{\"id\": \"outer\", \"scroll\": \"y\", \"gap\": 0, \"children\": [\{\"box\": \{\"id\": \"inner\", \"scroll\": \"x\", \"height\": 100, \"flow\": \"row\", \"gap\": 0, \"children\": [\{\"box\": \{\"width\": 900, \"height\": 50\}\}]\}\}, \{\"box\": \{\"height\": 500\}\}]\}\}"
+
+Pane = Box {
+    width = 0,
+    height = 0
+}
+
+RecallTrial = Box {
+    read_ops = Read {},
+    jtml_ops = Jtml {},
+    fit_ops = Fit {}
+
+    skill page(names) {
+        @rows = ""
+        drum (names) {
+            @name = group.get(names, beat)
+            @comma = ", "
+            (beat == 0) {
+                comma = ""
+            }
+            rows = "{rows}{comma}\{\"box\": \{\"id\": \"{name}\", \"flow\": \"row\", \"height\": 20, \"gap\": 4, \"children\": [\{\"box\": \{\"id\": \"{name}-left\", \"width\": 30\}\}, \{\"box\": \{\"id\": \"{name}-right\", \"grow\": 1\}\}]\}\}"
+        }
+        out "\{\"box\": \{\"gap\": 2, \"children\": [{rows}]\}\}"
+    }
+
+    skill pane(width) {
+        out Pane {
+            width = width,
+            height = HIGH
+        }
+    }
+
+    skill remembered(names, width, fonts) {
+        @sheet = read_ops.page_recalled(page(names), fonts)
+        fit_ops.fit_sized(sheet, no, none)
+        out jtml_ops.mount(pane(width), sheet)
+    }
+
+    skill fresh(names, width) {
+        @sheet = read_ops.sheet_page(page(names))
+        out jtml_ops.mount(pane(width), sheet)
+    }
+
+    skill places(runtime) {
+        @words = ""
+        drum (runtime.targets) {
+            @target = group.get(runtime.targets, beat)
+            words = "{words}{target.id} {target.x},{target.y} {target.width}x{target.height} "
+        }
+        out words
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @trial = RecallTrial {}
+    @read_ops = trial.read_ops
+    @jtml_ops = trial.jtml_ops
+
+    @first = trial.remembered(["a", "b", "c"], 600, [1])
+    exam.equal("память: первый кадр", trial.places(first), trial.places(trial.fresh(["a", "b", "c"], 600)))
+
+    @moved = trial.remembered(["b", "c", "d"], 600, [1])
+    exam.equal("память: строки сдвинулись", trial.places(moved), trial.places(trial.fresh(["b", "c", "d"], 600)))
+
+    @narrow = trial.remembered(["b", "x", "d"], 300, [1])
+    exam.equal("память: окно уже, строка другая", trial.places(narrow), trial.places(trial.fresh(["b", "x", "d"], 300)))
+
+    @fonted = trial.remembered(["b", "x", "d"], 300, [2])
+    exam.equal("память: шрифты сменились", trial.places(fonted), trial.places(trial.fresh(["b", "x", "d"], 300)))
+
+    @again = read_ops.page_recalled(trial.page(["b", "x", "d"]), [2])
+    @row = group.get(again.children, 0)
+    exam.equal("память: узел строки — готовый", row.settled, yes)
+
+    @rolls = Scrolls {}
+    @sheet = read_ops.sheet_page(WINDOWS)
+    @windows = jtml_ops.mount(trial.pane(600), sheet)
+    exam.equal("окна: два, внешнее раньше", group.count(windows.scrolls), 2)
+
+    rolls.rolled(windows, 50, 50, yes, 100)
+    exam.equal("окна: вбок — внутреннее, до лишнего", rolls.x_of("inner"), 300)
+
+    rolls.rolled(windows, 50, 50, no, 1)
+    exam.equal("окна: вниз — внешнее, хоть мышь над внутренним", rolls.y_of("outer"), 60)
+
+    rolls.rolled(windows, 50, 50, no, 100)
+    exam.equal("окна: вниз — до лишнего", rolls.y_of("outer"), 200)
+
+    rolls.rolled(windows, 50, 450, no, -1)
+    exam.equal("окна: мимо окна — ничего", rolls.y_of("outer"), 200)
+
+    out exam.done()
+}
