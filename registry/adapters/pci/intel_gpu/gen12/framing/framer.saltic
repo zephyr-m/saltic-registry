@@ -135,6 +135,7 @@ Framer = Box {
             @start = xe.scalar(SETUP + beat / 2, beat % 2 * 16 + 12, registers.F)
             steps = group.add(steps, xe.operation(instruction.MOV, xe.vector_place(COLOR_REGISTER + beat, registers.F), [start], order_ops.distance_wait(0)))
         }
+
         @write = send.Note {
             sfid = send.SFID_RENDER,
             function = send.TARGET_WRITE + send.TARGET_SIMD8 + send.LAST_TARGET,
@@ -149,24 +150,32 @@ Framer = Box {
     skill frame_open(node, target) {
         @xe = intel_xe.Assembler {}
         @place = draw_ops.state_made(node, target, flat_kernel(), FRAME_STATE_BYTES)
+
         draw_ops.lay_words(place, SCISSOR_AT, state_ops.scissor_rect(0, 0, target.width, target.height))
         draw_ops.lay_words(place, SHAPE_BLEND_AT, blend_ops.over_state())
+
         draw_ops.lay_bytes(place, SHAPE_KERNEL_AT, xe.kernel_bytes(rounder_ops.shape_kernel()))
         draw_ops.lay_bytes(place, HULL_KERNEL_AT, xe.kernel_bytes(hull_ops.hull_kernel()))
         draw_ops.lay_bytes(place, PASTE_KERNEL_AT, xe.kernel_bytes(paster_ops.paste_kernel()))
         draw_ops.lay_bytes(place, GLYPH_KERNEL_AT, xe.kernel_bytes(paster_ops.glyph_kernel()))
+
         draw_ops.lay_words(place, PASTE_BLEND_AT, [blend.INDEPENDENT_ALPHA, PASTE_ENTRY, 0])
         draw_ops.lay_words(place, FRAME_SAMPLER_AT, state_ops.sampler(LINEAR))
+
         draw_ops.lay_bytes(place, SKETCH_VS_AT, xe.kernel_bytes(viewer_ops.view_kernel(viewer.SKETCHED)))
         draw_ops.lay_bytes(place, PLAIN_VS_AT, xe.kernel_bytes(viewer_ops.view_kernel(viewer.PLAIN)))
         draw_ops.lay_bytes(place, ROUNDED_VS_AT, xe.kernel_bytes(viewer_ops.view_kernel(viewer.ROUNDED)))
         draw_ops.lay_bytes(place, HULLED_VS_AT, xe.kernel_bytes(viewer_ops.view_kernel(viewer.HULLED)))
+
         draw_ops.lay_words(place, SCREEN_AT, viewer_ops.view_constants(viewer.IDENTITY))
+
         @sheet = drm_ops.gem_buffer(node, ATLAS_SIDE * ATLAS_SIDE * 4)
         draw_ops.lay_words(place, ATLAS_SURFACE_AT, state_ops.surface_state(sheet.at, ATLAS_SIDE, ATLAS_SIDE, ATLAS_SIDE * 4))
         draw_ops.lay_words(place, draw.TABLE_AT, [draw.SURFACE_AT, ATLAS_SURFACE_AT])
+
         @points = drm_ops.gem_buffer(node, BOXES * CORNERS * sketch.VERTEX_BYTES)
         @figures = drm_ops.gem_buffer(node, FIGURES * 4 * CORNERS * rounder.VERTEX_BYTES)
+
         out Frame {
             target = target,
             state = drm.GemBuffer {
@@ -207,22 +216,26 @@ Framer = Box {
         (frame.regions >= REGIONS) {
             out error.RegionsExhausted
         }
+
         @left = x
         @top = y
         @right = x + width
         @bottom = y + height
+
         (left < 0) {
             left = 0
         }
         (top < 0) {
             top = 0
         }
+
         (right > frame.target.width) {
             right = frame.target.width
         }
         (bottom > frame.target.height) {
             bottom = frame.target.height
         }
+
         draw_ops.lay_words(frame.state, SCISSOR_AT + frame.regions * SCISSOR_STEP, state_ops.scissor_rect(left, top, right - left, bottom - top))
         frame.region = frame.regions
         frame.regions = frame.regions + 1
@@ -242,6 +255,7 @@ Framer = Box {
             @made = pipeline_ops.shaped(frame.shapes.at, frame.shape_count)
             made = group.concat(made, pipeline_ops.raster(SHAPE_ATTRIBUTES, PASTE_CONSTANT, yes))
             made = group.concat(made, texture_ops.sampled_pixel(PASTE_KERNEL_AT, PASTE_WRITES))
+
             made = group.concat(made, [pipeline.BLEND_POINTERS, PASTE_BLEND_AT + pipeline.CHANGED, texture.SAMPLER_POINTERS, FRAME_SAMPLER_AT])
             out group.concat(made, viewer_ops.view_geometry(PLAIN_VS_AT, viewer.PLAIN))
         }
@@ -249,6 +263,7 @@ Framer = Box {
             @made = pipeline_ops.shaped(frame.shapes.at, frame.shape_count)
             made = group.concat(made, pipeline_ops.raster(SHAPE_ATTRIBUTES, GLYPH_CONSTANT, yes))
             made = group.concat(made, texture_ops.sampled_pixel(GLYPH_KERNEL_AT, pipeline.WRITES_TARGET + pipeline.BLENDING_OVER))
+
             made = group.concat(made, [pipeline.BLEND_POINTERS, SHAPE_BLEND_AT + pipeline.CHANGED, texture.SAMPLER_POINTERS, FRAME_SAMPLER_AT])
             out group.concat(made, viewer_ops.view_geometry(PLAIN_VS_AT, viewer.PLAIN))
         }
@@ -259,20 +274,25 @@ Framer = Box {
                 kernel = HULL_KERNEL_AT
                 vertex = viewer_ops.view_geometry(HULLED_VS_AT, viewer.HULLED)
             }
+
             @made = pipeline_ops.shaped(frame.shapes.at, frame.shape_count)
             made = group.concat(made, pipeline_ops.raster(SHAPE_ATTRIBUTES, SHAPE_CONSTANT, yes))
             made = group.concat(made, pipeline_ops.pixel_stage(kernel, SHAPE_ATTRIBUTES, yes))
+
             made = group.concat(made, [pipeline.BLEND_POINTERS, SHAPE_BLEND_AT + pipeline.CHANGED])
             out group.concat(made, vertex)
         }
+
         @over = (kind == PANE)
         @blend_at = draw.BLEND_AT
         (over == yes) {
             blend_at = SHAPE_BLEND_AT
         }
+
         @made = pipeline_ops.sketched(frame.vertices.at, frame.count, pipeline.RECTLIST)
         made = group.concat(made, pipeline_ops.raster(ONE_ATTRIBUTE, CONSTANT_FIRST, yes))
         made = group.concat(made, pipeline_ops.pixel_stage(draw.KERNEL_AT, ONE_ATTRIBUTE, over))
+
         made = group.concat(made, [pipeline.BLEND_POINTERS, blend_at + pipeline.CHANGED])
         out group.concat(made, viewer_ops.view_geometry(SKETCH_VS_AT, viewer.SKETCHED))
     }
@@ -281,17 +301,21 @@ Framer = Box {
         @chunks = []
         @made = [opening]
         @length = group.count(opening)
+
         @states = [[], [], [], [], [], []]
         @shown = -1
         @layer = 0
+
         drum (frame.segments) {
             @segment = group.get(frame.segments, beat)
             @kind = group.get(segment, 0)
             @first = group.get(segment, 2)
             @after = segments_ops.segment_end(frame, beat)
+
             (after > first) {
                 (length > PORTION_WORDS) {
                     chunks = group.add(chunks, made)
+
                     made = [opening]
                     length = group.count(opening)
                     shown = -1
@@ -301,6 +325,7 @@ Framer = Box {
                     (group.count(group.get(states, kind)) == 0) {
                         states = group.replaced(states, kind, kind_state(frame, kind))
                     }
+
                     @setting = group.get(states, kind)
                     made = group.add(made, setting)
                     length = length + group.count(setting)
@@ -312,15 +337,18 @@ Framer = Box {
                     (layer == 1) {
                         constants = WORLD_AT
                     }
+
                     @pointer = viewer_ops.view_pointer(constants)
                     made = group.add(made, pointer)
                     length = length + group.count(pointer)
                 }
+
                 @call = group.concat([pipeline.SCISSOR_POINTERS, SCISSOR_AT + group.get(segment, 1) * SCISSOR_STEP], pipeline_ops.draw_call(first, after - first))
                 made = group.add(made, call)
                 length = length + group.count(call)
             }
         }
+
         (group.count(made) > 1) {
             chunks = group.add(chunks, made)
         }
@@ -339,10 +367,12 @@ Framer = Box {
             segments_ops.segment_for(frame, kind)
             out frame.shape_count * rounder.VERTEX_BYTES
         }
+
         (frame.count + count > BOXES * CORNERS) {
             frame.dropped = frame.dropped + 1
             out -1
         }
+
         segments_ops.segment_for(frame, kind)
         out frame.count * sketch.VERTEX_BYTES
     }
@@ -369,6 +399,7 @@ Framer = Box {
         (frame.count + frame.shape_count == 0) {
             out yes
         }
+
         draw_ops.lay_words(frame.state, WORLD_AT, viewer_ops.view_constants(view))
         @portion = batching.Portion {
             at = frame.state.at,
@@ -378,9 +409,11 @@ Framer = Box {
             width = frame.target.width,
             height = frame.target.height
         }
+
         @done = yes
         @chunks = draws_of(frame, batching_ops.portion_opening(portion))
         @closing = batching_ops.portion_closing()
+
         drum (chunks) {
             (draw_ops.ring_run(node, group.add(group.get(chunks, beat), closing)) == no) {
                 done = no
@@ -393,10 +426,12 @@ Framer = Box {
         (frame.live == no) {
             out error.FrameReleased
         }
+
         drm_ops.gem_free(node, frame.state)
         drm_ops.gem_free(node, frame.vertices)
         drm_ops.gem_free(node, frame.shapes)
         drm_ops.gem_free(node, frame.atlas)
+
         frame.live = no
         out none
     }

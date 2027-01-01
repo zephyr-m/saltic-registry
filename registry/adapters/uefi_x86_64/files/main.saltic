@@ -114,19 +114,23 @@ Files = Box {
         @services = uefi_ops.boot_services(base)
         @count_at = firmware_ops.fw_scratch(base, SCRATCH_COUNT)
         @buffer_at = firmware_ops.fw_scratch(base, SCRATCH_POINTER)
+
         @key = firmware_ops.number(0)
         (kind == BY_PROTOCOL) {
             key = write_guid(base, guid)
         }
+
         @located = firmware_ops.fw_call(base, firmware_ops.pointer(services, base, BOOT_LOCATE_HANDLE_BUFFER), [firmware_ops.number(kind), key, firmware_ops.number(0), count_at, buffer_at])
         (located.failed == yes) {
             out []
         }
+
         @handles = firmware_ops.pointer(buffer_at, base, 0)
         @found = []
         drum (firmware_ops.read16(count_at, base, 0)) {
             found = group.add(found, firmware_ops.pointer(handles, base, beat * 8))
         }
+
         out found
     }
 
@@ -143,10 +147,12 @@ Files = Box {
     skill protocol_of(base, handle, guid) {
         @services = uefi_ops.boot_services(base)
         @protocol_at = firmware_ops.fw_scratch(base, SCRATCH_POINTER)
+
         @got = firmware_ops.fw_call(base, firmware_ops.pointer(services, base, BOOT_HANDLE_PROTOCOL), [handle, write_guid(base, guid), protocol_at])
         (got.failed == yes) {
             out error.NoProtocol
         }
+
         out firmware_ops.pointer(protocol_at, base, 0)
     }
 
@@ -154,23 +160,30 @@ Files = Box {
         @device = protocol_of(base, handle, BLOCK_IO_GUID) rescue |err| {
             out "диск {index}: нет BlockIO"
         }
+
         @media = firmware_ops.pointer(device, base, BLOCK_MEDIA)
+
         @block = firmware_ops.read16(media, base, MEDIA_BLOCK_SIZE)
         @blocks_hi = firmware_ops.read16(media, base, MEDIA_LAST_BLOCK + 4)
         @blocks_mid = firmware_ops.read16(media, base, MEDIA_LAST_BLOCK + 2)
+
         @size = (blocks_hi * 65536 + blocks_mid) * block / 16
+
         @removable = "нет"
         (firmware_ops.read8(media, base, MEDIA_REMOVABLE) > 0) {
             removable = "да"
         }
+
         @kind = "целый диск"
         (firmware_ops.read8(media, base, MEDIA_PARTITION) > 0) {
             kind = "раздел"
         }
+
         @present = "есть"
         (firmware_ops.read8(media, base, MEDIA_PRESENT) == 0) {
             present = "нет носителя"
         }
+
         out "  диск {index}: {kind}, около {size} МБ, блок {block} байт, съёмный {removable}, {present}"
     }
 
@@ -180,11 +193,14 @@ Files = Box {
 
     skill open_root(base, handle) {
         @volume = protocol_of(base, handle, FILE_SYSTEM_GUID)
+
         @root_at = firmware_ops.fw_scratch(base, SCRATCH_POINTER)
+
         @opened = firmware_ops.fw_call(base, firmware_ops.pointer(volume, base, VOLUME_OPEN), [volume, root_at])
         (opened.failed == yes) {
             out error.VolumeNotOpened
         }
+
         out firmware_ops.pointer(root_at, base, 0)
     }
 
@@ -195,11 +211,14 @@ Files = Box {
     skill volume_space(base, root) {
         @size_at = firmware_ops.fw_scratch(base, SCRATCH_SIZE)
         firmware_ops.write64(size_at, base, 0, firmware_ops.number(BUFFER_BYTES))
+
         @buffer = firmware_ops.fw_scratch(base, SCRATCH_BUFFER)
+
         @asked = firmware_ops.fw_call(base, firmware_ops.pointer(root, base, FILE_GET_INFO), [root, write_guid(base, FILE_SYSTEM_INFO_GUID), size_at, buffer])
         (asked.failed == yes) {
             out error.NoVolumeInfo
         }
+
         out [megabytes(base, buffer, SYSTEM_VOLUME_SIZE), megabytes(base, buffer, SYSTEM_FREE)]
     }
 
@@ -207,9 +226,11 @@ Files = Box {
         @space = volume_space(base, root) rescue |err| {
             out "сведений о томе нет"
         }
+
         @label = volume_label(base, root)
         @size = group.get(space, 0)
         @free = group.get(space, 1)
+
         out "метка '{label}', размер {size} МБ, свободно {free} МБ"
     }
 
@@ -226,23 +247,28 @@ Files = Box {
         @names = []
         @size_at = firmware_ops.fw_scratch(base, SCRATCH_SIZE)
         @buffer = firmware_ops.fw_scratch(base, SCRATCH_BUFFER)
+
         drum (ENTRY_LIMIT) {
             firmware_ops.write64(size_at, base, 0, firmware_ops.number(BUFFER_BYTES))
             @read = firmware_ops.fw_call(base, firmware_ops.pointer(directory, base, FILE_READ), [directory, size_at, buffer])
+
             (read.failed == yes) {
                 out names
             }
             (firmware_ops.read16(size_at, base, 0) == 0) {
                 out names
             }
+
             @name = read_wide(base, buffer, INFO_NAME, 128)
             (firmware_ops.read16(buffer, base, INFO_ATTRIBUTE) / DIRECTORY % 2 == 1) {
                 name = str.concat(name, "/")
             }
+
             (((name == "./") == no) ○ ((name == "../") == no)) {
                 names = group.add(names, name)
             }
         }
+
         out names
     }
 
@@ -260,10 +286,13 @@ Files = Box {
         @root = open_root(base, handle) rescue |err| {
             out ["том {index}: не открылся ({err})"]
         }
+
         @about = volume_text(base, root)
         lines = group.add(lines, "том {index}: {about}")
+
         @top = list_names(base, root)
         lines = group.add(lines, str.concat("  корень: ", str.join(top, " ")))
+
         @efi = folder_names(base, root, "EFI")
         (group.count(efi) > 0) {
             lines = group.add(lines, str.concat("  EFI: ", str.join(efi, " ")))
@@ -276,24 +305,30 @@ Files = Box {
                 }
             }
         }
+
         close_file(base, root)
         out lines
     }
 
     skill report(base) {
         @connected = connect_all(base)
+
         @disks = handles_with(base, BY_PROTOCOL, BLOCK_IO_GUID)
         @disk_total = group.count(disks)
         @lines = ["подключил драйверы к {connected} устройствам", "блочных устройств: {disk_total}"]
+
         drum (disks) {
             lines = group.add(lines, disk_line(base, beat, group.get(disks, beat)))
         }
+
         @handles = file_systems(base)
         @total = group.count(handles)
         lines = group.add(lines, "файловых систем: {total}")
+
         drum (handles) {
             lines = group.concat(lines, volume_report(base, beat, group.get(handles, beat)))
         }
+
         out str.join(lines, "\n")
     }
 
@@ -309,11 +344,14 @@ Files = Box {
     skill volume_label(base, root) {
         @size_at = firmware_ops.fw_scratch(base, SCRATCH_SIZE)
         firmware_ops.write64(size_at, base, 0, firmware_ops.number(BUFFER_BYTES))
+
         @buffer = firmware_ops.fw_scratch(base, SCRATCH_BUFFER)
+
         @asked = firmware_ops.fw_call(base, firmware_ops.pointer(root, base, FILE_GET_INFO), [root, write_guid(base, FILE_SYSTEM_INFO_GUID), size_at, buffer])
         (asked.failed == yes) {
             out ""
         }
+
         out read_wide(base, buffer, SYSTEM_LABEL, 32)
     }
 
@@ -338,35 +376,47 @@ Files = Box {
 
     skill install(base, image, size) {
         @root = saltic_root(base)
+
         @efi = files_create(base, root, "EFI", DIRECTORY)
         @boot = files_create(base, efi, "BOOT", DIRECTORY)
         @file = files_create(base, boot, "BOOTX64.EFI", 0)
+
         @size_at = firmware_ops.fw_scratch(base, SCRATCH_SIZE)
         firmware_ops.write64(size_at, base, 0, firmware_ops.number(size))
+
         @written = firmware_ops.fw_call(base, firmware_ops.pointer(file, base, FILE_WRITE), [file, size_at, image])
         (written.failed == yes) {
             out error.WriteFailed
         }
+
         @count = firmware_ops.read16(size_at, base, 0) + firmware_ops.read16(size_at, base, 2) * 65536
         firmware_ops.fw_call(base, firmware_ops.pointer(file, base, FILE_FLUSH), [file])
+
         close_file(base, file)
         close_file(base, boot)
         close_file(base, efi)
         close_file(base, root)
+
         out count
     }
 
     skill load_file(base, path, place, limit) {
         @root = saltic_root(base)
+
         @file = open_child(base, root, str.concat(str.concat(LOAD_HOME, "\\"), path))
+
         @size_at = firmware_ops.fw_scratch(base, SCRATCH_SIZE)
         firmware_ops.write64(size_at, base, 0, firmware_ops.number(limit))
+
         @read = firmware_ops.fw_call(base, firmware_ops.pointer(file, base, FILE_READ), [file, size_at, place])
+
         close_file(base, file)
         close_file(base, root)
+
         (read.failed == yes) {
             out error.ReadFailed
         }
+
         out firmware_ops.read16(size_at, base, 0) + firmware_ops.read16(size_at, base, 2) * 65536
     }
 }
