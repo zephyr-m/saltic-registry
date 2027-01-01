@@ -13,7 +13,8 @@
 --     точек и указателей; width, height — цель; count — вершин одной 3DPRIMITIVE; draws —
 --     если не пусто, слова вместо неё (несколько 3DPRIMITIVE, перед каждой — своё состояние)
 -- Batching — portion_words(portion) -> слова всей порции (без MI_BATCH_BUFFER_END — его
---     ставит drm.gem_submit)
+--     ставит drm.gem_submit); portion_opening(portion) / portion_closing() — её начало (всё до draws) и
+--     конец: длинный кадр (framing/framer) дописывает куски прямо к началу, без копии слов
 
 use core.group
 use registry.adapters.pci.intel_gpu.gen12.setup.commands
@@ -36,7 +37,7 @@ Batching = Box {
     commands_ops = Commands {},
     pipeline_ops = Pipeline {}
 
-    skill portion_words(portion) {
+    skill portion_opening(portion) {
         @refresh = commands_ops.pipe_control(no, portion.invalidate)
         @words = group.concat(refresh, commands_ops.pipeline_select(commands.PIPELINE_3D))
         words = group.concat(words, commands_ops.state_base_address(portion.at))
@@ -47,12 +48,19 @@ Batching = Box {
         words = group.concat(words, pipeline_ops.depth_off())
         words = group.concat(words, portion.pixel)
         words = group.concat(words, portion.pointers)
-        words = group.concat(words, pipeline_ops.rectangle(portion.width, portion.height))
+        out group.concat(words, pipeline_ops.rectangle(portion.width, portion.height))
+    }
+
+    skill portion_closing() {
+        out commands_ops.pipe_control(no, commands.CS_STALL + commands.TARGET_FLUSH + commands.DC_FLUSH)
+    }
+
+    skill portion_words(portion) {
         @drawn = portion.draws
         (group.count(drawn) == 0) {
             drawn = pipeline_ops.draw_call(0, portion.count)
         }
-        words = group.concat(words, drawn)
-        out group.concat(words, commands_ops.pipe_control(no, commands.CS_STALL + commands.TARGET_FLUSH + commands.DC_FLUSH))
+        @words = group.concat(portion_opening(portion), drawn)
+        out group.concat(words, portion_closing())
     }
 }

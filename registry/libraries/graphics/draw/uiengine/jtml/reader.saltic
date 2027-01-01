@@ -5,13 +5,15 @@
 -- Kind — NOTHING, JTML_OBJECT, JTML_ARRAY, WORDS, AMOUNT, TRUTH (JTML_ — варианты
 -- enum глобальны, OBJECT и ARRAY заняты craft json)
 -- Value { kind, words, amount, truth, keys, items } — у объекта keys и items параллельны
--- Step { value, next } — прочитанное значение и позиция после него
+-- Reader { next } — next — позиция после последнего прочитанного значения: полем, а не рядом со
+--     значением, чтобы разбор не копировал дерево лишний раз на каждом уровне (ZEP-448)
 -- read_jtml(source) -> Value корня
--- read_value / read_object / read_array / read_words / read_amount(source, at) -> Step; InvalidJtml
+-- read_value(source, at) -> Value: объект и массив — здесь же, одним навыком; read_leaf(source,
+--     index, code) -> остальные Value; read_words(source, at) -> строка; read_amount(source, at);
+--     key_read(source, at) -> имя свойства, next — после двоеточия; InvalidJtml
 -- skip_space(source, at) -> позиция первого непробела
 
 use core.str
-use core.num
 use core.group
 
 Kind = enum {
@@ -32,12 +34,24 @@ Value = Box {
     items = []
 }
 
-Step = Box {
-    value = Value {},
-    next = 0
-}
+QUOTE = 34
+COMMA = 44
+MINUS = 45
+COLON = 58
+OPEN_ARRAY = 91
+SLASH = 92
+CLOSE_ARRAY = 93
+OPEN_OBJECT = 123
+CLOSE_OBJECT = 125
+LETTER_F = 102
+LETTER_N = 110
+LETTER_T = 116
+DIGIT_ZERO = 48
+DIGIT_NINE = 57
 
 Reader = Box {
+    next = 0
+
     skill skip_space(source, at) {
         @index = at
         drum (str.bytes(source) - at) {
@@ -54,18 +68,17 @@ Reader = Box {
         @from = at + 1
         @index = at + 1
         drum (str.bytes(source) - at) {
-            @ch = str.get(source, index)
+            @code = str.byte(source, index)
             pick {
-                (ch == "\"") {
-                    out Step {
-                        value = Value {
-                            kind = Kind.WORDS,
-                            words = str.concat(words, str.slice(source, from, index))
-                        },
-                        next = index + 1
+                (code == QUOTE) {
+                    next = index + 1
+                    @tail = str.slice(source, from, index)
+                    (str.bytes(words) > 0) {
+                        tail = str.concat(words, tail)
                     }
+                    out tail
                 }
-                (ch == "\\") {
+                (code == SLASH) {
                     words = str.concat(words, str.slice(source, from, index))
                     @escaped = str.get(source, index + 1)
                     @decoded = escaped
@@ -85,9 +98,9 @@ Reader = Box {
                     index = index + 2
                     from = index
                 }
-            }
-            ((ch == "\\") == no) {
-                index = index + 1
+                {
+                    index = index + 1
+                }
             }
         }
         out error.InvalidJtml
@@ -96,150 +109,113 @@ Reader = Box {
     skill read_amount(source, at) {
         @index = at
         @sign = 1
-        (str.get(source, index) == "-") {
+        (str.byte(source, index) == MINUS) {
             sign = -1
             index = index + 1
         }
         @amount = 0
         drum (str.bytes(source) - index) {
-            @ch = str.get(source, index)
-            (str.is_digit(ch) == no) {
-                out Step {
-                    value = Value {
-                        kind = Kind.AMOUNT,
-                        amount = amount * sign
-                    },
-                    next = index
-                }
+            @code = str.byte(source, index)
+            ((code < DIGIT_ZERO) ○○ (code > DIGIT_NINE)) {
+                leave
             }
-            amount = amount * 10 + num.digit_value(ch)
+            amount = amount * 10 + code - DIGIT_ZERO
             index = index + 1
         }
-        out Step {
-            value = Value {
-                kind = Kind.AMOUNT,
-                amount = amount * sign
-            },
-            next = index
+        next = index
+        out Value {
+            kind = Kind.AMOUNT,
+            amount = amount * sign
         }
     }
 
-    skill read_array(source, at) {
-        @items = []
-        @index = skip_space(source, at + 1)
-        (str.get(source, index) == "]") {
-            out Step {
-                value = Value {
-                    kind = Kind.JTML_ARRAY
-                },
-                next = index + 1
-            }
-        }
-        drum (str.bytes(source)) {
-            @step = read_value(source, index)
-            items = group.add(items, step.value)
-            index = skip_space(source, step.next)
-            @ch = str.get(source, index)
-            (ch == "]") {
-                out Step {
-                    value = Value {
-                        kind = Kind.JTML_ARRAY,
-                        items = items
-                    },
-                    next = index + 1
-                }
-            }
-            ((ch == ",") == no) {
-                out error.InvalidJtml
-            }
-            index = index + 1
-        }
-        out error.InvalidJtml
-    }
-
-    skill read_object(source, at) {
-        @keys = []
-        @items = []
-        @index = skip_space(source, at + 1)
-        (str.get(source, index) == "\}") {
-            out Step {
-                value = Value {
-                    kind = Kind.JTML_OBJECT
-                },
-                next = index + 1
-            }
-        }
-        drum (str.bytes(source)) {
-            @key = read_words(source, skip_space(source, index))
-            index = skip_space(source, key.next)
-            ((str.get(source, index) == ":") == no) {
-                out error.InvalidJtml
-            }
-            @step = read_value(source, index + 1)
-            keys = group.add(keys, key.value.words)
-            items = group.add(items, step.value)
-            index = skip_space(source, step.next)
-            @ch = str.get(source, index)
-            (ch == "\}") {
-                out Step {
-                    value = Value {
-                        kind = Kind.JTML_OBJECT,
-                        keys = keys,
-                        items = items
-                    },
-                    next = index + 1
-                }
-            }
-            ((ch == ",") == no) {
-                out error.InvalidJtml
-            }
-            index = index + 1
-        }
-        out error.InvalidJtml
-    }
-
-    skill read_value(source, at) {
-        @index = skip_space(source, at)
-        @ch = str.get(source, index)
+    skill read_leaf(source, index, code) {
         pick {
-            (ch == "\{") {
-                out read_object(source, index)
-            }
-            (ch == "[") {
-                out read_array(source, index)
-            }
-            (ch == "\"") {
-                out read_words(source, index)
-            }
-            (ch == "t") {
-                out Step {
-                    value = Value {
-                        kind = Kind.TRUTH,
-                        truth = yes
-                    },
-                    next = index + 4
+            (code == QUOTE) {
+                @words = read_words(source, index)
+                out Value {
+                    kind = Kind.WORDS,
+                    words = words
                 }
             }
-            (ch == "f") {
-                out Step {
-                    value = Value {
-                        kind = Kind.TRUTH
-                    },
-                    next = index + 5
+            (code == LETTER_T) {
+                next = index + 4
+                out Value {
+                    kind = Kind.TRUTH,
+                    truth = yes
                 }
             }
-            (ch == "n") {
-                out Step {
-                    value = Value {},
-                    next = index + 4
+            (code == LETTER_F) {
+                next = index + 5
+                out Value {
+                    kind = Kind.TRUTH
                 }
+            }
+            (code == LETTER_N) {
+                next = index + 4
+                out Value {}
             }
         }
         out read_amount(source, index)
     }
 
+    skill key_read(source, at) {
+        @key = read_words(source, skip_space(source, at))
+        @colon = skip_space(source, next)
+        ((str.byte(source, colon) == COLON) == no) {
+            out error.InvalidJtml
+        }
+        next = colon + 1
+        out key
+    }
+
+    skill read_value(source, at) {
+        @index = skip_space(source, at)
+        @code = str.byte(source, index)
+        @named = (code == OPEN_OBJECT)
+        ((named == no) ○ ((code == OPEN_ARRAY) == no)) {
+            out read_leaf(source, index, code)
+        }
+        @kind = Kind.JTML_ARRAY
+        @closing = CLOSE_ARRAY
+        (named == yes) {
+            kind = Kind.JTML_OBJECT
+            closing = CLOSE_OBJECT
+        }
+        @keys = []
+        @items = []
+        index = skip_space(source, index + 1)
+        (str.byte(source, index) == closing) {
+            next = index + 1
+            out Value {
+                kind = kind
+            }
+        }
+        drum (str.bytes(source)) {
+            next = index
+            (named == yes) {
+                keys = group.add(keys, key_read(source, index))
+            }
+            items = group.add(items, read_value(source, next))
+            index = skip_space(source, next)
+            code = str.byte(source, index)
+            (code == closing) {
+                next = index + 1
+                out Value {
+                    kind = kind,
+                    keys = keys,
+                    items = items
+                }
+            }
+            ((code == COMMA) == no) {
+                out error.InvalidJtml
+            }
+            index = index + 1
+        }
+        out error.InvalidJtml
+    }
+
     skill read_jtml(source) {
-        @step = read_value(source, 0)
-        out step.value
+        out read_value(source, 0)
     }
 }

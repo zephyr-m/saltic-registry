@@ -23,7 +23,7 @@
 -- region_set(frame, x, y, width, height) -> none — дальше режет эта область (в краях цели);
 --     RegionsExhausted — сверх REGIONS; region_whole(frame) -> none — снова вся цель
 -- portions_sent(node, frame, view) -> yes, если порции исполнены за срок (по PORTION_WORDS слов кусков:
---     порция — страница 4 КБ), мир — с видом view [s·65536, dx, dy], кадр остаётся; frame_sent(node,
+--     порция — буфер drm.BATCH_BYTES), мир — с видом view [s·65536, dx, dy], кадр остаётся; frame_sent(node,
 --     frame) — то же с тождеством, после — Viewer.frame_emptied
 --     (область — вся цель); пустой — yes без порции; free_frame(node, frame) -> none; FrameReleased
 -- Внутри: segment_for(frame, kind) — кусок вида kind в текущей области; kind_state(frame,
@@ -62,7 +62,7 @@ CONSTANT_FIRST = 1
 SHAPE_ATTRIBUTES = 6
 SHAPE_CONSTANT = 62
 REGIONS = 64
-PORTION_WORDS = 512
+PORTION_WORDS = 7168
 SCISSOR_AT = 2048
 SCISSOR_STEP = 32
 SHAPE_BLEND_AT = 576
@@ -291,9 +291,11 @@ Framer = Box {
         out group.concat(made, viewer_ops.view_geometry(SKETCH_VS_AT, viewer.SKETCHED))
     }
 
-    skill draws_of(frame) {
+    skill draws_of(frame, opening) {
         @chunks = []
-        @made = []
+        @made = opening
+        @bare = group.count(opening)
+        @states = [[], [], [], [], [], []]
         @shown = -1
         @layer = 0
         @segments = frame.segments
@@ -322,12 +324,15 @@ Framer = Box {
             (after > first) {
                 (group.count(made) > PORTION_WORDS) {
                     chunks = group.add(chunks, made)
-                    made = []
+                    made = opening
                     shown = -1
                     layer = 0
                 }
                 ((kind == shown) == no) {
-                    made = group.concat(made, kind_state(frame, kind))
+                    (group.count(group.get(states, kind)) == 0) {
+                        states = group.replaced(states, kind, kind_state(frame, kind))
+                    }
+                    made = group.concat(made, group.get(states, kind))
                     shown = kind
                 }
                 ((group.get(segment, 3) == layer) == no) {
@@ -342,7 +347,7 @@ Framer = Box {
                 made = group.concat(made, pipeline_ops.draw_call(first, after - first))
             }
         }
-        (group.count(made) > 0) {
+        (group.count(made) > bare) {
             chunks = group.add(chunks, made)
         }
         out chunks
@@ -397,14 +402,13 @@ Framer = Box {
             geometry = viewer_ops.view_stages(SCREEN_AT),
             pointers = pipeline_ops.offsets(draw.BLEND_AT, draw.COLORS_AT, draw.VIEWPORT_AT, draw.TABLE_AT),
             width = frame.target.width,
-            height = frame.target.height,
-            draws = []
+            height = frame.target.height
         }
         @done = yes
-        @chunks = draws_of(frame)
+        @chunks = draws_of(frame, batching_ops.portion_opening(portion))
+        @closing = batching_ops.portion_closing()
         drum (chunks) {
-            portion.draws = group.get(chunks, beat)
-            (draw_ops.ring_run(node, batching_ops.portion_words(portion)) == no) {
+            (draw_ops.ring_run(node, group.concat(group.get(chunks, beat), closing)) == no) {
                 done = no
             }
         }

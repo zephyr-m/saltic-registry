@@ -4,10 +4,15 @@
 -- дерево, список; список посреди массива вклеивается — слот), внутри строки —
 -- текстом; непереданный параметр в списке детей — пусто, а не узел.
 --
--- Residents — хозяин, без полей:
+-- Resident { tag, names, marks, body } — разобранный житель: имена параметров, они же как пишутся в
+--     теле («{имя}») и само тело
+-- Residents { known } — уже разобранные жители. Текст жителя не меняется, а страница зовёт его сотни
+--     раз за кадр, поэтому разбор — один раз (ZEP-448):
 -- unfolded(tag, props) -> reader.Value тела жителя с подставленными параметрами;
 --     UnknownComponent (нет в библиотеке), UnknownParam (чужой параметр)
--- Внутри: sheet_filled(value, names, args) — подстановка; sheet_spoken(value) — текстом
+-- Внутри: resident_of(tag) — из known или learned(tag) — прочитать и запомнить; sheet_filled(value,
+--     marks, args) — подстановка (кусок тела без «{» — он сам, не копия: дерево подстановки
+--     временное, хозяином не станет); sheet_spoken(value) — текстом
 
 use core.str
 use core.group
@@ -15,10 +20,18 @@ use registry.libraries.graphics.draw.uiengine.jtml.reader
 use registry.libraries.graphics.draw.uiengine.jtml.read.properties
 use registry.libraries.graphics.draw.uiengine.library
 
+Resident = Box {
+    tag = "",
+    names = [],
+    marks = [],
+    body = reader.Value {}
+}
+
 Residents = Box {
     reader_ops = Reader {},
     library_ops = Library {},
-    properties_ops = Properties {}
+    properties_ops = Properties {},
+    known = []
 
     skill sheet_spoken(value) {
         pick {
@@ -35,17 +48,22 @@ Residents = Box {
         out value.words
     }
 
-    skill sheet_filled(value, names, args) {
+    skill sheet_filled(value, marks, args) {
         pick {
             (value.kind == reader.Kind.WORDS) {
+                (str.contains(value.words, "\{") == no) {
+                    out value
+                }
                 @text = value.words
-                drum (names) {
-                    @name = group.get(names, beat)
+                drum (marks) {
+                    @mark = group.get(marks, beat)
                     @arg = group.get(args, beat)
-                    (text == "\{{name}\}") {
+                    (text == mark) {
                         out arg
                     }
-                    text = str.replaced(text, "\{{name}\}", sheet_spoken(arg))
+                    (str.contains(text, mark) == yes) {
+                        text = str.replaced(text, mark, sheet_spoken(arg))
+                    }
                 }
                 out reader.Value {
                     kind = reader.Kind.WORDS,
@@ -56,7 +74,7 @@ Residents = Box {
                 @items = []
                 drum (value.items) {
                     @item = group.get(value.items, beat)
-                    @made = sheet_filled(item, names, args)
+                    @made = sheet_filled(item, marks, args)
                     @spliced = no
                     ((item.kind == reader.Kind.WORDS) ○ (made.kind == reader.Kind.JTML_ARRAY)) {
                         items = group.concat(items, made.items)
@@ -78,7 +96,7 @@ Residents = Box {
                 @items = []
                 drum (value.items) {
                     @item_2 = group.get(value.items, beat)
-                    items = group.add(items, sheet_filled(item_2, names, args))
+                    items = group.add(items, sheet_filled(item_2, marks, args))
                 }
                 out reader.Value {
                     kind = reader.Kind.JTML_OBJECT,
@@ -90,7 +108,7 @@ Residents = Box {
         out value
     }
 
-    skill unfolded(tag, props) {
+    skill learned(tag) {
         @source = library_ops.library_find(tag) rescue |err| {
             out error.UnknownComponent
         }
@@ -98,21 +116,44 @@ Residents = Box {
         @about = group.get(declared.items, 0)
         @listed = properties_ops.prop(about, "params")
         @names = []
+        @marks = []
         drum (listed.items) {
             @item = group.get(listed.items, beat)
             names = group.add(names, item.words)
+            marks = group.add(marks, "\{{item.words}\}")
         }
+        known = group.add(known, Resident {
+            tag = tag,
+            names = names,
+            marks = marks,
+            body = properties_ops.prop(about, "body")
+        })
+        out group.get(known, group.count(known) - 1)
+    }
+
+    skill resident_of(tag) {
+        drum (known) {
+            @one = group.get(known, beat)
+            (one.tag == tag) {
+                out one
+            }
+        }
+        out learned(tag)
+    }
+
+    skill unfolded(tag, props) {
+        @resident = resident_of(tag)
         drum (props.keys) {
             @key = group.get(props.keys, beat)
-            (group.contains(names, key) == no) {
+            (group.contains(resident.names, key) == no) {
                 out error.UnknownParam
             }
         }
         @args = []
-        drum (names) {
-            @name = group.get(names, beat)
+        drum (resident.names) {
+            @name = group.get(resident.names, beat)
             args = group.add(args, properties_ops.prop(props, name))
         }
-        out sheet_filled(properties_ops.prop(about, "body"), names, args)
+        out sheet_filled(resident.body, resident.marks, args)
     }
 }
