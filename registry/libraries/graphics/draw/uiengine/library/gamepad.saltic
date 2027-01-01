@@ -1,20 +1,24 @@
--- gamepad — окошко геймпада для любой программы (решение автора 01.01.2027: силуэт и подпись,
--- около 3 × 2 см): видно, что геймпад подключён и жив, — зажатое загорается, стики
--- двигаются, курки наполняются, внизу имена зажатых. Хозяин жителя gamepad (3-й этаж).
--- Откуда нажатия, не знает: их отдаёт программа (в Linux — адаптер evdev), имена — SBL-0017 G-1.
+-- gamepad — окошко геймпада для любой программы (решение автора 01.01.2027: силуэт и подпись):
+-- видно, что геймпад подключён и жив, — зажатое загорается, стики двигаются, курки
+-- наполняются, внизу имена зажатых. Хозяин жителя gamepad (3-й этаж): собирает ему детали
+-- из жителей bar и disc, все длины — в размере size. Откуда нажатия, не знает: их отдаёт
+-- программа (в Linux — адаптер evdev), имена — SBL-0017 G-1.
 --
--- Gamepad { attached, pressed, left, right, pulls } — attached — подключён; pressed — имена
+-- Gamepad { size, attached, pressed, left, right, pulls } — size — размер, проценты от
+--     WIDE × HIGH (200 — 240 × 160, около 6 × 4 см: слово автора «в 4 раза больше»);
+--     attached — подключён; pressed — имена
 --     зажатых; left, right — стики [x, y] −100…100; pulls — курки [LT, RT] 0…100
 --     pad_felt(names, left_lean, right_lean, pulled) — что зажато сейчас (и подключён)
 --     pad_lost() — отключён
---     gamepad_jtml(x, y) -> текст JTML жителя WIDE × HIGH на месте [x, y] от угла
---         внутренности родителя; "" — не подключён, окошка нет
+--     gamepad_jtml(x, y) -> текст JTML жителя на месте [x, y] от угла внутренности
+--         родителя; "" — не подключён, окошка нет
 --     gamepad_corner(width, height, right_gap, below_gap) -> то же в правом нижнем углу
 --         площади width × height с отступами от краёв
--- Внутри: pad_tone(name) -> тон кнопки; knob_tone(lean, name), knob_at(lean, rest) -> тон и место
---     ручки стика (отклонён или нажат — accent)
--- WIDE, HIGH — размер; LETTERS — букв подписи в строке; SWING — ход ручки стика, точек; LEFT_REST, RIGHT_REST —
---     место ручек в покое; PULL — длина курка; BUTTONS — [параметр жителя, имя кнопки]
+-- Внутри: pad_sized(length) — длина в размере; part_at, bar_part, disc_part — деталь на месте;
+--     body_parts, stick_parts, gamepad_parts — силуэт, стик, всё; pad_tone(name) -> тон кнопки
+-- WIDE, HIGH — окошко при size 100, все места ниже — в нём; BODY — силуэт [x, y, ширина,
+--     высота, радиус]; KEYS — кнопки-полоски [имя, x, y, ширина, высота, радиус]; FACE —
+--     круглые кнопки [имя, x, y]; LETTERS — букв подписи; SWING — ход ручки; PULL — длина курка
 
 use core.str
 use core.group
@@ -25,24 +29,30 @@ HIGH = 80
 LETTERS = 17
 SWING = 4
 PULL = 20
-LEFT_REST = [26, 27]
-RIGHT_REST = [68, 40]
-BUTTONS = [
-    ["a", "A"],
-    ["b", "B"],
-    ["x", "X"],
-    ["y", "Y"],
-    ["lb", "LB"],
-    ["rb", "RB"],
-    ["select", "select"],
-    ["start", "start"],
-    ["up", "up"],
-    ["down", "down"],
-    ["left", "left"],
-    ["right", "right"]
+BODY = [
+    [22, 19, 76, 36, 13],
+    [12, 21, 28, 43, 14],
+    [80, 21, 28, 43, 14]
+]
+KEYS = [
+    ["LB", 22, 13, 20, 3, 1],
+    ["RB", 78, 13, 20, 3, 1],
+    ["up", 45, 38, 5, 5, 1],
+    ["down", 45, 48, 5, 5, 1],
+    ["left", 40, 43, 5, 5, 1],
+    ["right", 50, 43, 5, 5, 1],
+    ["select", 52, 30, 5, 3, 1],
+    ["start", 63, 30, 5, 3, 1]
+]
+FACE = [
+    ["Y", 86, 22],
+    ["X", 79, 29],
+    ["B", 93, 29],
+    ["A", 86, 36]
 ]
 
 Gamepad = Box {
+    size = 200,
     attached = no,
     pressed = [],
     left = [0, 0],
@@ -75,21 +85,78 @@ Gamepad = Box {
         out "quiet"
     }
 
-    skill knob_tone(lean, name) {
-        ((group.get(lean, 0) == 0) ○ (group.get(lean, 1) == 0)) {
-            out pad_tone(name)
-        }
-        out "accent"
+    skill pad_sized(length) {
+        out length * size / 100
     }
 
-    skill knob_at(lean, rest) {
-        @x = group.get(rest, 0) + group.get(lean, 0) * SWING / 100
-        @y = group.get(rest, 1) + group.get(lean, 1) * SWING / 100
-        out "[{x}, {y}]"
+    skill part_at(x, y, part) {
+        out "\{\"box\": \{\"at\": [{x}, {y}], \"gap\": 0, \"children\": [{part}]\}\}"
+    }
+
+    skill bar_part(spot, tone) {
+        @wide = pad_sized(group.get(spot, 2))
+        @high = pad_sized(group.get(spot, 3))
+        @round = pad_sized(group.get(spot, 4))
+        @part = calls_ops.jtml_call("bar", [["width", "{wide}"], ["height", "{high}"], ["tone", calls_ops.quoted(tone)], ["radius", "{round}"]])
+        out part_at(pad_sized(group.get(spot, 0)), pad_sized(group.get(spot, 1)), part)
+    }
+
+    skill disc_part(x, y, across, tone) {
+        @wide = pad_sized(across)
+        out part_at(x, y, calls_ops.jtml_call("disc", [["size", "{wide}"], ["tone", calls_ops.quoted(tone)]]))
+    }
+
+    skill stick_parts(x, y, lean, name) {
+        @tone = "accent"
+        ((group.get(lean, 0) == 0) ○ (group.get(lean, 1) == 0)) {
+            tone = pad_tone(name)
+        }
+        @shift_x = group.get(lean, 0) * pad_sized(SWING) / 100
+        @shift_y = group.get(lean, 1) * pad_sized(SWING) / 100
+        out [disc_part(pad_sized(x), pad_sized(y), 17, "ground"), disc_part(pad_sized(x * 2 + 7) / 2 + shift_x, pad_sized(y * 2 + 7) / 2 + shift_y, 10, tone)]
+    }
+
+    skill body_parts() {
+        @parts = []
+        drum (BODY) {
+            @spot = group.get(BODY, beat)
+            parts = group.add(parts, bar_part([group.get(spot, 0) - 1, group.get(spot, 1) - 1, group.get(spot, 2) + 2, group.get(spot, 3) + 2, group.get(spot, 4) + 1], "line"))
+        }
+        drum (BODY) {
+            parts = group.add(parts, bar_part(group.get(BODY, beat), "raise"))
+        }
+        out parts
+    }
+
+    skill gamepad_parts() {
+        @parts = body_parts()
+        drum (pulls) {
+            @x = 22 + beat * 56
+            parts = group.add(parts, bar_part([x, 6, PULL, 5, 2], "line"))
+            (group.get(pulls, beat) > 0) {
+                @wide = pad_sized(PULL) * group.get(pulls, beat) / 100
+                @high = pad_sized(5)
+                @round = pad_sized(2)
+                @part = calls_ops.jtml_call("bar", [["width", "{wide}"], ["height", "{high}"], ["tone", "\"accent\""], ["radius", "{round}"]])
+                parts = group.add(parts, part_at(pad_sized(x), pad_sized(6), part))
+            }
+        }
+        parts = group.concat(parts, stick_parts(23, 24, left, "L3"))
+        parts = group.concat(parts, stick_parts(65, 37, right, "R3"))
+        parts = group.add(parts, bar_part([45, 43, 5, 5, 0], "quiet"))
+        drum (KEYS) {
+            @key = group.get(KEYS, beat)
+            parts = group.add(parts, bar_part([group.get(key, 1), group.get(key, 2), group.get(key, 3), group.get(key, 4), group.get(key, 5)], pad_tone(group.get(key, 0))))
+        }
+        drum (FACE) {
+            @button = group.get(FACE, beat)
+            parts = group.add(parts, disc_part(pad_sized(group.get(button, 1)), pad_sized(group.get(button, 2)), 7, pad_tone(group.get(button, 0))))
+        }
+        out parts
     }
 
     skill gamepad_corner(width, height, right_gap, below_gap) {
-        out gamepad_jtml(width - right_gap - WIDE, height - below_gap - HIGH)
+        out gamepad_jtml(width - right_gap - pad_sized(WIDE), height - below_gap - pad_sized(HIGH))
     }
 
     skill gamepad_jtml(x, y) {
@@ -102,19 +169,25 @@ Gamepad = Box {
             words = str.clipped(str.join(pressed, "+"), LETTERS, "…")
             tone = "accent"
         }
-        @pairs = [["at", "[{x}, {y}]"], ["text", calls_ops.quoted(words)], ["text_tone", calls_ops.quoted(tone)]]
-        drum (BUTTONS) {
-            @button = group.get(BUTTONS, beat)
-            pairs = group.add(pairs, [group.get(button, 0), calls_ops.quoted(pad_tone(group.get(button, 1)))])
-        }
-        @left_pull = group.get(pulls, 0) * PULL / 100
-        @right_pull = group.get(pulls, 1) * PULL / 100
-        pairs = group.add(pairs, ["lt_pull", "{left_pull}"])
-        pairs = group.add(pairs, ["rt_pull", "{right_pull}"])
-        pairs = group.add(pairs, ["l3", calls_ops.quoted(knob_tone(left, "L3"))])
-        pairs = group.add(pairs, ["r3", calls_ops.quoted(knob_tone(right, "R3"))])
-        pairs = group.add(pairs, ["left_at", knob_at(left, LEFT_REST)])
-        pairs = group.add(pairs, ["right_at", knob_at(right, RIGHT_REST)])
-        out calls_ops.jtml_call("gamepad", pairs)
+        @wide = pad_sized(WIDE)
+        @high = pad_sized(HIGH)
+        @round = pad_sized(12)
+        @letter = pad_sized(10)
+        @below = pad_sized(64)
+        @line_wide = wide - 2
+        @line_high = pad_sized(14)
+        out calls_ops.jtml_call("gamepad", [
+            ["at", "[{x}, {y}]"],
+            ["width", "{wide}"],
+            ["height", "{high}"],
+            ["radius", "{round}"],
+            ["parts", calls_ops.listed(gamepad_parts())],
+            ["text", calls_ops.quoted(words)],
+            ["text_tone", calls_ops.quoted(tone)],
+            ["text_size", "{letter}"],
+            ["text_at", "[0, {below}]"],
+            ["text_width", "{line_wide}"],
+            ["text_height", "{line_high}"]
+        ])
     }
 }
