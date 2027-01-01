@@ -1,0 +1,125 @@
+-- greens — память о зелёных проверках (решение автора 01.01.2027, ZEP-331): кэш по
+-- содержимому. Зелёная проверка запоминается вместе с отпечатком всего, из чего собрана;
+-- отпечаток тот же — второй раз не гоняется. Красные не запоминаются.
+-- Отпечаток пакета — sha256 от sha256 файлов: сам пакет и все, кого он берёт
+-- (reaches), язык (HOME_FILES: библиотеки и собранный компилятор — его исходники видны
+-- в нём самом), страж и храповик (OWN_FILES), у пакета-проекта (MANIFEST) — и tarantul
+-- (TOOL_FILES). Файлы — в git и новые, не из .gitignore, по порядку имён: коммит отпечатка
+-- не меняет. Не входят ядро, сеть, часы и железо — их ловит полный прогон CHECKS_ALL=1.
+-- Память — файл «имя проверки.отпечаток» на каждую зелёную в STORE рядом с общей папкой
+-- .git: она одна у рабочей папки, её worktree и копии хука .cache/push-check.
+--
+-- Greens { folder } — папка памяти ("" — ещё не спрошена)
+--     prints(packages, reaches, saltic) -> отпечатки пакетов по порядку packages; reaches —
+--         по группе папок на пакет, saltic — дом языка
+--     place(path, print) -> файл памяти проверки path
+--     remembered(spot) -> yes, если она уже была зелёной
+--     remember(spot) — запомнить
+-- Внутри: store() -> папка памяти; sums(root, patterns) -> строки sha256sum файлов по
+--     шаблонам git; shas(files) -> sha256 каждого файла
+-- LISTINGS — списки файлов с их sha256, по одному на пакет
+
+use io.file
+use core.str
+use core.group
+use core.process
+
+STORE = ".cache/build/checks/greens"
+LISTINGS = ".cache/build/checks/listings"
+MANIFEST = "tarantul.json"
+HOME_FILES = ["soul/*.saltic", "bootstrap/saltic", ":!soul/seed/compiler", ":!soul/canonical", ":!soul/toolchains"]
+TOOL_FILES = ["workbench/tarantul/*.saltic"]
+OWN_FILES = ["workbench/check/*.saltic", "known/*"]
+
+Greens = Box {
+    folder = ""
+
+    skill store() {
+        (folder == "") {
+            @asked = process.capture(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], "", [])
+            @common = str.without_last(asked.output)
+            folder = "{common}/../{STORE}"
+            process.run(["mkdir", "-p", folder], "", [])
+        }
+
+        out folder
+    }
+
+    skill sums(root, patterns) {
+        @question = ["git", "-c", "core.quotePath=false", "ls-files", "-co", "--exclude-standard", "--"]
+        @listed = process.capture(group.concat(question, patterns), root, [])
+
+        @names = str.in_order(str.filled_lines(listed.output))
+        @summed = process.capture(group.concat(["sha256sum", "--"], names), root, [])
+
+        out summed.output
+    }
+
+    skill shas(files) {
+        @summed = process.capture(group.concat(["sha256sum", "--"], files), "", [])
+        @lines = str.filled_lines(summed.output)
+
+        @found = []
+        drum (lines) {
+            @words = str.split(group.get(lines, beat), " ")
+            found = group.add(found, group.get(words, 0))
+        }
+
+        out found
+    }
+
+    skill prints(packages, reaches, saltic) {
+        process.run(["mkdir", "-p", LISTINGS], "", [])
+        @shared = str.concat(sums(saltic, HOME_FILES), sums("", OWN_FILES))
+        @tool = sums(saltic, TOOL_FILES)
+
+        @own = []
+        drum (packages) {
+            @package = group.get(packages, beat)
+            @listing_own = sums("", ["{package}/*"])
+
+            (str.contains(listing_own, "{package}/{MANIFEST}\n") == yes) {
+                listing_own = str.concat(listing_own, tool)
+            }
+
+            own = group.add(own, listing_own)
+        }
+
+        @listings = []
+        drum (reaches) {
+            @number = beat
+            @parts = [shared]
+            @reach = group.get(reaches, number)
+
+            drum (packages) {
+                (group.contains(reach, group.get(packages, beat)) == yes) {
+                    parts = group.add(parts, group.get(own, beat))
+                }
+            }
+
+            @listing = "{LISTINGS}/{number}.txt"
+            file.write(listing, str.join(parts, ""))
+            listings = group.add(listings, listing)
+        }
+
+        out shas(listings)
+    }
+
+    skill place(path, print) {
+        @name = str.replaced(path, "/", "_")
+        @home = store()
+        out "{home}/{name}.{print}"
+    }
+
+    skill remembered(spot) {
+        file.read(spot) rescue |err| {
+            out no
+        }
+
+        out yes
+    }
+
+    skill remember(spot) {
+        out file.write(spot, "зелёная\n")
+    }
+}
