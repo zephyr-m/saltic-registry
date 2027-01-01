@@ -1,0 +1,209 @@
+-- evdev/presses — что сейчас зажато на геймпаде: события ядра (тип, код, значение) → кнопки
+-- закона 0017 (G-1: A, B, X, Y — по месту, а не по букве), стики и курки. К устройству не
+-- ходит: события и пределы осей даёт хозяин (evdev) или проверка.
+--
+-- Расхождение драйверов: BTN_NORTH (307) и BTN_WEST (308) по месту шлют драйверы Sony и
+-- Nintendo; xpad (Xbox и совместимые) шлёт их по букве — 307 с левой кнопки X, 308 с верхней Y.
+-- Правый стик и курки — тоже по-разному: RX/RY и Z/RZ; у Xbox по Bluetooth — Z/RZ и
+-- GAS/BRAKE; без RX и GAS — стик Z/RZ, курки кнопками.
+--
+-- Presses { held, spots } — held — зажатые кнопки именами, как пришли; spots — оси [[код, значение], …]
+--     pad_laid(vendor, mask) — новый геймпад: производитель и маска осей (listing)
+--     axis_ranged(code, least, most) — пределы оси (EVIOCGABS)
+--     pad_event(kind, code, value) — одно событие ядра
+--     pad_pressed() -> имена зажатых в порядке G-1 (крестовина — и кнопками, и HAT0;
+--         LT / RT — кнопкой или нажатый глубже PRESSED)
+--     stick_at(name) -> [x, y] стика «L» или «R», −100…100, вниз и вправо — плюс;
+--         отклонение меньше DEAD — 0 (стик в покое дрожит)
+--     trigger_at(name) -> нажатие курка «LT» или «RT», 0…100
+-- AXES — оси, которые геймпад читает; NAMES — порядок G-1
+-- Внутри: button_name(code) -> имя или "" (Home и чужие — не кнопки программы);
+--     axis_value(code) -> сырое значение; axis_share(code) -> 0…100 между пределами;
+--     axis_lean(code) -> −100…100 от середины; kept(list, code, entry) -> список с заменой
+
+use core.group
+use listing
+
+SONY = 1356
+NINTENDO = 1406
+EV_KEY = 1
+EV_ABS = 3
+HAT_X = 16
+HAT_Y = 17
+AXES = [0, 1, 2, 3, 4, 5, 9, 10, 16, 17]
+NAMES = ["A", "B", "X", "Y", "LB", "RB", "LT", "RT", "select", "start", "L3", "R3", "up", "down", "left", "right"]
+CODES = [304, 305, 307, 308, 310, 311, 312, 313, 314, 315, 317, 318, 544, 545, 546, 547]
+DEAD = 12
+PRESSED = 30
+NOWHERE = -1
+
+Presses = Box {
+    held = [],
+    spots = [],
+    ranges = [],
+    placed = no,
+    right_x = 3,
+    right_y = 4,
+    left_pull = 2,
+    right_pull = 5,
+    listing_ops = Listing {}
+
+    skill pad_laid(vendor, mask) {
+        held = []
+        spots = []
+        ranges = []
+        placed = ((vendor == SONY) ○○ (vendor == NINTENDO))
+        right_x = 3
+        right_y = 4
+        left_pull = 2
+        right_pull = 5
+        @gas = listing_ops.mask_has(mask, 9)
+        @turned = listing_ops.mask_has(mask, 3)
+        ((gas == yes) ○○ (turned == no)) {
+            right_x = 2
+            right_y = 5
+            left_pull = NOWHERE
+            right_pull = NOWHERE
+        }
+        (gas == yes) {
+            left_pull = 10
+            right_pull = 9
+        }
+    }
+
+    skill axis_ranged(code, least, most) {
+        ranges = kept(ranges, code, [code, least, most])
+    }
+
+    skill pad_event(kind, code, value) {
+        (kind == EV_ABS) {
+            spots = kept(spots, code, [code, value])
+        }
+        (kind == EV_KEY) {
+            @name = button_name(code)
+            @rest = []
+            drum (held) {
+                ((group.get(held, beat) == name) == no) {
+                    rest = group.add(rest, group.get(held, beat))
+                }
+            }
+            (((name == "") == no) ○ (value > 0)) {
+                rest = group.add(rest, name)
+            }
+            held = rest
+        }
+    }
+
+    skill button_name(code) {
+        @asked = code
+        (placed == yes) {
+            (code == 307) {
+                asked = 308
+            }
+            (code == 308) {
+                asked = 307
+            }
+        }
+        drum (CODES) {
+            (group.get(CODES, beat) == asked) {
+                out group.get(NAMES, beat)
+            }
+        }
+        out ""
+    }
+
+    skill pad_pressed() {
+        @found = held
+        (trigger_at("LT") >= PRESSED) {
+            found = group.add(found, "LT")
+        }
+        (trigger_at("RT") >= PRESSED) {
+            found = group.add(found, "RT")
+        }
+        (axis_value(HAT_Y) < 0) {
+            found = group.add(found, "up")
+        }
+        (axis_value(HAT_Y) > 0) {
+            found = group.add(found, "down")
+        }
+        (axis_value(HAT_X) < 0) {
+            found = group.add(found, "left")
+        }
+        (axis_value(HAT_X) > 0) {
+            found = group.add(found, "right")
+        }
+        @ordered = []
+        drum (NAMES) {
+            (group.contains(found, group.get(NAMES, beat)) == yes) {
+                ordered = group.add(ordered, group.get(NAMES, beat))
+            }
+        }
+        out ordered
+    }
+
+    skill stick_at(name) {
+        (name == "L") {
+            out [axis_lean(0), axis_lean(1)]
+        }
+        out [axis_lean(right_x), axis_lean(right_y)]
+    }
+
+    skill trigger_at(name) {
+        @code = right_pull
+        (name == "LT") {
+            code = left_pull
+        }
+        @pulled = axis_share(code)
+        ((pulled == 0) ○ (group.contains(held, name) == yes)) {
+            out 100
+        }
+        out pulled
+    }
+
+    skill axis_value(code) {
+        drum (spots) {
+            @spot = group.get(spots, beat)
+            (group.get(spot, 0) == code) {
+                out group.get(spot, 1)
+            }
+        }
+        out 0
+    }
+
+    skill axis_share(code) {
+        drum (ranges) {
+            @range = group.get(ranges, beat)
+            @span = group.get(range, 2) - group.get(range, 1)
+            ((group.get(range, 0) == code) ○ (span > 0)) {
+                out (axis_value(code) - group.get(range, 1)) * 100 / span
+            }
+        }
+        out 0
+    }
+
+    skill axis_lean(code) {
+        drum (ranges) {
+            @range = group.get(ranges, beat)
+            @span = group.get(range, 2) - group.get(range, 1)
+            ((group.get(range, 0) == code) ○ (span > 0)) {
+                @lean = (axis_value(code) * 2 - group.get(range, 1) - group.get(range, 2)) * 100 / span
+                ((lean > 0 - DEAD) ○ (lean < DEAD)) {
+                    out 0
+                }
+                out lean
+            }
+        }
+        out 0
+    }
+
+    skill kept(list, code, entry) {
+        @fresh = []
+        drum (list) {
+            @known = group.get(list, beat)
+            ((group.get(known, 0) == code) == no) {
+                fresh = group.add(fresh, known)
+            }
+        }
+        out group.add(fresh, entry)
+    }
+}

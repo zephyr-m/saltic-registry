@@ -1,0 +1,98 @@
+-- evdev/listing — найти геймпад в списке устройств ввода ядра (/proc/bus/input/devices,
+-- читать можно без прав). Геймпад — у кого есть кнопка BTN_GAMEPAD (ядро Linux,
+-- Documentation/input/gamepad.rst); клавиатуры, мыши, тачпад и датчики движения самого
+-- геймпада её не имеют. Здесь только разбор текста: к устройствам модуль не ходит.
+--
+-- Found { name, event, vendor, axes } — name — имя от ядра, event — «event7» (узел в
+--     /dev/input), vendor — номер производителя (число), axes — маска осей (текст «B: ABS=»)
+-- pads_found(text) -> группа Found в порядке списка; [] — геймпадов нет
+-- mask_has(mask, index) -> yes, если в маске ядра стоит бит index: слова по 64 бита
+--     шестнадцатеричными, старшее первым, ведущие нули опущены
+-- Внутри: pad_of(block) -> Found одного устройства, event "" — не геймпад;
+--     after_mark(line, mark) -> хвост строки после mark; "" — его нет
+
+use core.str
+use core.num
+use core.group
+
+BTN_GAMEPAD = 304
+WORD_BITS = 64
+DIGIT_BITS = 4
+
+Found = Box {
+    name = "",
+    event = "",
+    vendor = 0,
+    axes = ""
+}
+
+Listing = Box {
+    skill pads_found(text) {
+        @pads = []
+        @blocks = str.split(text, "\n\n")
+        drum (blocks) {
+            @pad = pad_of(group.get(blocks, beat))
+            (str.bytes(pad.event) > 0) {
+                pads = group.add(pads, pad)
+            }
+        }
+        out pads
+    }
+
+    skill pad_of(block) {
+        @pad = Found {}
+        @event = ""
+        @keys = ""
+        @lines = str.filled_lines(block)
+        drum (lines) {
+            @line = group.get(lines, beat)
+            (str.starts_with(line, "I:") == yes) {
+                @told = after_mark(line, "Vendor=")
+                pad.vendor = num.from_hex(str.slice(told, 0, 4))
+            }
+            (str.starts_with(line, "N:") == yes) {
+                pad.name = str.without_suffix(after_mark(line, "Name=\""), "\"")
+            }
+            (str.starts_with(line, "H:") == yes) {
+                @handlers = str.spaced(after_mark(line, "Handlers="))
+                drum (handlers) {
+                    (str.starts_with(group.get(handlers, beat), "event") == yes) {
+                        event = group.get(handlers, beat)
+                    }
+                }
+            }
+            (str.starts_with(line, "B: KEY=") == yes) {
+                keys = after_mark(line, "KEY=")
+            }
+            (str.starts_with(line, "B: ABS=") == yes) {
+                pad.axes = after_mark(line, "ABS=")
+            }
+        }
+        (mask_has(keys, BTN_GAMEPAD) == yes) {
+            pad.event = event
+        }
+        out pad
+    }
+
+    skill after_mark(line, mark) {
+        @at = str.find(line, mark, 0)
+        (at < 0) {
+            out ""
+        }
+        out str.slice(line, at + str.bytes(mark), str.bytes(line))
+    }
+
+    skill mask_has(mask, index) {
+        @words = str.spaced(mask)
+        @place = group.count(words) - 1 - index / WORD_BITS
+        (place < 0) {
+            out no
+        }
+        @word = group.get(words, place)
+        @digit = str.bytes(word) - 1 - index % WORD_BITS / DIGIT_BITS
+        (digit < 0) {
+            out no
+        }
+        out num.bit(num.hex_value(str.get(word, digit)), index % DIGIT_BITS)
+    }
+}
