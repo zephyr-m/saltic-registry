@@ -24,8 +24,9 @@
 - жители UIEngine (этажи и `library.saltic`) — сборщик
   `registry/libraries/graphics/draw/uiengine/library/build.saltic`, собирается полкой Saltic
   с `SALTIC_HOME=../saltic` и запускается из корня этого репозитория;
-- лимиты канона — `workbench/check/limits-known.txt` (известные нарушения
-  файлов реестра).
+- законы биома — `known/laws.txt` и `known/steps.txt` (известные нарушения и ступени файлов;
+  у пакета со своим `tarantul.json` — в его папке): новое нарушение ломает сборку, списки
+  только убывают — из Saltic: `just baseline ../saltic-registry`.
 - проверки пакетов — `just checks`: собирает и гоняет каждую
   `registry/**/checks/*.saltic` с `program()`, разом — по ядрам и памяти
   машины (журналы — `.cache/build/checks/<имя>.log`);
