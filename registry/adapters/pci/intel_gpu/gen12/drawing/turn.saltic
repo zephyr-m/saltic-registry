@@ -92,6 +92,7 @@ Turn = Box {
     skill mesh(node, corners, pixels) {
         @count = group.count(corners)
         @buffer = drm_ops.gem_buffer(node, count * MESH_PITCH)
+
         @words = []
         drum (count) {
             @corner = group.get(corners, beat)
@@ -100,6 +101,7 @@ Turn = Box {
             words = group.concat(words, [draw_ops.unit_float(pixel / 65536 % 256), draw_ops.unit_float(pixel / 256 % 256), draw_ops.unit_float(pixel % 256), draw_ops.unit_float(255)])
         }
         draw_ops.lay_words(buffer, 0, words)
+
         out Mesh {
             buffer = buffer,
             count = count
@@ -118,21 +120,25 @@ Turn = Box {
     skill vertex_kernel() {
         @xe = intel_xe.Assembler {}
         @none_wait = order_ops.distance_wait(0)
+
         @steps = [xe.operation(instruction.MOV, xe.vector_place(FIRST_OUT, registers.UD), [xe.vector_place(HANDLES, registers.UD)], none_wait)]
         steps = group.add(steps, xe.operation(instruction.MOV, xe.vector_place(LAST_OUT, registers.UD), [xe.vector_place(HANDLES, registers.UD)], none_wait))
         drum (4) {
             steps = group.add(steps, xe.operation(instruction.MOV, xe.vector_place(LAST_OUT + 1 + beat, registers.F), [xe.vector_place(COLOR_IN + beat, registers.F)], none_wait))
             steps = group.add(steps, xe.operation(instruction.MOV, xe.vector_place(FIRST_OUT + 1 + beat, registers.F), [xe.immediate_value(0, registers.F)], none_wait))
         }
+
         drum (4) {
             @row = MATRIX + beat / 2
             @half = beat % 2 * 16
             @place = xe.vector_place(FIRST_OUT + 5 + beat, registers.F)
+
             steps = group.add(steps, xe.operation(instruction.MUL, place, [xe.vector_place(VERTEX_IN + 3, registers.F), xe.scalar(row, half + 12, registers.F)], none_wait))
             drum (3) {
                 steps = group.add(steps, xe.operation(instruction.MAD, place, [place, xe.vector_place(VERTEX_IN + beat, registers.F), xe.scalar(row, half + beat * 4, registers.F)], order_ops.distance_wait(1)))
             }
         }
+
         @header_place = send.Note {
             sfid = send.SFID_URB,
             function = send.URB_WRITE,
@@ -141,6 +147,7 @@ Turn = Box {
             payload = FIRST_OUT
         }
         steps = group.add(steps, xe.mail(header_place, order_ops.dual_wait(1, 0)))
+
         @colors = send.Note {
             sfid = send.SFID_URB,
             function = send.URB_WRITE + 2 * send.URB_OWORD,
@@ -150,14 +157,17 @@ Turn = Box {
             ending = yes
         }
         steps = group.add(steps, xe.mail(colors, order_ops.distance_wait(1)))
+
         out xe.assembled(steps)
     }
 
     skill clip_viewport(width, height) {
         @half_wide = draw_ops.integral(width / 2)
         @half_tall = draw_ops.integral(height / 2)
+
         @one = draw_ops.integral(1)
         @minus = draw_ops.integral(-1)
+
         @made = [half_wide, half_tall, one, half_wide, half_tall, 0, 0, 0]
         out group.concat(made, [minus, one, minus, one, 0, draw_ops.integral(width - 1), 0, draw_ops.integral(height - 1)])
     }
@@ -165,12 +175,15 @@ Turn = Box {
     skill geometry(mesh, kernel_at, constants_at) {
         @made = [PUSH_ALLOC_VS, PUSH_SIZE]
         made = group.concat(made, [CONSTANT_VS, MATRIX_ROWS, 0, constants_at % 4294967296, constants_at / 4294967296, 0, 0, 0, 0, 0, 0])
+
         made = group.concat(made, [pipeline.VERTEX_BUFFERS, pipeline.BUFFER_ZERO + MESH_PITCH, mesh.buffer.at % 4294967296, mesh.buffer.at / 4294967296, mesh.count * MESH_PITCH])
         made = group.concat(made, [pipeline.VERTEX_ELEMENTS, pipeline.PLACE_ELEMENT, pipeline.PLACE_XYZ1, COLOR_ELEMENT, pipeline.COLOR_XYZW])
         made = group.concat(made, [pipeline.VF_TOPOLOGY, pipeline.TRILIST])
+
         made = group.concat(made, [pipeline.VS, kernel_at, 0, 0, 0, 0, VS_READ, VS_ON, VS_OUTPUT])
         made = group.concat(made, pipeline_ops.hollow(pipeline.HS, 8))
         made = group.concat(made, pipeline_ops.hollow(pipeline.TE, 4))
+
         made = group.concat(made, pipeline_ops.hollow(pipeline.DS, 10))
         made = group.concat(made, pipeline_ops.hollow(pipeline.GS, 9))
         out group.concat(made, pipeline_ops.hollow(pipeline.STREAMOUT, 4))
@@ -180,10 +193,13 @@ Turn = Box {
         @made = [pipeline.CLIP, 0, CLIP_ON, 0]
         made = group.concat(made, [pipeline.SF, VIEWPORT_ON, PER_POLY_DEREF, 0])
         made = group.concat(made, [pipeline.RASTER, pipeline.CULL_NONE, 0, 0, 0])
+
         made = group.concat(made, [pipeline.SBE, pipeline.VUE_ROW_AFTER_HEADER + pipeline.ONE_ATTRIBUTE, 0, 0, pipeline.ATTRIBUTE_XYZW, 0])
         made = group.concat(made, pipeline_ops.hollow(pipeline.SBE_SWIZ, 10))
+
         made = group.concat(made, [pipeline.WM, pipeline.PIXEL_BARYCENTRIC])
         made = group.concat(made, pipeline_ops.hollow(pipeline.WM_DEPTH_STENCIL, 3))
+
         made = group.concat(made, pipeline_ops.hollow(pipeline.MULTISAMPLE, 1))
         out group.concat(made, [pipeline.SAMPLE_MASK, pipeline.ONE_SAMPLE])
     }
@@ -192,15 +208,19 @@ Turn = Box {
         (mesh.live == no) {
             out error.MeshReleased
         }
+
         @xe = intel_xe.Assembler {}
         @place = draw_ops.state_made(node, surface, smooth_ops.smooth_kernel(), draw.STATE_BYTES)
+
         draw_ops.lay_bytes(place, VS_AT, xe.kernel_bytes(vertex_kernel()))
         draw_ops.lay_words(place, SF_CLIP_AT, clip_viewport(surface.width, surface.height))
+
         @entries = []
         drum (matrix) {
             entries = group.add(entries, sixteenths(group.get(matrix, beat)))
         }
         draw_ops.lay_words(place, CONSTANTS_AT, entries)
+
         @portion = batching.Portion {
             at = place.at,
             invalidate = commands.CS_STALL + commands.INVALIDATE,

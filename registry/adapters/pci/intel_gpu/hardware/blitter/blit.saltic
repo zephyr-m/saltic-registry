@@ -44,10 +44,12 @@ Probe = Box {
         drum (SIDE * SIDE) {
             @px = beat % SIDE
             @py = beat / SIDE
+
             @want = outside
             ((px >= x) ○ (px < x + width) ○ (py >= y) ○ (py < y + height)) {
                 want = inside
             }
+
             (num.from(mem.load32(address.from(view), usize.from(beat * 4))) == want) {
                 count = count + 1
             }
@@ -69,49 +71,66 @@ program() {
     @probe = Probe {}
     @drm_ops = Drm {}
     @gpu_ops = intel_gpu.IntelGpu {}
+
     @node = gpu_ops.gpu_open(0) rescue |err| {
         (err == error.NoIntelGpu) {
             out io.show("пропущено: нет видеокарты Intel (finder не нашёл узел i915)")
         }
         out err
     }
+
     @table = Cards {}
     @known = table.generation_of(node.device) rescue |err| { 0 }
     exam.confirms("узел знает карту: поколение — по таблице cards", ((node.generation == known) ○ (node.device > 0)))
+
     @card = num.hex_wide(node.device, 4)
     io.show("карта 8086:{card}, поколение {node.generation}")
+
     @a = gpu_ops.buffer(node, SURFACE)
     @b = gpu_ops.buffer(node, SURFACE)
     probe.painted(a.view, DIRT)
     probe.painted(b.view, DIRT)
+
     @began = time.now()
     exam.equal("заливка ушла в ядро", gpu_ops.gpu_fill(node, a.at, PITCH, 0, 0, SIDE, SIDE, COLOR), 0)
     exam.confirms("заливка исполнена за 1 с", gpu_ops.gpu_waited(node))
+
     @filled = time.now()
     exam.equal("A: все 4096 точек — цвет", probe.counted(a.view, 0, 0, SIDE, SIDE, COLOR, DIRT), SIDE * SIDE)
+
     exam.equal("копия ушла в ядро", gpu_ops.gpu_copy(node, a.at, b.at, PITCH, LEFT, TOP, WIDE, TALL), 0)
     exam.confirms("копия исполнена за 1 с", gpu_ops.gpu_waited(node))
+
     @copied = time.now()
     exam.equal("B: 768 точек копии — цвет, 3328 вне — нетронуты", probe.counted(b.view, LEFT, TOP, WIDE, TALL, COLOR, DIRT), SIDE * SIDE)
     exam.equal("A после копии не тронута", probe.counted(a.view, 0, 0, SIDE, SIDE, COLOR, DIRT), SIDE * SIDE)
+
     @fill_ms = filled - began
     @copy_ms = copied - filled
     io.show("время: заливка {fill_ms} мс, копия {copy_ms} мс (с ожиданием, time.now)")
+
     @finder_ops = Finder {}
     @foreign = finder_ops.intel_at(129, node.args) rescue |err| { err }
     exam.confirms("renderD129 (NVIDIA) — NotIntel", (foreign == error.NotIntel))
+
     @absent = finder_ops.intel_at(135, node.args) rescue |err| { err }
     exam.confirms("renderD135 — NoNode", (absent == error.NoNode))
+
     @own = finder_ops.intel_at(128, node.args)
     exam.confirms("renderD128 — Intel i915, дескриптор", (own > 0))
     descriptor.close(own)
+
     drm_ops.gem_free(node, b)
     exam.equal("после gem_free в узле один буфер", group.count(node.buffers), 1)
+
     @twice = drm_ops.gem_free(node, b) rescue |err| { err }
     exam.confirms("второй GEM_CLOSE того же — отказ ядра File", (twice == error.File))
+
     drm_ops.node_close(node)
     exam.equal("после node_close буферов нет", group.count(node.buffers), 0)
+
     @closed = drm_ops.gem_wait(node) rescue |err| { err }
     exam.confirms("ожидание на закрытом узле — File, не no", (closed == error.File))
+
     exam.done()
 }

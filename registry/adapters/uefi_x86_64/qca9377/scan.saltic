@@ -109,6 +109,7 @@ Scan = Box {
 
     skill channels(chip) {
         card_ops.say(chip, "U1. SCAN_CHAN_LIST: 13 channels of 2.4 GHz, passive")
+
         @at = wmi_ops.tlv(chip, wmi.BODY, TAG_CHAN_LIST, 4)
         at = wmi_ops.wmi_words(chip, at, [CHANNELS])
         at = wmi_ops.tlv(chip, at, TAG_ARRAY_STRUCT, CHANNELS * 28)
@@ -117,21 +118,25 @@ Scan = Box {
             at = wmi_ops.tlv(chip, at, TAG_CHANNEL, 24)
             at = wmi_ops.wmi_words(chip, at, [freq, freq, 0, MODE_11G + PASSIVE, POWER * 256 + POWER * 65536, POWER * 256])
         }
+
         out wmi_ops.wmi_command(chip, SCAN_CHAN_LIST, at - wmi.BODY)
     }
 
     skill reset_filter(chip) {
         card_ops.say(chip, "U-1. dummy VDEV_CREATE + VDEV_DELETE + barrier: QCA9377 needs it to set the rx filter (ath10k_core_reset_rx_filter)")
         interface(chip)
+
         @at = wmi_ops.tlv(chip, wmi.BODY, TAG_VDEV_DELETE, 4)
         at = wmi_ops.wmi_words(chip, at, [0])
         wmi_ops.wmi_command(chip, VDEV_DELETE, at - wmi.BODY)
+
         out wmi_ops.barrier(chip)
     }
 
     skill interface(chip) {
         @shown = wmi_ops.mac_text(chip.mac)
         card_ops.say(chip, "U2. VDEV_CREATE: interface 0, station, MAC {shown}")
+
         @at = wmi_ops.tlv(chip, wmi.BODY, TAG_VDEV_CREATE, 20)
         at = wmi_ops.wmi_words(chip, at, group.concat([0, VDEV_STA, 0], wmi_ops.mac_words(chip.mac)))
         out wmi_ops.wmi_command(chip, VDEV_CREATE, at - wmi.BODY)
@@ -139,16 +144,20 @@ Scan = Box {
 
     skill scan_start(chip) {
         card_ops.say(chip, "U3. START_SCAN: passive, 300 ms per channel, all 13 channels")
+
         @at = wmi_ops.tlv(chip, wmi.BODY, TAG_START_SCAN, 100)
         at = wmi_ops.wmi_words(chip, at, COMMON)
         at = wmi_ops.wmi_words(chip, at, [0, CHANNELS, 1, 0, 0, 3, 0, 0, 0, 0])
+
         at = wmi_ops.tlv(chip, at, TAG_ARRAY_UINT32, CHANNELS * 4)
         drum (CHANNELS) {
             at = wmi_ops.wmi_words(chip, at, [mhz(beat)])
         }
+
         at = wmi_ops.tlv(chip, at, TAG_FIXED_STRUCT, 0)
         at = wmi_ops.tlv(chip, at, TAG_FIXED_STRUCT, 8)
         at = wmi_ops.wmi_words(chip, at, [4294967295, 65535])
+
         at = wmi_ops.tlv(chip, at, TAG_ARRAY_BYTE, 0)
         out wmi_ops.wmi_command(chip, START_SCAN, at - wmi.BODY)
     }
@@ -185,6 +194,7 @@ Scan = Box {
         (known == no) {
             out none
         }
+
         @address = []
         drum (6) {
             address = group.add(address, firmware_ops.read8(frame, chip.base, 16 + beat))
@@ -195,11 +205,13 @@ Scan = Box {
             snr = snr,
             channel = channel
         }
+
         @at = FIELDS
         drum (64) {
             (at + 2 > length) {
                 leave
             }
+
             @id = firmware_ops.read8(frame, chip.base, at)
             @size = firmware_ops.read8(frame, chip.base, at + 1)
             pick {
@@ -214,8 +226,10 @@ Scan = Box {
                     found.channel = firmware_ops.read8(frame, chip.base, at + 2)
                 }
             }
+
             at = at + 2 + size
         }
+
         out found
     }
 
@@ -241,17 +255,20 @@ Scan = Box {
                 (got == none) {
                     leave
                 }
+
                 tally.received = tally.received + 1
                 @found = parse_frame(chip, group.get(got, 0), group.get(got, 1), group.get(got, 2), 0)
                 (found) |found| {
                     tally.networks = remember(tally.networks, found)
                 }
+
                 htt_ops.recycle(chip)
             }
             drum (16) {
                 (rings_ops.held(chip) == 0) {
                     leave
                 }
+
                 @buffer = rings_ops.held_buffer(chip)
                 @id = wmi_ops.event_id(chip, buffer)
                 @counted = no
@@ -268,6 +285,7 @@ Scan = Box {
                         counted = yes
                         @kind = firmware_ops.fw_read32(buffer, chip.base, 16)
                         @reason = firmware_ops.fw_read32(buffer, chip.base, 20)
+
                         (str.bytes(tally.scans) < 120) {
                             tally.scans = "{tally.scans} {kind}/{reason}"
                         }
@@ -289,15 +307,19 @@ Scan = Box {
                         }
                     }
                 }
+
                 (counted == no) {
                     @other = num.hex_wide(id, 4)
+
                     @w0 = num.hex_wide(firmware_ops.fw_read32(buffer, chip.base, 12), 8)
                     @w1 = num.hex_wide(firmware_ops.fw_read32(buffer, chip.base, 16), 8)
                     @w2 = num.hex_wide(firmware_ops.fw_read32(buffer, chip.base, 20), 8)
+
                     (str.bytes(tally.others) < 160) {
                         tally.others = "{tally.others} {other}"
                     }
                 }
+
                 rings_ops.ring_release(chip)
             }
             card_ops.stall(chip, PAUSE)
@@ -307,12 +329,15 @@ Scan = Box {
 
     skill search(chip) {
         reset_filter(chip)
+
         @link = htt_ops.setup(chip)
         card_ops.say(chip, "   {link}")
+
         scan_region(chip)
         channels(chip)
         interface(chip)
         scan_start(chip)
+
         out scan_collect(chip)
     }
 
@@ -321,12 +346,14 @@ Scan = Box {
         @networks = tally.networks
         @count = group.count(networks)
         @text = "сетей: {count} (кадров {tally.received}, поиск завершён: {tally.done})"
+
         drum (count) {
             @found = group.get(networks, beat)
             @name = found.name
             (str.bytes(name) == 0) {
                 name = "(скрытая)"
             }
+
             text = "{text}\n  {name} · канал {found.channel} · SNR {found.snr} · {found.bssid}"
             card_ops.say(chip, "   {name}  channel {found.channel}  snr {found.snr}  {found.bssid}")
         }

@@ -99,22 +99,30 @@ Join = Box {
     skill tune(chip, network) {
         @freq = scan_ops.mhz(network.channel - 1)
         card_ops.say(chip, "J1. VDEV_START: interface 0 on channel {network.channel} ({freq} MHz)")
+
         @at = wmi_ops.tlv(chip, wmi.BODY, TAG_VDEV_START, 72)
         at = wmi_ops.wmi_words(chip, at, [0, 0, BEACON_INTERVAL, 1, 0])
+
         drum (9) {
             at = wmi_ops.wmi_words(chip, at, [0])
         }
+
         at = wmi_ops.wmi_words(chip, at, [0, 0, 0, 0])
+
         at = wmi_ops.tlv(chip, at, scan.TAG_CHANNEL, 24)
         at = wmi_ops.wmi_words(chip, at, [freq, freq, 0, scan.MODE_11G, scan.POWER * 256 + scan.POWER * 65536, scan.POWER * 256])
+
         at = wmi_ops.tlv(chip, at, scan.TAG_ARRAY_STRUCT, 0)
         wmi_ops.wmi_command(chip, VDEV_START, at - wmi.BODY)
+
         @event = wmi_ops.wait_for(chip, VDEV_START_RESP) rescue |err| {
             @seen = wmi_ops.inbox(chip)
             out "канал {network.channel}: нет VDEV_START_RESP ({seen})"
         }
+
         @status = firmware_ops.fw_read32(event, chip.base, 28)
         rings_ops.ring_release(chip)
+
         card_ops.say(chip, "   VDEV_START_RESP status {status}")
         out "канал {network.channel}: VDEV_START_RESP статус {status}"
     }
@@ -122,43 +130,55 @@ Join = Box {
     skill peer(chip, network) {
         card_ops.say(chip, "J2. PEER_CREATE for the access point {network.bssid}")
         chip.htt_seen = ""
+
         @at = wmi_ops.tlv(chip, wmi.BODY, TAG_PEER_CREATE, 16)
         at = wmi_ops.wmi_words(chip, at, group.concat([0], wmi_ops.mac_words(network.address)))
         at = wmi_ops.wmi_words(chip, at, [0])
+
         wmi_ops.wmi_command(chip, PEER_CREATE, at - wmi.BODY)
         wmi_ops.barrier(chip)
         rings_ops.drain_letters(chip)
+
         @mapped = str.contains(chip.htt_seen, " 1:3")
         card_ops.say(chip, "   PEER_MAP came: {mapped}")
+
         out "пир {network.bssid}: PEER_MAP {mapped}"
     }
 
     skill join_header(chip, kind, network, sequence) {
         @at = bytes(chip, 0, [kind, 0, 0, 0])
+
         at = bytes(chip, at, network.address)
         at = bytes(chip, at, chip.mac)
         at = bytes(chip, at, network.address)
+
         out bytes(chip, at, [sequence * 16 % 256, sequence / 16])
     }
 
     skill send_frame(chip, length) {
         @letter = htt_ops.htt_letter(chip)
         @place = join_frame(chip)
+
         @fetch = length
         (fetch > PREFETCH) {
             fetch = PREFETCH
         }
         fetch = fetch + (4 - fetch % 4) % 4
+
         drum (4) {
             firmware_ops.write8(place, chip.base, length + beat, 0)
         }
+
         firmware_ops.write_phys32(letter, chip.base, 8, TX_FRM + MGMT_FLAGS * 256 + (TID_MGMT * 64 + POSTPONED) * firmware.PAGE)
         firmware_ops.write_phys32(letter, chip.base, 12, length)
+
         firmware_ops.write_phys32(letter, chip.base, 16, place)
         firmware_ops.write_phys32(letter, chip.base, 20, NO_PEER)
+
         drum (fetch / 4) {
             firmware_ops.write_phys32(letter, chip.base, 24 + beat * 4, firmware_ops.fw_read32(place, chip.base, beat * 4))
         }
+
         out htt_ops.htt_deliver(chip, 16 + fetch)
     }
 
@@ -183,14 +203,18 @@ Join = Box {
                 (got == none) {
                     leave
                 }
+
                 @place = group.get(got, 0)
                 @words = [firmware_ops.read16(place, chip.base, 24), firmware_ops.read16(place, chip.base, 26), firmware_ops.read16(place, chip.base, 28)]
+
                 @mine = from_point(chip, got, kind, network)
                 @first = num.hex_wide(firmware_ops.read8(place, chip.base, 0), 2)
                 @sender = firmware_ops.read8(place, chip.base, 15)
+
                 ((str.bytes(chip.heard) < 120) ○ ((first == "80") == no)) {
                     chip.heard = "{chip.heard} {first}/{sender}"
                 }
+
                 htt_ops.recycle(chip)
                 (mine == yes) {
                     out words
@@ -213,8 +237,10 @@ Join = Box {
 
     skill leave_point(chip, network) {
         card_ops.say(chip, "J3a. Deauthentication: forget us from the previous run")
+
         @at = join_header(chip, DEAUTH, network, 0)
         at = bytes(chip, at, [LEAVING, 0])
+
         send_frame(chip, at)
         out card_ops.stall(chip, 200000)
     }
@@ -222,20 +248,25 @@ Join = Box {
     skill authenticate(chip, network) {
         card_ops.say(chip, "J3. Authentication: open system, step 1, through HTT TX_FRM")
         chip.htt_seen = ""
+
         @at = join_header(chip, AUTH, network, 1)
         at = bytes(chip, at, [0, 0, 1, 0, 0, 0])
         send_frame(chip, at)
+
         @reply = join_answer(chip, AUTH, network)
         (reply == none) {
             @seen = chip.htt_seen
             card_ops.say(chip, "   no Authentication reply (HTT letters:{seen})")
             out "аутентификация: ответа нет (письма HTT:{seen})"
         }
+
         @sent = chip.htt_seen
         card_ops.say(chip, "   HTT letters:{sent}")
+
         @step = group.get(reply, 1)
         @status = group.get(reply, 2)
         card_ops.say(chip, "   Authentication reply: step {step}, status {status}")
+
         out "аутентификация: шаг {step}, статус {status} (письма HTT:{sent})"
     }
 
@@ -253,17 +284,23 @@ Join = Box {
     skill ask_association(chip, network, sequence) {
         card_ops.say(chip, "J4. Association Request: SSID «{network.name}», rates 11b/g")
         chip.htt_seen = ""
+
         @at = join_header(chip, ASSOC_REQUEST, network, sequence)
         at = bytes(chip, at, group.concat(CAPABILITY, [LISTEN, 0]))
+
         @size = str.bytes(network.name)
         at = bytes(chip, at, [0, size])
+
         drum (size) {
             at = bytes(chip, at, [str.byte(network.name, beat)])
         }
+
         at = bytes(chip, at, RATES)
         at = bytes(chip, at, EXTENDED_RATES)
+
         send_frame(chip, at)
         chip.heard = ""
+
         @reply = join_answer(chip, ASSOC_RESPONSE, network)
         (reply == none) {
             @seen = chip.htt_seen
@@ -271,40 +308,53 @@ Join = Box {
             card_ops.say(chip, "   no Association Response (HTT letters:{seen}; heard:{heard})")
             out "ассоциация: ответа нет (письма HTT:{seen}; слышно:{heard})"
         }
+
         @status = group.get(reply, 1)
         @station = group.get(reply, 2) % 16384
         card_ops.say(chip, "   Association Response: status {status}, AID {station}")
+
         (status == 0) {
             chip.station = station
             chip.point_caps = group.get(reply, 0)
         }
+
         out "ассоциация: статус {status}, номер станции {station}"
     }
 
     skill join_link(chip, network) {
         card_ops.say(chip, "J5. PEER_ASSOC: 11g, 12 rates, AID {chip.station}")
+
         @at = wmi_ops.tlv(chip, wmi.BODY, TAG_PEER_ASSOC, 76)
         at = wmi_ops.wmi_words(chip, at, wmi_ops.mac_words(network.address))
+
         at = wmi_ops.wmi_words(chip, at, [0, 1, chip.station, PEER_AUTH, chip.point_caps, 1, 0, 0, 0, 0, 1, 0, scan.MODE_11G, 0, 0])
         at = wmi_ops.wmi_words(chip, at, [group.count(LEGACY_RATES), 0])
+
         at = wmi_ops.tlv(chip, at, scan.TAG_ARRAY_BYTE, group.count(LEGACY_RATES))
         drum (group.count(LEGACY_RATES) / 4) {
             @four = beat * 4
             at = wmi_ops.wmi_words(chip, at, [group.get(LEGACY_RATES, four) + group.get(LEGACY_RATES, four + 1) * 256 + group.get(LEGACY_RATES, four + 2) * 65536 + group.get(LEGACY_RATES, four + 3) * 16777216])
         }
+
         at = wmi_ops.tlv(chip, at, scan.TAG_ARRAY_BYTE, 0)
         at = wmi_ops.tlv(chip, at, TAG_VHT_RATES, 16)
         at = wmi_ops.wmi_words(chip, at, [0, 0, 0, 0])
+
         wmi_ops.wmi_command(chip, PEER_ASSOC, at - wmi.BODY)
+
         card_ops.say(chip, "J6. VDEV_UP: interface 0 is associated with {network.bssid}")
+
         at = wmi_ops.tlv(chip, wmi.BODY, TAG_VDEV_UP, 16)
         at = wmi_ops.wmi_words(chip, at, group.concat([0, chip.station], wmi_ops.mac_words(network.address)))
         wmi_ops.wmi_command(chip, VDEV_UP, at - wmi.BODY)
+
         card_ops.say(chip, "J7. PEER_SET_PARAM authorize: open network, data may flow")
+
         at = wmi_ops.tlv(chip, wmi.BODY, TAG_PEER_SET_PARAM, 20)
         at = wmi_ops.wmi_words(chip, at, group.concat([0], wmi_ops.mac_words(network.address)))
         at = wmi_ops.wmi_words(chip, at, [AUTHORIZE, 1])
         wmi_ops.wmi_command(chip, PEER_SET_PARAM, at - wmi.BODY)
+
         wmi_ops.barrier(chip)
         out "связь: PEER_ASSOC, VDEV_UP, authorize — прошивка приняла (барьер)"
     }
@@ -322,29 +372,36 @@ Join = Box {
     skill join_run(chip, name) {
         @tally = scan_ops.search(chip)
         @network = join_named(tally.networks, name)
+
         @count = group.count(tally.networks)
         (network == none) {
             chip.journal = "сеть «{name}» не найдена (сетей: {count})"
             out none
         }
+
         enter(chip, network)
         (chip.station == 0) {
             out none
         }
+
         out network
     }
 
     skill enter(chip, network) {
         card_ops.say(chip, "   found «{network.name}» on channel {network.channel}, {network.bssid}")
+
         @tuned = tune(chip, network)
         @peered = peer(chip, network)
         leave_point(chip, network)
+
         @authenticated = authenticate(chip, network)
         @associated = associate(chip, network)
         chip.journal = "сеть «{network.name}» · {network.bssid} · канал {network.channel}\n{tuned}\n{peered}\n{authenticated}\n{associated}"
+
         (chip.station == 0) {
             out chip.journal
         }
+
         @linked = join_link(chip, network)
         chip.journal = "{chip.journal}\n{linked}"
         out chip.journal
