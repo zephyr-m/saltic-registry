@@ -19,14 +19,18 @@
 --     экран (canvas/viewing.layer_set, когда сменился; layer — нынешний)
 -- easel_shift(screen) -> [dx, dy] — где холст начинается в цели; область кадра — по холсту
 -- easel_frame() -> нынешний Frame
+-- letter_spot(font, code, size, made) -> место буквы made (scale.Glyph), память — pen/letters; маску серой делает,
+--     только когда кладёт впервые
 -- mask_spot(key, mask, width, height) -> место маски в атласе ([] — пустая); растр точки u32 —
 --     raster_spot(key, view) (view — graphics.Screen над памятью растра)
 -- Внутри: easel_kept(key) -> место из кэша или []; easel_noted(key, spot) — запомнить;
---     easel_full() — атлас полон: очистить атлас и места кадра
+--     mask_laid(mask, width, height) — маску в атлас; easel_full() — атлас полон: очистить атлас и места кадра
 
 use core.str
 use core.group
 use registry.libraries.graphics.draw.graphics
+use registry.libraries.graphics.draw.uiengine.draw.pen.masks
+use registry.libraries.graphics.draw.uiengine.draw.pen.letters
 use registry.adapters.pci.intel_gpu
 use registry.adapters.pci.intel_gpu.canvas.framing
 use registry.adapters.pci.intel_gpu.canvas.viewing
@@ -46,7 +50,9 @@ Easel = Box {
     area = "",
     wholes = [],
     layer = no,
-    viewing_ops = viewing.Viewing {}
+    viewing_ops = viewing.Viewing {},
+    masks_ops = Masks {},
+    letters_ops = Letters {}
 
     skill easel_opened(screen, whole) {
         active = no
@@ -168,7 +174,19 @@ Easel = Box {
         framing_ops.atlas_cleared(easel_frame())
         keys = group.replaced(keys, current, [])
         spots = group.replaced(spots, current, [])
+        letters_ops.letters_cleared(current)
         out none
+    }
+
+    skill mask_laid(mask, width, height) {
+        @spot = framing_ops.mask_placed(easel_frame(), mask, width, height) rescue |err| {
+            (err == error.AtlasFull) {
+                easel_full()
+                out framing_ops.mask_placed(easel_frame(), mask, width, height)
+            }
+            out err
+        }
+        out spot
     }
 
     skill mask_spot(key, mask, width, height) {
@@ -179,17 +197,22 @@ Easel = Box {
         (group.count(kept) == 4) {
             out kept
         }
-        @spot = framing_ops.mask_placed(easel_frame(), mask, width, height) rescue |err| {
-            (err == error.AtlasFull) {
-                easel_full()
-                @again = framing_ops.mask_placed(easel_frame(), mask, width, height)
-                easel_noted(key, again)
-                out again
-            }
-            out err
-        }
+        @spot = mask_laid(mask, width, height)
         easel_noted(key, spot)
         out spot
+    }
+
+    skill letter_spot(font, code, size, made) {
+        (made.width * made.height == 0) {
+            out []
+        }
+        @key = letters_ops.letter_key(font, code, size, made.lcd)
+        @kept = letters_ops.letter_kept(current, key)
+        (group.count(kept) == 4) {
+            out kept
+        }
+        @spot = mask_laid(masks_ops.gray_mask(made), made.width, made.height)
+        out letters_ops.letter_noted(current, key, spot)
     }
 
     skill raster_spot(key, view) {
