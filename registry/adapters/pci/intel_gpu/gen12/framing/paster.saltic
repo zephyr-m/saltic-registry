@@ -19,6 +19,10 @@
 --     на цели; вершина — формат фигур (pipeline.shaped, 88 байт): x, y | u, v, 0, 0 | нули;
 --     glyph_written(view, at, spot, place, look, side) -> 3 — маска spot 1:1 с угла place [x, y],
 --     look — [x0, wide, ink, fade] строки (как у typeface)
+--     Букв в кадре тысячи, а разных чисел мало, поэтому готовые float — таблицами (ZEP-448): points —
+--     0…POINTS точек цели, shares — доли стороны атласа atlas_side, solid — тон последнего цвета inked.
+-- Внутри: tabled(most, bottom) — таблица; words_numbered(table, value, bottom) — число из неё, вне её — счётом;
+--     corner_written(view, base, seat, tint) — вершина буквы: слова, которых шейдер glyph не читает, не пишутся
 
 use core.mem
 use core.group
@@ -40,13 +44,20 @@ TEXEL = 20
 ATLAS_BTI = 1
 SAMPLED = 1
 FLOATS = 22
+TINT_AT = 24
+POINTS = 4096
 TINT = 8
 OUTPUT = 112
 ONE = 1065353216
 
 Paster = Box {
     order_ops = Order {},
-    rounder_ops = Rounder {}
+    rounder_ops = Rounder {},
+    atlas_side = 0,
+    points = [],
+    shares = [],
+    inked = -1,
+    solid = []
 
     skill paste_kernel() {
         @xe = intel_xe.Assembler {}
@@ -125,47 +136,74 @@ Paster = Box {
             made = group.add(made, rounder_ops.float_of(first * 2 * wide + (last - first) * edge, 2 * wide * 255))
             shift = shift / 256
         }
+        out group.add(made, ONE)
+    }
+
+    skill words_numbered(table, value, bottom) {
+        ((value < 0) ○○ (value >= group.count(table))) {
+            out rounder_ops.float_of(value, bottom)
+        }
+        out group.get(table, value)
+    }
+
+    skill tabled(most, bottom) {
+        @made = []
+        drum (most) {
+            made = group.add(made, rounder_ops.float_of(beat, bottom))
+        }
         out made
     }
 
+    skill corner_written(view, base, seat, tint) {
+        drum (seat) {
+            mem.store32(address.from(view), usize.from(base + beat * 4), u32.from(group.get(seat, beat)))
+        }
+        drum (tint) {
+            mem.store32(address.from(view), usize.from(base + TINT_AT + beat * 4), u32.from(group.get(tint, beat)))
+        }
+        out none
+    }
+
     skill glyph_written(view, at, spot, place, look, side) {
+        ((group.count(points) == 0) ○○ ((side == atlas_side) == no)) {
+            atlas_side = side
+            points = tabled(POINTS, 1)
+            shares = tabled(side + 1, side)
+        }
         @ax = group.get(spot, 0)
         @ay = group.get(spot, 1)
         @x = group.get(place, 0)
         @y = group.get(place, 1)
         @w = group.get(spot, 2)
         @h = group.get(spot, 3)
-        @x0 = group.get(look, 0)
-        @wide = group.get(look, 1)
-        (wide < 1) {
-            wide = 1
-        }
         @ink = group.get(look, 2)
         @fade = group.get(look, 3)
-        @left = [x, rounder_ops.float_of(x, 1), rounder_ops.float_of(ax, side)]
-        @right = [x + w, rounder_ops.float_of(x + w, 1), rounder_ops.float_of(ax + w, side)]
-        @top = [rounder_ops.float_of(y, 1), rounder_ops.float_of(ay, side)]
-        @bottom = [rounder_ops.float_of(y + h, 1), rounder_ops.float_of(ay + h, side)]
-        @corners = [[right, bottom], [left, bottom], [left, top]]
-        @solid = glyph_tint(ink, ink, 0, wide)
-        drum (corners) {
-            @corner = group.get(corners, beat)
-            @base = at + beat * FLOATS * 4
-            @across = group.get(corner, 0)
-            @down = group.get(corner, 1)
-            @tint = solid
-            ((fade == ink) == no) {
-                tint = glyph_tint(ink, fade, 2 * group.get(across, 0) - 1 - 2 * x0, wide)
-            }
-            @words = [group.get(across, 1), group.get(down, 0), group.get(across, 2), group.get(down, 1), 0, 0, group.get(tint, 0), group.get(tint, 1), group.get(tint, 2), ONE]
-            drum (FLOATS) {
-                @word = 0
-                (beat < group.count(words)) {
-                    word = group.get(words, beat)
-                }
-                mem.store32(address.from(view), usize.from(base + beat * 4), u32.from(word))
-            }
+        @left = words_numbered(points, x, 1)
+        @right = words_numbered(points, x + w, 1)
+        @top = words_numbered(points, y, 1)
+        @bottom = words_numbered(points, y + h, 1)
+        @near = words_numbered(shares, ax, side)
+        @far = words_numbered(shares, ax + w, side)
+        @high = words_numbered(shares, ay, side)
+        @low = words_numbered(shares, ay + h, side)
+        ((ink == inked) == no) {
+            inked = ink
+            solid = glyph_tint(ink, ink, 0, 1)
         }
+        @before = solid
+        @after = solid
+        ((fade == ink) == no) {
+            @x0 = group.get(look, 0)
+            @wide = group.get(look, 1)
+            (wide < 1) {
+                wide = 1
+            }
+            before = glyph_tint(ink, fade, 2 * (x - x0) - 1, wide)
+            after = glyph_tint(ink, fade, 2 * (x + w - x0) - 1, wide)
+        }
+        corner_written(view, at, [right, bottom, far, low, 0, 0], after)
+        corner_written(view, at + FLOATS * 4, [left, bottom, near, low, 0, 0], before)
+        corner_written(view, at + FLOATS * 8, [left, top, near, high, 0, 0], before)
         out 3
     }
 

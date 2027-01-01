@@ -1,0 +1,167 @@
+-- recall — память разобранных узлов (ребёнок read, ZEP-448): страница приходит текстом каждый кадр, а
+-- меняется в ней обычно несколько строк. Узел списка с тем же текстом второй раз не разбирается:
+-- отдаётся сам готовый узел. Хозяин у него один — полка, поэтому дерево такой страницы живёт только внутри
+-- кадра и в поле не кладётся (Uiengine.page_shown); внутрь запоминаемого узла уходит копия.
+--
+-- Known { text, node } — текст узла JTML и его дерево
+-- Generation { shelves, count } — поколение: SHELVES полок Known и сколько в них записей
+-- Recall { generations, young } — два поколения и номер молодого. Меняется номер, а не сами полки: переезд
+--     большого дерева из поля в поле обходится целиком ради поиска кругов (SBL-0002) и на странице IDE
+--     кончался CycleCheckExhausted
+-- page_begun(faces) — начало страницы: молодое больше LIMIT — старое очищается и становится молодым.
+--     Только здесь: внутри кадра ничего не пропадает. faces — номера шрифтов палитры: сменились —
+--     забыть всё, размеры текстов уже не те
+-- node_recalled(source, at) -> [] или [Known], чей текст стоит в source с места at
+-- known_shelved(known) — положить на полку молодого поколения; node_copied(node) -> всё дерево заново
+-- fitting(length) -> yes, если узел такого размера стоит помнить: короче LEAST — дешевле разобрать, длиннее
+--     MOST — это сама страница, она меняется
+-- Внутри: bare_shelves() — пустые полки; shelf_at(source, at) — полка по первым HEAD байтам; found_on(generation, shelf, source, at);
+--     without(row, text) — полка без записи: прежнее поколение отпускает её до переезда в молодое
+
+use core.str
+use core.group
+use registry.libraries.graphics.draw.uiengine.draw.fit
+
+SHELVES = 64
+LIMIT = 256
+LEAST = 80
+MOST = 6000
+HEAD = 64
+FACTOR = 31
+ROUND = 1048576
+
+Known = Box {
+    text = "",
+    node = none
+}
+
+Generation = Box {
+    shelves = [],
+    count = 0
+}
+
+Recall = Box {
+    generations = [],
+    young = 0,
+    fonts = [],
+    fit_ops = Fit {}
+
+    skill page_begun(faces) {
+        ((group.count(generations) == 0) ○○ ((fonts == faces) == no)) {
+            fonts = faces
+            generations = []
+            drum (2) {
+                generations = group.add(generations, Generation {
+                    shelves = bare_shelves()
+                })
+            }
+        }
+
+        @full = group.get(generations, young)
+        (full.count > LIMIT) {
+            young = 1 - young
+            @next = group.get(generations, young)
+            next.shelves = bare_shelves()
+            next.count = 0
+        }
+        out none
+    }
+
+    skill bare_shelves() {
+        @shelves = []
+        drum (SHELVES) {
+            shelves = group.add(shelves, [])
+        }
+        out shelves
+    }
+
+    skill fitting(length) {
+        out (length >= LEAST) ○ (length <= MOST)
+    }
+
+    skill shelf_at(source, at) {
+        @last = str.bytes(source) - at
+        (last > HEAD) {
+            last = HEAD
+        }
+
+        @sum = 0
+        drum (last) {
+            sum = (sum * FACTOR + str.byte(source, at + beat)) % ROUND
+        }
+        out sum % SHELVES
+    }
+
+    skill found_on(generation, shelf, source, at) {
+        @row = group.get(generation.shelves, shelf)
+        @room = str.bytes(source) - at
+        drum (row) {
+            @known = group.get(row, beat)
+            @length = str.bytes(known.text)
+            (length <= room) {
+                (str.slice(source, at, at + length) == known.text) {
+                    out [known]
+                }
+            }
+        }
+        out []
+    }
+
+    skill node_recalled(source, at) {
+        @shelf = shelf_at(source, at)
+        @newer = found_on(group.get(generations, young), shelf, source, at)
+        (group.count(newer) > 0) {
+            out newer
+        }
+
+        @former = group.get(generations, 1 - young)
+        @old = found_on(former, shelf, source, at)
+        (group.count(old) > 0) {
+            @known = group.get(old, 0)
+            @shared = group.get(former.shelves, shelf)
+            @row = without(shared, known.text)
+            former.shelves = group.replaced(former.shelves, shelf, row)
+            known_shelved(known)
+        }
+
+        out old
+    }
+
+    skill without(row, text) {
+        @rest = []
+        drum (row) {
+            @known = group.get(row, beat)
+            ((known.text == text) == no) {
+                rest = group.add(rest, known)
+            }
+        }
+        out rest
+    }
+
+    skill known_shelved(known) {
+        @shelf = shelf_at(known.text, 0)
+        @generation = group.get(generations, young)
+        @present = group.get(generation.shelves, shelf)
+        @row = group.add(present, known)
+
+        generation.shelves = group.replaced(generation.shelves, shelf, row)
+        generation.count = generation.count + 1
+        out none
+    }
+
+    skill node_copied(node) {
+        @children = []
+        drum (node.children) {
+            children = group.add(children, node_copied(group.get(node.children, beat)))
+        }
+
+        @layers = []
+        drum (node.layers) {
+            layers = group.add(layers, node_copied(group.get(node.layers, beat)))
+        }
+
+        @copy = fit_ops.copy_node(node, node.width, node.height, children)
+        copy.layers = layers
+        out copy
+    }
+}

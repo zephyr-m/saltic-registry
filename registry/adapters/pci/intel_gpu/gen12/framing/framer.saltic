@@ -23,11 +23,11 @@
 -- region_set(frame, x, y, width, height) -> none — дальше режет эта область (в краях цели);
 --     RegionsExhausted — сверх REGIONS; region_whole(frame) -> none — снова вся цель
 -- portions_sent(node, frame, view) -> yes, если порции исполнены за срок (по PORTION_WORDS слов кусков:
---     порция — буфер drm.BATCH_BYTES), мир — с видом view [s·65536, dx, dy], кадр остаётся; frame_sent(node,
+--     порция — буфер drm.BATCH_BYTES, список кусков слов), мир — с видом view [s·65536, dx, dy], кадр остаётся; frame_sent(node,
 --     frame) — то же с тождеством, после — Viewer.frame_emptied
 --     (область — вся цель); пустой — yes без порции; free_frame(node, frame) -> none; FrameReleased
--- Внутри: segment_for(frame, kind) — кусок вида kind в текущей области; kind_state(frame,
---     kind) -> слова состояния вида; draws_of(frame) -> слова кусков по порциям (конец куска — начало
+-- Куски кадра — framing/segments. Внутри: kind_state(frame,
+--     kind) -> слова состояния вида; draws_of(frame) -> порции, в каждой — куски слов подряд, без склейки (конец куска — начало
 --     следующего куска того же буфера)
 
 use core.group
@@ -46,6 +46,7 @@ use registry.adapters.pci.intel_gpu.gen12.setup.batching
 use registry.adapters.pci.intel_gpu.gen12.drawing.draw
 use registry.adapters.pci.intel_gpu.gen12.drawing.blend
 use registry.adapters.pci.intel_gpu.gen12.framing.rounder
+use registry.adapters.pci.intel_gpu.gen12.framing.segments
 use registry.adapters.pci.intel_gpu.gen12.framing.hull
 use registry.adapters.pci.intel_gpu.gen12.framing.paster
 use registry.adapters.pci.intel_gpu.gen12.drawing.texture
@@ -62,7 +63,7 @@ CONSTANT_FIRST = 1
 SHAPE_ATTRIBUTES = 6
 SHAPE_CONSTANT = 62
 REGIONS = 64
-PORTION_WORDS = 7168
+PORTION_WORDS = 15360
 SCISSOR_AT = 2048
 SCISSOR_STEP = 32
 SHAPE_BLEND_AT = 576
@@ -124,7 +125,8 @@ Framer = Box {
     texture_ops = Texture {},
     drm_ops = Drm {},
     order_ops = Order {},
-    viewer_ops = Viewer {}
+    viewer_ops = Viewer {},
+    segments_ops = Segments {}
 
     skill flat_kernel() {
         @xe = intel_xe.Assembler {}
@@ -196,22 +198,6 @@ Framer = Box {
                 shared = sheet.shared
             }
         }
-    }
-
-    skill segment_for(frame, kind) {
-        @first = frame.count
-        (kind >= SHAPE) {
-            first = frame.shape_count
-        }
-        @last = group.count(frame.segments) - 1
-        (last >= 0) {
-            @open = group.get(frame.segments, last)
-            (((group.get(open, 0) == kind) ○ (group.get(open, 1) == frame.region)) ○ (group.get(open, 3) == frame.layer)) {
-                out none
-            }
-        }
-        frame.segments = group.add(frame.segments, [kind, frame.region, first, frame.layer])
-        out none
     }
 
     skill region_set(frame, x, y, width, height) {
@@ -293,38 +279,21 @@ Framer = Box {
 
     skill draws_of(frame, opening) {
         @chunks = []
-        @made = opening
-        @bare = group.count(opening)
+        @made = [opening]
+        @length = group.count(opening)
         @states = [[], [], [], [], [], []]
         @shown = -1
         @layer = 0
-        @segments = frame.segments
-        @total = group.count(segments)
-        drum (segments) {
-            @segment = group.get(segments, beat)
+        drum (frame.segments) {
+            @segment = group.get(frame.segments, beat)
             @kind = group.get(segment, 0)
             @first = group.get(segment, 2)
-            @after = frame.count
-            @figured = (kind >= SHAPE)
-            (figured == yes) {
-                after = frame.shape_count
-            }
-            @next = beat + 1
-            always {
-                (next >= total) {
-                    leave
-                }
-                @other = group.get(group.get(segments, next), 0)
-                ((other >= SHAPE) == figured) {
-                    after = group.get(group.get(segments, next), 2)
-                    leave
-                }
-                next = next + 1
-            }
+            @after = segments_ops.segment_end(frame, beat)
             (after > first) {
-                (group.count(made) > PORTION_WORDS) {
+                (length > PORTION_WORDS) {
                     chunks = group.add(chunks, made)
-                    made = opening
+                    made = [opening]
+                    length = group.count(opening)
                     shown = -1
                     layer = 0
                 }
@@ -332,7 +301,9 @@ Framer = Box {
                     (group.count(group.get(states, kind)) == 0) {
                         states = group.replaced(states, kind, kind_state(frame, kind))
                     }
-                    made = group.concat(made, group.get(states, kind))
+                    @setting = group.get(states, kind)
+                    made = group.add(made, setting)
+                    length = length + group.count(setting)
                     shown = kind
                 }
                 ((group.get(segment, 3) == layer) == no) {
@@ -341,13 +312,16 @@ Framer = Box {
                     (layer == 1) {
                         constants = WORLD_AT
                     }
-                    made = group.concat(made, viewer_ops.view_pointer(constants))
+                    @pointer = viewer_ops.view_pointer(constants)
+                    made = group.add(made, pointer)
+                    length = length + group.count(pointer)
                 }
-                made = group.concat(made, [pipeline.SCISSOR_POINTERS, SCISSOR_AT + group.get(segment, 1) * SCISSOR_STEP])
-                made = group.concat(made, pipeline_ops.draw_call(first, after - first))
+                @call = group.concat([pipeline.SCISSOR_POINTERS, SCISSOR_AT + group.get(segment, 1) * SCISSOR_STEP], pipeline_ops.draw_call(first, after - first))
+                made = group.add(made, call)
+                length = length + group.count(call)
             }
         }
-        (group.count(made) > bare) {
+        (group.count(made) > 1) {
             chunks = group.add(chunks, made)
         }
         out chunks
@@ -362,14 +336,14 @@ Framer = Box {
                 frame.dropped = frame.dropped + 1
                 out -1
             }
-            segment_for(frame, kind)
+            segments_ops.segment_for(frame, kind)
             out frame.shape_count * rounder.VERTEX_BYTES
         }
         (frame.count + count > BOXES * CORNERS) {
             frame.dropped = frame.dropped + 1
             out -1
         }
-        segment_for(frame, kind)
+        segments_ops.segment_for(frame, kind)
         out frame.count * sketch.VERTEX_BYTES
     }
 
@@ -408,7 +382,7 @@ Framer = Box {
         @chunks = draws_of(frame, batching_ops.portion_opening(portion))
         @closing = batching_ops.portion_closing()
         drum (chunks) {
-            (draw_ops.ring_run(node, group.concat(group.get(chunks, beat), closing)) == no) {
+            (draw_ops.ring_run(node, group.add(group.get(chunks, beat), closing)) == no) {
                 done = no
             }
         }

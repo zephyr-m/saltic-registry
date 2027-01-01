@@ -16,9 +16,14 @@
 -- plot не объект, points не массив чисел, нет width / height — BadPlot.
 --
 -- sheet_page(source) -> atom.Node корня; InvalidJtml (reader), UnknownAtom, NotAtom
+-- page_recalled(source, faces) -> то же с памятью прошлых кадров: дерево делит узлы с памятью, в поле его
+--     не класть; faces — номера шрифтов палитры
 -- node(value, styles) -> atom.Node из прочитанного reader.Value; styles — словарь
 --     стилей корня (styles_of)
--- Внутри: children_of, layers_of, layer — дети и слои box; дети: properties — свойства
+-- Внутри: children_of, layers_of, layer — дети и слои box; child — узел списка: из памяти (recall) или
+--     собранный и запомненный. Не запоминаются: текст сам по себе (его ширина зависит от родителя), доли
+--     диаграмм (целое считается по всей странице), страницы со своими стилями; inside — строится внутри
+--     запоминаемого; дети: properties — свойства
 --     объекта и вид box (shaped), residents — житель в тело, charts — целое долей,
 --     plots — ломаная по значениям
 
@@ -29,6 +34,7 @@ use registry.libraries.graphics.draw.uiengine.jtml.reader
 use registry.libraries.graphics.draw.uiengine.jtml.read.charts
 use registry.libraries.graphics.draw.uiengine.jtml.read.plots
 use registry.libraries.graphics.draw.uiengine.jtml.read.properties
+use registry.libraries.graphics.draw.uiengine.jtml.read.recall
 use registry.libraries.graphics.draw.uiengine.jtml.read.residents
 
 Read = Box {
@@ -37,12 +43,19 @@ Read = Box {
     charts_ops = Charts {},
     plots_ops = Plots {},
     properties_ops = Properties {},
-    residents_ops = Residents {}
-
+    residents_ops = Residents {},
+    inside = no
 
     skill sheet_page(source) {
         @root = reader_ops.read_jtml(source)
         out charts_ops.charted(node(root, styles_of(root)))
+    }
+
+    skill page_recalled(source, faces) {
+        @root = reader_ops.read_page(source, faces)
+        inside = no
+        @made = node(root, styles_of(root))
+        out charts_ops.charted(made)
     }
 
     skill styles_of(root) {
@@ -52,12 +65,42 @@ Read = Box {
         out properties_ops.prop(group.get(root.items, 0), "styles")
     }
 
+    skill child(value, styles) {
+        @memory = reader_ops.recall_ops
+        (group.count(value.nodes) > 0) {
+            @ready = group.get(value.nodes, 0)
+            (inside == yes) {
+                out memory.node_copied(ready)
+            }
+            out ready
+        }
+
+        ((inside == yes) ○○ (value.text == "") ○○ ((styles.kind == reader.Kind.NOTHING) == no)) {
+            out node(value, styles)
+        }
+
+        inside = yes
+        @made = node(value, styles)
+        inside = no
+
+        @shares = charts_ops.tallest(made, [])
+        ((made.kind == atom.Kind.BOX) ○ (group.count(shares) == 0)) {
+            made.kept = yes
+            memory.known_shelved(recall.Known {
+                text = value.text,
+                node = made
+            })
+        }
+
+        out made
+    }
+
     skill children_of(props, styles) {
         @found = properties_ops.prop(props, "children")
         @nodes = []
         (found.kind == reader.Kind.JTML_ARRAY) {
             drum (found.items) {
-                nodes = group.add(nodes, node(group.get(found.items, beat), styles))
+                nodes = group.add(nodes, child(group.get(found.items, beat), styles))
             }
         }
         out nodes
