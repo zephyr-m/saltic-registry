@@ -5,9 +5,10 @@
 -- на update_requested — свой KeyUpdate (update_not_requested); свой KeyUpdate —
 -- и по вызову; после отправки KeyUpdate — секрет отправки N+1, номер записи 0.
 --
--- Rekeying { upstream, downstream, sending, sent, tickets, plan, layer } — секреты
+-- Rekeying { upstream, downstream, sending, sent, tickets, unsaid, plan, layer } — секреты
 --     потоков клиента и сервера, [ключ, вектор] и номер следующей записи
 --     отправки; tickets — принятые NewSessionTicket целиком (забирает Tls13);
+--     unsaid — почему alert не ушёл (пусто — ушёл);
 --     plan — Schedule, layer — Record (шифр набора)
 --     suited(suite) — расписание и шифр набора suite
 --     armed(up, down, channel) — секреты после Finished: ключи отправки, номер 0;
@@ -22,7 +23,7 @@
 --         rekeyed); тело не 1 байт — decode_error и BadKeyUpdate; KeyUpdate не
 --         последним в записи — unexpected_message и UnexpectedRecord
 --     alarmed(code, channel) — фатальный alert code ключами отправки; сбой его
---         отправки не заслоняет причину — зовущий отдаёт ошибку значением
+--         отправки — в unsaid, причину не заслоняет: зовущий отдаёт ошибку значением
 -- KEY_UPDATE, NEW_TICKET — типы сообщений; HANDSHAKE, ALERT — типы записей; FATAL —
 --     уровень alert; ILLEGAL, DECODE, UNEXPECTED — коды alert (RFC 8446 §6)
 
@@ -47,6 +48,7 @@ Rekeying = Box {
     sending = [],
     sent = 0,
     tickets = [],
+    unsaid = "",
     plan = Schedule {},
     layer = Record {},
     net = Wire {}
@@ -85,7 +87,9 @@ Rekeying = Box {
 
     skill alarmed(code, channel) {
         @line = channel.link
-        line.send(framed(ALERT, bytes.from_group([FATAL, code]))) rescue |err| { none }
+        line.send(framed(ALERT, bytes.from_group([FATAL, code]))) rescue |err| {
+            unsaid = "{err}"
+        }
     }
 
     skill rekeyed(wanted, channel) {
