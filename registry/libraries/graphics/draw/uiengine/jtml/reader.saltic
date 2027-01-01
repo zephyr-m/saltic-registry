@@ -4,17 +4,22 @@
 --
 -- Kind — NOTHING, JTML_OBJECT, JTML_ARRAY, WORDS, AMOUNT, TRUTH (JTML_ — варианты
 -- enum глобальны, OBJECT и ARRAY заняты craft json)
--- Value { kind, words, amount, truth, keys, items } — у объекта keys и items параллельны
--- Reader { next } — next — позиция после последнего прочитанного значения: полем, а не рядом со
+-- Value { kind, words, amount, truth, keys, items, text, nodes } — у объекта keys и items параллельны; text —
+--     свой текст узла списка, если его стоит помнить, nodes — [готовый узел] из памяти (jtml/read/recall)
+-- Reader { next, paging, recall_ops } — paging — читается страница с памятью: узлы списков ищутся в ней;
+--     next — позиция после последнего прочитанного значения: полем, а не рядом со
 --     значением, чтобы разбор не копировал дерево лишний раз на каждом уровне (ZEP-448)
--- read_jtml(source) -> Value корня
+-- read_jtml(source) -> Value корня; read_page(source, faces) — то же с памятью
+--     прошлых кадров (recall.page_begun)
 -- read_value(source, at) -> Value: объект и массив — здесь же, одним навыком; read_leaf(source,
 --     index, code) -> остальные Value; read_words(source, at) -> строка; read_amount(source, at);
 --     key_read(source, at) -> имя свойства, next — после двоеточия; InvalidJtml
+-- read_item(source, at) -> Value элемента списка: из памяти или прочитанный
 -- skip_space(source, at) -> позиция первого непробела
 
 use core.str
 use core.group
+use registry.libraries.graphics.draw.uiengine.jtml.read.recall
 
 Kind = enum {
     NOTHING,
@@ -31,7 +36,9 @@ Value = Box {
     amount = 0,
     truth = no,
     keys = [],
-    items = []
+    items = [],
+    text = "",
+    nodes = []
 }
 
 QUOTE = 34
@@ -50,7 +57,9 @@ DIGIT_ZERO = 48
 DIGIT_NINE = 57
 
 Reader = Box {
-    next = 0
+    next = 0,
+    paging = no,
+    recall_ops = Recall {}
 
     skill skip_space(source, at) {
         @index = at
@@ -193,10 +202,15 @@ Reader = Box {
         }
         drum (str.bytes(source)) {
             next = index
-            (named == yes) {
-                keys = group.add(keys, key_read(source, index))
+            pick {
+                (named == yes) {
+                    keys = group.add(keys, key_read(source, index))
+                    items = group.add(items, read_value(source, next))
+                }
+                {
+                    items = group.add(items, read_item(source, index))
+                }
             }
-            items = group.add(items, read_value(source, next))
             index = skip_space(source, next)
             code = str.byte(source, index)
             (code == closing) {
@@ -215,7 +229,39 @@ Reader = Box {
         out error.InvalidJtml
     }
 
+    skill read_item(source, at) {
+        @index = skip_space(source, at)
+        ((paging == no) ○○ ((str.byte(source, index) == OPEN_OBJECT) == no)) {
+            out read_value(source, index)
+        }
+
+        @found = recall_ops.node_recalled(source, index)
+        (group.count(found) > 0) {
+            @known = group.get(found, 0)
+            next = index + str.bytes(known.text)
+            out Value {
+                kind = Kind.JTML_OBJECT,
+                nodes = [known.node]
+            }
+        }
+
+        @value = read_value(source, index)
+        (recall_ops.fitting(next - index) == yes) {
+            value.text = str.slice(source, index, next)
+        }
+        out value
+    }
+
+    skill read_page(source, faces) {
+        recall_ops.page_begun(faces)
+        paging = yes
+        @root = read_value(source, 0)
+        paging = no
+        out root
+    }
+
     skill read_jtml(source) {
+        paging = no
         out read_value(source, 0)
     }
 }
