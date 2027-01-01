@@ -1,0 +1,114 @@
+-- gamepad — окошко геймпада для любой программы (решение автора 01.01.2027: силуэт и подпись,
+-- около 3 × 2 см): видно, что геймпад подключён и жив, — зажатое загорается, стики
+-- двигаются, курки наполняются, внизу имена зажатых. Хозяин жителя gamepad (3-й этаж).
+-- Откуда нажатия, не знает: их отдаёт программа (в Linux — адаптер evdev), имена — SBL-0017 G-1.
+--
+-- Gamepad { attached, pressed, left, right, pulls } — attached — подключён; pressed — имена
+--     зажатых; left, right — стики [x, y] −100…100; pulls — курки [LT, RT] 0…100
+--     pad_felt(names, left_lean, right_lean, pulled) — что зажато сейчас (и подключён)
+--     pad_lost() — отключён
+--     gamepad_jtml(x, y) -> текст JTML жителя WIDE × HIGH на месте [x, y] от угла
+--         внутренности родителя; "" — не подключён, окошка нет
+-- Внутри: pad_tone(name) -> тон кнопки; knob_tone(lean, name), knob_at(lean, rest) -> тон и место
+--     ручки стика (отклонён или нажат — accent)
+-- WIDE, HIGH — размер; LETTERS — букв подписи в строке; SWING — ход ручки стика, точек; LEFT_REST, RIGHT_REST —
+--     место ручек в покое; PULL — длина курка; BUTTONS — [параметр жителя, имя кнопки]
+
+use core.str
+use core.group
+use registry.libraries.graphics.draw.uiengine.jtml.calls
+
+WIDE = 120
+HIGH = 80
+LETTERS = 17
+SWING = 4
+PULL = 20
+LEFT_REST = [26, 27]
+RIGHT_REST = [68, 40]
+BUTTONS = [
+    ["a", "A"],
+    ["b", "B"],
+    ["x", "X"],
+    ["y", "Y"],
+    ["lb", "LB"],
+    ["rb", "RB"],
+    ["select", "select"],
+    ["start", "start"],
+    ["up", "up"],
+    ["down", "down"],
+    ["left", "left"],
+    ["right", "right"]
+]
+
+Gamepad = Box {
+    attached = no,
+    pressed = [],
+    left = [0, 0],
+    right = [0, 0],
+    pulls = [0, 0],
+    calls_ops = Calls {}
+
+    skill pad_felt(names, left_lean, right_lean, pulled) {
+        attached = yes
+        pressed = names
+        left = left_lean
+        right = right_lean
+        pulls = pulled
+        out none
+    }
+
+    skill pad_lost() {
+        attached = no
+        pressed = []
+        left = [0, 0]
+        right = [0, 0]
+        pulls = [0, 0]
+        out none
+    }
+
+    skill pad_tone(name) {
+        (group.contains(pressed, name) == yes) {
+            out "accent"
+        }
+        out "quiet"
+    }
+
+    skill knob_tone(lean, name) {
+        ((group.get(lean, 0) == 0) ○ (group.get(lean, 1) == 0)) {
+            out pad_tone(name)
+        }
+        out "accent"
+    }
+
+    skill knob_at(lean, rest) {
+        @x = group.get(rest, 0) + group.get(lean, 0) * SWING / 100
+        @y = group.get(rest, 1) + group.get(lean, 1) * SWING / 100
+        out "[{x}, {y}]"
+    }
+
+    skill gamepad_jtml(x, y) {
+        (attached == no) {
+            out ""
+        }
+        @words = "подключён"
+        @tone = "quiet"
+        (group.count(pressed) > 0) {
+            words = str.clipped(str.join(pressed, "+"), LETTERS, "…")
+            tone = "accent"
+        }
+        @pairs = [["at", "[{x}, {y}]"], ["text", calls_ops.quoted(words)], ["text_tone", calls_ops.quoted(tone)]]
+        drum (BUTTONS) {
+            @button = group.get(BUTTONS, beat)
+            pairs = group.add(pairs, [group.get(button, 0), calls_ops.quoted(pad_tone(group.get(button, 1)))])
+        }
+        @left_pull = group.get(pulls, 0) * PULL / 100
+        @right_pull = group.get(pulls, 1) * PULL / 100
+        pairs = group.add(pairs, ["lt_pull", "{left_pull}"])
+        pairs = group.add(pairs, ["rt_pull", "{right_pull}"])
+        pairs = group.add(pairs, ["l3", calls_ops.quoted(knob_tone(left, "L3"))])
+        pairs = group.add(pairs, ["r3", calls_ops.quoted(knob_tone(right, "R3"))])
+        pairs = group.add(pairs, ["left_at", knob_at(left, LEFT_REST)])
+        pairs = group.add(pairs, ["right_at", knob_at(right, RIGHT_REST)])
+        out calls_ops.jtml_call("gamepad", pairs)
+    }
+}
