@@ -249,6 +249,7 @@ readout, hint, gap, trend, mono-cut) и его хозяин `library/frames.salt
 ```text
 window.pad_felt(["A", "LB"], [0, 0], [0, 0], [0, 70])   — зажатые, левый и правый стик, курки [LT, RT]
 window.gamepad_jtml(x, y)                               — JTML жителя; "" — не подключён
+window.gamepad_corner(width, height, right, below)      — то же в правом нижнем углу площади
 window.pad_lost()                                       — отключился
 ```
 
