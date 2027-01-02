@@ -22,7 +22,8 @@
 --     dropped — сколько сегментов отброшено (битая сумма, мусор): счёт виден
 -- Внутри: emit(flags, sequence, data, now, remember) — собрать и поставить в
 --     очередь; flush(now) — данные и FIN по окну; acknowledge(number) — снять
---     подтверждённое; reset_reply(item) — ответ RST на чужой сегмент
+--     подтверждённое; reset_reply(item) — ответ RST на чужой сегмент; talking(item, now) —
+--     сегмент открытого соединения; accepted(item, now) -> yes, если приняты данные или FIN
 -- WINDOW — наше окно; MSS — наш наибольший кусок; RTO_* — таймер повтора, мс;
 -- TRIES — сколько повторов до ConnectionTimedOut; TIME_WAIT — мс в TIME-WAIT
 
@@ -122,11 +123,6 @@ Connection = Box {
         }
     }
     skill emit(flags, number, data, now, remember) {
-        @mss = 0
-        (num_has(flags, segment.SYN) == yes) {
-            mss = MSS
-        }
-
         @item = Segment {
             source_port = local_port,
             target_port = remote_port,
@@ -134,8 +130,10 @@ Connection = Box {
             acknowledgment = received,
             flags = flags,
             window = WINDOW,
-            mss = mss,
             payload = data
+        }
+        (item.has(segment.SYN) == yes) {
+            item.mss = MSS
         }
 
         outbox = group.add(outbox, wire.pack(item, local_ip, remote_ip))
@@ -271,7 +269,12 @@ Connection = Box {
         @kept = []
         drum (flight) {
             @entry = group.get(flight, beat)
-            @end = circle.after(group.get(entry, 0), span_of(entry))
+            @sent = Segment {
+                flags = group.get(entry, 2),
+                payload = group.get(entry, 1)
+            }
+
+            @end = circle.after(group.get(entry, 0), sent.span())
             (circle.before(number, end) == yes) {
                 kept = group.add(kept, entry)
             }
@@ -282,21 +285,6 @@ Connection = Box {
         rto = RTO_START
 
         out none
-    }
-
-    skill span_of(entry) {
-        @count = bytes.count(group.get(entry, 1))
-        (num_has(group.get(entry, 2), segment.SYN) == yes) {
-            count = count + 1
-        }
-        (num_has(group.get(entry, 2), segment.FIN) == yes) {
-            count = count + 1
-        }
-        out count
-    }
-
-    skill num_has(flags, flag) {
-        out (((flags / flag) % 2) == 1)
     }
 
     skill reset_reply(item, from_ip) {
@@ -445,18 +433,19 @@ Connection = Box {
             out none
         }
 
+        (accepted(item, now) == yes) {
+            emit(segment.ACK, next_send, bytes.new(0), now, no)
+        }
+        flush(now)
+        out none
+    }
+
+    skill accepted(item, now) {
+        @length = bytes.count(item.payload)
         @answer = no
         @reading = ((state == Stage.ESTABLISHED) ○○ (state == Stage.FIN_WAIT_1) ○○ (state == Stage.FIN_WAIT_2))
         ((length > 0) ○ (reading == yes)) {
-            @joined = bytes.new(bytes.count(inbox) + length)
-            drum (bytes.count(inbox)) {
-                bytes.set(joined, beat, bytes.get(inbox, beat))
-            }
-            drum (length) {
-                bytes.set(joined, bytes.count(inbox) + beat, bytes.get(item.payload, beat))
-            }
-
-            inbox = joined
+            inbox = bytes.joined([inbox, item.payload])
             received = circle.after(received, length)
             answer = yes
         }
@@ -478,11 +467,7 @@ Connection = Box {
             }
         }
 
-        (answer == yes) {
-            emit(segment.ACK, next_send, bytes.new(0), now, no)
-        }
-        flush(now)
-        out none
+        out answer
     }
 
     skill tick(now) {

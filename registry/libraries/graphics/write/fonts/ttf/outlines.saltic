@@ -8,6 +8,8 @@
 --     NoTrueTypeOutlines — у шрифта нет loca и glyf (OpenType с CFF);
 --     ttf_place(font, glyph) -> [начало, длина] буквы в glyf;
 --     simple(data, at, contours) / compound(font, at) -> контуры простой / составной
+--     glyph_flags(data, at, total) -> [флаги точек, байт за ними]; glyph_axis(data, at, flags,
+--     total, short, same) -> [места точек по одной оси, байт за ними]
 
 use core.group
 use registry.libraries.graphics.write.fonts.ttf
@@ -52,20 +54,9 @@ Outlines = Box {
         out compound(font, at)
     }
 
-    skill simple(data, at, contours) {
-        @ends = []
-        drum (contours) {
-            ends = group.add(ends, ttf_ops.u16(data, at + 10 + beat * 2))
-        }
-        (contours == 0) {
-            out []
-        }
-
-        @total = group.get(ends, contours - 1) + 1
-        @cursor = at + 10 + contours * 2
-        cursor = cursor + 2 + ttf_ops.u16(data, cursor)
-
+    skill glyph_flags(data, at, total) {
         @flags = []
+        @cursor = at
         drum (total) {
             (group.count(flags) < total) {
                 @flag = ttf_ops.u8(data, cursor)
@@ -80,47 +71,57 @@ Outlines = Box {
                 }
             }
         }
+        out [flags, cursor]
+    }
 
-        @xs = []
-        @x = 0
+    skill glyph_axis(data, at, flags, total, short, same) {
+        @places = []
+        @place = 0
+        @cursor = at
         drum (total) {
             @flag = group.get(flags, beat)
-            (flag / X_SHORT % 2 == 1) {
+            (flag / short % 2 == 1) {
                 @step = ttf_ops.u8(data, cursor)
                 cursor = cursor + 1
-                (flag / X_SAME % 2 == 1) {
-                    x = x + step
+                (flag / same % 2 == 1) {
+                    place = place + step
                 }
-                (flag / X_SAME % 2 == 0) {
-                    x = x - step
+                (flag / same % 2 == 0) {
+                    place = place - step
                 }
             }
-            ((flag / X_SHORT % 2 == 0) ○ (flag / X_SAME % 2 == 0)) {
-                x = x + ttf_ops.i16(data, cursor)
+            ((flag / short % 2 == 0) ○ (flag / same % 2 == 0)) {
+                place = place + ttf_ops.i16(data, cursor)
                 cursor = cursor + 2
             }
-            xs = group.add(xs, x)
+            places = group.add(places, place)
         }
 
+        out [places, cursor]
+    }
+
+    skill simple(data, at, contours) {
+        @ends = []
+        drum (contours) {
+            ends = group.add(ends, ttf_ops.u16(data, at + 10 + beat * 2))
+        }
+        (contours == 0) {
+            out []
+        }
+
+        @total = group.get(ends, contours - 1) + 1
+        @hints = at + 10 + contours * 2
+        @marked = glyph_flags(data, hints + 2 + ttf_ops.u16(data, hints), total)
+        @flags = group.get(marked, 0)
+
+        @across = glyph_axis(data, group.get(marked, 1), flags, total, X_SHORT, X_SAME)
+        @along = glyph_axis(data, group.get(across, 1), flags, total, Y_SHORT, Y_SAME)
+        @xs = group.get(across, 0)
+        @ys = group.get(along, 0)
+
         @points = []
-        @y = 0
         drum (total) {
-            @flag = group.get(flags, beat)
-            (flag / Y_SHORT % 2 == 1) {
-                @step = ttf_ops.u8(data, cursor)
-                cursor = cursor + 1
-                (flag / Y_SAME % 2 == 1) {
-                    y = y + step
-                }
-                (flag / Y_SAME % 2 == 0) {
-                    y = y - step
-                }
-            }
-            ((flag / Y_SHORT % 2 == 0) ○ (flag / Y_SAME % 2 == 0)) {
-                y = y + ttf_ops.i16(data, cursor)
-                cursor = cursor + 2
-            }
-            points = group.add(points, [group.get(xs, beat), y, flag % 2])
+            points = group.add(points, [group.get(xs, beat), group.get(ys, beat), group.get(flags, beat) % 2])
         }
 
         @shapes = []

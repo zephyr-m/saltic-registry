@@ -17,7 +17,7 @@
 -- channels(chip) — SCAN_CHAN_LIST: 13 каналов, 11g, пассивные
 -- interface(chip) — VDEV_CREATE: vdev 0, станция, MAC карты
 -- scan_start(chip) — START_SCAN по всем 13 каналам, широковещательный BSSID
--- beacon(chip, buffer) -> Network или none — разбор MGMT_RX
+-- event_sighted(chip, tally, buffer) — событие WMI: маяк MGMT_RX, ход поиска, занятость канала
 -- parse_frame(chip, frame, length, snr, channel) -> Network или none — маяк
 --     или ответ на пробу по адресу кадра 802.11 (из MGMT_RX или кольца HTT)
 -- Tally { networks, frames, scans, others, done } — итог поиска: сети, кадры
@@ -176,10 +176,6 @@ Scan = Box {
         out text
     }
 
-    skill beacon(chip, buffer) {
-        out parse_frame(chip, firmware_ops.add(buffer, FRAME), firmware_ops.fw_read32(buffer, chip.base, 32), firmware_ops.fw_read32(buffer, chip.base, 20), firmware_ops.fw_read32(buffer, chip.base, 16))
-    }
-
     skill parse_frame(chip, frame, length, snr, channel) {
         @kind = firmware_ops.read8(frame, chip.base, 0)
         @known = no
@@ -246,6 +242,47 @@ Scan = Box {
         out group.add(networks, found)
     }
 
+    skill event_sighted(chip, tally, buffer) {
+        @id = wmi_ops.event_id(chip, buffer)
+        pick {
+            (id == MGMT_RX) {
+                tally.frames = tally.frames + 1
+                @frame = firmware_ops.add(buffer, FRAME)
+                @length = firmware_ops.fw_read32(buffer, chip.base, 32)
+
+                @snr = firmware_ops.fw_read32(buffer, chip.base, 20)
+                @channel = firmware_ops.fw_read32(buffer, chip.base, 16)
+                @found = parse_frame(chip, frame, length, snr, channel)
+                (found) |found| {
+                    tally.networks = remember(tally.networks, found)
+                }
+            }
+            (id == SCAN_EVENT) {
+                @kind = firmware_ops.fw_read32(buffer, chip.base, 16)
+                @reason = firmware_ops.fw_read32(buffer, chip.base, 20)
+                (str.bytes(tally.scans) < 120) {
+                    tally.scans = "{tally.scans} {kind}/{reason}"
+                }
+                tally.done = (kind == COMPLETED)
+            }
+            (id == CHAN_INFO) {
+                tally.infos = tally.infos + 1
+                @freq = firmware_ops.fw_read32(buffer, chip.base, 20)
+                (freq == 0) {
+                    @clear = firmware_ops.fw_read32(buffer, chip.base, 32)
+                    @cycles = firmware_ops.fw_read32(buffer, chip.base, 36)
+                    @received = firmware_ops.fw_read32(buffer, chip.base, 48)
+                    tally.scans = "{tally.scans} [{freq}: занято {clear} циклов {cycles} кадров {received}]"
+                }
+            }
+            (str.bytes(tally.others) < 160) {
+                @other = num.hex_wide(id, 4)
+                tally.others = "{tally.others} {other}"
+            }
+        }
+        out none
+    }
+
     skill scan_collect(chip) {
         @tally = Tally {}
         drum (LIMIT) {
@@ -269,58 +306,11 @@ Scan = Box {
                     leave
                 }
 
-                @buffer = rings_ops.held_buffer(chip)
-                @id = wmi_ops.event_id(chip, buffer)
-                @counted = no
-                pick {
-                    (id == MGMT_RX) {
-                        counted = yes
-                        tally.frames = tally.frames + 1
-                        @found = beacon(chip, buffer)
-                        (found) |found| {
-                            tally.networks = remember(tally.networks, found)
-                        }
-                    }
-                    (id == SCAN_EVENT) {
-                        counted = yes
-                        @kind = firmware_ops.fw_read32(buffer, chip.base, 16)
-                        @reason = firmware_ops.fw_read32(buffer, chip.base, 20)
-
-                        (str.bytes(tally.scans) < 120) {
-                            tally.scans = "{tally.scans} {kind}/{reason}"
-                        }
-                        (kind == COMPLETED) {
-                            rings_ops.ring_release(chip)
-                            tally.done = yes
-                            out tally
-                        }
-                    }
-                    (id == CHAN_INFO) {
-                        counted = yes
-                        tally.infos = tally.infos + 1
-                        @freq = firmware_ops.fw_read32(buffer, chip.base, 20)
-                        (freq == 0) {
-                            @clear = firmware_ops.fw_read32(buffer, chip.base, 32)
-                            @cycles = firmware_ops.fw_read32(buffer, chip.base, 36)
-                            @received = firmware_ops.fw_read32(buffer, chip.base, 48)
-                            tally.scans = "{tally.scans} [{freq}: занято {clear} циклов {cycles} кадров {received}]"
-                        }
-                    }
-                }
-
-                (counted == no) {
-                    @other = num.hex_wide(id, 4)
-
-                    @w0 = num.hex_wide(firmware_ops.fw_read32(buffer, chip.base, 12), 8)
-                    @w1 = num.hex_wide(firmware_ops.fw_read32(buffer, chip.base, 16), 8)
-                    @w2 = num.hex_wide(firmware_ops.fw_read32(buffer, chip.base, 20), 8)
-
-                    (str.bytes(tally.others) < 160) {
-                        tally.others = "{tally.others} {other}"
-                    }
-                }
-
+                event_sighted(chip, tally, rings_ops.held_buffer(chip))
                 rings_ops.ring_release(chip)
+                (tally.done == yes) {
+                    out tally
+                }
             }
             card_ops.stall(chip, PAUSE)
         }
