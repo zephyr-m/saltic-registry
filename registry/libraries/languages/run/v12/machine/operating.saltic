@@ -3,17 +3,18 @@
 -- числа — у numeric. <= и >= — через < с честным «неупорядочено» у NaN
 -- (§11.8.5: NaN <= 1 — false, а не «не меньше»).
 --
--- Operating { kinds, js, weaving, powers, left_converted, right_converted } —
+-- Operating { kinds, js, weaving, powers, larges, left_converted, right_converted } —
 --     datum.Values, numeric.Numbers,
---     strand.Strands, powering.Powering; какие стороны превращать в простое (sides_converted)
+--     strand.Strands, powering.Powering; largeness.Largeness; какие стороны превращать в простое (sides_converted)
 --     sides_converted(op, a, b) -> подсказка ToPrimitive; стороны — в поля
 --     literal_of(op) -> значение UNDEFINED / NULL / TRUE / FALSE;
 --     hint_for(kind) -> подсказка ToPrimitive для просьбы родной функции; просьба не про простое — "" answer_made(kind, v) -> простое v по просьбе number, string, key, primitive
 --     combined(op, a, b) -> datum.Value двоичной команды (кроме IN — она у
 --         машины: нужна комната)
 --     applied(op, v) -> datum.Value одинарной команды
---     updated(old, b) -> [итог, новое] для ++ и -- (b: бит 0 — постфикс, бит 1 — уменьшение)
--- Внутри: figured(op, left, right) — действие над числами; unordered(a, b) -> yes, если сравнение чисел встречает NaN
+--     updated(v, b) -> [итог, новое] для ++ и -- (b: бит 0 — постфикс, бит 1 — уменьшение)
+-- Внутри: large_compared(op, a, b) — сравнение, где хоть одно длинное; large_figured(op, a, b) — действие над двумя
+--     длинными (вперемешку с числом — TypeError); figured(op, left, right) — действие над числами; unordered(a, b) -> yes, если сравнение чисел встречает NaN
 
 
 use core.group
@@ -21,13 +22,17 @@ use compiling.opcode
 use matter.datum
 use matter.numeric
 use matter.strand
+use matter.reckoning.largeness
 use matter.reckoning.powering
+
+COMPARES = [opcode.Op.EQUAL, opcode.Op.NOT_EQUAL, opcode.Op.LESS, opcode.Op.GREATER, opcode.Op.LESS_EQUAL, opcode.Op.GREATER_EQUAL]
 
 Operating = Box {
     kinds = datum.Values {},
     js = numeric.Numbers {},
     weaving = strand.Strands {},
     powers = Powering {},
+    larges = Largeness {},
     left_converted = no,
     right_converted = no
 
@@ -99,6 +104,17 @@ Operating = Box {
     }
 
     skill combined(op, a, b) {
+        @large = ((a.kind == datum.Kind.BIGINT) ○○ (b.kind == datum.Kind.BIGINT))
+        @worded = ((a.kind == datum.Kind.STRING) ○○ (b.kind == datum.Kind.STRING))
+        @strict = group.contains([opcode.Op.STRICT_EQUAL, opcode.Op.STRICT_NOT_EQUAL], op)
+        @glued = (worded ○ (op == opcode.Op.ADD))
+
+        (large ○ ((strict == no) ○ (glued == no))) {
+            (group.contains(COMPARES, op) == yes) {
+                out large_compared(op, a, b)
+            }
+            out large_figured(op, a, b)
+        }
         pick {
             (op == opcode.Op.ADD) {
                 out kinds.added(a, b)
@@ -132,6 +148,95 @@ Operating = Box {
         }
 
         out figured(op, kinds.as_number(a), kinds.as_number(b))
+    }
+
+    skill large_compared(op, a, b) {
+        @equality = group.contains([opcode.Op.EQUAL, opcode.Op.NOT_EQUAL], op)
+        @strange = no
+        drum ([a, b]) {
+            @side = group.get([a, b], beat)
+            strange = (strange ○○ group.contains([datum.Kind.UNDEFINED, datum.Kind.NULL, datum.Kind.SYMBOL], side.kind))
+        }
+        ((equality ○ strange) == yes) {
+            out kinds.truth_of((op == opcode.Op.NOT_EQUAL))
+        }
+
+        @order = larges.large_ordered(a, b)
+        @fits = [0]
+        pick {
+            (op == opcode.Op.NOT_EQUAL) {
+                fits = [-1, 1, 2]
+            }
+            (op == opcode.Op.LESS) {
+                fits = [-1]
+            }
+            (op == opcode.Op.GREATER) {
+                fits = [1]
+            }
+            (op == opcode.Op.LESS_EQUAL) {
+                fits = [-1, 0]
+            }
+
+            (op == opcode.Op.GREATER_EQUAL) {
+                fits = [0, 1]
+            }
+        }
+        out kinds.truth_of(group.contains(fits, order))
+    }
+
+    skill large_figured(op, a, b) {
+        ((a.kind == b.kind) == no) {
+            out error.TypeError
+        }
+        @left = larges.big_of(a)
+        @right = larges.big_of(b)
+        @bitwise = larges.bitwise
+
+        @made = left
+        pick {
+            (op == opcode.Op.ADD) {
+                made = left.plus(right)
+            }
+            (op == opcode.Op.SUBTRACT) {
+                made = left.minus(right)
+            }
+            (op == opcode.Op.MULTIPLY) {
+                made = left.times(right)
+            }
+            (op == opcode.Op.POWER) {
+                made = bitwise.big_raised(left, right)
+            }
+
+            (group.contains([opcode.Op.DIVIDE, opcode.Op.MODULO], op) == yes) {
+                (right.zero() == yes) {
+                    out error.RangeError
+                }
+                made = left.quotient(right)
+                (op == opcode.Op.MODULO) {
+                    made = left.remainder(right)
+                }
+            }
+            (op == opcode.Op.SHIFT_LEFT) {
+                made = bitwise.big_pushed(left, right)
+            }
+            (op == opcode.Op.SHIFT_RIGHT) {
+                made = bitwise.big_pushed(left, right.negated())
+            }
+            (op == opcode.Op.BIT_AND) {
+                made = bitwise.big_merged(left, right, "&")
+            }
+
+            (op == opcode.Op.BIT_OR) {
+                made = bitwise.big_merged(left, right, "|")
+            }
+            (op == opcode.Op.BIT_XOR) {
+                made = bitwise.big_merged(left, right, "^")
+            }
+            {
+                out error.TypeError
+            }
+        }
+        out larges.large_of(made)
     }
 
     skill figured(op, left, right) {
@@ -176,9 +281,28 @@ Operating = Box {
         out error.UnknownOp
     }
 
-    skill updated(old, b) {
+    skill large_updated(v, b) {
+        @old = larges.big_of(v)
+        @step = old.of(1)
+        (b >= 2) {
+            step = step.negated()
+        }
+        @now = larges.large_of(old.plus(step))
+
+        (b % 2 == 1) {
+            out [kinds.copied(v), now]
+        }
+        out [kinds.copied(now), now]
+    }
+
+    skill updated(v, b) {
+        (v.kind == datum.Kind.BIGINT) {
+            out large_updated(v, b)
+        }
+        @old = kinds.as_number(v)
         @step = js.small(1)
         @now = js.summed(old, step)
+
         (b >= 2) {
             now = js.subtracted(old, step)
         }
@@ -198,9 +322,18 @@ Operating = Box {
             (op == opcode.Op.TYPEOF) {
                 out kinds.words_of(weaving.woven(kinds.type_name(v)))
             }
+            ((v.kind == datum.Kind.BIGINT) ○ (group.contains([opcode.Op.NEGATE, opcode.Op.INVERT], op) == yes)) {
+                @turned = larges.big_of(v)
+                turned = turned.negated()
+                (op == opcode.Op.INVERT) {
+                    turned = turned.minus(turned.of(1))
+                }
+                out larges.large_of(turned)
+            }
             (op == opcode.Op.NEGATE) {
                 out kinds.figure_of(js.opposite(kinds.as_number(v)))
             }
+
             (op == opcode.Op.POSITIVE) {
                 out kinds.figure_of(kinds.as_number(v))
             }

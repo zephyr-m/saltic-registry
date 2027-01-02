@@ -1,0 +1,177 @@
+-- bitwise — биты длинных целых JavaScript (BigInt, ECMA-262 §6.1.6.2.9–.20): & | ^ и срез до N бит — как будто
+-- число записано дополнительным кодом бесконечной длины, сдвиги — с округлением вниз.
+--
+-- Bitwise { bigs } — adapter.bignum
+--     big_merged(a, b, sign) -> Big; sign — "&", "|" или "^"
+--     big_pushed(a, b) -> a · 2^b (b < 0 — деление с округлением вниз); больше LIMIT бит — RangeError
+--     big_raised(a, b) -> a в степени b; b < 0 или больше LIMIT бит — RangeError
+--     big_clipped(a, width, signed) -> младшие width бит: 0…2^width − 1, со знаком — от −2^(width−1)
+-- Внутри: spread(big, size) -> size цифр дополнительного кода; gathered(digits) -> Big из него;
+--     big_sized(big) -> модуль целым, от 2^COUNT_BITS и больше — -1
+-- LIMIT — сколько бит бывает у длинного целого (как у движков: есть предел, за ним RangeError)
+
+use core.group
+use core.num
+use adapter.bignum
+
+BASE = 16384
+LIMIT = 16777216
+COUNT_BITS = 40
+
+Bitwise = Box {
+    bigs = bignum.Bigs {}
+
+    skill spread(big, size) {
+        @package = bigs.package
+        @math = package.math
+        @digits = big.digits
+        (big.negative == yes) {
+            digits = math.difference(digits, math.of(1))
+        }
+
+        @made = []
+        drum (size) {
+            @digit = math.digit(digits, beat)
+            (big.negative == yes) {
+                digit = BASE - 1 - digit
+            }
+            made = group.add(made, digit)
+        }
+        out made
+    }
+
+    skill gathered(digits) {
+        @package = bigs.package
+        @math = package.math
+        @top = group.get(digits, group.count(digits) - 1)
+        (top < BASE / 2) {
+            out package.made(digits, no)
+        }
+
+        @turned = []
+        drum (digits) {
+            turned = group.add(turned, BASE - 1 - group.get(digits, beat))
+        }
+        out package.made(math.sum(math.trimmed(turned), math.of(1)), yes)
+    }
+
+    skill big_merged(a, b, sign) {
+        @size = group.count(a.digits)
+        (group.count(b.digits) > size) {
+            size = group.count(b.digits)
+        }
+        @left = spread(a, size + 1)
+        @right = spread(b, size + 1)
+
+        @made = []
+        drum (size + 1) {
+            @x = group.get(left, beat)
+            @y = group.get(right, beat)
+            @digit = num.xor(x, y)
+            pick {
+                (sign == "&") {
+                    digit = num.and(x, y)
+                }
+                (sign == "|") {
+                    digit = num.or(x, y)
+                }
+            }
+
+            made = group.add(made, digit)
+        }
+        out gathered(made)
+    }
+
+    skill big_sized(big) {
+        @package = bigs.package
+        @math = package.math
+        (math.bits(big.digits) > COUNT_BITS) {
+            out -1
+        }
+        @value = 0
+
+        @size = group.count(big.digits)
+        drum (size) {
+            value = value * BASE + group.get(big.digits, size - 1 - beat)
+        }
+        out value
+    }
+
+    skill big_pushed(a, b) {
+        @package = bigs.package
+        @math = package.math
+        (a.zero() == yes) {
+            out package.of(0)
+        }
+
+        @count = big_sized(b)
+        @size = math.bits(a.digits)
+        (b.negative == no) {
+            ((count < 0) ○○ (size + count > LIMIT)) {
+                out error.RangeError
+            }
+            out package.made(math.shifted_bits(a.digits, count), a.negative)
+        }
+
+        ((count < 0) ○○ (count > size)) {
+            count = size + 1
+        }
+        @parts = math.cut_bits(a.digits, count)
+        @cut = math.trimmed(group.get(parts, 1))
+        @digits = group.get(parts, 0)
+
+        ((a.negative == yes) ○ (group.count(cut) > 0)) {
+            digits = math.sum(digits, math.of(1))
+        }
+        out package.made(digits, a.negative)
+    }
+
+    skill big_raised(a, b) {
+        @package = bigs.package
+        @math = package.math
+        (b.negative == yes) {
+            out error.RangeError
+        }
+        @size = math.bits(a.digits)
+
+        @odd = ((b.zero() == no) ○ (group.get(b.digits, 0) % 2 == 1))
+
+        ((size <= 1) ○ (b.zero() == no)) {
+            out package.made(a.digits, (a.negative ○ odd))
+        }
+        @count = big_sized(b)
+        ((count < 0) ○○ (count > LIMIT / (size + 1))) {
+            out error.RangeError
+        }
+        out a.power(count)
+    }
+
+    skill big_clipped(a, width, signed) {
+        @package = bigs.package
+        @math = package.math
+        (width == 0) {
+            out package.of(0)
+        }
+        @size = math.bits(a.digits)
+
+        ((width > size + 1) ○ ((signed == yes) ○○ (a.negative == no))) {
+            out package.made(a.digits, a.negative)
+        }
+
+        (width > LIMIT) {
+            out error.RangeError
+        }
+        @parts = math.cut_bits(a.digits, width)
+        @rest = package.made(group.get(parts, 1), no)
+        @circle = package.made(math.two_to(width), no)
+
+        ((a.negative == yes) ○ (rest.zero() == no)) {
+            rest = circle.minus(rest)
+        }
+
+        ((signed == yes) ○ (math.bits(rest.digits) == width)) {
+            rest = rest.minus(circle)
+        }
+        out rest
+    }
+}
