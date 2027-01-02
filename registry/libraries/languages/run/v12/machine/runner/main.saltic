@@ -17,9 +17,11 @@
 --     advanced(code, step) -> yes / no (HALT); thrown(v) — к ближайшей ловушке; caught_value(err) ->
 --         брошенное значение: объект ошибки движка или само (не ошибка JS — наружу); serviced() —
 --         ответ родной функции, ждущей JS. Крутит машину event_loop
--- Внутри: key_of(v) -> ключ (ToPropertyKey: символ — свой ключ, иначе ToString; TO_KEY);
---     named_value / received(o, key, receiver) (геттер с this receiver — у GET b 1,
---     super.x) / property_set / name_set — над scoping (отказ → fault с причиной);
+-- Внутри: key_reached(o, k) -> ключ (ToPropertyKey: символ — свой ключ, иначе ToString; основа o
+--     проверяется раньше ключа-объекта);
+--     named_value(at, name) / name_set(at, name, v, strict) — имя, найденное в at (scoping.home);
+--     received(o, k, receiver) (геттер с this receiver — у GET b 1, super.x) / property_set —
+--     над scoping и membering (отказ → fault с причиной);
 --     fault(kind, reason) — ошибка (Thrown из родной функции — значение в asks.thrown);
 --     called(f, this, args, constructing) — вход по ответу calling; constructing — new: вместо this —
 --     new.target (undefined — сама f); advanced — звено за звеном: сперва частые команды,
@@ -93,46 +95,57 @@ Runner = Box {
         out failures.error_object(room, err, problem)
     }
 
-    skill key_of(v) {
-        @simple = primitive(v, "string")
-        out kinds.key_from(simple)
+    skill key_reached(o, k) {
+        @members = names.members
+        members.base_required(o, k) rescue |err| {
+            out fault(err, members.problem)
+        }
+        out kinds.key_from(primitive(k, "string"))
     }
 
-    skill named_value(name) {
-        @found = names.recalled(room, regs.scope, name) rescue |err| {
+    skill named_value(at, name) {
+        @found = names.recalled(room, at, name) rescue |err| {
             (err == error.NeedsCall) {
-                out invoked(kinds.handle_of(names.pending), kinds.handle_of(names.holder_now), [], no)
+                out invoked(kinds.handle_of(names.pending), kinds.handle_of(at), [], no)
             }
             out fault(err, names.problem)
         }
         out found
     }
 
-    skill received(o, key, receiver) {
-        @found = names.fetched(room, o, key) rescue |err| {
+    skill received(o, k, receiver) {
+        @members = names.members
+        @found = members.fetched(room, o, key_reached(o, k)) rescue |err| {
             (err == error.NeedsCall) {
-                out invoked(kinds.handle_of(names.pending), receiver, [], no)
+                out invoked(kinds.handle_of(members.pending), receiver, [], no)
             }
-            out fault(err, names.problem)
+            out fault(err, members.problem)
         }
         out found
     }
 
-    skill property_set(o, key, v, strict) {
-        names.member_set(room, o, key, v, strict) rescue |err| {
+    skill property_set(o, k, v, strict) {
+        @members = names.members
+        @key = key_reached(o, k)
+        (((v.kind == datum.Kind.OBJECT) ○ (members.spanning(room, o, key) == yes)) == yes) {
+            primitive(v, "number")
+            v = kinds.figure_of(kinds.as_number(primitive(v, "number")))
+        }
+        members.member_set(room, o, key, v, strict) rescue |err| {
             (err == error.NeedsCall) {
-                invoked(kinds.handle_of(names.pending), o, [v], no)
+                invoked(kinds.handle_of(members.pending), o, [v], no)
                 out none
             }
-            out fault(err, names.problem)
+            out fault(err, members.problem)
         }
+
         out none
     }
 
-    skill name_set(name, v, strict) {
-        names.assigned_name(room, regs.scope, global, name, v, strict) rescue |err| {
+    skill name_set(at, name, v, strict) {
+        names.assigned_name(room, at, name, v, strict) rescue |err| {
             (err == error.NeedsCall) {
-                invoked(kinds.handle_of(names.pending), kinds.handle_of(names.holder_now), [v], no)
+                invoked(kinds.handle_of(names.pending), kinds.handle_of(at), [v], no)
                 out none
             }
             out fault(err, names.problem)
@@ -223,15 +236,19 @@ Runner = Box {
         (asks.asked_kind == "string") {
             out kinds.words_of(kinds.as_words(primitive(asked, "string")))
         }
+        (asks.asked_kind == "key") {
+            out primitive(asked, "string")
+        }
         (asks.asked_kind == "primitive") {
             out primitive(asked, "number")
         }
+
         (asks.asked_kind == "get") {
-            out received(asked, key_of(group.get(args, 0)), asks.asked_receiver)
+            out received(asked, group.get(args, 0), asks.asked_receiver)
         }
 
         (asks.asked_kind == "set") {
-            property_set(asked, key_of(group.get(args, 0)), group.get(args, 1), yes)
+            property_set(asked, group.get(args, 0), group.get(args, 1), yes)
             out kinds.undefined_of()
         }
         out invoked(asks.asked_callee, asks.asked_receiver, args, (asks.asked_kind == "construct"))
@@ -348,7 +365,7 @@ Runner = Box {
         @order = ops.primitive_order(hint)
         drum (order) {
             @method_name = group.get(order, beat)
-            @method_key = weaving.woven(method_name)
+            @method_key = kinds.words_of(weaving.woven(method_name))
             @method = received(v, method_key, v)
 
             @callable = ((method.kind == datum.Kind.OBJECT) ○ ((room.callable_of(method.handle) == -1) == no))
@@ -377,10 +394,12 @@ Runner = Box {
         @op = step.op
         pick {
             (op == opcode.Op.LOAD) {
-                regs.stacked(named_value(code_now.name_at(step.a)))
+                @name = code_now.name_at(step.a)
+                regs.stacked(named_value(names.home(room, regs.scope, name), name))
             }
             (op == opcode.Op.STORE) {
-                name_set(code_now.name_at(step.a), regs.peeked(0), code_now.strict)
+                @name = code_now.name_at(step.a)
+                name_set(names.home(room, regs.scope, name), name, regs.peeked(0), code_now.strict)
             }
             (op == opcode.Op.GET) {
                 @k = regs.unstacked()
@@ -390,14 +409,14 @@ Runner = Box {
                     receiver = regs.this_now
                 }
 
-                regs.stacked(received(o, key_of(k), receiver))
+                regs.stacked(received(o, k, receiver))
             }
             (op == opcode.Op.SET) {
                 @v = regs.unstacked()
                 @k = regs.unstacked()
 
                 @o = regs.unstacked()
-                property_set(o, key_of(k), v, code_now.strict)
+                property_set(o, k, v, code_now.strict)
                 regs.stacked(v)
             }
 
@@ -469,14 +488,17 @@ Runner = Box {
             (op == opcode.Op.TYPEOF_NAME) {
                 @name = code_now.name_at(step.a)
                 @kind = "undefined"
-                (names.holder(room, regs.scope, name) >= 0) {
-                    kind = calls.kind_name(room, named_value(name))
+                @place = names.holder(room, regs.scope, name)
+                (place >= 0) {
+                    kind = calls.kind_name(room, named_value(place, name))
                 }
+
                 regs.stacked(kinds.words_of(weaving.woven(kind)))
             }
 
             (op == opcode.Op.TO_KEY) {
-                regs.stacked(kinds.words_of(key_of(regs.unstacked())))
+                @k = regs.unstacked()
+                regs.stacked(kinds.words_of(key_reached(regs.peeked(0), k)))
             }
             (op == opcode.Op.STRINGIFY) {
                 @shown = primitive(regs.unstacked(), "string")
@@ -507,58 +529,46 @@ Runner = Box {
         pick {
             (op == opcode.Op.UPDATE_NAME) {
                 @name = code_now.name_at(step.a)
-                @pair = names.updated(kinds.as_number(primitive(named_value(name), "number")), step.b)
-                name_set(name, group.get(pair, 1), code_now.strict)
+                @place = names.home(room, regs.scope, name)
+                @pair = ops.updated(kinds.as_number(primitive(named_value(place, name), "number")), step.b)
+                name_set(place, name, group.get(pair, 1), code_now.strict)
+
                 regs.stacked(group.get(pair, 0))
             }
+            (op == opcode.Op.LOAD_AT) {
+                @ref = regs.peeked(0)
+                regs.stacked(named_value(ref.handle, code_now.name_at(step.a)))
+            }
+            (op == opcode.Op.STORE_AT) {
+                @v = kinds.copied(regs.unstacked())
+                @ref = regs.unstacked()
+                name_set(ref.handle, code_now.name_at(step.a), v, code_now.strict)
+                regs.stacked(v)
+            }
+            (op == opcode.Op.KEYS) {
+                @members = names.members
+                @subject = natives_ops.object_boxed(room, regs.unstacked())
+                regs.stacked(members.listed(room, subject, natives_ops.array_shape))
+            }
+
             (op == opcode.Op.UPDATE_MEMBER) {
                 @k = regs.unstacked()
                 @o = regs.unstacked()
 
-                @key = key_of(k)
-                @pair = names.updated(kinds.as_number(primitive(received(o, key, o), "number")), step.b)
+                @key = kinds.words_of(key_reached(o, k))
+                @pair = ops.updated(kinds.as_number(primitive(received(o, key, o), "number")), step.b)
                 property_set(o, key, group.get(pair, 1), code_now.strict)
                 regs.stacked(group.get(pair, 0))
             }
-            (op == opcode.Op.DEFINE) {
-                @v = regs.unstacked()
-                @k = regs.unstacked()
-                @o = regs.peeked(0)
-                pick {
-                    (step.b == 1) {
-                        room.put_hidden(o.handle, key_of(k), v)
-                    }
-                    {
-                        room.put(o.handle, key_of(k), v)
-                    }
-                }
-            }
 
-            (op == opcode.Op.ACCESSOR) {
-                @f = regs.unstacked()
-                @k = regs.unstacked()
-                @o = regs.peeked(0)
-
-                @accessor_key = key_of(k)
-                room.accessor_put(o.handle, accessor_key, group.get(["get", "set"], step.b), f.handle)
-                (step.a == 1) {
-                    room.marked(o.handle, accessor_key, no, yes, yes)
-                }
-            }
-            (op == opcode.Op.DELETE) {
-                @k = regs.unstacked()
-                @o = regs.unstacked()
-                @gone = names.removed(room, o, key_of(k), code_now.strict) rescue |err| {
-                    out fault(err, names.problem)
-                }
-                regs.stacked(gone)
-            }
             (op == opcode.Op.IN) {
                 @o = regs.unstacked()
                 @k = regs.unstacked()
-                @inside = names.contained(room, o, key_of(k)) rescue |err| {
-                    out fault(err, names.problem)
+                ((o.kind == datum.Kind.OBJECT) == no) {
+                    out fault(error.TypeError, "справа от in — не объект")
                 }
+                @inside = kinds.truth_of((room.holder_of(o.handle, key_reached(o, k)) >= 0))
+
                 regs.stacked(inside)
             }
             {

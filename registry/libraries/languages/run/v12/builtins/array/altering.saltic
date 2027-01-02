@@ -1,15 +1,16 @@
--- altering — методы Array.prototype, которые меняют сам массив (ES5.1 §15.4.4 и ES2015 §22.1.3;
--- у fill и copyWithin аргументы — числа без valueOf, как у slice): push, pop, shift, unshift,
--- splice, reverse, fill, copyWithin. Дыры (нет индекса) сохраняются: перенос дыры стирает цель.
--- Берёт array.
+-- altering — методы Array.prototype, которые меняют сам массив (ES5.1 §15.4.4 и ES2015 §22.1.3):
+-- push, pop, shift, unshift, splice, reverse, fill, copyWithin. Идут по журналу
+-- (builtins.control.asking.journal): чтения, записи и удаления — его словами, запись и удаление — с
+-- throw = true; один перенесённый элемент — один виток с контрольной точкой. Дыры (нет индекса)
+-- сохраняются: перенос дыры стирает цель.
 --
 -- Altering { kinds, js, like }
---     altered(room, short, h, args, receiver, shape) -> итог метода short (имя без
---         «Array.prototype.») над объектом h; shape — Array.prototype для splice
--- Внутри: tail_added, tail_taken — push, pop; head_taken, head_added — shift, unshift;
---     spliced_out — splice: cut_size(args, left) -> сколько вырезать, gap_fitted — сдвинуть
---     хвост под число вставленных; turned — reverse; array_filled; copied_within;
---     moved(room, h, from, to) — перенести элемент или дырку
+--     change_run(room, log, shape) -> итог верхнего вызова журнала; shape — Array.prototype (splice)
+-- Внутри: change_opened — длина, аргументы, число витков (в play.marks — места метода);
+--     pulled_opened — pop и shift; spliced_opened — splice; stretch_opened — fill и copyWithin;
+--     change_turn — один виток; spliced_turn, swapped (reverse); change_finished — длина и итог;
+--     item_moved(room, log, o, from, to) — перенести элемент или дырку; grown_checked(log, size) —
+--     длина не больше 2^53 − 1; spliced_moves(size, start, cut, count) -> сколько переносов
 -- CHANGING — имена методов отсюда
 
 use core.group
@@ -24,180 +25,90 @@ Altering = Box {
     js = numeric.Numbers {},
     like = ArrayLike {}
 
-    skill altered(room, short, h, args, receiver, shape) {
-        @size = like.size_of(room, h)
+    skill change_run(room, log, shape) {
+        @pages = log.pages
+        @play = pages.current()
+        @method = like.method_of(play.name)
+        (play.at < 0) {
+            change_opened(room, log, play, method, shape)
+            pages.kept(0)
+        }
+
+        drum (play.total - play.at) {
+            change_turn(room, log, play, method)
+            pages.kept(play.at + 1)
+        }
+        out change_finished(room, log, play, method)
+    }
+
+    skill change_opened(room, log, play, method, shape) {
+        @size = like.span_read(room, log, play.receiver)
+        @count = group.count(play.args)
+        play.marks = [size]
         pick {
-            (short == "push") {
-                out tail_added(room, h, size, args)
+            (method == "push") {
+                grown_checked(log, size + count)
+                play.total = count
             }
-            (short == "pop") {
-                out tail_taken(room, h, size)
+            (method == "unshift") {
+                (count > 0) {
+                    grown_checked(log, size + count)
+                    play.total = size + count
+                }
             }
-            (short == "shift") {
-                out head_taken(room, h, size)
+            (method == "reverse") {
+                play.total = size / 2
             }
-            (short == "unshift") {
-                out head_added(room, h, size, args)
+            (method == "splice") {
+                spliced_opened(room, log, play, size, shape)
             }
 
-            (short == "splice") {
-                out spliced_out(room, h, size, args, shape)
-            }
-            (short == "reverse") {
-                turned(room, h, size)
-            }
-            (short == "fill") {
-                array_filled(room, h, size, args)
+            (((method == "pop") ○○ (method == "shift")) == yes) {
+                pulled_opened(room, log, play, method, size)
             }
             {
-                copied_within(room, h, size, args)
+                stretch_opened(log, play, method, size)
             }
         }
-        out kinds.copied(receiver)
+
+        out none
     }
 
-    skill tail_added(room, h, size, args) {
-        drum (args) {
-            room.put(h, like.slot_key(size + beat), group.get(args, beat))
+    skill grown_checked(log, size) {
+        (size >= numeric.SAFE) {
+            log.problem = "длина больше 2^53 − 1"
+            out error.TypeError
         }
-        like.span_put(room, h, size + group.count(args))
-        out kinds.figure_of(js.small(size + group.count(args)))
+        out none
     }
 
-    skill tail_taken(room, h, size) {
+    skill pulled_opened(room, log, play, method, size) {
         (size == 0) {
-            like.span_put(room, h, 0)
-            out kinds.undefined_of()
+            out none
         }
+        @place = size - 1
+        (method == "shift") {
+            place = 0
+            play.total = size - 1
+        }
+        play.held = log.gotten(room, play.receiver, like.slot_key(place))
 
-        @last = kinds.copied(like.item_at(room, h, size - 1))
-        room.erased(h, like.slot_key(size - 1))
-        like.span_put(room, h, size - 1)
-        out last
-    }
-
-    skill head_taken(room, h, size) {
-        (size == 0) {
-            like.span_put(room, h, 0)
-            out kinds.undefined_of()
-        }
-        @first = kinds.copied(like.item_at(room, h, 0))
-        drum (size - 1) {
-            moved(room, h, beat + 1, beat)
-        }
-
-        room.erased(h, like.slot_key(size - 1))
-        like.span_put(room, h, size - 1)
-        out first
-    }
-
-    skill head_added(room, h, size, args) {
-        @count = group.count(args)
-        drum (size) {
-            moved(room, h, size - 1 - beat, size - 1 - beat + count)
-        }
-        drum (args) {
-            room.put(h, like.slot_key(beat), group.get(args, beat))
-        }
-
-        like.span_put(room, h, size + count)
-        out kinds.figure_of(js.small(size + count))
-    }
-
-    skill spliced_out(room, h, size, args, shape) {
-        @start = like.clamped(kinds.argument_at(args, 0), size, 0)
-        @wanted = cut_size(args, size - start)
-        @removed = like.array_made(room, shape)
-        like.run_copied(room, h, start, wanted, removed, 0)
-
-        like.span_put(room, removed, wanted)
-        @count = group.count(args) - 2
-        (count < 0) {
-            count = 0
-        }
-
-        gap_fitted(room, h, size, start, wanted, count)
-        drum (count) {
-            room.put(h, like.slot_key(start + beat), group.get(args, beat + 2))
-        }
-        like.span_put(room, h, size - wanted + count)
-        out kinds.handle_of(removed)
-    }
-
-    skill cut_size(args, left) {
-        (group.count(args) == 1) {
-            out left
-        }
-        @wanted = 0
-        (group.count(args) > 1) {
-            wanted = js.integral(kinds.as_number(group.get(args, 1)))
-        }
-
-        (wanted < 0) {
-            wanted = 0
-        }
-        (wanted > left) {
-            wanted = left
-        }
-        out wanted
-    }
-
-    skill gap_fitted(room, h, size, start, wanted, count) {
-        @rest = size - start - wanted
-        (count < wanted) {
-            drum (rest) {
-                moved(room, h, start + wanted + beat, start + count + beat)
-            }
-            drum (wanted - count) {
-                room.erased(h, like.slot_key(size - 1 - beat))
-            }
-        }
-        (count > wanted) {
-            drum (rest) {
-                @k = size - 1 - beat
-                moved(room, h, k, k - wanted + count)
-            }
-        }
         out none
     }
 
-    skill turned(room, h, size) {
-        drum (size / 2) {
-            @low = beat
-            @high = size - 1 - beat
-            @low_here = like.has_at(room, h, low)
-            @low_value = kinds.copied(like.item_at(room, h, low))
-
-            moved(room, h, high, low)
-            (low_here == yes) {
-                room.put(h, like.slot_key(high), low_value)
-            }
-            (low_here == no) {
-                room.erased(h, like.slot_key(high))
-            }
+    skill stretch_opened(log, play, method, size) {
+        @shifted = 0
+        @to = 0
+        (method == "copyWithin") {
+            to = like.clamped(log, kinds.argument_at(play.args, 0), size, 0)
+            shifted = 1
         }
-        out none
-    }
-
-    skill array_filled(room, h, size, args) {
-        @value = kinds.argument_at(args, 0)
-        @from = like.clamped(kinds.argument_at(args, 1), size, 0)
-        @to = like.clamped(kinds.argument_at(args, 2), size, size)
-        @count = to - from
-
-        (count < 0) {
-            count = 0
+        (method == "fill") {
+            shifted = 1
         }
-        drum (count) {
-            room.put(h, like.slot_key(from + beat), value)
-        }
-        out none
-    }
 
-    skill copied_within(room, h, size, args) {
-        @to = like.clamped(kinds.argument_at(args, 0), size, 0)
-        @from = like.clamped(kinds.argument_at(args, 1), size, 0)
-        @last = like.clamped(kinds.argument_at(args, 2), size, size)
+        @from = like.clamped(log, kinds.argument_at(play.args, shifted), size, 0)
+        @last = like.clamped(log, kinds.argument_at(play.args, shifted + 1), size, size)
         @count = last - from
 
         (size - to < count) {
@@ -207,26 +118,195 @@ Altering = Box {
             count = 0
         }
 
-        @step = 1
-        @overlapping = ((from < to) ○ (to < from + count))
-        (overlapping == yes) {
-            step = -1
-            from = from + count - 1
-            to = to + count - 1
+        play.total = count
+        play.marks = [size, from, to, 1]
+        (((from < to) ○ (to < from + count)) == yes) {
+            play.marks = [size, from + count - 1, to + count - 1, -1]
         }
 
-        drum (count) {
-            moved(room, h, from + beat * step, to + beat * step)
+        out none
+    }
+
+    skill spliced_opened(room, log, play, size, shape) {
+        @given = group.count(play.args)
+        @start = like.clamped(log, kinds.argument_at(play.args, 0), size, 0)
+        @count = 0
+        @cut = 0
+
+        (given == 1) {
+            cut = size - start
+        }
+        (given > 1) {
+            count = given - 2
+            cut = js.integral(log.numbered(group.get(play.args, 1)))
+        }
+
+        (cut < 0) {
+            cut = 0
+        }
+        (cut > size - start) {
+            cut = size - start
+        }
+        grown_checked(log, size - cut + count)
+
+        play.made = like.array_made(room, shape)
+        like.span_sized(room, log, play.made, cut)
+        play.marks = [size, start, cut, count, spliced_moves(size, start, cut, count)]
+        play.total = cut + group.get(play.marks, 4) + count
+
+        out none
+    }
+
+    skill spliced_moves(size, start, cut, count) {
+        (cut == count) {
+            out 0
+        }
+        (cut > count) {
+            out size - start - count
+        }
+        out size - start - cut
+    }
+
+    skill change_turn(room, log, play, method) {
+        @o = play.receiver
+        @size = group.get(play.marks, 0)
+        @at = play.at
+        pick {
+            (method == "push") {
+                log.altered_to(room, o, like.slot_key(size + at), group.get(play.args, at))
+            }
+            (method == "shift") {
+                item_moved(room, log, o, at + 1, at)
+            }
+            (method == "unshift") {
+                (at < size) {
+                    @from = size - 1 - at
+                    item_moved(room, log, o, from, from + group.count(play.args))
+                }
+                (at >= size) {
+                    log.altered_to(room, o, like.slot_key(at - size), group.get(play.args, at - size))
+                }
+            }
+            (method == "reverse") {
+                swapped(room, log, o, at, size - 1 - at)
+            }
+
+            (method == "splice") {
+                spliced_turn(room, log, play)
+            }
+            (method == "fill") {
+                @place = group.get(play.marks, 1) + at
+                log.altered_to(room, o, like.slot_key(place), kinds.argument_at(play.args, 0))
+            }
+            {
+                @step = group.get(play.marks, 3) * at
+                item_moved(room, log, o, group.get(play.marks, 1) + step, group.get(play.marks, 2) + step)
+            }
+        }
+
+        out none
+    }
+
+    skill spliced_turn(room, log, play) {
+        @o = play.receiver
+        @size = group.get(play.marks, 0)
+        @start = group.get(play.marks, 1)
+        @cut = group.get(play.marks, 2)
+
+        @count = group.get(play.marks, 3)
+
+        (play.at < cut) {
+            @key = like.slot_key(start + play.at)
+            (log.present(room, o, key) == yes) {
+                room.put(play.made, like.slot_key(play.at), log.gotten(room, o, key))
+            }
+            out none
+        }
+
+        @step = play.at - cut
+        @rest = size - start - cut
+        @moves = group.get(play.marks, 4)
+        pick {
+            (step >= moves) {
+                @item = step - moves
+                log.altered_to(room, o, like.slot_key(start + item), group.get(play.args, item + 2))
+            }
+            (step >= rest) {
+                log.removed(room, o, like.slot_key(size - 1 - step + rest))
+            }
+            (cut > count) {
+                item_moved(room, log, o, start + cut + step, start + count + step)
+            }
+            {
+                item_moved(room, log, o, size - 1 - step, size - 1 - step - cut + count)
+            }
+        }
+
+        out none
+    }
+
+    skill swapped(room, log, o, low, high) {
+        @low_key = like.slot_key(low)
+        @high_key = like.slot_key(high)
+        @low_value = datum.Value {}
+        @high_value = datum.Value {}
+
+        @low_here = log.present(room, o, low_key)
+        (low_here == yes) {
+            low_value = log.gotten(room, o, low_key)
+        }
+        @high_here = log.present(room, o, high_key)
+        (high_here == yes) {
+            high_value = log.gotten(room, o, high_key)
+            log.altered_to(room, o, low_key, high_value)
+        }
+
+        (low_here == yes) {
+            (high_here == no) {
+                log.removed(room, o, low_key)
+            }
+            log.altered_to(room, o, high_key, low_value)
+        }
+        (((low_here == no) ○ (high_here == yes)) == yes) {
+            log.removed(room, o, high_key)
         }
         out none
     }
 
-    skill moved(room, h, from, to) {
-        (like.has_at(room, h, from) == yes) {
-            room.put(h, like.slot_key(to), like.item_at(room, h, from))
+    skill change_finished(room, log, play, method) {
+        @o = play.receiver
+        @size = group.get(play.marks, 0)
+        @count = group.count(play.args)
+        pick {
+            (((method == "push") ○○ (method == "unshift")) == yes) {
+                like.span_kept(room, log, o, size + count)
+                out kinds.figure_of(js.small(size + count))
+            }
+            (((method == "pop") ○○ (method == "shift")) == yes) {
+                @left = 0
+                (size > 0) {
+                    left = size - 1
+                    log.removed(room, o, like.slot_key(left))
+                }
+                like.span_kept(room, log, o, left)
+                out kinds.copied(play.held)
+            }
+            (method == "splice") {
+                like.span_kept(room, log, o, size - group.get(play.marks, 2) + group.get(play.marks, 3))
+                out kinds.handle_of(play.made)
+            }
+        }
+
+        out kinds.copied(o)
+    }
+
+    skill item_moved(room, log, o, from, to) {
+        @key = like.slot_key(from)
+        (log.present(room, o, key) == yes) {
+            log.altered_to(room, o, like.slot_key(to), log.gotten(room, o, key))
             out none
         }
-        room.erased(h, like.slot_key(to))
+        log.removed(room, o, like.slot_key(to))
         out none
     }
 }

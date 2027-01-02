@@ -1,68 +1,85 @@
--- cursor — место парсера V12 в ленте токенов и общие правила для инструкций и
+-- cursor — место парсера V12 в ленте токенов (их по требованию читает lexer) и общие правила для инструкций и
 -- выражений: взгляд на текущий токен, шаг, обязательный знак, конец
 -- инструкции с автоматической «;» (ASI: её можно не писать перед «}», в конце
 -- текста и после перевода строки), ошибка с причиной и строкой. Один курсор
 -- на разбор — его передают statements и expressions (хозяин у него один —
 -- parser).
 --
--- Context { yielding, awaiting, suspensions } — операторы ли здесь yield и await (параметры
---     грамматики [Yield] и [Await]) и сколько их разобрано в этой функции
--- Cursor { tokens, at, problem, context } — токены лексера, место, что не так, контекст функции
---     context_set(yielding, awaiting) — новый контекст (прежний возвращает вызвавший)
---     current() / next() -> token.Token; is(kind, text) -> yes/no;
+-- Context { yielding, awaiting, suspensions, functional } — операторы ли здесь yield и await (параметры
+--     грамматики [Yield] и [Await]), сколько их разобрано в этой функции и функция ли это
+--     (return вне функции — ранняя ошибка)
+-- Cursor { reading, limit, at, problem, context } — лексер, сколько токенов не превзойти (байтов
+--     в тексте и END: граница циклов разбора), место, что не так, контекст функции
+
+--     context_set(yielding, awaiting) — контекст новой функции (прежний возвращает вызвавший)
+--     current() / next() -> token.Token; ahead(offset) -> токен через offset (BadSource лексера);
+--     is(kind, text) -> yes/no (имя с экраном \u — не слово языка);
+--     regex_reread() — текущий токен «/» — начало регулярки;
 --     required(sign) — знак обязателен; finished() — конец инструкции (ASI);
 --     failed(reason) -> BadSyntax, причина в problem; noded(kind, text, items)
---     -> node.Node; ahead_text(offset) -> текст токена через offset;
---     ahead_kind(offset) -> его вид; arrow_ahead() -> yes, если отсюда голова стрелки
+--     -> node.Node; after(kind, text) -> yes, если таков следующий токен;
+--     arrow_ahead() -> yes, если отсюда голова стрелки
 --     ES2015 (имя или (…) перед «=>»; до парной «)» — без отката)
 
-use core.group
+use syntax.lexer
 use syntax.token
 use syntax.node
 
 Context = Box {
     yielding = no,
     awaiting = no,
-    suspensions = 0
+    suspensions = 0,
+    functional = no
 }
 
 Cursor = Box {
-    tokens = [],
+    reading = Lexer {},
+    limit = 1,
     at = 0,
     problem = "",
     context = Context {}
 
+
     skill context_set(yielding, awaiting) {
         context = Context {
             yielding = yielding,
-            awaiting = awaiting
+            awaiting = awaiting,
+            functional = yes
+        }
+        out none
+    }
+
+    skill ahead(offset) {
+        @there = reading.token_at(at + offset) rescue |err| {
+            @scan = reading.scan
+            problem = scan.problem
+            out err
+        }
+        out there
+    }
+
+    skill regex_reread() {
+        reading.reread(at) rescue |err| {
+            @scan = reading.scan
+            problem = scan.problem
+            out err
         }
         out none
     }
 
     skill current() {
-        out group.get(tokens, at)
+        out ahead(0)
     }
 
-    skill ahead_text(offset) {
-        @there = group.get(tokens, at + offset)
-        out there.text
-    }
-
-    skill ahead_kind(offset) {
-        @there = group.get(tokens, at + offset)
-        out there.kind
+    skill after(kind, text) {
+        @there = ahead(1)
+        out ((there.kind == kind) ○ (there.text == text))
     }
 
     skill arrow_ahead() {
         @here = current()
-        @size = group.count(tokens)
         (here.kind == token.Kind.NAME) {
-            @after = at + 1
-            (after >= size) {
-                out no
-            }
-            @next_token = group.get(tokens, after)
+            @next_token = ahead(1)
             out ((next_token.kind == token.Kind.PUNCT) ○ (next_token.text == "=>"))
         }
 
@@ -72,9 +89,11 @@ Cursor = Box {
         }
 
         @depth = 0
-        @place = at
-        drum (size - at) {
-            @seen = group.get(tokens, place)
+        @offset = 0
+        always {
+            @seen = ahead(offset) rescue |err| {
+                out no
+            }
             (seen.kind == token.Kind.END) {
                 out no
             }
@@ -87,16 +106,15 @@ Cursor = Box {
                 depth = depth - 1
             }
 
-            place = place + 1
+            offset = offset + 1
             (depth == 0) {
                 leave
             }
         }
-        (place >= size) {
+
+        @closing = ahead(offset) rescue |err| {
             out no
         }
-
-        @closing = group.get(tokens, place)
         out ((closing.kind == token.Kind.PUNCT) ○ (closing.text == "=>"))
     }
 
@@ -111,6 +129,9 @@ Cursor = Box {
 
     skill is(kind, text) {
         @here = current()
+        (here.escaped == yes) {
+            out no
+        }
         out ((here.kind == kind) ○ (here.text == text))
     }
 

@@ -8,7 +8,7 @@
 -- receiver_out, args_out (протокол «позови и верни», builtins).
 --
 -- Functions { kinds, calls, weaving, js, problem, callee_out, receiver_out, args_out,
---     function_shape, unbound_callee, unbound_args }
+--     function_shape, thrower, unbound_callee, unbound_args } — thrower — %ThrowTypeError% (§10.2.4.1)
 --     function_founded(room, shape) -> Function.prototype (call, apply, bind,
 --         toString); native_made(room, name) -> родная функция (length и name —
 --         signature); native_planted(room, holder, key, name) — она же неперечисляемым
@@ -19,7 +19,7 @@
 --         NeedsCall (позвать); TypeError (shape — Function.prototype)
 --     unbound(room, callee, args) -> yes у связанной (bind): цель и все аргументы —
 --         в unbound_callee, unbound_args (раскрывает и цепочку bind)
--- Внутри: list_of(room, v) -> аргументы из массива;
+-- Внутри: thrower_planted(room) — caller и arguments у Function.prototype (§10.2.4); list_of(room, v) -> аргументы из массива;
 --     tied_made(room, receiver, args, shape) -> связанная функция (bind)
 
 use core.group
@@ -40,6 +40,7 @@ Functions = Box {
     receiver_out = datum.Value {},
     args_out = [],
     function_shape = -1,
+    thrower = -1,
     unbound_callee = datum.Value {},
     unbound_args = []
 
@@ -88,6 +89,7 @@ Functions = Box {
 
     skill maker_linked(room, maker, shape) {
         room.put_hidden(maker, weaving.woven("prototype"), kinds.handle_of(shape))
+        room.marked(maker, weaving.woven("prototype"), no, no, no)
         room.put_hidden(shape, weaving.woven("constructor"), kinds.handle_of(maker))
         out none
     }
@@ -96,7 +98,24 @@ Functions = Box {
         function_shape = room.created(shape)
         room.made_native(function_shape, "Function.prototype")
         planted_each(room, function_shape, "Function.prototype.", ["call", "apply", "bind", "toString"])
+        thrower_planted(room)
+
         out function_shape
+    }
+
+    skill thrower_planted(room) {
+        thrower = native_made(room, "Function%thrower")
+        room.marked(thrower, weaving.woven("length"), no, no, no)
+        room.marked(thrower, weaving.woven("name"), no, no, no)
+        room.closed_off(thrower)
+
+        drum (["caller", "arguments"]) {
+            @key = weaving.woven(group.get(["caller", "arguments"], beat))
+            room.accessor_put(function_shape, key, "get", thrower)
+            room.accessor_put(function_shape, key, "set", thrower)
+            room.marked(function_shape, key, no, yes, yes)
+        }
+        out none
     }
 
     skill list_of(room, v) {
@@ -135,10 +154,15 @@ Functions = Box {
             }
             out error.NeedsCall
         }
+        (name == "Function%thrower") {
+            problem = "caller, callee и arguments у строгой функции недоступны"
+            out error.TypeError
+        }
         (calls.is_callable(room, receiver) == no) {
             problem = "{name}: this — не функция"
             out error.TypeError
         }
+
         (name == "Function.prototype.toString") {
             @label = room.looked(receiver.handle, weaving.woven("name"))
             @text = ""

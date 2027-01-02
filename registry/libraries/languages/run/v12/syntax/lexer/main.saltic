@@ -1,0 +1,245 @@
+-- lexer — первый шаг V12: текст JavaScript ES5 → токены (ECMA-262 §11). Отдаёт их по одному, по
+-- требованию парсера. Пробелы, переводы строк и комментарии пропускает scanning, но помнит
+-- перевод строки перед токеном (ASI). Имена и экраны \u — naming, строки, шаблоны и регулярки —
+-- quoting. Главная хитрость JS — «/»: деление это или регулярка, знает только разбор
+-- (§11, InputElementDiv и InputElementRegExp). Лексер угадывает по предыдущему токену
+-- (quotes.regex_expected), а парсер, встретив «/» там, где ждёт выражение, перечитывает с этого места
+-- регулярку (reread). Шаблон ES2015 (§11.8.6): `…${ — кусок TEMPLATE, стек holes помнит глубину
+-- «{», и «}» этой глубины продолжает шаблон.
+--
+-- Mark { at, line, fresh, curly, holes } — состояние лексера перед токеном
+-- Lexer { scan, quotes, figures, tokens, marks, curly, holes } — место в тексте
+--     (scanning.Scanning), quoting.Quoting, figuring.Figuring, готовые токены и состояние перед каждым, открытые
+--     «{» и шаблоны
+--     text_opened(source) — начать текст; token_at(i) -> i-й токен (за концом — END); ошибка в тексте —
+--         BadSource, причина и строка — в scan.problem
+--     reread(i) — i-й токен («/» или «/=») — начало регулярки, дальше читать заново
+--     read(source) -> весь текст группой token.Token (последний — END)
+-- Внутри: snapshot() -> Mark; restored(mark) — вернуться; token_added() — ещё один токен;
+--     token_taken(kind, from, units) — токен; name() / quoted_taken(quote) / sign() — виды
+--     токенов; hole_closed(c) -> yes, если «}» продолжает шаблон
+-- KEYWORDS — слова языка (yield, await, async и запасные строгого режима — имена: их смысл решает
+--     разбор, token.STRICT_WORDS); FOUR, THREE, TWO, ONE — знаки по длине (берётся самый длинный)
+
+use core.str
+use core.group
+use syntax.token
+use syntax.lexer.scanning
+use syntax.lexer.quoting
+use syntax.lexer.figuring
+
+KEYWORDS = ["break", "case", "catch", "continue", "debugger", "default", "delete", "do", "else", "finally", "for", "function", "if", "in", "instanceof", "new", "return", "switch", "this", "throw", "try", "typeof", "var", "void", "while", "with", "null", "true", "false", "class", "const", "enum", "export", "extends", "import", "super"]
+FOUR = [">>>="]
+THREE = ["===", "!==", ">>>", "<<=", ">>=", "..."]
+TWO = ["=>", "<=", ">=", "==", "!=", "++", "--", "<<", ">>", "&&", "||", "+=", "-=", "*=", "%=", "&=", "|=", "^=", "/="]
+ONE = "\{\}()[].;,<>+-*%&|^!~?:=/"
+
+Mark = Box {
+    at = 0,
+    line = 1,
+    fresh = no,
+    curly = 0,
+    holes = []
+}
+
+Lexer = Box {
+    scan = Scanning {},
+    quotes = Quoting {},
+    figures = Figuring {},
+    tokens = [],
+    marks = [],
+    curly = 0,
+    holes = []
+
+    skill text_opened(input) {
+        scan.source = input
+        tokens = []
+        marks = []
+        restored(Mark {})
+
+        out none
+    }
+
+    skill read(input) {
+        text_opened(input)
+        always {
+            @latest = token_at(group.count(tokens))
+            (latest.kind == token.Kind.END) {
+                leave
+            }
+        }
+        out tokens
+    }
+
+    skill token_at(i) {
+        @ready = group.count(tokens)
+        (i < ready) {
+            out group.get(tokens, i)
+        }
+        drum (i + 1 - ready) {
+            @before = snapshot()
+            token_added() rescue |err| {
+                restored(before)
+                out err
+            }
+            marks = group.add(marks, before)
+        }
+        out group.get(tokens, i)
+    }
+
+    skill reread(i) {
+        @before = group.get(marks, i)
+        restored(before)
+        tokens = group.slice(tokens, 0, i)
+        marks = group.slice(marks, 0, i)
+
+        scan.skipped((i == 0))
+        @from = scan.at
+        quotes.regex(scan)
+        token_taken(token.Kind.REGEX, from, [])
+
+        marks = group.add(marks, before)
+        out none
+    }
+
+    skill snapshot() {
+        out Mark {
+            at = scan.at,
+            line = scan.line,
+            fresh = scan.fresh,
+            curly = curly,
+            holes = holes
+        }
+    }
+
+    skill restored(mark) {
+        scan.at = mark.at
+        scan.line = mark.line
+        scan.fresh = mark.fresh
+
+        curly = mark.curly
+        holes = mark.holes
+        out none
+    }
+
+    skill token_added() {
+        scan.skipped((group.count(tokens) == 0))
+        @from = scan.at
+        @c = scan.octet(from)
+        pick {
+            (c < 0) {
+                token_taken(token.Kind.END, from, [])
+            }
+            (scan.start_at(from) == yes) {
+                name()
+            }
+            ((scan.decimal_byte(c) == yes) ○○ ((c == 46) ○ (scan.decimal_byte(scan.octet(from + 1)) == yes))) {
+                figures.number(scan)
+                token_taken(token.Kind.NUMBER, from, [])
+            }
+
+            (((c == 34) ○○ (c == 39)) ○○ ((c == 96) ○○ (hole_closed(c) == yes))) {
+                quoted_taken(c)
+            }
+            ((c == 47) ○ (quotes.regex_expected(tokens) == yes)) {
+                quotes.regex(scan)
+                token_taken(token.Kind.REGEX, from, [])
+            }
+            {
+                sign()
+            }
+        }
+
+        out none
+    }
+
+    skill token_taken(kind, from, units) {
+        tokens = group.add(tokens, Token {
+            kind = kind,
+            text = str.slice(scan.source, from, scan.at),
+            units = units,
+            line = scan.line,
+            fresh_line = scan.fresh
+        })
+        scan.fresh = no
+        out none
+    }
+
+    skill name() {
+        @from = scan.at
+        @naming = scan.naming
+        @word = naming.word_at(scan.source, from) rescue |err| {
+            out scan.failed(naming.problem)
+        }
+        scan.at = word.end
+
+        @reserved = group.contains(KEYWORDS, word.text)
+        @kind = token.Kind.NAME
+        (reserved == yes) {
+            kind = token.Kind.KEYWORD
+            (word.escaped == yes) {
+                kind = token.Kind.ESCAPED
+            }
+        }
+
+        token_taken(kind, from, [])
+        (word.escaped == yes) {
+            @latest = group.get(tokens, group.count(tokens) - 1)
+            latest.text = word.text
+            latest.escaped = yes
+        }
+        out none
+    }
+
+
+    skill quoted_taken(quote) {
+        @from = scan.at
+        @read = quotes.quote_read(scan, quote)
+        @kind = token.Kind.TEMPLATE
+        ((quote == 34) ○○ (quote == 39)) {
+            kind = token.Kind.STRING
+        }
+
+        (quote == 125) {
+            holes = group.slice(holes, 0, group.count(holes) - 1)
+        }
+        (group.get(read, 1) == yes) {
+            holes = group.add(holes, curly)
+        }
+        out token_taken(kind, from, group.get(read, 0))
+    }
+
+    skill hole_closed(c) {
+        @count = group.count(holes)
+        (((c == 125) ○ (count > 0)) == no) {
+            out no
+        }
+        out (group.get(holes, count - 1) == curly)
+    }
+
+    skill sign() {
+        @from = scan.at
+        @brace = scan.octet(from)
+        (brace == 123) {
+            curly = curly + 1
+        }
+        (brace == 125) {
+            curly = curly - 1
+        }
+
+        drum ([FOUR, THREE, TWO]) {
+            @size = 4 - beat
+            (group.contains(group.get([FOUR, THREE, TWO], beat), scan.ahead_piece(size)) == yes) {
+                scan.at = from + size
+                out token_taken(token.Kind.PUNCT, from, [])
+            }
+        }
+
+        @one = scan.ahead_piece(1)
+        (str.contains(ONE, one) == yes) {
+            scan.at = from + 1
+            out token_taken(token.Kind.PUNCT, from, [])
+        }
+        out scan.failed("непонятный знак «{one}»")
+    }
+}

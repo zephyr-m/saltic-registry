@@ -1,0 +1,172 @@
+-- naming — имена и экраны \u в тексте JavaScript (ребёнок lexer; ECMA-262 §11.6 IdentifierName,
+-- §11.8.4 UnicodeEscapeSequence): \u0061 и \u{61} в имени — сама буква, text токена — уже готовое
+-- имя. Чтение без состояния: текст и место приходят параметрами.
+--
+-- Word { text, end, escaped } — имя готовыми буквами, место за ним, был ли в нём экран
+-- Naming { digits, gaps, problem } — Parse, spacing.Spacing, причина BadSource
+--     word_at(source, from) -> Word; экран не буквы — BadSource
+--     escape_at(source, at) -> [кодовая точка, байтов] экрана с места за «\u»; BadSource
+--     starts(point) / continues(point) -> yes, если с точки начинается имя (ID_Start, $, _) или она
+--         внутри (ID_Continue, ZWNJ, ZWJ); от U+0080 — всё, кроме пробелов, концов строк и
+--         OUTSIDE (точная таблица ID_Start — позже)
+--     hexed(source, from, count) -> число из count шестнадцатеричных цифр; BadSource
+-- OUTSIDE — не буквы имени от U+0080: U+180E (Cf), U+2E2F (Pattern_Syntax)
+
+use core.str
+use core.group
+use craft.text.parse
+use matter.strand
+use syntax.lexer.spacing
+
+OUTSIDE = [6158, 11823]
+JOINERS = [8204, 8205]
+LAST_POINT = 1114111
+
+Word = Box {
+    text = "",
+    end = 0,
+    escaped = no
+}
+
+Naming = Box {
+    digits = Parse {},
+    gaps = Spacing {},
+    problem = ""
+
+    skill starts(point) {
+        (str.is_latin(point) == yes) {
+            out yes
+        }
+        (point < 128) {
+            out ((point == 36) ○○ (point == 95))
+        }
+        @blank = group.contains(strand.BLANKS, point)
+        @foreign = ((group.contains(OUTSIDE, point) == yes) ○○ (group.contains(JOINERS, point) == yes))
+
+        out ((blank == no) ○ (foreign == no))
+    }
+
+    skill continues(point) {
+        (starts(point) == yes) {
+            out yes
+        }
+        out ((str.is_digit_code(point) == yes) ○○ (group.contains(JOINERS, point) == yes))
+    }
+
+    skill fits(point, first) {
+        (first == yes) {
+            out starts(point)
+        }
+        out continues(point)
+    }
+
+    skill word_at(source, from) {
+        @made = Word {}
+        @plain_from = from
+        @at = from
+        @size = str.bytes(source)
+
+        drum (size - from) {
+            (at >= size) {
+                leave
+            }
+            @read = gaps.point_at(source, at)
+            @escape = (group.get(read, 0) == 92)
+            (escape == yes) {
+                read = name_escape(source, at)
+            }
+
+            @point = group.get(read, 0)
+            @fit = fits(point, (at == from))
+            (((escape == yes) ○ (fit == no)) == yes) {
+                problem = "экран \\u в имени — не буква"
+                out error.BadSource
+            }
+            (fit == no) {
+                leave
+            }
+
+            @following = at + group.get(read, 1)
+            (escape == yes) {
+                @before = str.slice(source, plain_from, at)
+                @letter = str.from_code(point)
+                made.text = "{made.text}{before}{letter}"
+                made.escaped = yes
+
+                plain_from = following
+            }
+            at = following
+        }
+
+        @rest = str.slice(source, plain_from, at)
+        made.text = str.concat(made.text, rest)
+        made.end = at
+        out made
+    }
+
+    skill name_escape(source, at) {
+        @marked = no
+        (at + 1 < str.bytes(source)) {
+            marked = (str.byte(source, at + 1) == 117)
+        }
+        (marked == no) {
+            problem = "«\\» в имени — только \\u"
+            out error.BadSource
+        }
+        @read = escape_at(source, at + 2)
+
+        out [group.get(read, 0), group.get(read, 1) + 2]
+    }
+
+    skill escape_at(source, at) {
+        @braced = no
+        (at < str.bytes(source)) {
+            braced = (str.byte(source, at) == 123)
+        }
+        (braced == no) {
+            out [hexed(source, at, 4), 4]
+        }
+
+        @close = str.find(source, "\}", at)
+        @count = close - at - 1
+        (count < 1) {
+            problem = "экран \\u\{…\} пуст или не закрыт"
+            out error.BadSource
+        }
+        @point = hexed(source, at + 1, count)
+
+        (point > LAST_POINT) {
+            problem = "экран \\u\{…\} больше 10FFFF"
+            out error.BadSource
+        }
+        out [point, count + 2]
+    }
+
+    skill hexed(source, from, count) {
+        @short = (from + count > str.bytes(source))
+        @value = 0
+        drum (count) {
+            @fit = no
+            (short == no) {
+                fit = hex(str.byte(source, from + beat))
+            }
+            (fit == no) {
+                problem = "в экране \\x или \\u не шестнадцатеричная цифра"
+                out error.BadSource
+            }
+            (value <= LAST_POINT) {
+                value = value * 16 + digits.parse_hex(str.slice(source, from + beat, from + beat + 1))
+            }
+        }
+        out value
+    }
+
+    skill hex(c) {
+        (str.is_digit_code(c) == yes) {
+            out yes
+        }
+        @upper = ((c >= 65) ○ (c <= 70))
+        @lower = ((c >= 97) ○ (c <= 102))
+        out ((upper == yes) ○○ (lower == yes))
+    }
+}

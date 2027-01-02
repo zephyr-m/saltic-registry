@@ -1,0 +1,141 @@
+-- referencing — ссылки в коде V12 (ребёнок expressing; ECMA-262 §6.2.4 Reference, §13.4, §13.5.1,
+-- §13.15): простое и составное присваивание, ++ и --, delete. Имя находят до правой части
+-- (NAME_REF … STORE_AT), если та может что-то сделать; у a[b] основа проверяется раньше ключа, ключ
+-- превращается в строку один раз (TO_KEY). Вызов слева (f() = 1): в строгом коде — ранняя ошибка, в
+-- нестрогом — ReferenceError на ходу, после вызова (REFUSE). Выражения компилирует forms
+-- (expressing) — параметром, как у binding.
+--
+-- Referencing { weaving }
+--     assigned_put(forms, code, tree, op) — a = v (op — -1) и a op= v: на стеке остаётся v
+--     updated_put(forms, code, tree) — ++ и --
+--     deleted_put(forms, code, target) — delete
+--     refused_put(forms, code, target) — цель — вызов; BadSyntax, если это не он или код строгий
+-- Внутри: name_assigned(forms, code, tree, op) — у имени; inert(forms, value) -> yes, если
+--     значение ничего не делает (литерал, функция)
+
+use compiling.opcode
+use core.group
+use matter.strand
+
+PLAIN = -1
+
+Referencing = Box {
+    weaving = strand.Strands {}
+
+    skill refused_put(forms, code, target) {
+        @tagged = no
+        (group.count(target.items) > 1) {
+            @piece = group.get(target.items, 1)
+            tagged = (piece.kind == "template_object")
+        }
+        @called = ((target.kind == "call") ○ (tagged == no))
+        ((called == no) ○○ (forms.strict == yes)) {
+            out forms.syntax_fault("слева — не цель присваивания: «{target.kind}»")
+        }
+
+        forms.compiled(code, target)
+        out forms.simple(code, opcode.Op.REFUSE)
+    }
+
+    skill inert(forms, value) {
+        @leaves = forms.literal_ops
+        out ((leaves.leaf(value.kind) == yes) ○○ ((value.kind == "lambda") ○○ (value.kind == "arrow")))
+    }
+
+    skill name_assigned(forms, code, tree, op) {
+        @target = group.get(tree.items, 0)
+        @value = group.get(tree.items, 1)
+        @plain = (op == PLAIN)
+        forms.strict_name(target.text)
+
+        @name = forms.name_in(code, target.text)
+        @storing = opcode.Op.STORE
+        ((plain == no) ○○ (inert(forms, value) == no)) {
+            storing = opcode.Op.STORE_AT
+            code.emitted(opcode.Op.NAME_REF, name, 0)
+        }
+        (plain == no) {
+            code.emitted(opcode.Op.LOAD_AT, name, 0)
+        }
+
+        pick {
+            ((plain == yes) ○ (target.enclosed == no)) {
+                forms.named_compiled(code, value, weaving.woven(target.text))
+            }
+            {
+                forms.compiled(code, value)
+            }
+        }
+        (plain == no) {
+            forms.simple(code, op)
+        }
+        code.emitted(storing, name, 0)
+        out none
+    }
+
+    skill assigned_put(forms, code, tree, op) {
+        @target = group.get(tree.items, 0)
+        (target.kind == "name") {
+            out name_assigned(forms, code, tree, op)
+        }
+        (((target.kind == "member") ○○ (target.kind == "index")) == no) {
+            out refused_put(forms, code, target)
+        }
+
+        forms.reference_put(code, target, yes)
+        ((op == PLAIN) == no) {
+            forms.simple(code, opcode.Op.TO_KEY)
+            forms.simple(code, opcode.Op.DUPLICATE_PAIR)
+            forms.simple(code, opcode.Op.GET)
+        }
+        forms.compiled(code, group.get(tree.items, 1))
+        ((op == PLAIN) == no) {
+            forms.simple(code, op)
+        }
+
+        out forms.simple(code, opcode.Op.SET)
+    }
+
+    skill updated_put(forms, code, tree) {
+        @signs = forms.operator_ops
+        @mode = signs.update_mode(tree.text)
+        @target = group.get(tree.items, 0)
+        pick {
+            (target.kind == "name") {
+                forms.strict_name(target.text)
+                code.emitted(opcode.Op.UPDATE_NAME, forms.name_in(code, target.text), mode)
+            }
+            ((target.kind == "member") ○○ (target.kind == "index")) {
+                forms.reference_put(code, target, yes)
+                code.emitted(opcode.Op.UPDATE_MEMBER, 0, mode)
+            }
+            {
+                refused_put(forms, code, target)
+            }
+        }
+
+        out none
+    }
+
+    skill deleted_put(forms, code, target) {
+        pick {
+            ((target.kind == "member") ○○ (target.kind == "index")) {
+                forms.reference_put(code, target, yes)
+                forms.simple(code, opcode.Op.TO_KEY)
+                forms.simple(code, opcode.Op.DELETE)
+            }
+            (target.kind == "name") {
+                (forms.strict == yes) {
+                    out forms.syntax_fault("строгий режим: delete имени")
+                }
+                code.emitted(opcode.Op.DELETE_NAME, forms.name_in(code, target.text), 0)
+            }
+            {
+                forms.compiled(code, target)
+                forms.simple(code, opcode.Op.POP)
+                forms.simple(code, opcode.Op.TRUE)
+            }
+        }
+        out none
+    }
+}

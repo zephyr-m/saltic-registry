@@ -1,7 +1,7 @@
 -- guarding — команды машины V12, которые могут отказать, но JS не зовут (ребёнок runner):
 -- REQUIRE_OBJECT (итераторы: ждали объект; a 1 — образец объекта: лишь бы не undefined и не
 -- null), FREEZE (заморозить объект шаблона), REGEXP (литерал регулярки), WITH_ENTER (окружение
--- with). Регистры, комнату и соседей получает параметрами; причина отказа — в problem.
+-- with: ToObject), DELETE (ключ уже превращён — TO_KEY), REFUSE (вызов вместо цели присваивания). Регистры, комнату и соседей получает параметрами; причина отказа — в problem.
 --
 -- Guarding { kinds, pauses, problem } — pauses — suspending.Suspending: генераторы и async-функции
 --     guarded(regs, room, names, natives, step) -> yes, если команда — отсюда и сделана;
@@ -52,11 +52,30 @@ Guarding = Box {
                 regs.stacked(kinds.handle_of(made))
             }
             (op == opcode.Op.WITH_ENTER) {
-                @inner = names.with_scope(room, regs.scope, regs.unstacked()) rescue |err| {
+                @target = natives.object_boxed(room, regs.unstacked())
+                @inner = names.with_scope(room, regs.scope, target) rescue |err| {
                     out declined(err, names.problem)
                 }
                 regs.scope = inner
             }
+            (op == opcode.Op.DELETE) {
+                @key = kinds.key_from(regs.unstacked())
+                @o = natives.object_boxed(room, regs.unstacked())
+                @code_now = regs.current_code()
+                ((o.kind == datum.Kind.OBJECT) == no) {
+                    out declined(error.TypeError, "delete у undefined и null")
+                }
+
+                @gone = room.erased(o.handle, key)
+                ((gone == no) ○ (code_now.strict == yes)) {
+                    out declined(error.TypeError, "строгий режим: свойство не удаляется")
+                }
+                regs.stacked(kinds.truth_of(gone))
+            }
+            (op == opcode.Op.REFUSE) {
+                out declined(error.ReferenceError, "вызов — не цель присваивания")
+            }
+
             {
                 out pauses.suspended(regs, room, natives, step) rescue |err| {
                     out declined(err, pauses.problem)

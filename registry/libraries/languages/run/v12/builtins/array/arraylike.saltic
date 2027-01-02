@@ -4,20 +4,20 @@
 -- array, altering, array_walks, array_sort.
 --
 -- ArrayLike { kinds, weaving, js }
---     size_of(room, h) -> ToUint32(length) (геттер или объект — число из слота «%length»,
---         его кладёт spanning до вызова метода); slot_key(i) -> ключ «i»;
---     item_at(room, h, i) / has_at(room, h, i) — элемент и есть ли он;
---     clamped(v, size, fallback) -> индекс от начала или конца, v — undefined: fallback;
---     run_copied(room, h, from, count, made, at) — count элементов h с места from — в made
---     с места at, дыры остаются дырами; place_of(room, h, size, args, backward) ->
---     индекс args[0] от места args[1] (indexOf; backward — lastIndexOf) или -1;
---     span_put(room, h, n) — записать length;
---     array_made(room, shape) -> номер нового массива
+--     method_of(name) -> имя метода без «Array.prototype.» или ""; slot_key(i) -> ключ «i»;
+--     span_read(room, log, o) -> LengthOfArrayLike через журнал; span_kept(room, log, o, n) —
+--         Set length через журнал; length_from(n) -> ToLength числа; span_sized(room, log, made,
+--         n) — длина нового массива, больше предела — RangeError;
+--     clamped(log, v, size, fallback) -> место от начала или конца, v — undefined: fallback;
+--     size_of(room, h) -> ToUint32(length), item_at(room, h, i) — мимо JS, без геттеров;
+--     span_put(room, h, n) — записать length; array_made(room, shape) -> номер нового массива
 
-use core.group
+use core.str
 use matter.datum
 use matter.strand
 use matter.numeric
+
+PREFIX = "Array.prototype."
 
 ArrayLike = Box {
     kinds = datum.Values {},
@@ -26,24 +26,45 @@ ArrayLike = Box {
 
     skill size_of(room, h) {
         @length_key = weaving.woven("length")
-        @pinned_key = weaving.woven("%length")
-        @pinned = room.engine_has(h, pinned_key)
-
         @kept = room.looked(h, length_key)
-        @plain = ((kept.kind == datum.Kind.OBJECT) == no)
-        @owner = room.holder_of(h, length_key)
-        (owner >= 0) {
-            (room.is_accessor(owner, length_key) == yes) {
-                plain = no
-            }
-        }
-
-        (((plain == no) ○ (pinned == yes)) == yes) {
-            @ready = room.engine_get(h, pinned_key)
-            out js.unsigned32(ready.figure)
-        }
         @n = kinds.as_number(kept)
         out js.unsigned32(n)
+    }
+
+    skill method_of(name) {
+        (str.starts_with(name, PREFIX) == no) {
+            out ""
+        }
+        out str.without_prefix(name, PREFIX)
+    }
+
+    skill span_read(room, log, o) {
+        @length = log.gotten(room, o, weaving.woven("length"))
+        out length_from(log.numbered(length))
+    }
+
+    skill span_kept(room, log, o, n) {
+        log.altered_to(room, o, weaving.woven("length"), kinds.figure_of(js.small(n)))
+        out none
+    }
+
+    skill span_sized(room, log, made, n) {
+        span_put(room, made, n) rescue |err| {
+            log.problem = "длина больше предела массива"
+            out err
+        }
+        out none
+    }
+
+    skill length_from(n) {
+        @size = js.integral(n)
+        (size < 0) {
+            out 0
+        }
+        (size >= numeric.SAFE) {
+            out numeric.SAFE - 1
+        }
+        out size
     }
 
     skill slot_key(i) {
@@ -54,16 +75,12 @@ ArrayLike = Box {
         out room.looked(h, slot_key(i))
     }
 
-    skill has_at(room, h, i) {
-        out room.reaches(h, slot_key(i))
-    }
-
-    skill clamped(v, size, fallback) {
+    skill clamped(log, v, size, fallback) {
         (v.kind == datum.Kind.UNDEFINED) {
             out fallback
         }
 
-        @n = js.integral(kinds.as_number(v))
+        @n = js.integral(log.numbered(v))
         (n < 0) {
             n = size + n
             (n < 0) {
@@ -75,42 +92,6 @@ ArrayLike = Box {
             out size
         }
         out n
-    }
-
-    skill run_copied(room, h, from, count, made, at) {
-        drum (count) {
-            (has_at(room, h, from + beat) == yes) {
-                room.put(made, slot_key(at + beat), item_at(room, h, from + beat))
-            }
-        }
-        out none
-    }
-
-    skill place_of(room, h, size, args, backward) {
-        @wanted = kinds.argument_at(args, 0)
-        @start = 0
-        @step = 1
-        (backward == yes) {
-            start = size - 1
-            step = -1
-        }
-
-        (group.count(args) > 1) {
-            start = js.integral(kinds.as_number(group.get(args, 1)))
-            (start < 0) {
-                start = size + start
-            }
-        }
-        drum (size) {
-            @i = start + beat * step
-            @inside = ((i >= 0) ○ (i < size))
-            (inside == yes) {
-                (((has_at(room, h, i) == yes) ○ (kinds.strictly_equal(item_at(room, h, i), wanted) == yes)) == yes) {
-                    out i
-                }
-            }
-        }
-        out -1
     }
 
     skill span_put(room, h, n) {

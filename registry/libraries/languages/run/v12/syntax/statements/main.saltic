@@ -7,6 +7,7 @@
 -- Statements { forms } — forms — expressions.Expressions
 --     sentence(flow) -> node.Node инструкции; block(flow) -> "block"; дети: binding_patterns —
 --         образцы, functions — функции, стрелки, классы и параметры
+--     let_ahead(flow) -> yes, если let здесь начинает объявление, а не имя (нестрогий код, §13.3.1)
 -- Внутри: declarations_of(flow, no_in, word) — var -> "var"; let / const (ES2015 §13.3.1) ->
 --     "lexical" с text let или const (const и образец без значения — ошибка, кроме for-in и
 --     for-of; образец — "destructure" [образец, значение]); no_in —
@@ -29,10 +30,19 @@ use syntax.statements.functions
 use syntax.statements.looping
 use syntax.statements.binding_patterns
 
-OPENERS = ["var", "let", "const", "function", "class", "if", "while", "do", "for", "continue", "break", "return", "throw", "try", "switch", "with", "debugger"]
+OPENERS = ["var", "const", "function", "class", "if", "while", "do", "for", "continue", "break", "return", "throw", "try", "switch", "with", "debugger"]
 
 Statements = Box {
     forms = Expressions {}
+
+    skill let_ahead(flow) {
+        (flow.is(token.Kind.NAME, "let") == no) {
+            out no
+        }
+        @after = flow.ahead(1)
+        @opening = ((after.kind == token.Kind.PUNCT) ○ ((after.text == "[") ○○ (after.text == "\{")))
+        out ((after.kind == token.Kind.NAME) ○○ (opening == yes))
+    }
 
     skill sentence(flow) {
         @here = flow.current()
@@ -46,7 +56,9 @@ Statements = Box {
                 out flow.noded("empty", "", [])
             }
         }
-        ((here.kind == token.Kind.KEYWORD) ○ (group.contains(OPENERS, word) == yes)) {
+        @opened = ((here.kind == token.Kind.KEYWORD) ○ (group.contains(OPENERS, word) == yes))
+
+        ((opened == yes) ○○ (let_ahead(flow) == yes)) {
             out worded(flow, word)
         }
 
@@ -57,7 +69,7 @@ Statements = Box {
             @shapes = Functions {}
             out shapes.function_of(flow, "function", "async")
         }
-        (((here.kind == token.Kind.NAME) ○ (pauses.pause_ahead(flow) == no)) ○ ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (flow.ahead_text(1) == ":"))) {
+        (((here.kind == token.Kind.NAME) ○ (pauses.pause_ahead(flow) == no)) ○ (flow.after(token.Kind.PUNCT, ":") == yes)) {
             flow.next()
             flow.next()
             @body = body_of(flow)
@@ -172,6 +184,10 @@ Statements = Box {
     }
 
     skill returned(flow) {
+        @context = flow.context
+        (context.functional == no) {
+            out flow.failed("return вне функции")
+        }
         flow.next()
         @value = []
 
@@ -188,7 +204,7 @@ Statements = Box {
     skill block(flow) {
         flow.required("\{")
         @body = []
-        drum (group.count(flow.tokens)) {
+        drum (flow.limit) {
             (flow.is(token.Kind.PUNCT, "\}") == yes) {
                 leave
             }
@@ -221,7 +237,7 @@ Statements = Box {
     skill declarations_of(flow, no_in, word) {
         @items = []
         @shapes = binding_patterns.BindingPatterns {}
-        drum (group.count(flow.tokens)) {
+        drum (flow.limit) {
             @patterned = shapes.pattern_ahead(flow)
             @pattern = flow.noded("empty", "", [])
             @name = ""
@@ -254,6 +270,9 @@ Statements = Box {
             @made = flow.noded("let", name, value)
             (patterned == yes) {
                 made = flow.noded("destructure", "", group.concat([pattern], value))
+            }
+            (((word == "var") == no) ○ (group.contains(made.bound_names(), "let") == yes)) {
+                out flow.failed("имя let нельзя объявить через {word}")
             }
             items = group.add(items, made)
 
@@ -316,7 +335,8 @@ Statements = Box {
         flow.required("\{")
 
         @arms = [subject]
-        drum (group.count(flow.tokens)) {
+        @defaulted = no
+        drum (flow.limit) {
             (flow.is(token.Kind.PUNCT, "\}") == yes) {
                 leave
             }
@@ -328,16 +348,17 @@ Statements = Box {
                     kind = "case"
                     arm = [forms.phrase(flow, no)]
                 }
-                (flow.is(token.Kind.KEYWORD, "default") == yes) {
+                (((flow.is(token.Kind.KEYWORD, "default") == yes) ○ (defaulted == no)) == yes) {
                     flow.next()
+                    defaulted = yes
                 }
                 {
-                    out flow.failed("в switch ожидалось case или default")
+                    out flow.failed("в switch ожидалось case или один default")
                 }
             }
 
             flow.required(":")
-            drum (group.count(flow.tokens)) {
+            drum (flow.limit) {
                 ((((flow.is(token.Kind.KEYWORD, "case") == yes) ○○ (flow.is(token.Kind.KEYWORD, "default") == yes)) ○○ (flow.is(token.Kind.PUNCT, "\}") == yes)) == yes) {
                     leave
                 }
@@ -346,6 +367,7 @@ Statements = Box {
             arms = group.add(arms, flow.noded(kind, "", arm))
         }
         flow.required("\}")
+
         out flow.noded("switch", "", arms)
     }
 }

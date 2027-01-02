@@ -1,0 +1,242 @@
+-- scoping — имена V12 (ребёнок runner): поиск имени по цепочке окружений (окружение — объект
+-- комнаты, цепочка — прототипы), чтение, запись, объявление и удаление. Имя сначала
+-- находят (home — это ссылка ES5 §8.7: где оно живёт), потом читают или пишут там же, даже
+-- если между делом его удалили. Состояние машины не трогает: комнату (heap.Heap) и окружения
+-- получает параметрами; отказ — ошибка, причина — в problem. Свойства — ребёнок membering.
+--
+-- with: окружение с bound отсылает поиск к объекту (from_with). Глобальное окружение — объект со
+-- своим прототипом: в нём видны и унаследованные имена. Блок ES2015 (lexicals): чтение и запись
+-- привязки в мёртвой зоне — ReferenceError, запись в const — TypeError.
+--
+-- Scoping { kinds, weaving, problem, pending, from_with, global, lexicals, members } — причина
+--     последнего отказа, геттер или сеттер для машины, нашлось ли имя в with, глобальный объект
+--     shapes_taken(natives, global) — прототипы простых и глобальный объект при запуске
+--     holder(room, scope, name) -> окружение (или объект with) с именем или -1; home(room, scope,
+--         name) — то же и для служебного «%…» (is_engine: оно в слоте окружения)
+--     recalled(room, at, name) -> значение имени, найденного в at (get — NeedsCall);
+--         ReferenceError, если at — -1
+--     assigned_name(room, at, name, v, strict) — записать в at (-1 — в глобальное; строгий код и
+--         нет такого имени — ReferenceError)
+--     name_declared(room, scope, name, loose) — var; loose — из eval: имя можно удалить (§10.5)
+--     function_kept(room, scope, name, v, loose) — объявление function
+--     forgotten(room, scope, name) -> вышло ли delete имени
+--     implicit_this(room, scope, name) -> объект with или undefined;
+--     with_scope(room, scope, target) -> окружение
+-- Внутри: name_refused(kind, name, reason) -> ошибка с причиной «имя: …»
+-- LOOSE — начало служебного имени пометки «объявлено в eval»
+
+use core.group
+use matter.datum
+use matter.strand
+use machine.scoping.lexical
+use machine.scoping.membering
+
+ENGINE_MARK = 37
+LOOSE = "%loose "
+
+Scoping = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    problem = "",
+    pending = -1,
+    from_with = no,
+    global = -1,
+    lexicals = lexical.Lexicals {},
+    members = Membering {}
+
+    skill shapes_taken(natives, place) {
+        global = place
+        members.string_shape = natives.string_shape
+        members.number_shape = natives.number_shape
+        members.boolean_shape = natives.boolean_shape
+
+        members.symbol_shape = natives.symbol_shape
+        out none
+    }
+
+    skill name_refused(kind, name, reason) {
+        @text = weaving.unwoven(name)
+        problem = "{text}{reason}"
+        out kind
+    }
+
+    skill is_engine(name) {
+        out (weaving.unit_at(name, 0) == ENGINE_MARK)
+    }
+
+    skill home(room, scope, name) {
+        (is_engine(name) == no) {
+            out holder(room, scope, name)
+        }
+        @at = scope
+        drum (group.count(room.rooms) + 1) {
+            (at < 0) {
+                leave
+            }
+            (room.engine_has(at, name) == yes) {
+                out at
+            }
+            at = room.prototype_of(at)
+        }
+        out scope
+    }
+
+    skill holder(room, scope, name) {
+        @at = scope
+        from_with = no
+        drum (group.count(room.rooms) + 1) {
+            (at < 0) {
+                leave
+            }
+
+            @target = room.bound_of(at)
+            ((target >= 0) ○ (room.holder_of(target, name) >= 0)) {
+                from_with = yes
+                out target
+            }
+            ((target < 0) ○ (room.has_own(at, name) == yes)) {
+                out at
+            }
+            ((at == global) ○ (room.holder_of(at, name) >= 0)) {
+                out at
+            }
+
+            at = room.prototype_of(at)
+        }
+        out -1
+    }
+
+    skill recalled(room, at, name) {
+        (is_engine(name) == yes) {
+            out room.engine_get(at, name)
+        }
+        (at < 0) {
+            out name_refused(error.ReferenceError, name, " не объявлено")
+        }
+
+        @seen = members.held(room, room.holder_of(at, name), name) rescue |err| {
+            pending = members.pending
+            out err
+        }
+        (seen.kind == datum.Kind.HOLE) {
+            out name_refused(error.ReferenceError, name, ": обращение до объявления (let / const)")
+        }
+        out seen
+    }
+
+    skill assigned_name(room, at, name, v, strict) {
+        (is_engine(name) == yes) {
+            room.engine_put(at, name, v)
+            out none
+        }
+        @place = at
+        @lost = (at < 0)
+        (lost == yes) {
+            place = global
+        }
+
+        ((lost == no) ○ (strict == yes)) {
+            lost = (room.holder_of(at, name) < 0)
+        }
+        ((lost == yes) ○ (strict == yes)) {
+            out name_refused(error.ReferenceError, name, " не объявлено (строгий режим)")
+        }
+
+        (lexicals.is_lexical(room, place) == yes) {
+            @kept = room.own(place, name)
+            (kept.kind == datum.Kind.HOLE) {
+                out name_refused(error.ReferenceError, name, ": присваивание до объявления (let / const)")
+            }
+            (room.writable(place, name) == no) {
+                out name_refused(error.TypeError, name, ": присваивание константе")
+            }
+        }
+        members.member_set(room, kinds.handle_of(place), name, v, strict) rescue |err| {
+            problem = members.problem
+            pending = members.pending
+            out err
+        }
+        out none
+    }
+
+    skill implicit_this(room, scope, name) {
+        @found = holder(room, scope, name)
+        ((found >= 0) ○ (from_with == yes)) {
+            out kinds.handle_of(found)
+        }
+        out kinds.undefined_of()
+    }
+
+    skill name_declared(room, scope, name, loose) {
+        (is_engine(name) == yes) {
+            room.engine_put(scope, name, kinds.undefined_of())
+            out none
+        }
+        @at = scope
+        (loose == yes) {
+            at = lexicals.outer_scope(room, scope)
+        }
+        (room.has_own(at, name) == yes) {
+            out none
+        }
+
+        (room.extensible(at) == no) {
+            out name_refused(error.TypeError, name, ": окружение нерасширяемо — var не объявить (ES5 §10.5)")
+        }
+        room.put(at, name, kinds.undefined_of())
+        pick {
+            (at == global) {
+                room.marked(at, name, yes, yes, loose)
+            }
+            (loose == yes) {
+                room.engine_put(at, weaving.concatenated(weaving.woven(LOOSE), name), kinds.truth_of(yes))
+            }
+        }
+        out none
+    }
+
+    skill function_kept(room, scope, name, v, loose) {
+        @at = lexicals.outer_scope(room, scope)
+        ((at == global) ○ (room.configurable(at, name) == yes)) {
+            room.put(at, name, v)
+            room.marked(at, name, yes, yes, loose)
+            out none
+        }
+
+        @plain = (room.is_accessor(at, name) == no)
+        (plain == yes) {
+            plain = ((room.writable(at, name) == yes) ○ (room.enumerable(at, name) == yes))
+        }
+        (plain == no) {
+            out name_refused(error.TypeError, name, ": глобальное свойство не заменить функцией")
+        }
+        room.put(at, name, v)
+
+        out none
+    }
+
+    skill forgotten(room, scope, name) {
+        @found = holder(room, scope, name)
+        (found < 0) {
+            out yes
+        }
+        ((from_with == yes) ○○ (found == global)) {
+            out room.erased(found, name)
+        }
+
+        (room.engine_has(found, weaving.concatenated(weaving.woven(LOOSE), name)) == no) {
+            out no
+        }
+        out room.erased(found, name)
+    }
+
+    skill with_scope(room, scope, target) {
+        ((target.kind == datum.Kind.OBJECT) == no) {
+            problem = "with: undefined и null — не объекты"
+            out error.TypeError
+        }
+        @made = room.created(scope)
+        room.bound_made(made, target.handle)
+        out made
+    }
+}

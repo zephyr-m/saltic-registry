@@ -1,0 +1,236 @@
+-- quoting — литералы в кавычках (ребёнок lexer): строка (ECMA-262 §11.8.4), кусок шаблона ES2015
+-- (§11.8.6) и регулярка /…/флаги (§11.8.5). Место в тексте — scanning.Scanning, приходит параметром
+-- scan. Значение строки — сразу единицы UTF-16.
+--
+-- Quoting { text_ops, weaving, naming } — Text (UTF-8), strand.Strands, naming.Naming
+--     quote_read(scan, quote) -> [единицы, открыто]: от кавычки до кавычки; шаблон — от «`» (96) или «}»
+--         (125) до «`» или «${» (открыто — yes); перевод строки внутри шаблона — часть значения
+--         (CR LF — LF)
+--     regex(scan) — от «/» до конца флагов
+--     regex_expected(tokens) -> yes, если «/» после этих токенов похож на начало регулярки
+-- Внутри: breaking_taken(scan) — конец строки внутри литерала; letter_taken(scan) -> единицы знака;
+--     escape(scan) -> единицы одного экрана; octal_escape(scan, c) -> восьмеричный (Annex B.1.2);
+--     octal_refused(scan) — в шаблоне его нет
+-- SINGLE — экраны из одной буквы (n t r b f v) и их единицы; VALUED — слова, после которых «/» —
+--     деление, CLOSERS — такие знаки
+
+use core.str
+use core.group
+use craft.protocols.data.json.text
+use matter.strand
+use syntax.token
+use syntax.lexer.naming
+
+VALUED = ["this", "null", "true", "false", "super"]
+CLOSERS = [")", "]", "\}", "++", "--"]
+SINGLE = [
+    [110, 10],
+    [116, 9],
+    [114, 13],
+    [98, 8],
+    [102, 12],
+    [118, 11]
+]
+
+Quoting = Box {
+    text_ops = Text {},
+    weaving = strand.Strands {},
+    naming = Naming {}
+
+    skill quote_read(scan, quote) {
+        @units = []
+        @template = ((quote == 96) ○○ (quote == 125))
+        scan.at = scan.at + 1
+        drum (str.bytes(scan.source) - scan.at + 1) {
+            @c = scan.octet(scan.at)
+            @broken = ((c == 10) ○○ (c == 13))
+            pick {
+                (((c == quote) ○ (template == no)) ○○ ((c == 96) ○ (template == yes))) {
+                    scan.at = scan.at + 1
+                    out [units, no]
+                }
+                (((template == yes) ○ (c == 36)) ○ (scan.octet(scan.at + 1) == 123)) {
+                    scan.at = scan.at + 2
+                    out [units, yes]
+                }
+                ((broken == yes) ○ (template == yes)) {
+                    breaking_taken(scan)
+                    units = group.add(units, 10)
+                }
+
+                ((broken == yes) ○○ (c < 0)) {
+                    out scan.failed("строка не закрыта")
+                }
+                (c == 92) {
+                    (template == yes) {
+                        octal_refused(scan)
+                    }
+                    units = group.concat(units, escape(scan))
+                }
+                (c < 128) {
+                    units = group.add(units, c)
+                    scan.at = scan.at + 1
+                }
+                {
+                    units = group.concat(units, letter_taken(scan))
+                }
+            }
+        }
+
+        out scan.failed("строка не закрыта")
+    }
+
+    skill letter_taken(scan) {
+        @read = text_ops.read_utf8(scan.source, scan.at)
+        (read.ok == no) {
+            out scan.failed("в строке не UTF-8")
+        }
+        scan.at = read.index
+        out weaving.units_of(read.value)
+    }
+
+    skill breaking_taken(scan) {
+        @gaps = scan.gaps
+        @gap = gaps.gap_at(scan.source, scan.at)
+        scan.at = scan.at + group.get(gap, 1)
+        scan.line = scan.line + 1
+
+        out none
+    }
+
+    skill octal_refused(scan) {
+        @following = scan.octet(scan.at + 1)
+        @digit = scan.decimal_byte(following)
+        @zero_alone = ((following == 48) ○ (scan.decimal_byte(scan.octet(scan.at + 2)) == no))
+        ((digit == yes) ○ (zero_alone == no)) {
+            out scan.failed("в шаблоне нет восьмеричных экранов")
+        }
+
+        out none
+    }
+
+    skill escape(scan) {
+        scan.at = scan.at + 1
+        @c = scan.octet(scan.at)
+        pick {
+            (c < 0) {
+                out scan.failed("строка не закрыта")
+            }
+            (scan.breaking_at(scan.at) == yes) {
+                breaking_taken(scan)
+                out []
+            }
+            (c >= 128) {
+                out letter_taken(scan)
+            }
+        }
+
+        scan.at = scan.at + 1
+        drum (SINGLE) {
+            @row = group.get(SINGLE, beat)
+            (group.get(row, 0) == c) {
+                out [group.get(row, 1)]
+            }
+        }
+        pick {
+            ((c >= 48) ○ (c <= 55)) {
+                out octal_escape(scan, c)
+            }
+            (c == 120) {
+                @byte = naming.hexed(scan.source, scan.at, 2) rescue |err| {
+                    out scan.failed(naming.problem)
+                }
+                scan.at = scan.at + 2
+                out [byte]
+            }
+            (c == 117) {
+                @read = naming.escape_at(scan.source, scan.at) rescue |err| {
+                    out scan.failed(naming.problem)
+                }
+                scan.at = scan.at + group.get(read, 1)
+                out weaving.units_of(group.get(read, 0))
+            }
+        }
+        out [c]
+    }
+
+    skill octal_escape(scan, c) {
+        @value = c - 48
+        @more = 1
+        (c <= 51) {
+            more = 2
+        }
+
+        drum (more) {
+            @next = scan.octet(scan.at)
+            (((next >= 48) ○ (next <= 55)) == no) {
+                leave
+            }
+            value = value * 8 + next - 48
+            scan.at = scan.at + 1
+        }
+        out [value]
+    }
+
+    skill regex_expected(tokens) {
+        @count = group.count(tokens)
+        (count == 0) {
+            out yes
+        }
+        @last = group.get(tokens, count - 1)
+        @field_name = no
+
+        (count > 1) {
+            @dot = group.get(tokens, count - 2)
+            field_name = ((dot.kind == token.Kind.PUNCT) ○ (dot.text == "."))
+        }
+        pick {
+            (last.kind == token.Kind.KEYWORD) {
+                out ((field_name == no) ○ (group.contains(VALUED, last.text) == no))
+            }
+            (last.kind == token.Kind.PUNCT) {
+                out (group.contains(CLOSERS, last.text) == no)
+            }
+            (last.kind == token.Kind.TEMPLATE) {
+                out str.ends_with(last.text, "$\{")
+            }
+        }
+        out no
+    }
+
+    skill regex(scan) {
+        @inside = no
+        scan.at = scan.at + 1
+        always {
+            @c = scan.octet(scan.at)
+            @escaped = (c == 92)
+            (escaped == yes) {
+                scan.at = scan.at + 1
+            }
+            (((scan.breaking_at(scan.at) == yes) ○○ (scan.octet(scan.at) < 0)) == yes) {
+                out scan.failed("регулярка не закрыта")
+            }
+
+            scan.at = scan.at + 1
+            pick {
+                (c == 91) {
+                    inside = yes
+                }
+                (c == 93) {
+                    inside = no
+                }
+                ((c == 47) ○ (inside == no)) {
+                    leave
+                }
+            }
+        }
+
+        drum (str.bytes(scan.source) - scan.at) {
+            (scan.part_at(scan.at) == no) {
+                leave
+            }
+            scan.at = scan.at + 1
+        }
+        out none
+    }
+}

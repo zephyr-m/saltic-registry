@@ -9,14 +9,15 @@
 -- ES2018, forms.copier). Выражения компилирует forms (expressing) — параметром: expressing
 -- отдаёт второй такой же Expressing (twinned), не себя (решение автора 25.12, ZEP-200).
 --
--- Binding { weaving, iterators } — strand.Strands, iterating.Iterating
+-- Binding { weaving, iterators, refs } — strand.Strands, iterating.Iterating, referencing.Referencing
 --     declared(forms, code, tree) — "var" и "lexical" (элементы "let" и "destructure");
---         function_declared(forms, code, tree) — объявление function: CLOSURE в уже объявленное имя (§10.5);
+--         function_declared(forms, code, tree, loose) — объявление function: CLOSURE в уже объявленное имя (§10.5);
 --         function_annexed(forms, code, tree) — функция блока ещё и в var (нестрогий, Annex B.3.3)
+--         loose — 1 у eval
 --     bound(forms, code, target, mode) — значение со стека → в цель; mode — "var" (STORE),
 --         "lexical" (LEXICAL_INIT), "assign" (имя — STORE, a.b и a[b] — SET; литерал [ ] и { } —
 --         образец, его проверяет node.pattern_fault: ранняя ошибка); Unsupported
---     assignment_compiled(forms, code, tree) — a = v, a op= v (имя — STORE, a.b и a[b] — SET); [a]
+--     assignment_compiled(forms, code, tree) — a = v, a op= v (ребёнок-сосед referencing); [a]
 --         = v и {a} = v — образец (§12.14.5), в любом месте выражения; на стеке остаётся значение v
 --     left_bound(forms, code, left) -> yes, если открыто окружение витка (let / const:
 --         BLOCK_ENTER и LEXICAL; выход — CATCH_EXIT у stating)
@@ -31,13 +32,15 @@
 use core.str
 use core.group
 use compiling.opcode
+use compiling.expressing.referencing
 use compiling.iterating
 use matter.strand
 use syntax.node
 
 Binding = Box {
     weaving = strand.Strands {},
-    iterators = Iterating {}
+    iterators = Iterating {},
+    refs = Referencing {}
 
     skill declared(forms, code, tree) {
         @lexical = (tree.kind == "lexical")
@@ -70,12 +73,10 @@ Binding = Box {
         out none
     }
 
-    skill function_declared(forms, code, tree) {
+    skill function_declared(forms, code, tree, loose) {
         @slot = forms.name_in(code, tree.text)
         code.emitted(opcode.Op.CLOSURE, code.closure_index(tree.place), 0)
-
-        code.emitted(opcode.Op.STORE, slot, 0)
-        code.emitted(opcode.Op.POP, 0, 0)
+        code.emitted(opcode.Op.FUNCTION_STORE, slot, loose)
         out none
     }
 
@@ -95,9 +96,8 @@ Binding = Box {
             out bound(forms, code, target, "assign")
         }
 
-        @plain = (tree.text == "=")
-        @op = opcode.Op.ADD
-        (plain == no) {
+        @op = referencing.PLAIN
+        ((tree.text == "=") == no) {
             @signed = str.without_last(tree.text)
             @signs = forms.operator_ops
             op = signs.binary_op(signed) rescue |err| {
@@ -105,39 +105,7 @@ Binding = Box {
                 out err
             }
         }
-        (target.kind == "name") {
-            forms.strict_name(target.text)
-            @name = forms.name_in(code, target.text)
-            (plain == no) {
-                code.emitted(opcode.Op.LOAD, name, 0)
-            }
-            pick {
-                (plain == yes) {
-                    forms.named_compiled(code, value, weaving.woven(target.text))
-                }
-                {
-                    forms.compiled(code, value)
-                }
-            }
-
-            (plain == no) {
-                forms.simple(code, op)
-            }
-            code.emitted(opcode.Op.STORE, name, 0)
-            out none
-        }
-
-        forms.reference_put(code, target, yes)
-        (plain == no) {
-            forms.simple(code, opcode.Op.DUPLICATE_PAIR)
-            forms.simple(code, opcode.Op.GET)
-        }
-        forms.compiled(code, value)
-
-        (plain == no) {
-            forms.simple(code, op)
-        }
-        out forms.simple(code, opcode.Op.SET)
+        out refs.assigned_put(forms, code, tree, op)
     }
 
     skill bound(forms, code, target, mode) {
@@ -159,13 +127,11 @@ Binding = Box {
             }
 
             (((kind == "name") ○○ (kind == "let")) == yes) {
+                forms.strict_name(target.text)
                 @slot = forms.name_in(code, target.text)
                 (mode == "lexical") {
                     code.emitted(opcode.Op.LEXICAL_INIT, slot, 0)
                     out none
-                }
-                (mode == "assign") {
-                    forms.strict_name(target.text)
                 }
 
                 code.emitted(opcode.Op.STORE, slot, 0)
@@ -175,7 +141,7 @@ Binding = Box {
                 member_bound(forms, code, target)
             }
             {
-                out forms.syntax_fault("слева — не цель присваивания: «{kind}»")
+                refs.refused_put(forms, code, target)
             }
         }
         out none
@@ -366,6 +332,7 @@ Binding = Box {
     skill catch_bound(forms, code, catcher) {
         @patterned = (group.count(catcher.items) > 1)
         @caught_name = catcher.text
+        forms.strict_name(caught_name)
         (((patterned == yes) ○○ (str.bytes(caught_name) == 0)) == yes) {
             @at = code.here()
             caught_name = "%e{at}"

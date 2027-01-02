@@ -1,0 +1,113 @@
+-- wanting — прочитать описание свойства V12 (ES5.1 §8.10.5, ToPropertyDescriptor; ребёнок describing):
+-- каждое поле — HasProperty и Get через журнал, порядок — стандарта.
+--
+-- Wanted { key, getter, setter, value, shown, open, loose, has_* } — поля описания (enumerable — shown,
+--     writable — open, configurable — loose) и какие в нём есть
+-- Wanting { kinds, weaving, js, calls }
+--     wanted_read(room, log, d) -> Wanted; TypeError — не объект, get или set не функция, get / set
+--         вместе с value / writable
+--     span_wanted(log, want) — value для length массива: число или RangeError (§15.4.5.1)
+-- Внутри: field_read(room, log, d, name) -> поле или HOLE, если его нет; half_checked(room, log, v)
+
+use matter.datum
+use matter.strand
+use matter.numeric
+use matter.callability
+
+Wanted = Box {
+    key = Strand {},
+    getter = datum.Value {},
+    setter = datum.Value {},
+    value = datum.Value {},
+    shown = no,
+    open = no,
+    loose = no,
+    has_get = no,
+    has_set = no,
+    has_value = no,
+    has_shown = no,
+    has_open = no,
+    has_loose = no
+}
+
+Wanting = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    calls = Callability {}
+
+    skill field_read(room, log, d, name) {
+        @key = weaving.woven(name)
+        (log.present(room, d, key) == no) {
+            out datum.Value {
+                kind = datum.Kind.HOLE
+            }
+        }
+        out log.gotten(room, d, key)
+    }
+
+    skill wanted_read(room, log, d) {
+        ((d.kind == datum.Kind.OBJECT) == no) {
+            log.problem = "описание свойства — не объект"
+            out error.TypeError
+        }
+        @shown = field_read(room, log, d, "enumerable")
+        @loose = field_read(room, log, d, "configurable")
+        @value = field_read(room, log, d, "value")
+
+        @open = field_read(room, log, d, "writable")
+
+        @getter = field_read(room, log, d, "get")
+        half_checked(room, log, getter)
+        @setter = field_read(room, log, d, "set")
+        half_checked(room, log, setter)
+
+        @has_shown = ((shown.kind == datum.Kind.HOLE) == no)
+        @has_open = ((open.kind == datum.Kind.HOLE) == no)
+        @has_loose = ((loose.kind == datum.Kind.HOLE) == no)
+        @want = Wanted {
+            getter = getter,
+            setter = setter,
+            value = value,
+            shown = (has_shown ○ kinds.truthy(shown)),
+            open = (has_open ○ kinds.truthy(open)),
+            loose = (has_loose ○ kinds.truthy(loose)),
+            has_get = ((getter.kind == datum.Kind.HOLE) == no),
+            has_set = ((setter.kind == datum.Kind.HOLE) == no),
+            has_value = ((value.kind == datum.Kind.HOLE) == no),
+            has_shown = has_shown,
+            has_open = has_open,
+            has_loose = has_loose
+        }
+
+        @as_accessor = (want.has_get ○○ want.has_set)
+        @as_data = (want.has_value ○○ want.has_open)
+        (((as_accessor == yes) ○ (as_data == yes)) == yes) {
+            log.problem = "описание и с get / set, и с value / writable"
+            out error.TypeError
+        }
+
+        out want
+    }
+
+    skill half_checked(room, log, v) {
+        @empty = ((v.kind == datum.Kind.UNDEFINED) ○○ (v.kind == datum.Kind.HOLE))
+        (((empty == no) ○ (calls.is_callable(room, v) == no)) == yes) {
+            log.problem = "get и set — функции или undefined"
+            out error.TypeError
+        }
+        out none
+    }
+
+    skill span_wanted(log, want) {
+        @size = js.unsigned32(log.numbered(want.value))
+        @exact = log.numbered(want.value)
+        (js.same_value(exact, js.small(size)) == no) {
+            log.problem = "неверная длина массива"
+            out error.RangeError
+        }
+        want.value = kinds.figure_of(js.small(size))
+
+        out none
+    }
+}

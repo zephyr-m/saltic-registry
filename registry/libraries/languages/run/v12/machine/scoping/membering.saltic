@@ -1,0 +1,212 @@
+-- membering — свойства V12 (ребёнок scoping; ECMA-262 §7.3, §9.1): чтение и запись у объекта и у
+-- простого значения (строка — "length" и индекс, дальше — прототип его вида), in, ключи for-in.
+-- JS не зовёт: геттер и сеттер — NeedsCall, функция — в pending, позовёт машина. Комнату
+-- (heap.Heap) получает параметром; отказ — ошибка, причина — в problem.
+--
+-- Membering { kinds, weaving, js, problem, pending, string_shape, number_shape, boolean_shape,
+--     symbol_shape } — прототипы простых
+--     base_required(o, k) — основа undefined или null и ключ — объект: TypeError до ToPropertyKey (§13.3.3)
+--     fetched(room, o, key) -> свойство; у undefined и null — TypeError
+--     member_set(room, o, key, v, strict) — записать (не writable или нет set — тихо мимо, у
+--         строгого — TypeError)
+--     listed(room, o, shape) -> массив ключей for-in (прототип массива
+--         — shape): перечисляемые по цепочке, ближний ключ закрывает дальний, даже скрытый
+--     spanning(room, o, key) -> yes, если это length массива
+--     visible(room, o, key) -> yes, если for-in ещё покажет ключ (не удалён во время обхода)
+-- Внутри: shape_of(o) -> прототип простого или -1; held(room, holder, key) -> значение или
+--     NeedsCall; set_refused(strict, reason) — TypeError у строгого
+
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+
+Membering = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    problem = "",
+    pending = -1,
+    string_shape = -1,
+    number_shape = -1,
+    boolean_shape = -1,
+    symbol_shape = -1
+
+    skill set_refused(strict, reason) {
+        (strict == no) {
+            out none
+        }
+        problem = "строгий режим: {reason}"
+        out error.TypeError
+    }
+
+    skill base_required(o, k) {
+        @empty = ((o.kind == datum.Kind.UNDEFINED) ○○ (o.kind == datum.Kind.NULL))
+        ((empty == yes) ○ (k.kind == datum.Kind.OBJECT)) {
+            @what = kinds.type_name(o)
+            problem = "у {what} нет свойств"
+            out error.TypeError
+        }
+        out none
+    }
+
+    skill shape_of(o) {
+        pick {
+            (o.kind == datum.Kind.STRING) {
+                out string_shape
+            }
+            (o.kind == datum.Kind.NUMBER) {
+                out number_shape
+            }
+            (o.kind == datum.Kind.BOOLEAN) {
+                out boolean_shape
+            }
+            (o.kind == datum.Kind.SYMBOL) {
+                out symbol_shape
+            }
+        }
+        out -1
+    }
+
+    skill held(room, holder, key) {
+        (holder < 0) {
+            out kinds.undefined_of()
+        }
+        (room.is_accessor(holder, key) == no) {
+            out room.own(holder, key)
+        }
+
+        pending = room.getter_of(holder, key)
+        (pending < 0) {
+            out kinds.undefined_of()
+        }
+        out error.NeedsCall
+    }
+
+    skill fetched(room, o, key) {
+        pick {
+            (o.kind == datum.Kind.OBJECT) {
+                out held(room, room.holder_of(o.handle, key), key)
+            }
+            (o.kind == datum.Kind.STRING) {
+                (weaving.unwoven(key) == "length") {
+                    out kinds.figure_of(js.small(weaving.extent(o.words)))
+                }
+                @index = room.array_index(key)
+                ((index >= 0) ○ (index < weaving.extent(o.words))) {
+                    out kinds.words_of(weaving.piece_at(o.words, index))
+                }
+            }
+            ((o.kind == datum.Kind.UNDEFINED) ○○ (o.kind == datum.Kind.NULL)) {
+                @what = kinds.type_name(o)
+                @text = weaving.unwoven(key)
+                problem = "у {what} нет свойства {text}"
+                out error.TypeError
+            }
+        }
+        out held(room, room.holder_of(shape_of(o), key), key)
+    }
+
+    skill member_set(room, o, key, v, strict) {
+        @text = weaving.unwoven(key)
+        ((o.kind == datum.Kind.UNDEFINED) ○○ (o.kind == datum.Kind.NULL)) {
+            problem = "нельзя записать свойство {text}"
+            out error.TypeError
+        }
+        @own = (o.kind == datum.Kind.OBJECT)
+        @start = o.handle
+
+        (own == no) {
+            start = shape_of(o)
+        }
+
+        @holder = room.holder_of(start, key)
+        (holder >= 0) {
+            (room.is_accessor(holder, key) == yes) {
+                pending = room.setter_of(holder, key)
+                (pending < 0) {
+                    out set_refused(strict, "у {text} нет set")
+                }
+                out error.NeedsCall
+            }
+            (room.writable(holder, key) == no) {
+                out set_refused(strict, "{text} только для чтения")
+            }
+        }
+
+        (own == no) {
+            out set_refused(strict, "свойство {text} у простого значения")
+        }
+        @growing = ((holder == o.handle) == no)
+        ((growing == yes) ○ (room.extensible(o.handle) == no)) {
+            out set_refused(strict, "объект нерасширяем — нового свойства {text} не добавить")
+        }
+        room.put(o.handle, key, v) rescue |err| {
+            (err == error.RangeError) {
+                problem = "неверная длина массива"
+            }
+            out err
+        }
+
+        (spanning(room, o, key) == yes) {
+            @kept = room.own(o.handle, key)
+            (js.same_value(kept.figure, kinds.as_number(v)) == no) {
+                out set_refused(strict, "длину не уменьшить: элемент не удаляется")
+            }
+        }
+
+        out none
+    }
+
+
+    skill spanning(room, o, key) {
+        (((o.kind == datum.Kind.OBJECT) ○ (weaving.unwoven(key) == "length")) == no) {
+            out no
+        }
+        out room.is_array(o.handle)
+    }
+
+    skill visible(room, o, key) {
+        ((o.kind == datum.Kind.OBJECT) == no) {
+            out yes
+        }
+        @holder = room.holder_of(o.handle, key)
+        (holder < 0) {
+            out no
+        }
+        out room.enumerable(holder, key)
+    }
+
+    skill listed(room, o, shape) {
+        @made = room.created(shape)
+        room.arrayed(made)
+        @count = 0
+        @seen = []
+
+        @at = -1
+        (o.kind == datum.Kind.OBJECT) {
+            at = o.handle
+        }
+        drum (group.count(room.rooms) + 1) {
+            (at < 0) {
+                leave
+            }
+            @keys = room.own_keys(at)
+            drum (keys) {
+                @key = group.get(keys, beat)
+                @text = weaving.keyed(key)
+                @fresh = ((kinds.keyed_symbol(key) == no) ○ (group.contains(seen, text) == no))
+                (fresh == yes) {
+                    seen = group.add(seen, text)
+                }
+
+                ((fresh == yes) ○ (room.enumerable(at, key) == yes)) {
+                    room.put(made, weaving.phrased(js.small(count)), kinds.words_of(key))
+                    count = count + 1
+                }
+            }
+            at = room.prototype_of(at)
+        }
+        out kinds.handle_of(made)
+    }
+}

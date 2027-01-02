@@ -1,225 +1,191 @@
--- array_walks — методы массива V12 с колбэком (ES5.1 §15.4.4.16–22): forEach,
--- map, filter, every, some, reduce, reduceRight; ES2015 find и findIndex (§22.1.3.8–9: дырки
--- не пропускают — колбэк видит undefined; итог — элемент или индекс, нет — undefined или −1).
--- Длина берётся один раз в
--- начале; дырки пропускаются; колбэк — f(элемент, индекс, объект) с this из
--- второго аргумента (reduce — f(накопленное, элемент, индекс, объект), this
--- undefined). Колбэк зовёт машина (протокол «позови и верни»): на каждом
--- существующем элементе — NeedsCall, ответ — в walk_resumed; состояние — кадр
--- WalkFrame в стеке frames.
+-- array_walks — методы массива V12 с колбэком (ES5.1 §15.4.4.16–22): forEach, map, filter, every,
+-- some, reduce, reduceRight; ES2015 find и findIndex (§22.1.3.8–9: дырки не пропускают — колбэк видит
+-- undefined; итог — элемент или индекс, нет — undefined или −1). Длина берётся один раз в начале;
+-- дырки пропускаются; колбэк — f(элемент, индекс, объект) с this из второго аргумента (reduce —
+-- f(накопленное, элемент, индекс, объект), this — undefined). Всё, что может позвать JS, — через
+-- журнал (builtins.control.asking.journal), виток цикла кончается контрольной точкой.
 --
--- WalkFrame { method, target, total, index, step, current, callback, self,
---     made, count, held, seen } — метод, объект, длина, следующий индекс и шаг
---     (reduceRight — назад), индекс у колбэка, колбэк и его this, итог-массив
---     (map, filter) и сколько в нём (filter), накопленное (reduce), элемент у
---     колбэка
--- Walks { kinds, weaving, js, problem, frames, kind_out, callee_out,
---     receiver_out, args_out, value_out, like }
+-- Walks { kinds, js, calls, like }
 --     walk_named(name) -> yes, если метод — обход
---     walk_called(room, name, receiver, args, shape) -> NeedsCall или итог;
---         TypeError (не объект, колбэк не функция, reduce пустого без начала)
---     walk_resumed(room, got) -> дальше с ответом колбэка; frame_dropped()
--- Внутри: walk_step(room) — до следующего колбэка; walk_finished() — итог
+--     walk_run(room, log, shape) -> итог верхнего вызова журнала или NeedsCall; TypeError (колбэк не
+--         функция, reduce пустого без начала); shape — Array.prototype
+-- Внутри: walk_opened — длина, колбэк, итог-массив; walk_turn — один элемент; fold_turn — то же у
+--     reduce; turn_judged(room, play, seen, got) — ответ колбэка: yes — обход окончен; walk_finished —
+--     итог; folding(method), seeking(method) — семьи методов
 
-use core.str
 use core.group
 use matter.datum
-use matter.strand
 use matter.numeric
+use matter.callability
 use builtins.array.arraylike
 
-PREFIX = 16
-
-WalkFrame = Box {
-    method = "",
-    target = -1,
-    total = 0,
-    index = 0,
-    step = 1,
-    current = 0,
-    callback = datum.Value {},
-    self = datum.Value {},
-    made = -1,
-    count = 0,
-    held = datum.Value {},
-    seen = datum.Value {}
-}
+METHODS = ["forEach", "map", "filter", "every", "some", "reduce", "reduceRight", "find", "findIndex"]
 
 Walks = Box {
     kinds = datum.Values {},
-    weaving = strand.Strands {},
     js = numeric.Numbers {},
-    problem = "",
-    frames = [],
-    kind_out = "call",
-    callee_out = datum.Value {},
-    receiver_out = datum.Value {},
-    args_out = [],
-    value_out = datum.Value {},
+    calls = Callability {},
     like = ArrayLike {}
 
     skill walk_named(name) {
-        @methods = ["forEach", "map", "filter", "every", "some", "reduce", "reduceRight", "find", "findIndex"]
-        (str.starts_with(name, "Array.prototype.") == no) {
+        out group.contains(METHODS, like.method_of(name))
+    }
+
+    skill folding(method) {
+        out ((method == "reduce") ○○ (method == "reduceRight"))
+    }
+
+    skill seeking(method) {
+        out ((method == "find") ○○ (method == "findIndex"))
+    }
+
+    skill walk_run(room, log, shape) {
+        @pages = log.pages
+        @play = pages.current()
+        @method = like.method_of(play.name)
+        (play.at < 0) {
+            walk_opened(room, log, play, method, shape)
+        }
+
+        drum (play.total - play.at) {
+            @ended = no
+            pick {
+                (folding(method) == yes) {
+                    fold_turn(room, log, play, method)
+                }
+                {
+                    ended = walk_turn(room, log, play, method)
+                }
+            }
+            (ended == yes) {
+                out kinds.copied(play.held)
+            }
+            pages.kept(play.at + 1)
+        }
+        out walk_finished(log, play, method)
+    }
+
+    skill walk_opened(room, log, play, method, shape) {
+        @pages = log.pages
+        play.total = like.span_read(room, log, play.receiver)
+
+        @callback = kinds.argument_at(play.args, 0)
+        (calls.is_callable(room, callback) == no) {
+            log.problem = "{method}: колбэк — не функция"
+            out error.TypeError
+        }
+        (((method == "map") ○○ (method == "filter")) == yes) {
+            play.made = like.array_made(room, shape)
+        }
+        (method == "map") {
+            like.span_sized(room, log, play.made, play.total)
+        }
+
+        (((folding(method) == yes) ○ (group.count(play.args) > 1)) == yes) {
+            play.held = kinds.argument_at(play.args, 1)
+            play.holding = yes
+        }
+        pages.kept(0)
+        out none
+    }
+
+    skill walk_turn(room, log, play, method) {
+        @key = like.slot_key(play.at)
+        @here = seeking(method)
+        (here == no) {
+            here = log.present(room, play.receiver, key)
+        }
+        (here == no) {
             out no
         }
-        out group.contains(methods, str.slice(name, PREFIX, str.bytes(name)))
+
+        @seen = log.gotten(room, play.receiver, key)
+        @index = kinds.figure_of(js.small(play.at))
+        @callback = kinds.argument_at(play.args, 0)
+        @self = kinds.argument_at(play.args, 1)
+
+        @got = log.consulted(callback, self, [kinds.copied(seen), index, kinds.copied(play.receiver)])
+        out turn_judged(room, play, method, seen, got)
     }
 
-    skill walk_called(room, name, receiver, args, shape) {
-        ((receiver.kind == datum.Kind.OBJECT) == no) {
-            problem = "метод массива: this — не объект (строки — шаг 10в)"
-            out error.TypeError
-        }
-        @h = receiver.handle
-        @method = str.slice(name, PREFIX, str.bytes(name))
+    skill turn_judged(room, play, method, seen, got) {
+        @agreed = kinds.truthy(got)
+        pick {
+            (method == "map") {
+                room.put(play.made, like.slot_key(play.at), got)
+            }
+            (((method == "filter") ○ (agreed == yes)) == yes) {
+                room.put(play.made, like.slot_key(play.count), seen)
+                play.count = play.count + 1
+            }
+            (((method == "every") ○ (agreed == no)) == yes) {
+                play.held = kinds.truth_of(no)
+                out yes
+            }
+            (((method == "some") ○ (agreed == yes)) == yes) {
+                play.held = kinds.truth_of(yes)
+                out yes
+            }
 
-        @callback = kinds.argument_at(args, 0)
-        @callable = ((callback.kind == datum.Kind.OBJECT) ○ ((room.callable_of(callback.handle) == -1) == no))
-        (callable == no) {
-            problem = "{method}: колбэк — не функция"
-            out error.TypeError
+            (((method == "find") ○ (agreed == yes)) == yes) {
+                play.held = kinds.copied(seen)
+                out yes
+            }
+            (((method == "findIndex") ○ (agreed == yes)) == yes) {
+                play.held = kinds.figure_of(js.small(play.at))
+                out yes
+            }
         }
+        out no
+    }
 
-        @frame = WalkFrame {
-            method = method,
-            target = h,
-            total = like.size_of(room, h),
-            callback = callback,
-            self = kinds.argument_at(args, 1),
-            held = kinds.undefined_of()
-        }
-        (((method == "map") ○○ (method == "filter")) == yes) {
-            frame.made = like.array_made(room, shape)
-        }
-        (method == "map") {
-            like.span_put(room, frame.made, frame.total)
-        }
-
-        @folding = ((method == "reduce") ○○ (method == "reduceRight"))
+    skill fold_turn(room, log, play, method) {
+        @place = play.at
         (method == "reduceRight") {
-            frame.step = -1
-            frame.index = frame.total - 1
+            place = play.total - 1 - play.at
         }
-        ((folding == yes) ○ (group.count(args) >= 2)) {
-            frame.held = kinds.copied(group.get(args, 1))
-        }
-        ((folding == yes) ○ (group.count(args) < 2)) {
-            @found = no
-            drum (frame.total) {
-                @k = frame.index
-                (found == no) {
-                    frame.index = k + frame.step
-                    (like.has_at(room, h, k) == yes) {
-                        frame.held = kinds.copied(like.item_at(room, h, k))
-                        found = yes
-                    }
-                }
-            }
-            (found == no) {
-                problem = "{method} пустого массива без начального значения"
-                out error.TypeError
-            }
+        @key = like.slot_key(place)
+        (log.present(room, play.receiver, key) == no) {
+            out none
         }
 
-        frames = group.add(frames, frame)
-        out walk_step(room)
-    }
+        @seen = log.gotten(room, play.receiver, key)
+        (play.holding == yes) {
+            @index = kinds.figure_of(js.small(place))
+            @callback = kinds.argument_at(play.args, 0)
+            @given = [kinds.copied(play.held), kinds.copied(seen), index, kinds.copied(play.receiver)]
+            seen = log.consulted(callback, kinds.undefined_of(), given)
+        }
+        play.held = kinds.copied(seen)
+        play.holding = yes
 
-    skill walk_step(room) {
-        @frame = group.get(frames, group.count(frames) - 1)
-        @folding = ((frame.method == "reduce") ○○ (frame.method == "reduceRight"))
-        @seeking = ((frame.method == "find") ○○ (frame.method == "findIndex"))
-        drum (frame.total + 1) {
-            @k = frame.index
-            (((k < 0) ○○ (k >= frame.total)) == yes) {
-                leave
-            }
-            frame.index = k + frame.step
-            (((seeking == yes) ○○ (like.has_at(room, frame.target, k) == yes)) == yes) {
-                @v = kinds.copied(like.item_at(room, frame.target, k))
-                frame.current = k
-                frame.seen = kinds.copied(v)
-                kind_out = "call"
-
-                callee_out = kinds.copied(frame.callback)
-                receiver_out = kinds.copied(frame.self)
-                args_out = [v, kinds.figure_of(js.small(k)), kinds.handle_of(frame.target)]
-                (folding == yes) {
-                    receiver_out = kinds.undefined_of()
-                    args_out = [kinds.copied(frame.held), kinds.copied(v), kinds.figure_of(js.small(k)), kinds.handle_of(frame.target)]
-                }
-
-                out error.NeedsCall
-            }
-        }
-
-        out walk_finished()
-    }
-
-    skill walk_resumed(room, got) {
-        @frame = group.get(frames, group.count(frames) - 1)
-        @method = frame.method
-
-        @yes_now = kinds.truthy(got)
-        (method == "map") {
-            room.put(frame.made, like.slot_key(frame.current), got)
-        }
-        (((method == "filter") ○ (yes_now == yes)) == yes) {
-            room.put(frame.made, like.slot_key(frame.count), frame.seen)
-            frame.count = frame.count + 1
-        }
-        (((method == "every") ○ (yes_now == no)) == yes) {
-            frame_dropped()
-            out kinds.truth_of(no)
-        }
-
-        (((method == "some") ○ (yes_now == yes)) == yes) {
-            frame_dropped()
-            out kinds.truth_of(yes)
-        }
-        (((method == "find") ○ (yes_now == yes)) == yes) {
-            frame_dropped()
-            out kinds.copied(frame.seen)
-        }
-        (((method == "findIndex") ○ (yes_now == yes)) == yes) {
-            frame_dropped()
-            out kinds.figure_of(js.small(frame.current))
-        }
-
-        (((method == "reduce") ○○ (method == "reduceRight")) == yes) {
-            frame.held = kinds.copied(got)
-        }
-        out walk_step(room)
-    }
-
-    skill walk_finished() {
-        @frame = group.get(frames, group.count(frames) - 1)
-        @method = frame.method
-        @made = kinds.undefined_of()
-        (((method == "map") ○○ (method == "filter")) == yes) {
-            made = kinds.handle_of(frame.made)
-        }
-
-        (method == "every") {
-            made = kinds.truth_of(yes)
-        }
-        (method == "some") {
-            made = kinds.truth_of(no)
-        }
-        (method == "findIndex") {
-            made = kinds.figure_of(js.small(-1))
-        }
-        (((method == "reduce") ○○ (method == "reduceRight")) == yes) {
-            made = kinds.copied(frame.held)
-        }
-
-        frame_dropped()
-        out made
-    }
-
-    skill frame_dropped() {
-        frames = group.slice(frames, 0, group.count(frames) - 1)
         out none
+    }
+
+    skill walk_finished(log, play, method) {
+        pick {
+            (play.made >= 0) {
+                out kinds.handle_of(play.made)
+            }
+            (method == "every") {
+                out kinds.truth_of(yes)
+            }
+            (method == "some") {
+                out kinds.truth_of(no)
+            }
+            (method == "findIndex") {
+                out kinds.figure_of(js.small(-1))
+            }
+
+            (folding(method) == no) {
+                out kinds.undefined_of()
+            }
+        }
+
+        (play.holding == no) {
+            log.problem = "{method} пустого массива без начального значения"
+            out error.TypeError
+        }
+        out kinds.copied(play.held)
     }
 }

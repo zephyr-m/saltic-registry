@@ -5,19 +5,25 @@
 -- Literals — без полей
 --     plain_of(flow) -> узел "name", "number", "string", "regex" или слова this, null, true,
 --         false; "empty" — впереди не простой литерал (курсор на месте)
---     property_key(flow) -> токен имени свойства (у строки — с units)
+--     property_key(flow) -> токен имени свойства (у строки — с units); field_name(flow) -> токен
+--         имени за точкой (IdentifierName: и слово языка)
 --     new_target(flow) -> "newtarget" (ES2015 §12.3.8): впереди «new.»
 --     modifier_ahead(flow, words) -> yes, если впереди одно из words (get, set, async), а за ним —
 --         имя свойства
 --     tagged(flow, maker, written) -> "call": maker`…` — объект строк и подстановки (§12.3.7)
 -- VALUES — слова-значения; CLOSERS — знаки, перед которыми get, set и async —
---     сами имена
+--     сами имена; WORDS — виды токенов IdentifierName
 
 use core.str
 use core.group
 use syntax.token
 
 VALUES = ["this", "null", "true", "false"]
+WORDS = [
+    token.Kind.NAME,
+    token.Kind.KEYWORD,
+    token.Kind.ESCAPED
+]
 CLOSERS = [":", "(", ",", "=", "\}"]
 
 Literals = Box {
@@ -57,30 +63,38 @@ Literals = Box {
 
     skill property_key(flow) {
         @here = flow.next()
-        @fit = (((here.kind == token.Kind.NAME) ○○ (here.kind == token.Kind.KEYWORD)) ○○ ((here.kind == token.Kind.STRING) ○○ (here.kind == token.Kind.NUMBER)))
+        @fit = group.contains(WORDS, here.kind) ○○ ((here.kind == token.Kind.STRING) ○○ (here.kind == token.Kind.NUMBER))
         (fit == no) {
             out flow.failed("ожидалось имя свойства")
         }
         out here
     }
 
+    skill field_name(flow) {
+        @field = flow.next()
+        (group.contains(WORDS, field.kind) == no) {
+            out flow.failed("после точки ожидалось имя")
+        }
+        out field
+    }
+
     skill new_target(flow) {
         flow.next()
         flow.next()
 
-        @word = flow.next()
-        ((word.text == "target") == no) {
+        (flow.is(token.Kind.NAME, "target") == no) {
             out flow.failed("после new. ожидалось target")
         }
+        flow.next()
         out flow.noded("newtarget", "", [])
     }
 
     skill modifier_ahead(flow, words) {
         @here = flow.current()
-        @named = ((here.kind == token.Kind.NAME) ○ (group.contains(words, here.text) == yes))
+        @named = (((here.kind == token.Kind.NAME) ○ (here.escaped == no)) ○ (group.contains(words, here.text) == yes))
 
-        @following = flow.ahead_text(1)
-        @next_closes = ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (group.contains(CLOSERS, following) == yes))
+        @following = flow.ahead(1)
+        @next_closes = ((following.kind == token.Kind.PUNCT) ○ (group.contains(CLOSERS, following.text) == yes))
         out ((named == yes) ○ (next_closes == no))
     }
 

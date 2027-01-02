@@ -17,7 +17,7 @@
 --     copier, iterators, binds, delegates } — строгий ли код сейчас; слова, которые здесь не имена
 --     (yield, await); причина BadSyntax; дети literals,
 --     classes, operators, copying (CopyDataProperties), binding (присваивание, объявления и образцы
---     — его берёт и stating: forms.binds)
+--     — его берёт и stating: forms.binds; ++, -- и delete — его refs, referencing)
 --     compiled(code, tree) — команды выражения: на стеке остаётся его значение;
 --     named_compiled(code, tree, name) — и имя безымянной функции;
 --     name_in(code, text), syntax_fault(reason), strict_name(name), simple(code, op) — команда
@@ -27,7 +27,7 @@
 --     25.12)
 -- Внутри: child(tree, i) -> ребёнок i;
 --     operated — операции, moulded — шаблоны и класс; constructed — new и super(…); unary_of /
---     update_of / branch_of (&&, || и ?:) / listing / furnished / members_put / called_of(code,
+--     branch_of (&&, || и ?:) / listing / furnished / members_put / called_of(code,
 --     tree) (вызываемое текстом — node.described, в CALL); arguments_put(code, items) -> yes, если
 --     со spread (тогда — массивом);
 --     spread_listed(code, items) — элементы в массив на стеке (APPEND, …spread — iterating)
@@ -43,6 +43,7 @@ use compiling.expressing.literals
 use compiling.expressing.operators
 use compiling.iterating
 use compiling.iterating.delegating
+use syntax.token
 use matter.datum
 use matter.numeric
 use matter.strand
@@ -86,13 +87,13 @@ Expressing = Box {
 
     skill strict_name(name) {
         (((strict == yes) ○ ((name == "eval") ○○ (name == "arguments"))) == yes) {
-            out syntax_fault("строгий режим: {name} нельзя менять")
+            out syntax_fault("строгий режим: {name} нельзя ни объявить, ни менять")
         }
         out none
     }
 
     skill name_in(code, text) {
-        ((group.contains(reserved, text) == yes) ○○ ((strict == yes) ○ (text == "yield"))) {
+        ((group.contains(reserved, text) == yes) ○○ ((strict == yes) ○ (group.contains(token.STRICT_WORDS, text) == yes))) {
             out syntax_fault("{text} здесь не имя")
         }
         out code.named(weaving.woven(text))
@@ -187,16 +188,23 @@ Expressing = Box {
                 }
                 out awaits.yielded_put(code)
             }
-            (kind == "update") {
-                out update_of(code, tree)
-            }
-            (kind == "assign") {
+            ((kind == "update") ○○ (kind == "assign")) {
                 @twin = twinned()
-                @assigned = binds.assignment_compiled(twin, code, tree) rescue |err| {
+                @refs = binds.refs
+                @changing = (kind == "update")
+                (changing == yes) {
+                    refs.updated_put(twin, code, tree) rescue |err| {
+                        problem = twin.problem
+                        out err
+                    }
+                    out none
+                }
+
+                binds.assignment_compiled(twin, code, tree) rescue |err| {
                     problem = twin.problem
                     out err
                 }
-                out assigned
+                out none
             }
 
             (kind == "sequence") {
@@ -382,25 +390,6 @@ Expressing = Box {
         out none
     }
 
-    skill update_of(code, tree) {
-        @mode = operator_ops.update_mode(tree.text)
-        @target = child(tree, 0)
-        pick {
-            (target.kind == "name") {
-                strict_name(target.text)
-                code.emitted(opcode.Op.UPDATE_NAME, name_in(code, target.text), mode)
-                out none
-            }
-            (((target.kind == "member") ○○ (target.kind == "index")) == yes) {
-                reference_put(code, target, yes)
-                code.emitted(opcode.Op.UPDATE_MEMBER, 0, mode)
-                out none
-            }
-        }
-
-        problem = "не сделано: ++ и -- над «{target.kind}» (годится имя, a.b и a[b])"
-        out error.Unsupported
-    }
 
     skill unary_of(code, tree) {
         @sign = tree.text
@@ -420,21 +409,13 @@ Expressing = Box {
                 out simple(code, opcode.Op.UNDEFINED)
             }
             (sign == "delete") {
-                pick {
-                    (((target.kind == "member") ○○ (target.kind == "index")) == yes) {
-                        reference_put(code, target, yes)
-                        out simple(code, opcode.Op.DELETE)
-                    }
-                    (target.kind == "name") {
-                        (strict == yes) {
-                            out syntax_fault("строгий режим: delete имени")
-                        }
-                        out simple(code, opcode.Op.FALSE)
-                    }
+                @twin = twinned()
+                @refs = binds.refs
+                refs.deleted_put(twin, code, target) rescue |err| {
+                    problem = twin.problem
+                    out err
                 }
-                compiled(code, target)
-                simple(code, opcode.Op.POP)
-                out simple(code, opcode.Op.TRUE)
+                out none
             }
         }
 
@@ -505,6 +486,7 @@ Expressing = Box {
             pick {
                 (computed_key == yes) {
                     compiled(code, child(member, 1))
+                    simple(code, opcode.Op.TO_KEY)
                 }
                 {
                     member_key = literal_ops.key_of(member)
@@ -539,6 +521,7 @@ Expressing = Box {
                 }
                 (group.count(field.items) > 1) {
                     compiled(code, child(field, 1))
+                    simple(code, opcode.Op.TO_KEY)
                     compiled(code, value)
                 }
                 {
