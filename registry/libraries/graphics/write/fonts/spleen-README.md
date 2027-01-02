@@ -1,7 +1,7 @@
 # Spleen 12×24
 
 Saltic embeds the native Spleen bitmap family as its fixed system typeface.
-The generated table in `os/fonts/spleen.saltic` contains the 5×8, 6×12, 8×16,
+The generated table in `spleen.saltic` and `spleen_large.saltic` contains the 5×8, 6×12, 8×16,
 12×24, 16×32 and 32×64 sizes with ASCII (`U+0020–U+007E`) and Russian Cyrillic
 (`Ё`, `А–я`, `ё`). Markdown heading levels are the only public size protocol.
 

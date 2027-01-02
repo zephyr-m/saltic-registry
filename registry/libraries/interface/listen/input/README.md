@@ -108,8 +108,8 @@ Saltic.
 - Сырой ввод → изменения: окно Wayland (`адаптер реестра wayland (registry/adapters/linux/wayland/screen)`,
   `way_events`; байты протокола — `wayland/wire (реестр)`), время — из
   событий Wayland. Первая программа на жестах — SalticIDE в Linux (общая часть —
-  `soft/development/salticide/`); на жестах и Полигон.
-- Проверка — `tests/events.saltic` (набор `os`): ядро и жесты.
+  `soft/development/making/salticide/`); на жестах и Полигон.
+- Проверка — `checks/events.saltic` и `checks/gestures.saltic`: ядро и жесты.
 
 Ещё не сделано: ввод Acer в ядро событий (пальцы телефона — с 07.12.2026, Infinity Mind); попадание по раскладке
 JTML — пока у программы (`jtml.hit` по месту жеста), переезд фокуса и целей

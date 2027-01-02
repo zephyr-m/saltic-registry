@@ -54,6 +54,7 @@
 
 ## Состояние
 
-Заготовка: имя, кривая пружины `SPRING` и «Тихо» `QUIET` в `luciola.saltic`.
-Опирается на то, что уже есть: жесты `input/gestures`, ядро событий
+Есть: `main` — приём ввода, зоны и намерения; `motion` — дорожки, пружина
+`SPRING` и «Тихо» `QUIET`; `focus` — фокус протокола «геймпад». Проверки —
+`checks/motion.saltic` и `checks/focus.saltic`. Опирается на то, что уже есть: жесты `input/gestures`, ядро событий
 `input/events`, часы `core.time.now()`, частичный показ `wayland.present_parts`.
