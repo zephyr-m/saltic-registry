@@ -20,7 +20,8 @@
 --     regexp_literal(room, source, flags) -> номер нового RegExp; SyntaxError
 --     regexp_founded(room, global, shape, functions, array_made) -> RegExp.prototype
 -- Внутри: spec_of(name); regexp_coerced(room); regexp_run(room); replace_next();
---     made_from(room, value) -> RegExp из аргумента match / search
+--     replace_begun(room, frame) — замена текстом сразу, функцией — по кругу; regexp_given(room,
+--     args, constructing) -> RegExp(…) и new RegExp(…)
 
 use core.str
 use core.group
@@ -259,55 +260,12 @@ Regexps = Box {
         out error.NeedsCall
     }
 
-    skill made_from(room, value) {
-        (objects.regexp_of(room, value) == yes) {
-            out value.handle
-        }
-        @source = weaving.woven("")
-        ((value.kind == datum.Kind.UNDEFINED) == no) {
-            source = kinds.as_words(value)
-        }
-
-        @flags = weaving.woven("")
-        out objects.regexp_made(room, source, flags, regexp_shape)
-    }
-
     skill regexp_run(room) {
         @frame = group.get(frames, group.count(frames) - 1)
         @name = frame.name
         @short = str.without_prefix(name, STRING)
-
-        @first = kinds.argument_at(frame.args, 0)
         (short == "replace") {
-            @s = kinds.as_words(frame.receiver)
-            @found = searches.all_matches(room, first.handle, s) rescue |err| {
-                frame_dropped()
-                problem = searches.problem
-                out err
-            }
-
-            @swap = kinds.argument_at(frame.args, 1)
-            @callable = (swap.kind == datum.Kind.OBJECT)
-            (callable == yes) {
-                frame.phase = "call"
-                frame.matches = found
-                frame.swap = kinds.copied(swap)
-                frame.source = s
-
-                out replace_next()
-            }
-
-            @replacement = kinds.as_words(swap)
-            @pieces = []
-            drum (found) {
-                @caps = group.get(found, beat)
-                @piece = searches.substituted(caps, s, replacement)
-                pieces = group.add(pieces, piece)
-            }
-            frame_dropped()
-
-            @made = searches.spliced(s, found, pieces)
-            out kinds.words_of(made)
+            out replace_begun(room, frame)
         }
 
         @receiver = kinds.copied(frame.receiver)
@@ -315,62 +273,14 @@ Regexps = Box {
         @constructing = frame.constructing
         frame_dropped()
 
-        (short == "split") {
-            @limit = 4294967295
-            @bound = kinds.argument_at(args, 1)
-            ((bound.kind == datum.Kind.UNDEFINED) == no) {
-                @bound_number = kinds.as_number(bound)
-                limit = js.unsigned32(bound_number)
-            }
-
-            @s = kinds.as_words(receiver)
-            out kinds.handle_of(searches.split_run(room, first.handle, s, limit, array_shape))
-        }
-        (((short == "match") ○○ (short == "search")) == yes) {
-            @s = kinds.as_words(receiver)
-            @h = made_from(room, first) rescue |err| {
-                problem = objects.problem
+        (group.contains(["split", "match", "search"], short) == yes) {
+            out searches.worded_run(room, short, receiver, args, [regexp_shape, array_shape]) rescue |err| {
+                problem = searches.problem
                 out err
             }
-            (short == "search") {
-                out searches.search_run(room, h, s)
-            }
-            out searches.match_run(room, h, s, array_shape)
         }
         (name == "RegExp") {
-            @flags_value = kinds.argument_at(args, 1)
-            @no_flags = (flags_value.kind == datum.Kind.UNDEFINED)
-            (objects.regexp_of(room, first) == yes) {
-                (no_flags == no) {
-                    problem = "RegExp: флаги к готовой регулярке"
-                    out error.TypeError
-                }
-                (constructing == no) {
-                    out kinds.copied(first)
-                }
-
-                @slots = room.slots_of(first.handle)
-                @kept_source = group.get(slots, 0)
-                @kept_flags = group.get(slots, 1)
-                @copy = objects.regexp_made(room, kept_source.words, kept_flags.words, regexp_shape)
-
-                out kinds.handle_of(copy)
-            }
-
-            @source = weaving.woven("")
-            ((first.kind == datum.Kind.UNDEFINED) == no) {
-                source = kinds.as_words(first)
-            }
-
-            @flags = weaving.woven("")
-            (no_flags == no) {
-                flags = kinds.as_words(flags_value)
-            }
-            @made = objects.regexp_made(room, source, flags, regexp_shape) rescue |err| {
-                problem = objects.problem
-                out err
-            }
-            out kinds.handle_of(made)
+            out regexp_given(room, args, constructing)
         }
 
         @method = str.without_prefix(name, "RegExp.prototype.")
@@ -378,7 +288,7 @@ Regexps = Box {
             out kinds.words_of(objects.regexp_text(room, receiver.handle))
         }
 
-        @s = kinds.as_words(first)
+        @s = kinds.as_words(kinds.argument_at(args, 0))
         @caps = objects.regexp_executed(room, receiver.handle, s) rescue |err| {
             problem = objects.problem
             out err
@@ -392,6 +302,71 @@ Regexps = Box {
             out kinds.null_of()
         }
         out kinds.handle_of(objects.captured(room, caps, s, array_shape))
+    }
+
+    skill replace_begun(room, frame) {
+        @first = kinds.argument_at(frame.args, 0)
+        @s = kinds.as_words(frame.receiver)
+        @found = searches.all_matches(room, first.handle, s) rescue |err| {
+            frame_dropped()
+            problem = searches.problem
+            out err
+        }
+
+        @swap = kinds.argument_at(frame.args, 1)
+        (swap.kind == datum.Kind.OBJECT) {
+            frame.phase = "call"
+            frame.matches = found
+            frame.swap = kinds.copied(swap)
+            frame.source = s
+
+            out replace_next()
+        }
+
+        @replacement = kinds.as_words(swap)
+        @pieces = []
+        drum (found) {
+            @caps = group.get(found, beat)
+            pieces = group.add(pieces, searches.substituted(caps, s, replacement))
+        }
+
+        frame_dropped()
+        out kinds.words_of(searches.spliced(s, found, pieces))
+    }
+
+    skill regexp_given(room, args, constructing) {
+        @first = kinds.argument_at(args, 0)
+        @flags_value = kinds.argument_at(args, 1)
+        @no_flags = (flags_value.kind == datum.Kind.UNDEFINED)
+        (objects.regexp_of(room, first) == yes) {
+            (no_flags == no) {
+                problem = "RegExp: флаги к готовой регулярке"
+                out error.TypeError
+            }
+            (constructing == no) {
+                out kinds.copied(first)
+            }
+
+            @slots = room.slots_of(first.handle)
+            @kept_source = group.get(slots, 0)
+            @kept_flags = group.get(slots, 1)
+            out kinds.handle_of(objects.regexp_made(room, kept_source.words, kept_flags.words, regexp_shape))
+        }
+
+        @source = weaving.woven("")
+        ((first.kind == datum.Kind.UNDEFINED) == no) {
+            source = kinds.as_words(first)
+        }
+
+        @flags = weaving.woven("")
+        (no_flags == no) {
+            flags = kinds.as_words(flags_value)
+        }
+        @made = objects.regexp_made(room, source, flags, regexp_shape) rescue |err| {
+            problem = objects.problem
+            out err
+        }
+        out kinds.handle_of(made)
     }
 
     skill frame_dropped() {

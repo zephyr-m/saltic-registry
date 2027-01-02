@@ -9,6 +9,8 @@
 --     опции; reason — почему пропуск («» — гонять)
 -- Judge { shaper, face, cache } — хозяин:
 --     options_of(text) -> Options; asked_features(text) -> группа glyphrun.Feature
+--     asked(made, name, value), switched(made, name) -> yes, если опция со значением или
+--     выключатель знакомы (и записаны в made)
 --     codes_of(text) -> коды из «U+0041,U+0042»
 --     prepared_of(path) -> shaping.Prepared (один раз на файл шрифта) или none
 --     serialized(shaped, options, scale, units) -> строка как у hb-shape
@@ -22,6 +24,8 @@ use core.group
 use glyphrun
 use shaping
 use adapter.fonts
+
+IGNORED = ["--language", "--font-funcs", "--single-par"]
 
 Options = Box {
     setup = none,
@@ -122,85 +126,80 @@ Judge = Box {
                 name = str.slice(word, 0, equal)
                 value = str.slice(word, equal + 1, str.bytes(word))
             }
-            @known = no
-            (name == "--features") {
-                setup.features = group.concat(setup.features, asked_features(value))
-                known = yes
-            }
-
-            (name == "--direction") {
-                @lowered = str.lower_latin(value)
-                known = yes
-                (str.starts_with(lowered, "l") == yes) {
-                    setup.direction = "ltr"
-                }
-
-                (str.starts_with(lowered, "r") == yes) {
-                    setup.direction = "rtl"
-                }
-                ((str.starts_with(lowered, "t") ○○ str.starts_with(lowered, "b")) == yes) {
-                    made.reason = "вертикаль"
-                }
-            }
-            (name == "--script") {
-                @lowered = str.lower_latin(value)
-                known = yes
-                (str.bytes(lowered) == 4) {
-                    setup.script = str.concat(str.upper(str.slice(lowered, 0, 1)), str.slice(lowered, 1, 4))
-                }
-            }
-            (name == "--language") {
-                known = yes
-            }
-            (name == "--font-size") {
-                setup.size = num.from_text(value) rescue |err| {
-                    0
-                }
-                known = yes
-            }
-
-            ((name == "--font-funcs") ○○ (name == "--single-par")) {
-                known = yes
-            }
-            ((name == "--shaper") ○○ (name == "--shapers")) {
-                known = yes
-                (group.contains(str.split(value, ","), "ot") == no) {
-                    made.reason = "шейпер {value}"
-                }
-            }
-            (name == "--no-glyph-names") {
-                made.glyph_names = no
-                known = yes
-            }
-            (name == "--no-positions") {
-                made.positions = no
-                known = yes
-            }
-
-            (name == "--no-clusters") {
-                made.clusters = no
-                known = yes
-            }
-            (name == "--no-advances") {
-                made.advances = no
-                known = yes
-            }
-            (name == "--ned") {
-                made.clusters = no
-                made.advances = no
-                known = yes
-            }
-
-            (name == "--remove-default-ignorables") {
-                setup.remove_ignorables = yes
-                known = yes
-            }
+            @known = asked(made, name, value) ○○ switched(made, name) ○○ group.contains(IGNORED, name)
             ((known == no) ○ (made.reason == "")) {
                 made.reason = "опция {name}"
             }
         }
 
         out made
+    }
+
+    skill asked(made, name, value) {
+        @setup = made.setup
+        @lowered = str.lower_latin(value)
+        (name == "--features") {
+            setup.features = group.concat(setup.features, asked_features(value))
+            out yes
+        }
+
+        (name == "--direction") {
+            (str.starts_with(lowered, "l") == yes) {
+                setup.direction = "ltr"
+            }
+            (str.starts_with(lowered, "r") == yes) {
+                setup.direction = "rtl"
+            }
+            ((str.starts_with(lowered, "t") ○○ str.starts_with(lowered, "b")) == yes) {
+                made.reason = "вертикаль"
+            }
+            out yes
+        }
+
+        (name == "--script") {
+            (str.bytes(lowered) == 4) {
+                setup.script = str.concat(str.upper(str.slice(lowered, 0, 1)), str.slice(lowered, 1, 4))
+            }
+            out yes
+        }
+        (name == "--font-size") {
+            setup.size = num.from_text(value) rescue |err| {
+                0
+            }
+            out yes
+        }
+
+        ((name == "--shaper") ○○ (name == "--shapers")) {
+            (group.contains(str.split(value, ","), "ot") == no) {
+                made.reason = "шейпер {value}"
+            }
+            out yes
+        }
+        out no
+    }
+
+    skill switched(made, name) {
+        (name == "--no-glyph-names") {
+            made.glyph_names = no
+            out yes
+        }
+        (name == "--no-positions") {
+            made.positions = no
+            out yes
+        }
+
+        ((name == "--no-clusters") ○○ (name == "--ned")) {
+            made.clusters = no
+        }
+        ((name == "--no-advances") ○○ (name == "--ned")) {
+            made.advances = no
+        }
+
+        (name == "--remove-default-ignorables") {
+            @setup = made.setup
+            setup.remove_ignorables = yes
+        }
+        out group.contains(["--no-clusters", "--no-advances", "--ned", "--remove-default-ignorables"], name)
     }
 
     skill codes_of(text) {

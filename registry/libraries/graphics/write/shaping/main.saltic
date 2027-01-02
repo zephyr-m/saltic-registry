@@ -12,11 +12,16 @@
 --
 -- Prepared { font, gsub, gpos, defs, names, kern } — шрифт и его таблицы раскладки и kern
 -- Shaped { items, names } — буквы в порядке показа (glyphrun.Item) и имена букв шрифта
+-- Chosen { shaper, gsub_script, wanted, substitutions, positions, found, applied, mirrored,
+--     gpos_mark, gpos_kern } — план строки: шейпер, письменность GSUB, особенности (plan),
+--     lookup замен и мест, найденные теги, применяется ли GPOS, зеркалить ли скобки самим,
+--     есть ли в GPOS mark и kern
 -- Shaping { face, unicode_ops, mirror, engine, planner, finisher, scripted, normalizer } —
 --     хозяин:
 --     prepared(font) -> Prepared — шрифт с разобранными GSUB, GPOS, GDEF, kern и именами
 --     (один раз на шрифт); shaped(ready, codes, setup) -> Shaped; ready — Prepared,
 --     setup — glyphrun.Setup
+--     planned(ready, script, direction, setup) -> Chosen
 --     guessed(items, setup) -> [письменность ISO, «ltr» или «rtl»]
 --     itemized(codes) -> буфер: свойства, кластеры
 --     hidden(run, font, remove) — default ignorables: шаг 0, буква пробела или убрать
@@ -26,6 +31,9 @@
 --     индийские INDIC — если не DFLT и не latn (тег на 3 — «use»), USE — так же «use»
 --     chosen_script(table, tags) -> тег письменности таблицы (теги, DFLT, dflt, latn) или «»
 --     substituted_staged(run, entries, pauses, setting) — GSUB по ступеням и паузы шейпера
+--     feature_present(features, name) -> yes, если особенность есть; classed(items, defs) —
+--     класс GDEF каждой буквы (без GDEF — метка у Mn); glyphs_placed(run, ready, chosen) —
+--     шаги, GPOS, kern, метки
 -- INDIC / USE — письменности индийского и универсального (USE) шейперов HarfBuzz
 -- Дети: glyphrun (данные), plan, apply (lookup, kern), charinfo (свойства букв), shapers
 --     (шейперы письменностей), normalize; adapter — fonts, ucd, bidi
@@ -67,6 +75,19 @@ Prepared = Box {
 Shaped = Box {
     items = [],
     names = []
+}
+
+Chosen = Box {
+    shaper = "default",
+    gsub_script = "",
+    wanted = none,
+    substitutions = [],
+    positions = [],
+    found = [],
+    applied = no,
+    mirrored = yes,
+    gpos_mark = no,
+    gpos_kern = no
 }
 
 Shaping = Box {
@@ -261,25 +282,68 @@ Shaping = Box {
         @rtl = (direction == "rtl")
 
         @gsub = ready.gsub
-        @gpos = ready.gpos
         @defs = ready.defs
+        @chosen = planned(ready, script, direction, setup)
+        @shaper = chosen.shaper
+
+        items = scripted.preprocessed(shaper, items, script)
+        ((rtl ○ chosen.mirrored) == yes) {
+            drum (items) {
+                @item = group.get(items, beat)
+                item.code = mirror.mirror_of(item.code)
+            }
+        }
+        items = normalizer.normalized(items, font, shaper, chosen.gpos_mark)
+        classed(items, defs)
+
+        @run = apply.Run {
+            items = items,
+            defs = defs,
+            lookups = gsub.lookups,
+            rtl = rtl,
+            operations = 8192 + group.count(items) * 64
+        }
+        scripted.shaper_masks(shaper, run.items, script)
+
+        @setting = scripted.setting_of(shaper, font, script)
+        setting.chosen = chosen.gsub_script
+        setting.entries = chosen.substitutions
+        setting.lookups = gsub.lookups
+
+        setting.found = chosen.found
+        substituted_staged(run, chosen.substitutions, chosen.wanted.pauses, setting)
+        drum (run.items) {
+            @item = group.get(run.items, beat)
+            item.x_advance = face.advance(font, item.glyph)
+        }
+        normalizer.widened(run.items, font)
+
+        glyphs_placed(run, ready, chosen)
+        hidden(run, font, setup.remove_ignorables)
+
+        @ordered = run.items
+        (rtl == yes) {
+            @reversed = []
+            drum (run.items) {
+                reversed = group.add(reversed, group.get(run.items, group.count(run.items) - 1 - beat))
+            }
+            ordered = reversed
+        }
+        out Shaped {
+            items = ordered,
+            names = ready.names
+        }
+    }
+
+    skill planned(ready, script, direction, setup) {
+        @gsub = ready.gsub
+        @gpos = ready.gpos
 
         @tags = unicode_ops.opentype_tags(script)
         @gsub_script = chosen_script(gsub, tags)
         @gpos_script = chosen_script(gpos, tags)
 
-        @rclt = no
-        @mirrored = yes
-        drum (gsub.features) {
-            @entry = group.get(gsub.features, beat)
-            @name = group.get(entry, 0)
-            (name == "rclt") {
-                rclt = yes
-            }
-            (name == "rtlm") {
-                mirrored = no
-            }
-        }
+        @rclt = feature_present(gsub.features, "rclt")
         @shaper = shaper_of(script, gsub_script, direction)
 
         @wanted = planner.opening(direction)
@@ -307,29 +371,37 @@ Shaping = Box {
             positions = planner.lookups(gpos, gpos_tag, setup.language, wanted, no)
         }
 
-        @gpos_mark = no
-        @gpos_kern = no
+        @placing = []
         drum (positions) {
-            @named = group.get(group.get(positions, beat), 1)
-            drum (named) {
-                @feature = group.get(group.get(named, beat), 0)
-                (feature == "mark") {
-                    gpos_mark = yes
-                }
-                (feature == "kern") {
-                    gpos_kern = yes
-                }
-            }
+            placing = group.concat(placing, group.get(group.get(positions, beat), 1))
         }
+        @gsub_found = planner.found_tags(gsub, gsub_tag, setup.language)
+        @gpos_found = planner.found_tags(gpos, gpos_tag, setup.language)
 
-        items = scripted.preprocessed(shaper, items, script)
-        ((rtl ○ mirrored) == yes) {
-            drum (items) {
-                @item = group.get(items, beat)
-                item.code = mirror.mirror_of(item.code)
+        out Chosen {
+            shaper = shaper,
+            gsub_script = gsub_script,
+            wanted = wanted,
+            substitutions = substitutions,
+            positions = positions,
+            found = group.concat(gsub_found, gpos_found),
+            applied = applied,
+            mirrored = (feature_present(gsub.features, "rtlm") == no),
+            gpos_mark = feature_present(placing, "mark"),
+            gpos_kern = feature_present(placing, "kern")
+        }
+    }
+
+    skill feature_present(features, name) {
+        drum (features) {
+            (group.get(group.get(features, beat), 0) == name) {
+                out yes
             }
         }
-        items = normalizer.normalized(items, font, shaper, gpos_mark)
+        out no
+    }
+
+    skill classed(items, defs) {
         drum (items) {
             @item = group.get(items, beat)
             item.kind = 1
@@ -343,29 +415,14 @@ Shaping = Box {
                 item.kind = 3
             }
         }
+        out none
+    }
 
-        @run = apply.Run {
-            items = items,
-            defs = defs,
-            lookups = gsub.lookups,
-            rtl = rtl,
-            operations = 8192 + group.count(items) * 64
-        }
-        scripted.shaper_masks(shaper, run.items, script)
+    skill glyphs_placed(run, ready, chosen) {
+        @shaper = chosen.shaper
+        @wanted = chosen.wanted
 
-        @setting = scripted.setting_of(shaper, font, script)
-        setting.chosen = gsub_script
-        setting.entries = substitutions
-        setting.lookups = gsub.lookups
-
-        setting.found = group.concat(planner.found_tags(gsub, gsub_tag, setup.language), planner.found_tags(gpos, gpos_tag, setup.language))
-        substituted_staged(run, substitutions, wanted.pauses, setting)
-        drum (run.items) {
-            @item = group.get(run.items, beat)
-            item.x_advance = face.advance(font, item.glyph)
-        }
-        normalizer.widened(run.items, font)
-
+        @applied = chosen.applied
         @kern_ranges = []
         drum (wanted.features) {
             @entry = group.get(wanted.features, beat)
@@ -376,36 +433,23 @@ Shaping = Box {
 
         @kerning = ready.kern
         @positioned = (((shaper == "indic") ○○ (shaper == "use")) == no)
-        @kerned = kerning.present ○ positioned ○ ((gpos_kern == no) ○○ (applied == no))
-        @adjust = (applied == no) ○ (rtl == no) ○ ((kerned == no) ○○ (kerning.cross == no))
+        @kerned = kerning.present ○ positioned ○ ((chosen.gpos_kern == no) ○○ (applied == no))
+        @adjust = (applied == no) ○ (run.rtl == no) ○ ((kerned == no) ○○ (kerning.cross == no))
 
         @zeroing = scripted.zero_marks(shaper)
         (zeroing == "early") {
             finisher.zeroed(run, adjust)
         }
-        run.lookups = gpos.lookups
-        engine.position_all(run, positions)
+        run.lookups = ready.gpos.lookups
+        engine.position_all(run, chosen.positions)
 
         (kerned == yes) {
-            engine.kern_all(run, font, kerning, kern_ranges, applied)
+            engine.kern_all(run, ready.font, kerning, kern_ranges, applied)
         }
         (zeroing == "late") {
             finisher.zeroed(run, adjust)
         }
         finisher.offsets(run)
-        hidden(run, font, setup.remove_ignorables)
-
-        @ordered = run.items
-        (rtl == yes) {
-            @reversed = []
-            drum (run.items) {
-                reversed = group.add(reversed, group.get(run.items, group.count(run.items) - 1 - beat))
-            }
-            ordered = reversed
-        }
-        out Shaped {
-            items = ordered,
-            names = ready.names
-        }
+        out none
     }
 }

@@ -13,7 +13,8 @@
 -- Entry { body, scope, this_value, function_value, target_value } — куда войти (и контекст стрелки)
 -- Calling { kinds, weaving, js, problem, array_shape, iterator_key, values_maker, iterator_symbol,
 --     next_target } — причина отказа; Array.prototype, Symbol.iterator (ключ и символ),
---     Array.prototype.values — wired(natives) при запуске; next_target — new.target следующего входа
+--     Array.prototype.values — wired(natives) при запуске; next_target — new.target следующего
+--     входа
 --     kind_name(room, v) -> typeof («function» у функции); target_taken() -> next_target (и сброс);
 --     aimed(callee, super_call, outer) -> next_target у NEW: callee, у super(…) (1) — outer
 --     closure_made(room, plan, index, scope, base, maker_shape, outer) -> функция с телом
@@ -26,6 +27,8 @@
 --         есть; у производного конструктора — HOLE до super(), §9.2.2); не функция — TypeError
 --     instance_made(room, callee, target, base) -> объект для new (прототип — prototype target,
 --         new.target, иначе base); не конструктор — TypeError
+-- Внутри (части entered): listing_made(room, args, base) -> объект arguments; params_put(room,
+--     scope, shape, args) — параметры и ...остаток; this_given(shape, receiver, global) -> this
 
 use core.str
 use core.group
@@ -152,6 +155,35 @@ Calling = Box {
 
         @shape = group.get(plan.bodies, index)
         @scope = room.created(room.closure_of(callee.handle))
+        @listing = listing_made(room, args, base)
+        (shape.arrow == no) {
+            room.put(scope, weaving.woven("arguments"), kinds.handle_of(listing))
+        }
+
+        params_put(room, scope, shape, args)
+        (((str.bytes(shape.label) > 0) ○ (room.has_own(scope, weaving.woven(shape.label)) == no)) == yes) {
+            room.put(scope, weaving.woven(shape.label), callee)
+        }
+
+        (shape.arrow == yes) {
+            out Entry {
+                body = index,
+                scope = scope,
+                this_value = room.engine_get(callee.handle, weaving.woven(LEXICAL_THIS)),
+                function_value = room.engine_get(callee.handle, weaving.woven(LEXICAL_FUNCTION)),
+                target_value = room.engine_get(callee.handle, weaving.woven(LEXICAL_TARGET))
+            }
+        }
+        out Entry {
+            body = index,
+            scope = scope,
+            this_value = this_given(shape, receiver, global),
+            function_value = kinds.copied(callee),
+            target_value = kinds.copied(target)
+        }
+    }
+
+    skill listing_made(room, args, base) {
         @listing = room.created(base)
         drum (args) {
             room.put(listing, weaving.phrased(js.small(beat)), group.get(args, beat))
@@ -161,14 +193,12 @@ Calling = Box {
         (values_maker >= 0) {
             room.put_hidden(listing, iterator_key, kinds.handle_of(values_maker))
         }
-        (shape.arrow == no) {
-            room.put(scope, weaving.woven("arguments"), kinds.handle_of(listing))
-        }
+        out listing
+    }
+
+    skill params_put(room, scope, shape, args) {
         drum (shape.params) {
-            @value = kinds.undefined_of()
-            (beat < group.count(args)) {
-                value = group.get(args, beat)
-            }
+            @value = kinds.argument_at(args, beat)
             @param_name = group.get(shape.params, beat)
             pick {
                 (weaving.unit_at(param_name, 0) == scoping.ENGINE_MARK) {
@@ -179,51 +209,36 @@ Calling = Box {
                 }
             }
         }
-
-        (shape.rest == yes) {
-            @leftover = room.created(array_shape)
-            room.arrayed(leftover)
-
-            @fixed = group.count(shape.params) - 1
-            @kept = 0
-            drum (group.count(args) - fixed) {
-                room.put(leftover, weaving.phrased(js.small(beat)), group.get(args, fixed + beat))
-                kept = beat + 1
-            }
-
-            room.put(leftover, weaving.woven("length"), kinds.figure_of(js.small(kept)))
-            room.put(scope, group.get(shape.params, fixed), kinds.handle_of(leftover))
-        }
-        (((str.bytes(shape.label) > 0) ○ (room.has_own(scope, weaving.woven(shape.label)) == no)) == yes) {
-            room.put(scope, weaving.woven(shape.label), callee)
+        (shape.rest == no) {
+            out none
         }
 
-        @self = kinds.copied(receiver)
-        @empty = ((receiver.kind == datum.Kind.UNDEFINED) ○○ (receiver.kind == datum.Kind.NULL))
-        ((empty == yes) ○ (shape.strict == no)) {
-            self = kinds.handle_of(global)
+        @leftover = room.created(array_shape)
+        room.arrayed(leftover)
+
+        @fixed = group.count(shape.params) - 1
+        @kept = 0
+        drum (group.count(args) - fixed) {
+            room.put(leftover, weaving.phrased(js.small(beat)), group.get(args, fixed + beat))
+            kept = beat + 1
         }
 
-        @maker = kinds.copied(callee)
-        @made_for = kinds.copied(target)
+        room.put(leftover, weaving.woven("length"), kinds.figure_of(js.small(kept)))
+        room.put(scope, group.get(shape.params, fixed), kinds.handle_of(leftover))
+        out none
+    }
+
+    skill this_given(shape, receiver, global) {
         (shape.derived == yes) {
-            self = datum.Value {
+            out datum.Value {
                 kind = datum.Kind.HOLE
             }
         }
-
-        (shape.arrow == yes) {
-            self = room.engine_get(callee.handle, weaving.woven(LEXICAL_THIS))
-            maker = room.engine_get(callee.handle, weaving.woven(LEXICAL_FUNCTION))
-            made_for = room.engine_get(callee.handle, weaving.woven(LEXICAL_TARGET))
+        @empty = ((receiver.kind == datum.Kind.UNDEFINED) ○○ (receiver.kind == datum.Kind.NULL))
+        ((empty == yes) ○ (shape.strict == no)) {
+            out kinds.handle_of(global)
         }
-        out Entry {
-            body = index,
-            scope = scope,
-            this_value = self,
-            function_value = maker,
-            target_value = made_for
-        }
+        out kinds.copied(receiver)
     }
 
 

@@ -1,0 +1,118 @@
+-- indic/basis — база индийского слога и его репха (initial_reordering_indic у HarfBuzz
+-- 2e15f061): репха — начало слога, которое шрифт сложил бы в репху (или знак Repha),
+-- база — последняя согласная, у которой нет нижней или послебазовой формы.
+--
+-- Basis { rules, scanner } — хозяин:
+--     base_of(items, start, end, setting) -> [база, есть ли репха]
+--     reph_of(items, start, end, setting) -> [где кончается репха, есть ли она]
+-- CONSONANTS / JOINERS — категории
+
+use core.group
+use shapers.syllables
+use shapers.indic.spec
+
+CONSONANTS = ["C", "CS", "Ra", "CM", "V", "PLACEHOLDER", "DOTTEDCIRCLE"]
+JOINERS = ["ZWJ", "ZWNJ"]
+
+Basis = Box {
+    rules = Spec {},
+    scanner = Syllables {}
+
+    skill base_of(items, start, end, setting) {
+        @opening = reph_of(items, start, end, setting)
+        @limit = group.get(opening, 0)
+        @has_reph = group.get(opening, 1)
+
+        @base = end
+        (has_reph == yes) {
+            base = start
+        }
+
+        @at = end
+        @seen_below = no
+        always {
+            at = at - 1
+            @item = group.get(items, at)
+            @stop = no
+            pick {
+                (scanner.one_of(item, CONSONANTS) == yes) {
+                    @below = (item.place == 8)
+                    @post = (item.place == 11)
+                    ((below == no) ○ ((post == no) ○○ seen_below)) {
+                        base = at
+                        stop = yes
+                    }
+
+                    (below == yes) {
+                        seen_below = yes
+                    }
+                    base = at
+                }
+                (start < at) {
+                    @before = group.get(items, at - 1)
+                    stop = (item.syllabic == "ZWJ") ○ (before.syllabic == "H")
+                }
+            }
+
+            ((stop ○○ (at <= limit)) == yes) {
+                leave
+            }
+        }
+
+        ((has_reph ○ (base == start)) ○ (limit - base <= 2)) {
+            has_reph = no
+        }
+        out [base, has_reph]
+    }
+
+    skill reph_of(items, start, end, setting) {
+        @row = rules.config(setting.script)
+        @mode = group.get(row, 4)
+        @limit = start
+        @has_reph = no
+
+        @third = group.get(items, start)
+        (start + 3 <= end) {
+            third = group.get(items, start + 2)
+        }
+
+        @candidate = group.contains(setting.found, "rphf") ○ (start + 3 <= end)
+        (candidate == yes) {
+            @implicit_ok = (mode == "implicit") ○ (scanner.one_of(third, JOINERS) == no)
+            @explicit_ok = (mode == "explicit") ○ (third.syllabic == "ZWJ")
+            candidate = implicit_ok ○○ explicit_ok
+        }
+        @first = group.get(items, start)
+        pick {
+            (candidate == yes) {
+                @second = group.get(items, start + 1)
+                @formed = rules.would(setting, "rphf", [first.glyph, second.glyph])
+                ((formed == no) ○ (mode == "explicit")) {
+                    formed = rules.would(setting, "rphf", [first.glyph, second.glyph, third.glyph])
+                }
+                (formed == yes) {
+                    limit = start + 2
+                    has_reph = yes
+                }
+            }
+            ((mode == "repha") ○ (first.syllabic == "Repha")) {
+                limit = start + 1
+                has_reph = yes
+            }
+        }
+
+        (has_reph == yes) {
+            always {
+                @more = (limit < end)
+                (more == yes) {
+                    more = scanner.one_of(group.get(items, limit), JOINERS)
+                }
+                (more == no) {
+                    leave
+                }
+                limit = limit + 1
+            }
+        }
+        out [limit, has_reph]
+    }
+}

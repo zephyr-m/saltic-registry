@@ -14,6 +14,9 @@
 --     pref_moved(items, start, end, base, script) -> [буфер, база] — сложившийся pref
 --     перед базой
 --     reph_after_halant(items, start, base) -> место после первого халанта до базы или -1
+-- Внутри: pref_failed(items, base, end) -> место за несложившимся pref или -1;
+--     matras_place(items, start, end, base, script) -> место для левых матр;
+--     reph_after(items, base, end, place) -> место репхи после базы (место 5 или 9) или end
 -- CONSONANTS / JOINERS / LETTERS — категории; MARKED — общие категории, после которых нет init
 
 use core.group
@@ -42,32 +45,10 @@ Final = Box {
                 searching = no
                 @broke = no
                 ((try_pref ○ (base + 1 < end)) == yes) {
-                    @looking = yes
-                    @origin = base
-                    drum (end - base - 1) {
-                        @candidate = group.get(items, origin + 1 + beat)
-                        ((looking ○ group.contains(candidate.masks, "pref")) == yes) {
-                            looking = no
-                            @formed = candidate.substituted ○ candidate.ligated ○ (candidate.multiplied == no)
-                            (formed == no) {
-                                base = origin + 1 + beat
-                                always {
-                                    @halant = (base < end)
-                                    (halant == yes) {
-                                        halant = scanner.one_of(group.get(items, base), ["H"])
-                                    }
-                                    (halant == no) {
-                                        leave
-                                    }
-                                    base = base + 1
-                                }
-                                (base < end) {
-                                    @found = group.get(items, base)
-                                    found.place = 4
-                                }
-                                try_pref = no
-                            }
-                        }
+                    @failed = pref_failed(items, base, end)
+                    (failed >= 0) {
+                        base = failed
+                        try_pref = no
                     }
                     broke = (base == end)
                 }
@@ -107,6 +88,36 @@ Final = Box {
             }
         }
         out [base, try_pref]
+    }
+
+    skill pref_failed(items, base, end) {
+        drum (end - base - 1) {
+            @candidate = group.get(items, base + 1 + beat)
+            (group.contains(candidate.masks, "pref") == yes) {
+                @formed = candidate.substituted ○ candidate.ligated ○ (candidate.multiplied == no)
+                (formed == yes) {
+                    out -1
+                }
+
+                @place = base + 1 + beat
+                always {
+                    @halant = (place < end)
+                    (halant == yes) {
+                        halant = scanner.one_of(group.get(items, place), ["H"])
+                    }
+                    (halant == no) {
+                        leave
+                    }
+                    place = place + 1
+                }
+                (place < end) {
+                    @found = group.get(items, place)
+                    found.place = 4
+                }
+                out place
+            }
+        }
+        out -1
     }
 
     skill below_skipped(items, base, end) {
@@ -161,48 +172,7 @@ Final = Box {
             out [made, found]
         }
 
-        @new_pos = base - 1
-        (base == end) {
-            new_pos = base - 2
-        }
-        @searched = (((script == "Mlym") ○○ (script == "Taml")) == no)
-        (searched == yes) {
-            always {
-                always {
-                    @back = (new_pos > start)
-                    (back == yes) {
-                        back = (scanner.one_of(group.get(made, new_pos), MATRAS) == no)
-                    }
-                    (back == no) {
-                        leave
-                    }
-                    new_pos = new_pos - 1
-                }
-
-                @item = group.get(made, new_pos)
-                @again = no
-                pick {
-                    ((scanner.one_of(item, ["H"]) ○ ((item.place == 2) == no)) == yes) {
-                        @joined = (new_pos + 1 < end)
-                        (joined == yes) {
-                            @next = group.get(made, new_pos + 1)
-                            joined = (next.syllabic == "ZWJ")
-                        }
-                        ((joined ○ (new_pos > start)) == yes) {
-                            new_pos = new_pos - 1
-                            again = yes
-                        }
-                    }
-                    {
-                        new_pos = start
-                    }
-                }
-                (again == no) {
-                    leave
-                }
-            }
-        }
-
+        @new_pos = matras_place(items, start, end, base, script)
         @target = group.get(made, new_pos)
         @moving = (start < new_pos) ○ ((target.place == 2) == no)
         pick {
@@ -242,7 +212,54 @@ Final = Box {
                 }
             }
         }
+
         out [made, found]
+    }
+
+    skill matras_place(items, start, end, base, script) {
+        @new_pos = base - 1
+        (base == end) {
+            new_pos = base - 2
+        }
+
+        @searched = (((script == "Mlym") ○○ (script == "Taml")) == no)
+        (searched == yes) {
+            always {
+                always {
+                    @back = (new_pos > start)
+                    (back == yes) {
+                        back = (scanner.one_of(group.get(items, new_pos), MATRAS) == no)
+                    }
+                    (back == no) {
+                        leave
+                    }
+                    new_pos = new_pos - 1
+                }
+
+                @item = group.get(items, new_pos)
+                @again = no
+                pick {
+                    ((scanner.one_of(item, ["H"]) ○ ((item.place == 2) == no)) == yes) {
+                        @joined = (new_pos + 1 < end)
+                        (joined == yes) {
+                            @next = group.get(items, new_pos + 1)
+                            joined = (next.syllabic == "ZWJ")
+                        }
+                        ((joined ○ (new_pos > start)) == yes) {
+                            new_pos = new_pos - 1
+                            again = yes
+                        }
+                    }
+                    {
+                        new_pos = start
+                    }
+                }
+                (again == no) {
+                    leave
+                }
+            }
+        }
+        out new_pos
     }
 
     skill reph_after_halant(items, start, base) {
@@ -282,39 +299,9 @@ Final = Box {
             (after_halant >= 0) {
                 out after_halant
             }
-            (place == 5) {
-                @target = base
-                always {
-                    @more = (target + 1 < end)
-                    (more == yes) {
-                        @next = group.get(items, target + 1)
-                        more = (next.place <= 5)
-                    }
-                    (more == no) {
-                        leave
-                    }
-                    target = target + 1
-                }
-                (target < end) {
-                    out target
-                }
-            }
-            (place == 9) {
-                @target = base
-                always {
-                    @more = (target + 1 < end)
-                    (more == yes) {
-                        @next = group.get(items, target + 1)
-                        more = (group.contains([11, 12, 13], next.place) == no)
-                    }
-                    (more == no) {
-                        leave
-                    }
-                    target = target + 1
-                }
-                (target < end) {
-                    out target
-                }
+            @target = reph_after(items, base, end, place)
+            (target < end) {
+                out target
             }
         }
         (after_halant >= 0) {
@@ -347,6 +334,28 @@ Final = Box {
             }
         }
         out target
+    }
+
+    skill reph_after(items, base, end, place) {
+        ((place == 5) ○○ (place == 9)) {
+            @target = base
+            always {
+                @more = (target + 1 < end)
+                (more == yes) {
+                    @next = group.get(items, target + 1)
+                    more = (next.place <= 5)
+                    (place == 9) {
+                        more = (group.contains([11, 12, 13], next.place) == no)
+                    }
+                }
+                (more == no) {
+                    leave
+                }
+                target = target + 1
+            }
+            out target
+        }
+        out end
     }
 
     skill reph_moved(items, start, end, base, row) {

@@ -1,0 +1,104 @@
+-- raw_string — String.raw V12 (ES2015 §21.1.2.4): куски raw и подстановки между ними —
+-- ToString по очереди; объект превращает машина («позови и верни», просьба — value_out),
+-- лишние подстановки не трогает; геттеры raw и length не зовёт. Состояние — в кадре
+-- string.StringFrame: total — кусков, at — номер куска, source — собранное, phase — чего ждём:
+-- "raw" — кусок, "raw_sub" — подстановка за ним. Берёт string.
+--
+-- RawString { kinds, weaving, js, value_out }
+--     raw_begun(room, frame) -> yes — кадр готов; no — шаблон или его raw не объект
+--     raw_step(room, frame) -> строка JS или NeedsCall
+--     raw_taken(frame, piece) — кусок или подстановка — в собранное, фаза — дальше
+-- Внутри: raw_wanted(frame) -> no — подстановки за куском нет; raw_given(room, frame) ->
+--     кусок или подстановка, как есть
+
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+
+RawString = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    value_out = datum.Value {}
+
+    skill raw_begun(room, frame) {
+        @site = kinds.argument_at(frame.args, 0)
+        ((site.kind == datum.Kind.OBJECT) == no) {
+            out no
+        }
+        @raw = room.looked(site.handle, weaving.woven("raw"))
+        ((raw.kind == datum.Kind.OBJECT) == no) {
+            out no
+        }
+
+        @measure = kinds.as_number(room.looked(raw.handle, weaving.woven("length")))
+        @positive = js.lesser(js.small(0), measure)
+        (positive == yes) {
+            frame.total = js.integral(measure)
+        }
+
+        frame.receiver = kinds.copied(raw)
+        frame.phase = "raw"
+
+        frame.at = 0
+        frame.source = weaving.woven("")
+        out yes
+    }
+
+    skill raw_step(room, frame) {
+        drum (2 * (frame.total - frame.at) + 1) {
+            (frame.at >= frame.total) {
+                leave
+            }
+
+            @wanted = raw_wanted(frame)
+            @piece = kinds.undefined_of()
+            (wanted == yes) {
+                piece = raw_given(room, frame)
+            }
+            pick {
+                (wanted == no) {
+                    frame.at = frame.at + 1
+                    frame.phase = "raw"
+                }
+                (piece.kind == datum.Kind.OBJECT) {
+                    value_out = kinds.copied(piece)
+                    out error.NeedsCall
+                }
+                {
+                    raw_taken(frame, piece)
+                }
+            }
+        }
+        out kinds.words_of(frame.source)
+    }
+
+    skill raw_wanted(frame) {
+        @next = frame.at + 1
+        @inside = ((next < frame.total) ○ (next < group.count(frame.args)))
+        out ((frame.phase == "raw") ○○ (inside == yes))
+    }
+
+    skill raw_given(room, frame) {
+        (frame.phase == "raw") {
+            @raw = frame.receiver
+            out room.looked(raw.handle, weaving.phrased(js.small(frame.at)))
+        }
+        out group.get(frame.args, frame.at + 1)
+    }
+
+    skill raw_taken(frame, piece) {
+        frame.source = weaving.concatenated(frame.source, kinds.as_words(piece))
+        pick {
+            (frame.phase == "raw") {
+                frame.phase = "raw_sub"
+            }
+            {
+                frame.at = frame.at + 1
+                frame.phase = "raw"
+            }
+        }
+        out none
+    }
+}

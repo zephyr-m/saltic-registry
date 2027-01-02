@@ -13,7 +13,9 @@
 --     global_resumed(got) -> итог или NeedsCall; frame_dropped()
 -- Внутри: parsed_result(name, text, radix) -> итог; judged(name, n) -> isNaN / isFinite;
 --     leading_trimmed(units) -> единицы без ведущих пробелов; digit_value(u) ->
---     0…35 или -1; integer_parsed(units, radix) / float_parsed(units) -> Number
+--     0…35 или -1; integer_parsed(units, radix) / float_parsed(units) -> Number;
+--     digits_run(s, at) -> сколько цифр подряд с места at; exponent_end(s, at) -> конец
+--     показателя «e±цифры» с места at (нет его — at)
 
 use core.str
 use core.group
@@ -272,91 +274,43 @@ Globals = Box {
         @negative = no
         (size > 0) {
             @head = group.get(s, 0)
-            (head == MINUS) {
-                negative = yes
-            }
+            negative = (head == MINUS)
             ((head == PLUS) ○○ (head == MINUS)) {
                 at = 1
             }
         }
 
         @endless = weaving.woven(INFINITY)
-        @tail = group.slice(s, at, size)
-        @needed = group.count(endless.units)
-
-        @spelled = no
-        (group.count(tail) >= needed) {
-            @front = Strand {
-                units = group.slice(tail, 0, needed)
-            }
-            spelled = weaving.alike(front, endless)
+        @until = at + group.count(endless.units)
+        (until > size) {
+            until = size
         }
-        (spelled == yes) {
+
+        @front = Strand {
+            units = group.slice(s, at, until)
+        }
+        (weaving.alike(front, endless) == yes) {
             out js.infinite(negative)
         }
 
         @start = at
-        @whole = 0
-        drum (size - at) {
-            @u = group.get(s, at)
-            (((u >= ZERO) ○ (u <= NINE)) == no) {
-                leave
-            }
-            whole = whole + 1
-            at = at + 1
-        }
-
-        @fraction = 0
-        @dotted = no
+        @digits = digits_run(s, at)
+        at = at + digits
         (at < size) {
-            dotted = (group.get(s, at) == DOT)
-        }
-        (dotted == yes) {
-            at = at + 1
-            drum (size - at) {
-                @u = group.get(s, at)
-                (((u >= ZERO) ○ (u <= NINE)) == no) {
-                    leave
-                }
-                fraction = fraction + 1
-                at = at + 1
+            (group.get(s, at) == DOT) {
+                @fraction = digits_run(s, at + 1)
+                digits = digits + fraction
+                at = at + 1 + fraction
             }
         }
 
-        ((whole + fraction) == 0) {
+        (digits == 0) {
             out js.nan()
-        }
-        @end = at
-        (at < size) {
-            @mark = group.get(s, at)
-            ((mark == SMALL_E) ○○ (mark == BIG_E)) {
-                @probe = at + 1
-                (probe < size) {
-                    @power_sign = group.get(s, probe)
-                    ((power_sign == PLUS) ○○ (power_sign == MINUS)) {
-                        probe = probe + 1
-                    }
-                }
-
-                @power = 0
-                drum (size - probe) {
-                    @u = group.get(s, probe)
-                    (((u >= ZERO) ○ (u <= NINE)) == no) {
-                        leave
-                    }
-                    power = power + 1
-                    probe = probe + 1
-                }
-                (power > 0) {
-                    end = probe
-                }
-            }
         }
 
         @written = ""
-        drum (end - start) {
-            @unit = group.get(s, start + beat)
-            written = str.concat(written, str.from_byte(unit))
+        drum (exponent_end(s, at) - start) {
+            written = str.concat(written, str.from_byte(group.get(s, start + beat)))
         }
 
         @value = js.decimal_value(written)
@@ -364,5 +318,42 @@ Globals = Box {
             out js.opposite(value)
         }
         out value
+    }
+
+    skill digits_run(s, at) {
+        @count = 0
+        drum (group.count(s) - at) {
+            @u = group.get(s, at + beat)
+            (((u >= ZERO) ○ (u <= NINE)) == no) {
+                leave
+            }
+            count = beat + 1
+        }
+        out count
+    }
+
+    skill exponent_end(s, at) {
+        @size = group.count(s)
+        (at >= size) {
+            out at
+        }
+        @mark = group.get(s, at)
+        (((mark == SMALL_E) ○○ (mark == BIG_E)) == no) {
+            out at
+        }
+
+        @probe = at + 1
+        (probe < size) {
+            @power_sign = group.get(s, probe)
+            ((power_sign == PLUS) ○○ (power_sign == MINUS)) {
+                probe = probe + 1
+            }
+        }
+
+        @power = digits_run(s, probe)
+        (power == 0) {
+            out at
+        }
+        out probe + power
     }
 }

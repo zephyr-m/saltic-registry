@@ -1,0 +1,194 @@
+-- ordering — порядок меток в кластере перед сборкой (круг 2 нормализации, ребёнок normalize):
+-- по изменённому классу сочетания (_hb_modified_combining_class: еврейские и арабские
+-- классы переставлены), устойчиво, отрезки до 32 меток; у иврита — ещё
+-- reorder_marks_hebrew, у арабского — reorder_marks_arabic (метки-модификаторы классов
+-- 220 и 230 — вперёд, класс 25 и 26). Кластеры переставленных — в меньший.
+--
+-- Ordering { letters } — хозяин:
+--     class_of_mark(item) -> изменённый класс сочетания (0 — не метка)
+--     sorted_marks(marks, shaper) -> метки по классу (устойчиво; иврит, арабский — свои)
+-- Внутри: arabic_marks(marks), hebrew_marks(marks) -> метки своим порядком;
+--     place_from(marks, from, wanted) -> первая с from метка класса не меньше wanted;
+--     modifiers_end(marks, from, wanted) -> конец отрезка модификаторов класса wanted;
+--     levelled(items) — меньший кластер всем
+-- LONGEST — 32 (HB_OT_SHAPE_MAX_COMBINING_MARKS); REMAP — [класс, изменённый];
+--     MODIFIERS — арабские метки-модификаторы
+
+use core.group
+use charinfo
+
+LONGEST = 32
+REMAP = [[10, 22], [11, 15], [12, 16], [13, 17], [14, 23], [15, 18], [16, 19], [17, 20], [18, 21], [19, 14], [20, 24], [21, 12], [22, 25], [23, 13], [24, 10], [25, 11], [27, 28], [28, 29], [29, 30], [30, 31], [31, 32], [32, 33], [33, 27], [84, 4], [91, 5], [103, 3], [130, 132], [132, 131]]
+MODIFIERS = [1620, 1621, 1624, 1756, 1763, 1767, 1768, 2250, 2251, 2253, 2254, 2255, 2259, 2291, 69364, 69366, 69369]
+
+Ordering = Box {
+    letters = Charinfo {}
+
+    skill class_of_mark(item) {
+        (letters.mark(item.category) == no) {
+            out 0
+        }
+        (item.combining >= 0) {
+            out item.combining
+        }
+
+        @code = item.code
+        ((code == 6752) ○○ (code == 4038)) {
+            out 254
+        }
+        (code == 3897) {
+            out 127
+        }
+
+        @raw = letters.combining(code)
+        drum (REMAP) {
+            @pair = group.get(REMAP, beat)
+            (group.get(pair, 0) == raw) {
+                out group.get(pair, 1)
+            }
+        }
+        out raw
+    }
+
+    skill sorted_marks(marks, shaper) {
+        @run = []
+        drum (marks) {
+            @next = group.get(marks, beat)
+            @place = group.count(run)
+            (group.count(marks) <= LONGEST) {
+                always {
+                    (place == 0) {
+                        leave
+                    }
+                    @before = group.get(run, place - 1)
+                    (class_of_mark(before) <= class_of_mark(next)) {
+                        leave
+                    }
+                    place = place - 1
+                }
+            }
+
+            @tail = group.slice(run, place, group.count(run))
+            levelled(group.add(tail, next))
+            @head = group.slice(run, 0, place)
+            run = group.concat(group.add(head, next), tail)
+        }
+
+        (shaper == "arabic") {
+            run = arabic_marks(run)
+        }
+        (shaper == "hebrew") {
+            run = hebrew_marks(run)
+        }
+        out run
+    }
+
+    skill arabic_marks(marks) {
+        @run = marks
+        @start = 0
+
+        @at = 0
+        @count = group.count(run)
+        drum ([220, 230]) {
+            @wanted = group.get([220, 230], beat)
+            at = place_from(run, at, wanted)
+            @last = modifiers_end(run, at, wanted)
+            (last > at) {
+                levelled(group.slice(run, start, last))
+
+                @moved = group.slice(run, at, last)
+                @kept = group.slice(run, start, at)
+                @shifted = group.concat(group.concat(group.slice(run, 0, start), moved), kept)
+                run = group.concat(shifted, group.slice(run, last, count))
+
+                @renumbered = 25
+                (wanted == 230) {
+                    renumbered = 26
+                }
+
+                drum (last - at) {
+                    @renamed = group.get(run, start + beat)
+                    renamed.combining = renumbered
+                }
+                start = start + last - at
+                at = last
+            }
+        }
+        out run
+    }
+
+    skill hebrew_marks(marks) {
+        @run = marks
+        @swapped = no
+        drum (group.count(run)) {
+            @at_mark = beat
+            @ready = (at_mark >= 2) ○ (swapped == no)
+            (ready == yes) {
+                @first = class_of_mark(group.get(run, at_mark - 2))
+                @second = class_of_mark(group.get(run, at_mark - 1))
+                @third = class_of_mark(group.get(run, at_mark))
+
+                @vowel = (first == 20) ○○ (first == 21)
+                @point = (second == 22) ○○ (second == 23)
+                @below = (third == 25) ○○ (third == 220)
+                ((vowel ○ point ○ below) == yes) {
+                    @left = group.get(run, at_mark - 1)
+                    @right = group.get(run, at_mark)
+                    levelled([left, right])
+
+                    run = group.replaced(group.replaced(run, at_mark - 1, right), at_mark, left)
+                    swapped = yes
+                }
+            }
+        }
+        out run
+    }
+
+    skill place_from(marks, from, wanted) {
+        @at = from
+        always {
+            (at >= group.count(marks)) {
+                leave
+            }
+            (class_of_mark(group.get(marks, at)) >= wanted) {
+                leave
+            }
+            at = at + 1
+        }
+        out at
+    }
+
+    skill modifiers_end(marks, from, wanted) {
+        @last = from
+        always {
+            (last >= group.count(marks)) {
+                leave
+            }
+
+            @candidate = group.get(marks, last)
+            @modifier = (class_of_mark(candidate) == wanted) ○ group.contains(MODIFIERS, candidate.code)
+            (modifier == no) {
+                leave
+            }
+            last = last + 1
+        }
+        out last
+    }
+
+    skill levelled(items) {
+        @opening = group.get(items, 0)
+        @lowest = opening.cluster
+        drum (items) {
+            @item = group.get(items, beat)
+            (item.cluster < lowest) {
+                lowest = item.cluster
+            }
+        }
+
+        drum (items) {
+            @item = group.get(items, beat)
+            item.cluster = lowest
+        }
+        out none
+    }
+}

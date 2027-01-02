@@ -1,0 +1,130 @@
+-- indic/masks — какие особенности шрифта действуют на буквы индийского слога после
+-- перестановки (initial_reordering_indic у HarfBuzz 2e15f061): rphf, half, blwf, abvf,
+-- pstf, pref и действие ZWJ / ZWNJ.
+--
+-- Masks { rules, scanner } — хозяин:
+--     masks_set(items, start, end, base, setting) — маски особенностей букв слога
+-- Внутри: eyelash_masked(items, start, base, setting) — ресничка Ra + H старой схемы
+--     деванагари; pref_masked(items, base, end, setting) — первая пара pref после базы;
+--     half_dropped(items, start, end) — ZWNJ снимает half у согласной перед собой
+-- CONSONANTS / JOINERS — категории
+
+use core.group
+use shapers.syllables
+use shapers.indic.spec
+
+CONSONANTS = ["C", "CS", "Ra", "CM", "V", "PLACEHOLDER", "DOTTEDCIRCLE"]
+JOINERS = ["ZWJ", "ZWNJ"]
+
+Masks = Box {
+    rules = Spec {},
+    scanner = Syllables {}
+
+    skill masks_set(items, start, end, base, setting) {
+        @row = rules.config(setting.script)
+        @old = rules.old_spec(setting)
+        @at = start
+        always {
+            @reph = (at < end)
+            (reph == yes) {
+                @item = group.get(items, at)
+                reph = (item.place == 1)
+            }
+            (reph == no) {
+                leave
+            }
+
+            @item = group.get(items, at)
+            item.masks = group.add(item.masks, "rphf")
+            at = at + 1
+        }
+
+        @before = ["half"]
+        (((old == no) ○ (group.get(row, 5) == "both")) == yes) {
+            before = ["half", "blwf"]
+        }
+        drum (base - start) {
+            @item = group.get(items, start + beat)
+            item.masks = group.concat(item.masks, before)
+        }
+
+        @span_count = end - base - 1
+        (span_count < 0) {
+            span_count = 0
+        }
+        drum (span_count) {
+            @item = group.get(items, base + 1 + beat)
+            item.masks = group.concat(item.masks, ["blwf", "abvf", "pstf"])
+        }
+
+        eyelash_masked(items, start, base, setting)
+        pref_masked(items, base, end, setting)
+        half_dropped(items, start, end)
+        out none
+    }
+
+    skill eyelash_masked(items, start, base, setting) {
+        @eyelash = rules.old_spec(setting) ○ (setting.script == "Deva")
+        (eyelash == yes) {
+            @pair_count = base - start - 1
+            (pair_count < 0) {
+                pair_count = 0
+            }
+            drum (pair_count) {
+                @at_ra = start + beat
+                @ra = group.get(items, at_ra)
+                @halant = group.get(items, at_ra + 1)
+
+                @open = (at_ra + 2 == base)
+                (open == no) {
+                    @next = group.get(items, at_ra + 2)
+                    open = ((next.syllabic == "ZWJ") == no)
+                }
+                ((ra.syllabic == "Ra") ○ (halant.syllabic == "H") ○ open) {
+                    ra.masks = group.add(ra.masks, "blwf")
+                    halant.masks = group.add(halant.masks, "blwf")
+                }
+            }
+        }
+        out none
+    }
+
+    skill pref_masked(items, base, end, setting) {
+        @pref = group.contains(setting.found, "pref") ○ (base + 2 < end)
+        (pref == yes) {
+            @done = no
+            drum (end - base - 2) {
+                @first = group.get(items, base + 1 + beat)
+                @second = group.get(items, base + 2 + beat)
+                ((done == no) ○ rules.would(setting, "pref", [first.glyph, second.glyph])) {
+                    first.masks = group.add(first.masks, "pref")
+                    second.masks = group.add(second.masks, "pref")
+                    done = yes
+                }
+            }
+        }
+        out none
+    }
+
+    skill half_dropped(items, start, end) {
+        drum (end - start - 1) {
+            @at_joiner = start + 1 + beat
+            @item = group.get(items, at_joiner)
+            (scanner.one_of(item, JOINERS) == yes) {
+                @non_joiner = (item.syllabic == "ZWNJ")
+                @back = at_joiner
+                always {
+                    back = back - 1
+                    @earlier = group.get(items, back)
+                    (non_joiner == yes) {
+                        earlier.masks = group.without(earlier.masks, "half")
+                    }
+                    (((back > start) ○ (scanner.one_of(earlier, CONSONANTS) == no)) == no) {
+                        leave
+                    }
+                }
+            }
+        }
+        out none
+    }
+}

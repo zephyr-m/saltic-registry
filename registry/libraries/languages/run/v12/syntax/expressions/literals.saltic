@@ -1,0 +1,103 @@
+-- literals — части выражений V12, которым не нужны вложенные выражения (ребёнок
+-- expressions): простые литералы, имя свойства, new.target, вид поля объекта и вызов с
+-- шаблоном. Курсор (cursor.Cursor) приходит параметром flow.
+--
+-- Literals — без полей
+--     plain_of(flow) -> узел "name", "number", "string", "regex" или слова this, null, true,
+--         false; "empty" — впереди не простой литерал (курсор на месте)
+--     property_key(flow) -> токен имени свойства (у строки — с units)
+--     new_target(flow) -> "newtarget" (ES2015 §12.3.8): впереди «new.»
+--     accessor_ahead(flow) -> yes, если впереди get или set с именем свойства за ним
+--     tagged(flow, maker, written) -> "call": maker`…` — объект строк и подстановки (§12.3.7)
+-- VALUES — слова-значения; CLOSERS — знаки, перед которыми get и set — сами имена
+
+use core.str
+use core.group
+use syntax.token
+
+VALUES = ["this", "null", "true", "false"]
+CLOSERS = [":", "(", ",", "=", "\}"]
+
+Literals = Box {
+    skill plain_of(flow) {
+        @here = flow.current()
+        @kind = "empty"
+        pick {
+            (here.kind == token.Kind.NAME) {
+                kind = "name"
+            }
+            (here.kind == token.Kind.NUMBER) {
+                kind = "number"
+            }
+            (here.kind == token.Kind.STRING) {
+                kind = "string"
+            }
+
+            (here.kind == token.Kind.REGEX) {
+                kind = "regex"
+            }
+            ((here.kind == token.Kind.KEYWORD) ○ (group.contains(VALUES, here.text) == yes)) {
+                flow.next()
+                out flow.noded(here.text, "", [])
+            }
+            {
+                out flow.noded("empty", "", [])
+            }
+        }
+
+        flow.next()
+        @made = flow.noded(kind, here.text, [])
+        (kind == "string") {
+            made.units = here.units
+        }
+        out made
+    }
+
+    skill property_key(flow) {
+        @here = flow.next()
+        @fit = (((here.kind == token.Kind.NAME) ○○ (here.kind == token.Kind.KEYWORD)) ○○ ((here.kind == token.Kind.STRING) ○○ (here.kind == token.Kind.NUMBER)))
+        (fit == no) {
+            out flow.failed("ожидалось имя свойства")
+        }
+        out here
+    }
+
+    skill new_target(flow) {
+        flow.next()
+        flow.next()
+
+        @word = flow.next()
+        ((word.text == "target") == no) {
+            out flow.failed("после new. ожидалось target")
+        }
+        out flow.noded("newtarget", "", [])
+    }
+
+    skill accessor_ahead(flow) {
+        @here = flow.current()
+        @named = ((here.kind == token.Kind.NAME) ○ ((here.text == "get") ○○ (here.text == "set")))
+
+        @following = flow.ahead_text(1)
+        @next_closes = ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (group.contains(CLOSERS, following) == yes))
+        out ((named == yes) ○ (next_closes == no))
+    }
+
+    skill tagged(flow, maker, written) {
+        @pieces = []
+        @substitutions = []
+        drum (written.items) {
+            @part = group.get(written.items, beat)
+            pick {
+                ((beat % 2) == 0) {
+                    pieces = group.add(pieces, part)
+                }
+                {
+                    substitutions = group.add(substitutions, part)
+                }
+            }
+        }
+
+        @strings = flow.noded("template_object", "", pieces)
+        out flow.noded("call", "", group.concat([maker, strings], substitutions))
+    }
+}

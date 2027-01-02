@@ -1,29 +1,27 @@
 -- string_methods — методы String.prototype V12 над простыми значениями (ES5.1
 -- §15.5.4): this уже строка, аргументы уже простые (предварительный проход
 -- string.coerce_step; undefined остаётся undefined — у методов он значит своё).
--- charAt, charCodeAt, concat, indexOf, lastIndexOf, localeCompare (по кодам
--- UTF-16, без языковых правил), slice, substring, substr (Annex B), split
--- (строкой; регуляркой — regexp), toLowerCase / toUpperCase и toLocale… (пока
--- латиница, латиница-1, греческий, кириллица; ß → SS и прочие особые случаи
--- Юникода — нет), trim (пробелы и концы строк ES5), replace со строкой-образцом
--- и строкой-заменой ($$, $&, $`, $'); замена-функция — у string (зовёт
--- машина); match, search и replace / split с регуляркой — regexp. ES2015 (§21.1.3):
--- codePointAt (пара суррогатов — один код), includes, startsWith, endsWith (искомое-
--- регулярка — TypeError у string), repeat (вне 0…+∞ — RangeError; длиннее LONGEST —
--- RangeError, как у V8); String.fromCodePoint — code_points.
+-- Чтение и поиск — ребёнок finding, части и split — slicing, аргументы — given; здесь —
+-- concat, repeat (ES2015 §21.1.3; вне 0…+∞ — RangeError; длиннее LONGEST — RangeError, как у
+-- V8), toLowerCase / toUpperCase и toLocale… (пока латиница, латиница-1, греческий, кириллица;
+-- ß → SS и прочие особые случаи Юникода — нет), replace со строкой-образцом и строкой-заменой
+-- ($$, $&, $`, $'); замена-функция — у string (зовёт машина); match, search и replace / split
+-- с регуляркой — regexp. Ещё части String: code_points — fromCodePoint, code_units —
+-- fromCharCode, string_value — valueOf.
 --
--- StringMethods { kinds, weaving, js, problem }
+-- StringMethods { kinds, weaving, js, problem, given, finds, cuts }
 --     method_spec(name) -> описание прохода: s, n, r, «-», «?» (функция — как
 --         есть), «+»
+--     simple_run(room, name, receiver, args, shape) -> итог функции String над простыми
+--         значениями: fromCharCode, fromCodePoint, valueOf, toString или метод прототипа
 --     method_run(room, name, receiver, args, shape) -> итог; Unsupported
 --         (shape — Array.prototype для split)
 --     replaced_text(s, at, match, replacement) -> строка с заменой по
 --         шаблону $
 --     code_points(args) -> строка из кодов (уже числа); RangeError — не целое, вне 0…10FFFF
--- Внутри: text_at(args, n) -> строка аргумента; position_of(args, n) ->
---     ToInteger аргумента; found_last(s, needle, from) -> индекс или -1;
---     case_unit(u, upper) -> код в другом регистре; case_mapped(s, upper);
---     searched(short, s, args) -> yes / no — includes, startsWith, endsWith;
+--     code_units(args) -> строка из кодов UTF-16 (по модулю 65536)
+--     string_value(room, name, receiver) -> строка this или его обёртки; TypeError
+-- Внутри: case_unit(u, upper) -> код в другом регистре; case_mapped(s, upper);
 --     repeated(s, n) -> строка; RangeError
 
 use core.str
@@ -31,10 +29,12 @@ use core.group
 use matter.datum
 use matter.strand
 use matter.numeric
+use builtins.string.given
+use builtins.string.finding
+use builtins.string.slicing
 
 LEAD = 55296
 TRAIL = 56320
-LAST_TRAIL = 57343
 PLANE = 65536
 TOP = 1114111
 LONGEST = 536870888
@@ -43,7 +43,10 @@ StringMethods = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
     js = numeric.Numbers {},
-    problem = ""
+    problem = "",
+    given = Given {},
+    finds = Finding {},
+    cuts = Slicing {}
 
     skill method_spec(name) {
         @short = str.slice(name, 17, str.bytes(name))
@@ -79,30 +82,6 @@ StringMethods = Box {
         out "s"
     }
 
-    skill text_at(args, n) {
-        out kinds.as_words(kinds.argument_at(args, n))
-    }
-
-    skill position_of(args, n) {
-        out js.integral(kinds.as_number(kinds.argument_at(args, n)))
-    }
-
-    skill found_last(s, needle, from) {
-        @size = weaving.extent(needle)
-        @start = from
-        (start > weaving.extent(s) - size) {
-            start = weaving.extent(s) - size
-        }
-        drum (start + 1) {
-            @at = start - beat
-            (weaving.sought(s, needle, at) == at) {
-                out at
-            }
-        }
-
-        out -1
-    }
-
     skill case_unit(u, upper) {
         @low = no
         @high = no
@@ -120,6 +99,7 @@ StringMethods = Box {
             ((((u >= 192) ○ (u <= 222)) ○ ((u == 215) == no)) == yes) {
                 high = yes
             }
+
             ((((u >= 945) ○ (u <= 969)) ○ ((u == 962) == no)) == yes) {
                 low = yes
             }
@@ -129,6 +109,7 @@ StringMethods = Box {
             (((u >= 1072) ○ (u <= 1103)) == yes) {
                 low = yes
             }
+
             (((u >= 1040) ○ (u <= 1071)) == yes) {
                 high = yes
             }
@@ -186,6 +167,7 @@ StringMethods = Box {
                         made = group.concat(made, match.units)
                         k = k + 2
                     }
+
                     (((unit == 36) ○ (next == 96)) == yes) {
                         made = group.concat(made, group.slice(s.units, 0, at))
                         k = k + 2
@@ -236,37 +218,6 @@ StringMethods = Box {
         }
     }
 
-    skill searched(short, s, args) {
-        @size = weaving.extent(s)
-        @needle = text_at(args, 0)
-        @length = weaving.extent(needle)
-
-        @bound = kinds.argument_at(args, 1)
-        @at = position_of(args, 1)
-        (((short == "endsWith") ○ (bound.kind == datum.Kind.UNDEFINED)) == yes) {
-            at = size
-        }
-        (at < 0) {
-            at = 0
-        }
-
-        (at > size) {
-            at = size
-        }
-        (short == "includes") {
-            out (weaving.sought(s, needle, at) >= 0)
-        }
-
-        @start = at
-        (short == "endsWith") {
-            start = at - length
-        }
-        (((start < 0) ○○ (start + length > size)) == yes) {
-            out no
-        }
-        out weaving.alike(weaving.sliced(s, start, start + length), needle)
-    }
-
     skill repeated(s, n) {
         @endless = ((js.is_nan(n) == no) ○ (js.is_nan(js.subtracted(n, n)) == yes))
         @count = js.integral(n)
@@ -301,227 +252,83 @@ StringMethods = Box {
         out kinds.words_of(made)
     }
 
+    skill simple_run(room, name, receiver, args, shape) {
+        pick {
+            (name == "String.fromCharCode") {
+                out kinds.words_of(code_units(args))
+            }
+            (name == "String.fromCodePoint") {
+                out kinds.words_of(code_points(args))
+            }
+            (((name == "String.prototype.toString") ○○ (name == "String.prototype.valueOf")) == yes) {
+                out string_value(room, name, receiver)
+            }
+        }
+        out method_run(room, name, receiver, args, shape)
+    }
+
     skill method_run(room, name, receiver, args, shape) {
         @s = kinds.as_words(receiver)
-        @size = weaving.extent(s)
-
         @short = str.slice(name, 17, str.bytes(name))
-        (((short == "charAt") ○○ (short == "charCodeAt")) == yes) {
-            @at = position_of(args, 0)
-            @inside = ((at >= 0) ○ (at < size))
-            (short == "charAt") {
-                (inside == no) {
-                    out kinds.words_of(weaving.woven(""))
+        (group.contains(finding.READERS, short) == yes) {
+            out finds.found(short, s, args)
+        }
+        (group.contains(slicing.CUTTING, short) == yes) {
+            out cuts.part_of(short, s, args)
+        }
+
+        pick {
+            (short == "split") {
+                out cuts.pieces_split(room, s, args, shape)
+            }
+            (short == "repeat") {
+                out repeated(s, kinds.as_number(kinds.argument_at(args, 0)))
+            }
+            (short == "concat") {
+                @made = s
+                drum (args) {
+                    made = weaving.concatenated(made, kinds.as_words(group.get(args, beat)))
                 }
-                out kinds.words_of(weaving.piece_at(s, at))
+                out kinds.words_of(made)
             }
 
-            (inside == no) {
-                out kinds.figure_of(js.nan())
+            (((short == "toLowerCase") ○○ (short == "toLocaleLowerCase")) == yes) {
+                out kinds.words_of(case_mapped(s, no))
             }
-            out kinds.figure_of(js.small(weaving.unit_at(s, at)))
-        }
-        (short == "codePointAt") {
-            @at = position_of(args, 0)
-            (((at < 0) ○○ (at >= size)) == yes) {
-                out kinds.undefined_of()
+            (((short == "toUpperCase") ○○ (short == "toLocaleUpperCase")) == yes) {
+                out kinds.words_of(case_mapped(s, yes))
             }
-
-            @lead = weaving.unit_at(s, at)
-            @paired = ((((lead >= LEAD) ○ (lead < TRAIL)) ○ (at + 1 < size)) == yes)
-            (paired == yes) {
-                @trail = weaving.unit_at(s, at + 1)
-                (((trail >= TRAIL) ○ (trail <= LAST_TRAIL)) == yes) {
-                    out kinds.figure_of(js.small((lead - LEAD) * 1024 + (trail - TRAIL) + PLANE))
+            (short == "replace") {
+                @pattern = given.text_at(args, 0)
+                @at = weaving.sought(s, pattern, 0)
+                (at < 0) {
+                    out kinds.words_of(s)
                 }
+                out kinds.words_of(replaced_text(s, at, pattern, given.text_at(args, 1)))
             }
-            out kinds.figure_of(js.small(lead))
-        }
-
-        (((short == "includes") ○○ (short == "startsWith")) ○○ (short == "endsWith")) {
-            out kinds.truth_of(searched(short, s, args))
-        }
-        (short == "repeat") {
-            out repeated(s, kinds.as_number(kinds.argument_at(args, 0)))
-        }
-        (short == "concat") {
-            @made = s
-            drum (args) {
-                made = weaving.concatenated(made, kinds.as_words(group.get(args, beat)))
-            }
-            out kinds.words_of(made)
-        }
-        (short == "indexOf") {
-            @from = position_of(args, 1)
-            (from < 0) {
-                from = 0
-            }
-            out kinds.figure_of(js.small(weaving.sought(s, text_at(args, 0), from)))
-        }
-
-        (short == "lastIndexOf") {
-            @from = size
-            @given = kinds.as_number(kinds.argument_at(args, 1))
-            (js.is_nan(given) == no) {
-                from = js.integral(given)
-            }
-
-            (from < 0) {
-                from = 0
-            }
-            out kinds.figure_of(js.small(found_last(s, text_at(args, 0), from)))
-        }
-        (short == "localeCompare") {
-            @other = text_at(args, 0)
-            (weaving.alike(s, other) == yes) {
-                out kinds.figure_of(js.small(0))
-            }
-            (weaving.precedes(s, other) == yes) {
-                out kinds.figure_of(js.small(-1))
-            }
-            out kinds.figure_of(js.small(1))
-        }
-        (short == "slice") {
-            @from = position_of(args, 0)
-            (from < 0) {
-                from = size + from
-            }
-
-            @to = size
-            @end = kinds.argument_at(args, 1)
-            ((end.kind == datum.Kind.UNDEFINED) == no) {
-                to = position_of(args, 1)
-            }
-
-            (to < 0) {
-                to = size + to
-            }
-            out kinds.words_of(weaving.sliced(s, from, to))
-        }
-        (short == "substring") {
-            @from = position_of(args, 0)
-            @to = size
-            @end = kinds.argument_at(args, 1)
-            ((end.kind == datum.Kind.UNDEFINED) == no) {
-                to = position_of(args, 1)
-            }
-
-            (from < 0) {
-                from = 0
-            }
-            (to < 0) {
-                to = 0
-            }
-            (from > to) {
-                @swap = from
-                from = to
-                to = swap
-            }
-            out kinds.words_of(weaving.sliced(s, from, to))
-        }
-
-        (short == "substr") {
-            @from = position_of(args, 0)
-            (from < 0) {
-                from = size + from
-            }
-            (from < 0) {
-                from = 0
-            }
-
-            @count = size
-            @wanted = kinds.argument_at(args, 1)
-            ((wanted.kind == datum.Kind.UNDEFINED) == no) {
-                count = position_of(args, 1)
-            }
-
-            (count <= 0) {
-                out kinds.words_of(weaving.woven(""))
-            }
-            out kinds.words_of(weaving.sliced(s, from, from + count))
-        }
-        (short == "split") {
-            @made = room.created(shape)
-            room.arrayed(made)
-
-            @limit = 4294967295
-            @bound = kinds.argument_at(args, 1)
-            ((bound.kind == datum.Kind.UNDEFINED) == no) {
-                limit = js.unsigned32(kinds.as_number(bound))
-            }
-            (limit == 0) {
-                out kinds.handle_of(made)
-            }
-
-            @given = kinds.argument_at(args, 0)
-            (given.kind == datum.Kind.UNDEFINED) {
-                room.put(made, weaving.phrased(js.small(0)), kinds.words_of(s))
-                out kinds.handle_of(made)
-            }
-
-            @sep = kinds.as_words(given)
-            @n = 0
-            (weaving.extent(sep) == 0) {
-                drum (size) {
-                    (n < limit) {
-                        room.put(made, weaving.phrased(js.small(n)), kinds.words_of(weaving.piece_at(s, beat)))
-                        n = n + 1
-                    }
-                }
-                out kinds.handle_of(made)
-            }
-
-            @from = 0
-            drum (size + 1) {
-                @at = weaving.sought(s, sep, from)
-                (n < limit) {
-                    pick {
-                        (at < 0) {
-                            room.put(made, weaving.phrased(js.small(n)), kinds.words_of(weaving.sliced(s, from, size)))
-                            n = limit
-                        }
-                        {
-                            room.put(made, weaving.phrased(js.small(n)), kinds.words_of(weaving.sliced(s, from, at)))
-                            n = n + 1
-                            from = at + weaving.extent(sep)
-                        }
-                    }
-                }
-            }
-            out kinds.handle_of(made)
-        }
-        (((short == "toLowerCase") ○○ (short == "toLocaleLowerCase")) == yes) {
-            out kinds.words_of(case_mapped(s, no))
-        }
-        (((short == "toUpperCase") ○○ (short == "toLocaleUpperCase")) == yes) {
-            out kinds.words_of(case_mapped(s, yes))
-        }
-
-        (short == "trim") {
-            @start = 0
-            drum (size) {
-                ((start < size) ○ (weaving.blank_unit(weaving.unit_at(s, start)) == yes)) {
-                    start = start + 1
-                }
-            }
-
-            @end = size
-            drum (size) {
-                ((end > start) ○ (weaving.blank_unit(weaving.unit_at(s, end - 1)) == yes)) {
-                    end = end - 1
-                }
-            }
-            out kinds.words_of(weaving.sliced(s, start, end))
-        }
-        (short == "replace") {
-            @pattern = text_at(args, 0)
-            @at = weaving.sought(s, pattern, 0)
-            (at < 0) {
-                out kinds.words_of(s)
-            }
-            out kinds.words_of(replaced_text(s, at, pattern, text_at(args, 1)))
         }
         problem = "нет родной функции {name}"
         out error.Unsupported
+    }
+
+    skill code_units(args) {
+        @units = []
+        drum (args) {
+            units = group.add(units, js.unsigned32(kinds.as_number(group.get(args, beat))) % PLANE)
+        }
+        out Strand {
+            units = units
+        }
+    }
+
+    skill string_value(room, name, receiver) {
+        (receiver.kind == datum.Kind.STRING) {
+            out kinds.copied(receiver)
+        }
+        (((receiver.kind == datum.Kind.OBJECT) ○ (room.class_of(receiver.handle) == "String")) == yes) {
+            out kinds.copied(group.get(room.slots_of(receiver.handle), 0))
+        }
+        problem = "{name}: this — не строка"
+        out error.TypeError
     }
 }

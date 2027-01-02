@@ -13,6 +13,7 @@
 -- Внутри: kept_set(name) -> единицы, что не трогаются; encoded(units, keep) /
 --     decoded(units, reserved) -> единицы или URIError; hex_of(u) -> 0…15 или -1;
 --     percent(byte) -> «%XY» единицами; byte_at(units, k) -> байт «%XY» с места k;
+--     point_read(units, k) -> [кодовая точка, место за ней] с «%XY» на месте k или URIError;
 --     finished_uri(name, text) -> строка JS
 
 use core.group
@@ -231,77 +232,78 @@ Uris = Box {
                 leave
             }
             @c = group.get(units, k)
-            ((c == PERCENT) == no) {
-                made = group.add(made, c)
-                k = k + 1
-            }
+            @start = k
+            k = k + 1
+
             (c == PERCENT) {
-                @start = k
-                @b = byte_at(units, k)
-
-                k = k + 3
-                (b < 128) {
-                    (group.contains(reserved, b) == yes) {
-                        made = group.concat(made, group.slice(units, start, k))
-                    }
-                    (group.contains(reserved, b) == no) {
-                        made = group.add(made, b)
-                    }
+                @read = point_read(units, start)
+                c = group.get(read, 0)
+                k = group.get(read, 1)
+            }
+            pick {
+                ((k > start + 1) ○ (group.contains(reserved, c) == yes)) {
+                    made = group.concat(made, group.slice(units, start, k))
                 }
-                (b >= 128) {
-                    @n = 1
-                    @v = 0
-                    pick {
-                        (b >= 248) {
-                            n = 5
-                        }
-                        (b >= 240) {
-                            n = 4
-                            v = b - 240
-                        }
-                        (b >= 224) {
-                            n = 3
-                            v = b - 224
-                        }
-                        (b >= 192) {
-                            n = 2
-                            v = b - 192
-                        }
-                    }
-                    (((n == 1) ○○ (n > 4)) == yes) {
-                        problem = "decodeURI: байт {b} не начинает знак UTF-8"
-                        out error.URIError
-                    }
-
-                    drum (n - 1) {
-                        @next = byte_at(units, k)
-                        (((next < 128) ○○ (next >= 192)) == yes) {
-                            problem = "decodeURI: байт {next} — не продолжение UTF-8"
-                            out error.URIError
-                        }
-                        v = v * 64 + (next - 128)
-                        k = k + 3
-                    }
-                    @overlong = (((n == 2) ○ (v < 128)) ○○ (((n == 3) ○ (v < 2048)) ○○ ((n == 4) ○ (v < SURROGATE_BASE))))
-                    @surrogate = ((v >= HIGH_FROM) ○ (v <= LOW_TO))
-                    (((overlong ○○ surrogate) ○○ (v > TOP)) == yes) {
-                        problem = "decodeURI: недопустимая запись UTF-8 (длинная, суррогат или за U+10FFFF)"
-                        out error.URIError
-                    }
-
-                    (v < SURROGATE_BASE) {
-                        made = group.add(made, v)
-                    }
-                    (v >= SURROGATE_BASE) {
-                        @offset = v - SURROGATE_BASE
-                        @high_half = offset / 1024 + HIGH_FROM
-                        @low_half = offset % 1024 + LOW_FROM
-                        made = group.add(group.add(made, high_half), low_half)
-                    }
+                (c >= SURROGATE_BASE) {
+                    @offset = c - SURROGATE_BASE
+                    made = group.concat(made, [offset / 1024 + HIGH_FROM, offset % 1024 + LOW_FROM])
+                }
+                {
+                    made = group.add(made, c)
                 }
             }
         }
 
         out made
+    }
+
+    skill point_read(units, k) {
+        @b = byte_at(units, k)
+        @next_at = k + 3
+        (b < 128) {
+            out [b, next_at]
+        }
+
+        @n = 1
+        @v = 0
+        pick {
+            (b >= 248) {
+                n = 5
+            }
+            (b >= 240) {
+                n = 4
+                v = b - 240
+            }
+            (b >= 224) {
+                n = 3
+                v = b - 224
+            }
+            (b >= 192) {
+                n = 2
+                v = b - 192
+            }
+        }
+        (((n == 1) ○○ (n > 4)) == yes) {
+            problem = "decodeURI: байт {b} не начинает знак UTF-8"
+            out error.URIError
+        }
+
+        drum (n - 1) {
+            @next = byte_at(units, next_at)
+            (((next < 128) ○○ (next >= 192)) == yes) {
+                problem = "decodeURI: байт {next} — не продолжение UTF-8"
+                out error.URIError
+            }
+            v = v * 64 + (next - 128)
+            next_at = next_at + 3
+        }
+
+        @overlong = (((n == 2) ○ (v < 128)) ○○ (((n == 3) ○ (v < 2048)) ○○ ((n == 4) ○ (v < SURROGATE_BASE))))
+        @surrogate = ((v >= HIGH_FROM) ○ (v <= LOW_TO))
+        (((overlong ○○ surrogate) ○○ (v > TOP)) == yes) {
+            problem = "decodeURI: недопустимая запись UTF-8 (длинная, суррогат или за U+10FFFF)"
+            out error.URIError
+        }
+        out [v, next_at]
     }
 }

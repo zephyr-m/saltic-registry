@@ -10,7 +10,11 @@
 --     date_parsed(source) -> [yes, t] или [no, 0]
 -- Внутри: char_at(source, i) -> знак или "" за краем; digits_at(source, at, count) ->
 --     число или -1; month_named(word) -> 0…11 или -1; iso_parsed / loose_parsed(source);
---     clock_parts(word) -> [часы, минуты, секунды] или [-1, …]; zone_offset(tail) -> мс
+--     clock_parts(word) -> [часы, минуты, секунды] или [-1, …]; zone_offset(tail) -> мс;
+--     year_read(source) -> [год, место за ним] (место -1 — не год ISO); clock_read(source,
+--     start) -> [часы, минуты, секунды, мс, место за ними] с «T» на месте start (место -1 —
+--     неверное время); fraction_read(source, at) -> [мс, сколько цифр]; moment_closed(made_day,
+--     made_time, offset) -> итог date_parsed
 
 use core.str
 use core.group
@@ -77,29 +81,11 @@ Parsing = Box {
 
     skill iso_parsed(source) {
         @size = str.bytes(source)
-        @at = 4
-        @head = char_at(source, 0)
-        @year = digits_at(source, 0, 4)
+        @opening = year_read(source)
+        @year = group.get(opening, 0)
 
-        @signed = ((head == "+") ○○ (head == "-"))
-        (signed == yes) {
-            @wide = digits_at(source, 1, 6)
-            year = wide
-            (head == "-") {
-                year = 0 - wide
-            }
-
-            @minus_zero = ((wide == 0) ○ (head == "-"))
-            (minus_zero == yes) {
-                out [no, 0]
-            }
-            at = 7
-            (wide < 0) {
-                out [no, 0]
-            }
-        }
-        @no_year = ((signed == no) ○ (year < 0))
-        (no_year == yes) {
+        @at = group.get(opening, 1)
+        (at < 0) {
             out [no, 0]
         }
 
@@ -119,52 +105,12 @@ Parsing = Box {
         (((month_ok == yes) ○ (day_ok == yes)) == no) {
             out [no, 0]
         }
-        @hours = 0
 
-        @minutes = 0
-        @seconds = 0
-        @ms = 0
+        @clock = [0, 0, 0, 0, at]
         (char_at(source, at) == "T") {
-            hours = digits_at(source, at + 1, 2)
-            ((char_at(source, at + 3) == ":") == no) {
-                out [no, 0]
-            }
-
-            minutes = digits_at(source, at + 4, 2)
-            at = at + 6
-            (char_at(source, at) == ":") {
-                seconds = digits_at(source, at + 1, 2)
-                at = at + 3
-                (char_at(source, at) == ".") {
-                    @fraction_at = at + 1
-                    @taken = 0
-                    drum (size - fraction_at) {
-                        @code = str.byte(source, fraction_at + beat)
-                        (str.is_digit_code(code) == no) {
-                            leave
-                        }
-                        (taken < 3) {
-                            ms = ms * 10 + (code - 48)
-                        }
-                        taken = taken + 1
-                    }
-
-                    (taken == 0) {
-                        out [no, 0]
-                    }
-                    (taken < 3) {
-                        drum (3 - taken) {
-                            ms = ms * 10
-                        }
-                    }
-                    at = fraction_at + taken
-                }
-            }
-
-            @negative = (((hours < 0) ○○ (minutes < 0)) ○○ (seconds < 0))
-            @too_big = (((hours > 24) ○○ (minutes > 59)) ○○ (seconds > 59))
-            @late = ((hours == 24) ○ (((minutes > 0) ○○ (seconds > 0)) ○○ (ms > 0)))
-            (((negative ○○ too_big) ○○ late) == yes) {
+            clock = clock_read(source, at)
+            at = group.get(clock, 4)
+            (at < 0) {
                 out [no, 0]
             }
         }
@@ -174,23 +120,96 @@ Parsing = Box {
         (mark == "Z") {
             at = at + 1
         }
+
         (((mark == "+") ○○ (mark == "-")) == yes) {
-            @tail = str.slice(source, at, size)
-            offset = zone_offset(tail)
-            (offset == calendar.OUT) {
-                out [no, 0]
-            }
+            offset = zone_offset(str.slice(source, at, size))
             at = at + 6
         }
-
         ((at == size) == no) {
             out [no, 0]
         }
 
-        @made_day = ticks.made_day(year, month - 1, day)
-        @made_time = ticks.made_time(hours, minutes, seconds, ms)
+        @made_time = ticks.made_time(group.get(clock, 0), group.get(clock, 1), group.get(clock, 2), group.get(clock, 3))
+        out moment_closed(ticks.made_day(year, month - 1, day), made_time, offset)
+    }
+
+    skill year_read(source) {
+        @head = char_at(source, 0)
+        @signed = ((head == "+") ○○ (head == "-"))
+
+        @year = digits_at(source, 0, 4)
+        @at = 4
+        (signed == yes) {
+            year = digits_at(source, 1, 6)
+            at = 7
+        }
+
+        @minus_zero = ((year == 0) ○ (head == "-"))
+        (((year < 0) ○○ (minus_zero == yes)) == yes) {
+            out [0, -1]
+        }
+        (head == "-") {
+            year = 0 - year
+        }
+        out [year, at]
+    }
+
+    skill clock_read(source, start) {
+        @hours = digits_at(source, start + 1, 2)
+        @minutes = digits_at(source, start + 4, 2)
+        @at = start + 6
+        @fit = (char_at(source, start + 3) == ":")
+
+        @seconds = 0
+        @ms = 0
+        (char_at(source, at) == ":") {
+            seconds = digits_at(source, at + 1, 2)
+            at = at + 3
+            (char_at(source, at) == ".") {
+                @read = fraction_read(source, at + 1)
+                ms = group.get(read, 0)
+
+                @taken = group.get(read, 1)
+                at = at + 1 + taken
+                (taken == 0) {
+                    fit = no
+                }
+            }
+        }
+
+        @negative = (((hours < 0) ○○ (minutes < 0)) ○○ (seconds < 0))
+        @too_big = (((hours > 24) ○○ (minutes > 59)) ○○ (seconds > 59))
+        @late = ((hours == 24) ○ (((minutes > 0) ○○ (seconds > 0)) ○○ (ms > 0)))
+        (((negative ○○ too_big) ○○ (late ○○ (fit == no))) == yes) {
+            at = -1
+        }
+
+        out [hours, minutes, seconds, ms, at]
+    }
+
+    skill fraction_read(source, at) {
+        @ms = 0
+        @taken = 0
+        drum (str.bytes(source) - at) {
+            @code = str.byte(source, at + beat)
+            (str.is_digit_code(code) == no) {
+                leave
+            }
+            (taken < 3) {
+                ms = ms * 10 + (code - 48)
+            }
+            taken = taken + 1
+        }
+
+        drum (3 - taken) {
+            ms = ms * 10
+        }
+        out [ms, taken]
+    }
+
+    skill moment_closed(made_day, made_time, offset) {
         @made = ticks.made_date(made_day, made_time)
-        (made == calendar.OUT) {
+        (((made == calendar.OUT) ○○ (offset == calendar.OUT)) == yes) {
             out [no, 0]
         }
 
@@ -281,18 +300,7 @@ Parsing = Box {
         @minutes = group.get(clock, 1)
         @seconds = group.get(clock, 2)
 
-        @made_day = ticks.made_day(year, month, day)
-        @made_time = ticks.made_time(hours, minutes, seconds, 0)
-        @made = ticks.made_date(made_day, made_time)
-        (made == calendar.OUT) {
-            out [no, 0]
-        }
-
-        @clipped = ticks.clipped(made + offset)
-        (clipped == calendar.OUT) {
-            out [no, 0]
-        }
-        out [yes, clipped]
+        out moment_closed(ticks.made_day(year, month, day), ticks.made_time(hours, minutes, seconds, 0), offset)
     }
 
     skill date_parsed(source) {
