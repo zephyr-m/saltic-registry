@@ -269,7 +269,8 @@ window.pad_lost()                                       — отключился
 Список, журнал и правки — `side-list`: `grow` — во всю ширину, `id` со `scroll` — прокрутка. Колонка
 кода — `editor`: `grow` — доля ширины (обязателен), `id` со `slide` — сдвиг вбок. Отметка строки
 дерева — `mark` у `lab-…-row`. Поле, которое ещё и выбирают щелчком, — `spot` у
-`labeled-field`. Проверка — `checks/residents/desk.saltic`.
+`labeled-field` (рамка — вокруг поля, щелчок ловит вся строка). Черту
+за списком в `nodus-deck` ставит тот, кто ставит список: `divider` вторым в `list`. Проверка — `checks/residents/desk.saltic`.
 
 ## Кэш растра (draw/rasters)
 
