@@ -2,14 +2,17 @@
 -- чтобы зависший или упавший тест не ронял прогон). Склеивает обвязку
 -- harness/assert.js, sta.js и includes с тестом («use strict» — у onlyStrict;
 -- raw — тест как есть), исполняет и печатает одну строку:
---   PASS · FAIL <причина> · SKIP <почему> (module, async, features не из meta.SUPPORTED,
+--   PASS · FAIL <причина> · SKIP <почему> (module, features не из meta.SUPPORTED,
 --   нет файла обвязки).
 -- negative: parse / early — ждём SyntaxError разбора (BadSource лексера, BadSyntax парсера
 -- или SyntaxError); runtime — брошенную
 -- ошибку с этим именем (name объекта или ошибка движка).
 --
+-- async — с doneprintHandle.js: что сказал $DONE, копит PRINTING (print в переменную $said),
+-- судим после всех работ Promise (FINISHED — успех).
+--
 -- program(root, path) — root — папка test262, path — файл теста
--- Conformer — хозяин: verdict(js, err, card) -> строка итога;
+-- Conformer — хозяин: async_verdict(js) -> строка итога async-теста; verdict(js, err, card) -> строка итога;
 --     thrown_text(js, key) -> поле брошенного объекта текстом или «»
 
 use io
@@ -19,7 +22,26 @@ use core.group
 use conformance.meta
 use v12
 
+PRINTING = "var $said = ''; function print(text) \{ $said += text; \}"
+FINISHED = "Test262:AsyncTestComplete"
+
 Conformer = Box {
+    skill async_verdict(js) {
+        @engine = js.machine
+        @words = engine.weaving
+        @room = engine.room
+        @said = room.looked(engine.global, words.woven("$said"))
+
+        @text = str.trimmed(words.unwoven(said.words))
+        (text == FINISHED) {
+            out "PASS"
+        }
+        (str.bytes(text) == 0) {
+            out "FAIL $DONE не позвали"
+        }
+        out "FAIL {text}"
+    }
+
     skill thrown_text(js, key) {
         @engine = js.machine
         @value = engine.last_thrown
@@ -64,8 +86,8 @@ program(root, path) {
     @text = file.read(path)
     @card = Meta {}
     card.meta_read(text)
-    ((group.contains(card.flags, "module") ○○ group.contains(card.flags, "async")) == yes) {
-        io.show("SKIP module/async")
+    (group.contains(card.flags, "module") == yes) {
+        io.show("SKIP module")
         out none
     }
 
@@ -79,6 +101,12 @@ program(root, path) {
     (group.contains(card.flags, "raw") == no) {
         @parts = []
         @needed = group.concat(["assert.js", "sta.js"], card.includes)
+        @awaited = group.contains(card.flags, "async")
+        (awaited == yes) {
+            parts = group.add(parts, PRINTING)
+            needed = group.add(needed, "doneprintHandle.js")
+        }
+
         drum (needed) {
             @one = group.get(needed, beat)
             @body = file.read("{root}/harness/{one}") rescue |err| {
@@ -106,6 +134,10 @@ program(root, path) {
         out none
     }
 
+    (group.contains(card.flags, "async") == yes) {
+        io.show(judge.async_verdict(js))
+        out none
+    }
     io.show("PASS")
     out none
 }

@@ -5,8 +5,8 @@
 -- Function.prototype и посадка родных функций, symbol — Symbol (ES2015); array (+ arraylike,
 -- array_walks, array_sort, altering, spanning, iterators — итераторы массива и %IteratorPrototype%,
 -- array_from — Array.from и of, ES2015) — Array, collections — Map, Set, WeakMap, WeakSet (ES2015),
--- asking — протокол «позови и верни» с машиной (+ iteration — обход итерируемого, берут array_from
--- и collections), string (+ string_methods, given, finding, slicing, raw_string, uri, regexp,
+-- control (§27, Control Abstraction Objects): asking — протокол «позови и верни» с машиной (+ iteration —
+-- обход итерируемого, берут array_from, collections и promise), promise — Promise и его работы; string (+ string_methods, given, finding, slicing, raw_string, uri, regexp,
 -- string_iterator) — String, URI, RegExp, number (+ boolean, number_text, globals, math, unary) —
 -- Number, Boolean, isNaN и parse*, Math, json (+ writing) — JSON, date — Date. Каждый объект садит
 -- себя сам (*_founded по объектам); глобальный eval — родной, исполняет машина (runner.eval_run).
@@ -19,7 +19,8 @@
 --         незнакомое имя — Unsupported (Object.getPrototypeOf, keys и т. п. — ToObject, ES2015)
 --     object_boxed(room, v) -> обёртка простого (ToObject: строка, число, булево, символ);
 --     протокол «позови и верни» — asks (asking.Asking: просьба asked_*, причина отказа problem):
---         NeedsCall — машина исполняет просьбу, ответ — resumed(room, got), итог — asks.given();
+--         NeedsCall — машина исполняет просьбу, ответ — resumed(room, got, broken), итог —
+--         asks.given(); broken — вместо ответа пришло исключение (только ждущему asking.GUARDED);
 --     unwound_to(level) — снять ждущих до глубины level;
 --     unbind(room, callee, args) -> yes у связанной: цель и аргументы — в unbound_*;
 --     constructs(name) -> yes, если родная функция — конструктор (MAKERS и ошибки)
@@ -56,7 +57,8 @@ use builtins.fundamental.symbol
 use builtins.array.iterators
 use builtins.string.string_iterator
 use builtins.collections
-use builtins.asking
+use builtins.control.asking
+use builtins.control.promise
 
 MAKERS = [
     "RegExp",
@@ -70,7 +72,8 @@ MAKERS = [
     "Map",
     "Set",
     "WeakMap",
-    "WeakSet"
+    "WeakSet",
+    "Promise"
 ]
 BOXING = ["Object.assign", "Object.getPrototypeOf", "Object.keys", "Object.getOwnPropertyNames", "Object.getOwnPropertySymbols", "Object.getOwnPropertyDescriptor"]
 
@@ -103,6 +106,7 @@ Builtins = Box {
     iterations = iterators.ArrayIterators {},
     string_steps = string_iterator.StringIterators {},
     keepers = Collections {},
+    promises = promise.Promises {},
     number_shape = -1,
     boolean_shape = -1,
     string_shape = -1,
@@ -116,11 +120,13 @@ Builtins = Box {
         room.put(global, weaving.woven("NaN"), kinds.figure_of(js.nan()))
         room.put(global, weaving.woven("Infinity"), kinds.figure_of(js.infinite(no)))
 
+        room.put_hidden(global, weaving.woven("globalThis"), kinds.handle_of(global))
         @constants = ["undefined", "NaN", "Infinity"]
         drum (constants) {
             room.marked(global, weaving.woven(group.get(constants, beat)), no, no, no)
         }
         shape = room.created(-1)
+
         function_shape = functions.function_founded(room, shape)
 
         objects.object_founded(room, global, shape, functions)
@@ -146,6 +152,8 @@ Builtins = Box {
         iterations.iterator_founded(room, shape, array_shape, functions, symbols)
         string_steps.string_iterator_founded(room, string_shape, iterations, functions, symbols)
         keepers.collection_founded(room, global, shape, functions, symbols, iterations, array_shape)
+        promises.promise_founded(room, global, shape, functions, symbols, failures, array_shape)
+
         arrays.iterator_keyed(symbols.known_key(room, "iterator"))
 
         out shape
@@ -187,6 +195,12 @@ Builtins = Box {
                     out asks.deferred(err, "collection", keepers.steps)
                 }
                 out kept
+            }
+            (promises.promise_named(name) == yes) {
+                @promised = promises.promise_called(room, callee, receiver, args, constructing, object_boxed(room, first), failures) rescue |err| {
+                    out asks.catcher_deferred(err, promises.desk)
+                }
+                out promised
             }
             (str.starts_with(name, "Function") == yes) {
                 @made = functions.function_called(room, name, callee, receiver, args, function_shape) rescue |err| {
@@ -364,9 +378,16 @@ Builtins = Box {
         out was
     }
 
-    skill resumed(room, got) {
+    skill resumed(room, got, broken) {
         @kind = asks.latest()
         pick {
+            (kind == asking.GUARDED) {
+                @promised = promises.promise_resumed(room, got, broken, failures) rescue |err| {
+                    asks.popped()
+                    out asks.catcher_deferred(err, promises.desk)
+                }
+                out asks.answered(promised)
+            }
             (kind == "span") {
                 @ready = spans.span_resumed(room, got) rescue |err| {
                     out asks.pending_kept(err, spans)
@@ -502,6 +523,8 @@ Builtins = Box {
             dropped_at(kind, "number", figures)
             dropped_at(kind, "collection", keepers)
             dropped_at(kind, "assign", merges)
+
+            dropped_at(kind, asking.GUARDED, promises)
 
             asks.popped()
         }

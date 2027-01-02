@@ -1,0 +1,168 @@
+-- promise — Promise V12 (ECMA-262 §27.2) и работы его очереди. Каждый вызов из JS и каждая
+-- работа — стопка шагов в desk; здесь её крутят: верхний шаг получает ответ, его итог — следующему.
+-- Исключение JS (и TypeError движка) идёт к первому шагу с rescuer, без такого — вызвавшему.
+-- Шаги по делам: capabilities — создание, settling — исполнение, отказ и работы, methods —
+-- конструктор и методы, gathering — all, allSettled, any, race, aggregating — AggregateError; pledges — записи и очередь.
+--
+-- Promises { kinds, weaving, desk, pledges, makers, settling, methods, gathering }
+--     promise_founded(room, global, base, functions, symbols, failures, array_made) — посадить
+--     promise_named(name) -> yes у функций модуля (Promise… и AggregateError)
+--     promise_called(room, callee, receiver, args, constructing, boxed, failures) -> итог или
+--         NeedsCall, Thrown (boxed — ToObject первого аргумента); просьба и брошенное — в desk
+--     promise_resumed(room, got, broken, failures) -> дальше с ответом машины (broken — исключение)
+--     job_called(room, failures) -> итог или NeedsCall: следующая работа очереди
+--     frame_dropped() — снять незаконченный вызов
+-- Внутри: steps_run(room, got, broken, failures) — крутить стопку до ROOT; deed_done — чьё действие;
+--     thrown_value(room, err, failures) -> исключение значением JS; отказ движка — наружу
+
+use core.str
+use core.group
+use matter.datum
+use matter.strand
+use builtins.control.promise.desk
+use builtins.control.promise.pledges
+use builtins.control.promise.capabilities
+use builtins.control.promise.settling
+use builtins.control.promise.methods
+use builtins.control.promise.gathering
+use builtins.control.promise.aggregating
+
+ROOT_STEP = "root"
+
+Promises = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    desk = Desk {},
+    pledges = Pledges {},
+    makers = Capabilities {},
+    settling = Settling {},
+    methods = Methods {},
+    gathering = gathering.Gatherings {}
+
+    skill promise_founded(room, global, base, functions, symbols, failures, array_made) {
+        @shape = room.created(base)
+        @maker = functions.native_planted(room, global, "Promise", "Promise")
+        functions.maker_linked(room, maker, shape)
+        room.marked(maker, weaving.woven("prototype"), no, no, no)
+
+        functions.planted_each(room, maker, "Promise.", ["all", "allSettled", "any", "race", "reject", "resolve", "try", "withResolvers"])
+        functions.planted_each(room, shape, "Promise.prototype.", ["then", "catch", "finally"])
+
+        @species_key = symbols.known_key(room, "species")
+        functions.getter_planted(room, maker, species_key, "Promise[Symbol.species]")
+
+        @tag_key = symbols.known_key(room, "toStringTag")
+        room.put(shape, tag_key, kinds.words_of(weaving.woven("Promise")))
+        room.marked(shape, tag_key, no, no, yes)
+
+        @own_functions = makers.functions
+        own_functions.function_shape = functions.function_shape
+        makers.shape = shape
+        makers.maker = kinds.handle_of(maker)
+
+        makers.species = room.own(symbols.maker, weaving.woven("species"))
+
+        methods.base = base
+        gathering.base = base
+        @aggregates = gathering.aggregates
+        aggregates.array_shape = array_made
+
+        aggregates.shape = failures.shape_of("AggregateError")
+        aggregates.iterator_key = symbols.known_key(room, "iterator")
+
+        gathering.iterator_key = symbols.known_key(room, "iterator")
+        out none
+    }
+
+    skill promise_called(room, callee, receiver, args, constructing, boxed, failures) {
+        @name = room.native_of(callee.handle)
+        @self = kinds.copied(receiver)
+        (((name == "AggregateError") ○○ (name == "Promise")) ○ (constructing == no)) {
+            self = kinds.undefined_of()
+        }
+
+        desk.followed(ROOT_STEP, "", [], [])
+        desk.followed(name, "", [kinds.copied(callee), self, kinds.copied(boxed)], args)
+        out steps_run(room, kinds.undefined_of(), no, failures)
+    }
+
+    skill promise_named(name) {
+        out ((name == "AggregateError") ○○ str.starts_with(name, "Promise"))
+    }
+
+    skill job_called(room, failures) {
+        @job = pledges.job_taken()
+        desk.followed(ROOT_STEP, "", [], [])
+        desk.followed(job.deed, "", job.held, [])
+        out steps_run(room, kinds.undefined_of(), no, failures)
+    }
+
+    skill promise_resumed(room, got, broken, failures) {
+        out steps_run(room, got, broken, failures)
+    }
+
+    skill steps_run(room, got, broken, failures) {
+        @answer = kinds.copied(got)
+        @failing = broken
+        always {
+            @step = desk.step_popped()
+            (step.deed == ROOT_STEP) {
+                (failing == yes) {
+                    out desk.thrown_with(answer)
+                }
+                out answer
+            }
+
+            @deed = step.deed
+            (failing == yes) {
+                deed = step.rescuer
+            }
+            (str.bytes(deed) > 0) {
+                step.deed = deed
+                failing = no
+                answer = deed_done(room, step, answer) rescue |err| {
+                    (err == error.NeedsCall) {
+                        out err
+                    }
+                    failing = yes
+                    thrown_value(room, err, failures)
+                }
+            }
+        }
+    }
+
+    skill thrown_value(room, err, failures) {
+        (err == error.Thrown) {
+            out kinds.copied(desk.thrown_out)
+        }
+        (str.bytes(failures.engine_name(err)) == 0) {
+            desk.frame_dropped()
+            out err
+        }
+        out failures.error_object(room, err, desk.problem)
+    }
+
+    skill deed_done(room, step, got) {
+        pick {
+            (group.contains(capabilities.DEEDS, step.deed) == yes) {
+                out makers.capable_done(room, desk, pledges, step, got)
+            }
+            (group.contains(settling.DEEDS, step.deed) == yes) {
+                out settling.settling_done(room, desk, pledges, makers, step, got)
+            }
+            (group.contains(gathering.DEEDS, step.deed) == yes) {
+                out gathering.gathering_done(room, desk, pledges, makers, step, got)
+            }
+            (group.contains(aggregating.DEEDS, step.deed) == yes) {
+                @aggregates = gathering.aggregates
+                out aggregates.aggregate_done(room, desk, step, got)
+            }
+        }
+        out methods.method_done(room, desk, pledges, makers, step, got)
+    }
+
+    skill frame_dropped() {
+        desk.frame_dropped()
+        out none
+    }
+}

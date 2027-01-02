@@ -1,0 +1,157 @@
+-- settling — внутренние функции Promise V12: пара resolve / reject (ECMA-262 §27.2.1.3), исполнитель
+-- возможности (§27.2.1.5.1) и работы очереди (§27.2.2): реакция и чужой then. Промис с итогом-объектом
+-- сначала читает его then: исключение — отказ, не функция — итог как есть, функция — работа.
+--
+-- Settling { kinds, calls }
+--     settling_done(room, desk, pledges, makers, step, got) -> итог шага из DEEDS; у функций JS
+--         held — [сама функция, this], args — аргументы; makers — capabilities.Capabilities
+-- Внутри: latched(room, latch) -> yes, если пару уже звали (и отметить); resolving_begun(room,
+--     desk, pledges, latch, v) — resolve; then_found(room, pledges, promise, v, then) — что с then;
+--     reaction_begun(room, desk, makers, held), reaction_settled(room, desk, makers, capability, v,
+--     broken) — итог реакции — её возможности; job_done — шаги работ
+-- DEEDS — действия модуля
+
+use core.group
+use matter.datum
+use matter.callability
+use builtins.control.promise.capabilities
+
+DEEDS = ["Promise%executor", "Promise%resolving", "Promise%rejecting", "then_read", "settle_broken", "latch_broken", "reaction", "reaction_kept", "reaction_broken", "thenable"]
+
+Settling = Box {
+    kinds = datum.Values {},
+    calls = Callability {}
+
+    skill latched(room, latch) {
+        @inner = room.slots_of(latch.handle)
+        @used = group.get(inner, 1)
+        room.slots_put(latch.handle, [group.get(inner, 0), kinds.truth_of(yes)])
+        out used.truth
+    }
+
+    skill executor_called(room, desk, makers, callee, args) {
+        @capability = makers.slot_of(room, callee, 0)
+        @resolve = makers.slot_of(room, capability, capabilities.RESOLVE)
+        @reject = makers.slot_of(room, capability, capabilities.REJECT)
+        @free = ((resolve.kind == datum.Kind.UNDEFINED) ○ (reject.kind == datum.Kind.UNDEFINED))
+
+        (free == no) {
+            out desk.refused("Promise: исполнитель уже получил resolve и reject")
+        }
+        room.slots_put(capability.handle, [kinds.undefined_of(), kinds.argument_at(args, 0), kinds.argument_at(args, 1)])
+        out kinds.undefined_of()
+    }
+
+    skill resolving_begun(room, desk, pledges, latch, v) {
+        @promise = kinds.copied(group.get(room.slots_of(latch.handle), 0))
+        (latched(room, latch) == yes) {
+            out kinds.undefined_of()
+        }
+        ((v.kind == datum.Kind.OBJECT) == no) {
+            pledges.settled_as(room, promise, v, no)
+            out kinds.undefined_of()
+        }
+
+        desk.followed("then_read", "settle_broken", [kinds.copied(promise), kinds.copied(v)], [])
+        (v.handle == promise.handle) {
+            out desk.refused("Promise не может ждать сам себя")
+        }
+        out desk.named_asked(v, "then")
+    }
+
+    skill then_found(room, pledges, held, then) {
+        @promise = group.get(held, 0)
+        @v = group.get(held, 1)
+        (calls.is_callable(room, then) == yes) {
+            pledges.job_put("thenable", [kinds.copied(promise), kinds.copied(v), kinds.copied(then)])
+            out kinds.undefined_of()
+        }
+        pledges.settled_as(room, promise, v, no)
+
+        out kinds.undefined_of()
+    }
+
+    skill reaction_begun(room, desk, makers, held) {
+        @capability = group.get(held, 0)
+        @handler = group.get(held, 1)
+        @v = group.get(held, 2)
+        @broken = group.get(held, 3)
+
+        (calls.is_callable(room, handler) == no) {
+            out reaction_settled(room, desk, makers, capability, v, broken.truth)
+        }
+        desk.followed("reaction_kept", "reaction_broken", [kinds.copied(capability)], [])
+        out desk.call_asked(handler, kinds.undefined_of(), [kinds.copied(v)])
+    }
+
+    skill reaction_settled(room, desk, makers, capability, v, broken) {
+        (capability.kind == datum.Kind.UNDEFINED) {
+            out kinds.undefined_of()
+        }
+        @place = capabilities.RESOLVE
+        (broken == yes) {
+            place = capabilities.REJECT
+        }
+        out makers.called_through(room, desk, capability, place, v)
+    }
+
+    skill settling_done(room, desk, pledges, makers, step, got) {
+        @deed = step.deed
+        @held = step.held
+        @subject = group.get(held, 0)
+        pick {
+            (deed == "Promise%executor") {
+                out executor_called(room, desk, makers, subject, step.args)
+            }
+            (deed == "Promise%resolving") {
+                out resolving_begun(room, desk, pledges, makers.slot_of(room, subject, 0), kinds.argument_at(step.args, 0))
+            }
+            (deed == "Promise%rejecting") {
+                out latch_settled(room, pledges, makers.slot_of(room, subject, 0), kinds.argument_at(step.args, 0))
+            }
+            (deed == "then_read") {
+                out then_found(room, pledges, held, got)
+            }
+
+            (deed == "settle_broken") {
+                pledges.settled_as(room, subject, got, yes)
+                out kinds.undefined_of()
+            }
+        }
+
+        out job_done(room, desk, pledges, makers, step, got)
+    }
+
+    skill latch_settled(room, pledges, latch, v) {
+        @promise = kinds.copied(group.get(room.slots_of(latch.handle), 0))
+        (latched(room, latch) == no) {
+            pledges.settled_as(room, promise, v, yes)
+        }
+        out kinds.undefined_of()
+    }
+
+    skill job_done(room, desk, pledges, makers, step, got) {
+        @deed = step.deed
+        @held = step.held
+        @subject = group.get(held, 0)
+        pick {
+            (deed == "reaction") {
+                out reaction_begun(room, desk, makers, held)
+            }
+            (deed == "reaction_kept") {
+                out reaction_settled(room, desk, makers, subject, got, no)
+            }
+            (deed == "reaction_broken") {
+                out reaction_settled(room, desk, makers, subject, got, yes)
+            }
+            (deed == "latch_broken") {
+                latch_settled(room, pledges, makers.slot_of(room, group.get(held, 1), 0), got)
+                out kinds.copied(subject)
+            }
+        }
+
+        @pair = makers.pair_made(room, subject)
+        desk.followed("handed_over", "latch_broken", [kinds.copied(subject), kinds.copied(group.get(pair, 1))], [])
+        out desk.call_asked(group.get(held, 2), group.get(held, 1), pair)
+    }
+}
