@@ -10,8 +10,8 @@ compiler := saltic + "/bootstrap/saltic"
 default:
     just --list
 
-# Проверки пакетов (registry/**/checks/*.saltic с program()): собрать родным
-# x86-64 и прогнать каждую — программа workbench/check/checks.saltic. Сначала — лимиты
+# Проверки пакетов: собрать родным x86-64 каждую программу реестра (registry/**/*.saltic с
+# program()) и прогнать те, что в checks/, — программа workbench/check/checks.saltic. Сначала — лимиты
 # канона (стены файла и навыка, шапка, скобки, немота) инструментом языка с храповиком —
 # known/laws.txt корня и пакетов-проектов (решения автора 25.12.2026 и 01.01.2027, ZEP-349)
 checks:

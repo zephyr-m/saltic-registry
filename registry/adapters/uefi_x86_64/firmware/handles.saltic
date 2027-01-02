@@ -1,0 +1,104 @@
+-- handles — устройства и тома в прошивке UEFI: найти по протоколу, подключить
+-- к ним драйверы, взять адрес протокола. Только x86_64-uefi. Перенесено из
+-- files (ZEP-504): поиск нужен и тем, кто ниже файлов, — usb, camera, pointer.
+--
+-- Протокол задаёт GUID — 16 байт группой; BLOCK_IO_GUID — диски и разделы.
+-- write_guid(base, bytes) -> адрес GUID в scratch
+-- handles_with(base, kind, guid) -> [handle]; при неудаче []; kind — BY_PROTOCOL
+--     или ALL_HANDLES (guid тогда не читается)
+-- connect_all(base) -> число handle, к которым подключены драйверы
+-- protocol_of(base, handle, guid) -> адрес протокола; NoProtocol
+-- protocols_of(base, handle) -> [адрес GUID] всех протоколов; NoProtocol
+
+use core.group
+use registry.adapters.uefi_x86_64.firmware
+use registry.adapters.uefi_x86_64.firmware.uefi
+
+BOOT_CONNECT_CONTROLLER = 264
+BOOT_HANDLE_PROTOCOL = 152
+BOOT_PROTOCOLS_PER_HANDLE = 304
+BOOT_LOCATE_HANDLE_BUFFER = 312
+ALL_HANDLES = 0
+BY_PROTOCOL = 2
+BLOCK_IO_GUID = [33, 91, 78, 150, 89, 100, 210, 17, 142, 57, 0, 160, 201, 105, 114, 59]
+SCRATCH_GUID = 0
+SCRATCH_COUNT = 16
+SCRATCH_POINTER = 24
+
+Handles = Box {
+    uefi_ops = Uefi {},
+    firmware_ops = Firmware {}
+
+    skill write_guid(base, bytes) {
+        @at = firmware_ops.fw_scratch(base, SCRATCH_GUID)
+        drum (16) {
+            firmware_ops.write8(at, base, beat, group.get(bytes, beat))
+        }
+        out at
+    }
+
+    skill handles_with(base, kind, guid) {
+        @services = uefi_ops.boot_services(base)
+        @count_at = firmware_ops.fw_scratch(base, SCRATCH_COUNT)
+        @buffer_at = firmware_ops.fw_scratch(base, SCRATCH_POINTER)
+
+        @key = firmware_ops.number(0)
+        (kind == BY_PROTOCOL) {
+            key = write_guid(base, guid)
+        }
+
+        @located = firmware_ops.fw_call(base, firmware_ops.pointer(services, base, BOOT_LOCATE_HANDLE_BUFFER), [firmware_ops.number(kind), key, firmware_ops.number(0), count_at, buffer_at])
+        (located.failed == yes) {
+            out []
+        }
+
+        @handles = firmware_ops.pointer(buffer_at, base, 0)
+        @found = []
+        drum (firmware_ops.read16(count_at, base, 0)) {
+            found = group.add(found, firmware_ops.pointer(handles, base, beat * 8))
+        }
+
+        out found
+    }
+
+    skill connect_all(base) {
+        @services = uefi_ops.boot_services(base)
+        @everything = handles_with(base, ALL_HANDLES, [])
+        drum (everything) {
+            @entry = group.get(everything, beat)
+            firmware_ops.fw_call(base, firmware_ops.pointer(services, base, BOOT_CONNECT_CONTROLLER), [entry, firmware_ops.number(0), firmware_ops.number(0), firmware_ops.number(1)])
+        }
+        out group.count(everything)
+    }
+
+    skill protocol_of(base, handle, guid) {
+        @services = uefi_ops.boot_services(base)
+        @protocol_at = firmware_ops.fw_scratch(base, SCRATCH_POINTER)
+
+        @got = firmware_ops.fw_call(base, firmware_ops.pointer(services, base, BOOT_HANDLE_PROTOCOL), [handle, write_guid(base, guid), protocol_at])
+        (got.failed == yes) {
+            out error.NoProtocol
+        }
+
+        out firmware_ops.pointer(protocol_at, base, 0)
+    }
+
+    skill protocols_of(base, handle) {
+        @services = uefi_ops.boot_services(base)
+        @list_at = firmware_ops.fw_scratch(base, SCRATCH_POINTER)
+        @count_at = firmware_ops.fw_scratch(base, SCRATCH_COUNT)
+
+        @asked = firmware_ops.fw_call(base, firmware_ops.pointer(services, base, BOOT_PROTOCOLS_PER_HANDLE), [handle, list_at, count_at])
+        (asked.failed == yes) {
+            out error.NoProtocol
+        }
+
+        @list = firmware_ops.pointer(list_at, base, 0)
+        @guids = []
+        drum (firmware_ops.read16(count_at, base, 0)) {
+            guids = group.add(guids, firmware_ops.pointer(list, base, beat * 8))
+        }
+
+        out guids
+    }
+}
