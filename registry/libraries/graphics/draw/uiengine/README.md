@@ -264,12 +264,11 @@ window.pad_lost()                                       — отключился
 
 ## Рабочий стол программы
 
-Жители для SalticIDE и похожих программ (uiengine 75, ZEP-499): программа даёт данные, раскладку
-держат они. Шапка — `window-head` (`icon-button`, `word-button`, `search-box`), полоса внизу —
-`mode-bar` (`mode`, `mode-active`), страница — `window-page`, части в ряд — `row-deck`. Сборка —
-`log-panel`; правки — `scroll-list`, `code-column`; дерево — `marked-row`; мастер — `step-head`,
-`card-row`, `choice-card`, `labeled-row`, `typed-field`, `listing`; редактор — `greeting`,
-`code-gloss`. Проверка — `checks/residents/desk.saltic`.
+Программа вроде SalticIDE собирается из готовых жителей (uiengine 75, ZEP-499), своих ей не нужно.
+Страница — `nodus-deck` (`top` — шапка). Шапка и полоса внизу — один `mode-bar` (`height`, `gap`).
+Список, журнал и правки — `side-list`: `grow` — во всю ширину, `id` со `scroll` — прокрутка. Колонка
+кода — `editor`: `grow` — доля ширины (обязателен), `id` со `slide` — сдвиг вбок. Отметка строки
+дерева — `mark` у `lab-…-row`. Проверка — `checks/residents/desk.saltic`.
 
 ## Кэш растра (draw/rasters)
 
