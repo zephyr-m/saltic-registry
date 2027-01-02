@@ -14,13 +14,12 @@ use core.str
 use core.num
 use core.group
 use registry.adapters.uefi_x86_64.firmware
-use registry.adapters.uefi_x86_64.files
-use registry.adapters.uefi_x86_64.firmware.uefi
+use registry.adapters.uefi_x86_64.firmware.handles
+use registry.adapters.uefi_x86_64.firmware.wide
 use craft.text.parse
 
 USB_IO_GUID = [214, 104, 47, 43, 210, 12, 207, 68, 142, 139, 187, 162, 11, 27, 91, 117]
 USB2_HC_GUID = [38, 82, 116, 62, 24, 152, 182, 69, 162, 172, 215, 205, 14, 139, 162, 188]
-PROTOCOLS_PER_HANDLE = 304
 USB_ISOCHRONOUS = 32
 USB_DEVICE_DESCRIPTOR = 48
 USB_INTERFACE_DESCRIPTOR = 64
@@ -34,8 +33,8 @@ VIDEO_CLASS = 14
 NAME_LIMIT = 64
 
 Usb = Box {
-    files_ops = Files {},
-    uefi_ops = Uefi {},
+    handles_ops = Handles {},
+    wide_ops = Wide {},
     firmware_ops = Firmware {}
 
     skill usb_class_name(code, subclass) {
@@ -90,7 +89,7 @@ Usb = Box {
             out ""
         }
 
-        out files_ops.read_wide(base, firmware_ops.pointer(at, base, 0), 0, NAME_LIMIT)
+        out wide_ops.read_wide(base, firmware_ops.pointer(at, base, 0), 0, NAME_LIMIT)
     }
 
     skill isochronous_answer(base, usb_io) {
@@ -109,7 +108,7 @@ Usb = Box {
     }
 
     skill interface_line(base, index, handle) {
-        @usb_io = files_ops.protocol_of(base, handle, USB_IO_GUID) rescue |err| {
+        @usb_io = handles_ops.protocol_of(base, handle, USB_IO_GUID) rescue |err| {
             out "  {index}: нет UsbIo ({err})"
         }
 
@@ -142,15 +141,15 @@ Usb = Box {
     }
 
     skill report(base) {
-        @connected = files_ops.connect_all(base)
+        @connected = handles_ops.connect_all(base)
 
-        @handles = files_ops.handles_with(base, files.BY_PROTOCOL, USB_IO_GUID)
-        @total = group.count(handles)
-        @controllers = group.count(files_ops.handles_with(base, files.BY_PROTOCOL, USB2_HC_GUID))
+        @interfaces = handles_ops.handles_with(base, handles.BY_PROTOCOL, USB_IO_GUID)
+        @total = group.count(interfaces)
+        @controllers = group.count(handles_ops.handles_with(base, handles.BY_PROTOCOL, USB2_HC_GUID))
 
         @lines = ["подключил драйверы к {connected} устройствам", "контроллеров USB у прошивки: {controllers}", "интерфейсов USB: {total}"]
-        drum (handles) {
-            lines = group.add(lines, interface_line(base, beat, group.get(handles, beat)))
+        drum (interfaces) {
+            lines = group.add(lines, interface_line(base, beat, group.get(interfaces, beat)))
         }
         out str.join(lines, "\n")
     }
@@ -174,9 +173,9 @@ Usb = Box {
 
     skill protocols(base, words) {
         @parse_ops = Parse {}
-        files_ops.connect_all(base)
+        handles_ops.connect_all(base)
 
-        @disks = files_ops.handles_with(base, files.BY_PROTOCOL, files.BLOCK_IO_GUID)
+        @disks = handles_ops.handles_with(base, handles.BY_PROTOCOL, handles.BLOCK_IO_GUID)
         @index = 0
         (group.count(words) > 1) {
             @asked_index = parse_ops.parse_hex(group.get(words, 1))
@@ -186,19 +185,13 @@ Usb = Box {
             out "нет диска {index}"
         }
 
-        @services = uefi_ops.boot_services(base)
-        @list_at = firmware_ops.fw_scratch(base, SCRATCH_STRING)
-        @count_at = firmware_ops.fw_scratch(base, SCRATCH_STATUS)
-
-        @asked = firmware_ops.fw_call(base, firmware_ops.pointer(services, base, PROTOCOLS_PER_HANDLE), [group.get(disks, index), list_at, count_at])
-        (asked.failed == yes) {
-            out "прошивка не отдала протоколы"
+        @guids = handles_ops.protocols_of(base, group.get(disks, index)) rescue |err| {
+            out "прошивка не отдала протоколы ({err})"
         }
 
-        @list = firmware_ops.pointer(list_at, base, 0)
         @lines = ["протоколы диска {index}:"]
-        drum (firmware_ops.read16(count_at, base, 0)) {
-            lines = group.add(lines, str.concat("  ", guid_text(base, firmware_ops.pointer(list, base, beat * 8))))
+        drum (guids) {
+            lines = group.add(lines, str.concat("  ", guid_text(base, group.get(guids, beat))))
         }
 
         out str.join(lines, "\n")
