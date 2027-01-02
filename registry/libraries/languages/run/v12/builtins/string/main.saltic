@@ -4,25 +4,23 @@
 -- коды — string_methods), String.raw (ребёнок
 -- raw_string, кадр «raw» / «raw_sub»), valueOf и toString. Предварительный проход (coerce_step): у
 -- каждой родной строковой функции описание spec — по знаку на this и на каждый аргумент:
--- s — к строке, n — к числу, r — к строке, но регулярка — TypeError (IsRegExp
--- по [[Class]], без @@match), «-» — не трогать, «+» в конце — как предыдущий
+-- s — к строке, n — к числу, «-» — не трогать, «+» в конце — как предыдущий
 -- для остальных; объект превращает машина (протокол «позови и верни»,
 -- просьба "string" или "number"), потом метод работает с простыми
--- значениями (string_run; методы — string_methods). Кадр — StringFrame.
+-- значениями (string_run; методы — string_methods; match, search, replace, split, includes, startsWith, endsWith — delegating). Кадр — StringFrame.
 --
 -- StringFrame { name, receiver, args, spec, position, constructing, phase, at,
---     found, source, total } — replace с функцией: "call" — ждём её ответ, "text" — его
---     строку; где нашли, что нашли, в какой строке; у String.raw — "raw", total кусков
+--     source, total } — у String.raw: phase — "raw" или "raw_sub", at — номер куска, source —
+--     собранное, total — кусков
 -- Strings { kinds, weaving, js, problem, frames, kind_out, callee_out,
---     receiver_out, args_out, value_out, methods, raws, array_shape }
+--     receiver_out, args_out, value_out, methods, raws }
 --     string_called(room, name, receiver, args, constructing, shape) ->
 --         NeedsCall или итог; TypeError (shape — String.prototype)
 --     string_resumed(room, got, shape) — дальше; frame_dropped()
 --     string_wrapped(room, v, shape) -> номер обёртки строки v
---     string_founded(room, global, shape, functions, array_made) -> String.prototype
+--     string_founded(room, global, shape, functions) -> String.prototype
 -- Внутри: spec_of(name); need_at(spec, p) -> знак позиции p (-1 — this);
---     coerce_step(room, shape); string_run(room, shape); swap_asked(frame, swap) — позвать
---     замену replace, replace_done(got) — её ответ; raw_run(room) — шаг String.raw
+--     coerce_step(room, shape); string_run(room, shape); raw_run(room) — шаг String.raw
 
 use core.str
 use core.group
@@ -43,7 +41,6 @@ StringFrame = Box {
     constructing = no,
     phase = "",
     at = 0,
-    found = Strand {},
     source = Strand {},
     total = 0
 }
@@ -60,10 +57,9 @@ Strings = Box {
     args_out = [],
     value_out = datum.Value {},
     methods = string_methods.StringMethods {},
-    raws = raw_string.RawString {},
-    array_shape = -1
+    raws = raw_string.RawString {}
 
-    skill string_founded(room, global, shape, functions, array_made) {
+    skill string_founded(room, global, shape, functions) {
         @made = room.created(shape)
         room.class_set(made, "String")
         room.slots_put(made, [kinds.words_of(weaving.woven(""))])
@@ -76,7 +72,6 @@ Strings = Box {
         functions.maker_linked(room, maker, made)
         functions.planted_each(room, maker, "String.", ["fromCharCode", "fromCodePoint", "raw"])
 
-        array_shape = array_made
         functions.planted_each(room, made, "String.prototype.", METHODS)
         out made
     }
@@ -135,9 +130,6 @@ Strings = Box {
         drum (args) {
             kept = group.add(kept, kinds.copied(group.get(args, beat)))
         }
-        (name == "String.prototype.split") {
-            kept = [kinds.argument_at(args, 1), kinds.argument_at(args, 0)]
-        }
         frames = group.add(frames, StringFrame {
             name = name,
             receiver = kinds.copied(receiver),
@@ -169,20 +161,7 @@ Strings = Box {
                 problem = "метод строки у undefined или null"
                 out error.TypeError
             }
-            @passed = ((need == "?") ○ (v.kind == datum.Kind.OBJECT))
-            (passed == yes) {
-                passed = ((room.callable_of(v.handle) == -1) == no)
-            }
-
-            @pattern = ((need == "r") ○ (v.kind == datum.Kind.OBJECT))
-            (pattern == yes) {
-                (room.class_of(v.handle) == "RegExp") {
-                    frame_dropped()
-                    problem = "{frame.name}: искомое — регулярка"
-                    out error.TypeError
-                }
-            }
-            ((((v.kind == datum.Kind.OBJECT) ○ ((need == "-") == no)) ○ (passed == no)) == yes) {
+            ((v.kind == datum.Kind.OBJECT) ○ ((need == "-") == no)) {
                 kind_out = "string"
                 (need == "n") {
                     kind_out = "number"
@@ -201,19 +180,6 @@ Strings = Box {
             raws.raw_taken(frame, got)
             out raw_run(room)
         }
-        (frame.phase == "call") {
-            (got.kind == datum.Kind.OBJECT) {
-                frame.phase = "text"
-                kind_out = "string"
-                value_out = kinds.copied(got)
-                out error.NeedsCall
-            }
-            out replace_done(got)
-        }
-        (frame.phase == "text") {
-            out replace_done(got)
-        }
-
         @p = frame.position
         pick {
             (p == -1) {
@@ -223,6 +189,7 @@ Strings = Box {
                 frame.args = group.replaced(frame.args, p, kinds.copied(got))
             }
         }
+
         frame.position = p + 1
         out coerce_step(room, shape)
     }
@@ -237,13 +204,6 @@ Strings = Box {
             frame_dropped()
             problem = "String.raw: шаблон или его raw — не объект"
             out error.TypeError
-        }
-        (name == "String.prototype.replace") {
-            @swap = kinds.argument_at(frame.args, 1)
-            @callable = ((swap.kind == datum.Kind.OBJECT) ○ ((room.callable_of(swap.handle) == -1) == no))
-            (callable == yes) {
-                out swap_asked(frame, swap)
-            }
         }
 
         @receiver = kinds.copied(frame.receiver)
@@ -265,33 +225,11 @@ Strings = Box {
             }
             out text
         }
-        @made = methods.simple_run(room, name, receiver, args, array_shape) rescue |err| {
+        @made = methods.simple_run(room, name, receiver, args) rescue |err| {
             problem = methods.problem
             out err
         }
         out made
-    }
-
-    skill swap_asked(frame, swap) {
-        @s = kinds.as_words(frame.receiver)
-        @pattern = kinds.as_words(kinds.argument_at(frame.args, 0))
-        @at = weaving.sought(s, pattern, 0)
-        (at < 0) {
-            frame_dropped()
-            out kinds.words_of(s)
-        }
-
-        frame.phase = "call"
-        frame.at = at
-        frame.found = pattern
-        frame.source = s
-
-        kind_out = "call"
-        callee_out = kinds.copied(swap)
-
-        receiver_out = kinds.undefined_of()
-        args_out = [kinds.words_of(pattern), kinds.figure_of(js.small(at)), kinds.words_of(s)]
-        out error.NeedsCall
     }
 
     skill raw_run(room) {
@@ -302,17 +240,6 @@ Strings = Box {
         }
         frame_dropped()
         out made
-    }
-
-    skill replace_done(got) {
-        @frame = group.get(frames, group.count(frames) - 1)
-        @s = frame.source
-        @front = weaving.sliced(s, 0, frame.at)
-
-        @back = weaving.sliced(s, frame.at + weaving.extent(frame.found), weaving.extent(s))
-        @made = weaving.concatenated(weaving.concatenated(front, kinds.as_words(got)), back)
-        frame_dropped()
-        out kinds.words_of(made)
     }
 
     skill frame_dropped() {

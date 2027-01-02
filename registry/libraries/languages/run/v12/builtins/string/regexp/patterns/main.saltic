@@ -1,5 +1,5 @@
 -- patterns — разбор и компиляция образца регулярного выражения V12 в один проход
--- (ES5.1 §15.10.1 с Annex B ES2015 B.1.4, режим без /u), как libregexp QuickJS:
+-- (ES5.1 §15.10.1 с Annex B ES2015 B.1.4, с флагом u — без Annex B, по кодовым точкам), как libregexp QuickJS:
 -- рекурсивный спуск по грамматике сразу пишет команды instructions; переходы
 -- относительные, куски склеиваются как есть. Annex B: ] { } — буквы, «{» без
 -- правильного квантификатора — буква, просмотр вперёд можно повторять. Ошибки —
@@ -7,11 +7,11 @@
 -- без атома (*a, a**, ^*, {1}), {n,m} с n > m, «\» в конце, [z-a], (?x.
 -- Число групп считается до разбора (для \N — ссылка или восьмеричная).
 --
--- Patterns { units, at, ignore_case, total, seen, loops, classes, problem, sets,
---     escaping, bracketing, repeats } — образец и место в нём, флаг, групп всего и уже
---     открыто, повторы и классы программы, причина ошибки; charsets, escapes, brackets,
+-- Patterns { units, at, ignore_case, unicode, total, seen, loops, classes, problem, sets, points,
+--     escaping, bracketing, repeats } — образец и место в нём, флаги, групп всего и уже
+--     открыто, повторы и классы программы, причина ошибки; charsets, surrogates, escapes, brackets,
 --     quantifying
---     pattern_compiled(units, ignore_case, multiline) -> instructions.RegexProgram;
+--     pattern_compiled(units, flags) -> instructions.RegexProgram;
 --         SyntaxError
 -- Внутри: captures_counted() -> число «(» без «?» вне классов и экранов;
 --     pattern_unit(i) -> код или -1; step_of(op, a, b) -> RegexStep; char_code(u)
@@ -21,6 +21,7 @@
 --     count, q) -> команды повтора
 
 use core.group
+use matter.strand.surrogates
 use builtins.string.regexp.instructions
 use builtins.string.regexp.charsets
 use builtins.string.regexp.patterns.escapes
@@ -31,12 +32,14 @@ Patterns = Box {
     units = [],
     at = 0,
     ignore_case = no,
+    unicode = no,
     total = 0,
     seen = 0,
     loops = [],
     classes = [],
     problem = "",
     sets = Charsets {},
+    points = Surrogates {},
     escaping = Escapes {},
     bracketing = Brackets {},
     repeats = Quantifying {}
@@ -125,6 +128,11 @@ Patterns = Box {
         }
         (repeat == yes) {
             problem = "повтор без атома"
+            out error.SyntaxError
+        }
+
+        ((unicode == yes) ○ (group.contains([93, 123, 125], c) == yes)) {
+            problem = "с флагом u скобка без пары"
             out error.SyntaxError
         }
 
@@ -248,6 +256,7 @@ Patterns = Box {
         }
 
         @first = seen + 1
+        @look = ((c == 40) ○ ((next == 63) ○ ((pattern_unit(at + 2) == 58) == no)))
         @code = atom_code()
 
         @q = repeats.quantifier_read(units, at)
@@ -256,6 +265,10 @@ Patterns = Box {
             out code
         }
 
+        ((look == yes) ○ (unicode == yes)) {
+            problem = "с флагом u повтор просмотра вперёд"
+            out error.SyntaxError
+        }
         out quantified_code(code, first, seen + 1 - first, q)
     }
 
@@ -295,10 +308,19 @@ Patterns = Box {
         out code
     }
 
-    skill pattern_compiled(source, folding, lines) {
+    skill pattern_compiled(source, letters) {
+        ignore_case = letters.ignore_case
+        unicode = letters.unicode
         units = source
+        (unicode == yes) {
+            units = points.code_points_of(source)
+        }
+
         at = 0
-        ignore_case = folding
+
+        escaping.strict = unicode
+        @bracket_escapes = bracketing.escaping
+        bracket_escapes.strict = unicode
         seen = 0
 
         loops = []
@@ -338,8 +360,7 @@ Patterns = Box {
             classes = classes,
             loops = loops,
             groups = total,
-            ignore_case = folding,
-            multiline = lines
+            flags = letters
         }
     }
 }

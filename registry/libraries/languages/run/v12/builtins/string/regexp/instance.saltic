@@ -1,44 +1,41 @@
--- instance — объект RegExp V12 (ES5.1 §15.10.4–15.10.6, ребёнок regexp): флаги g i m
--- (чужой или повтор — SyntaxError), source (пусто — «(?:)», «/» вне класса и концы
--- строк — экраном, чтобы /source/ читалось обратно), lastIndex (пишется; числом его
--- делает telling до вызова); source и флаги показывают геттеры telling;
--- [[Class]] RegExp, во внутреннем слоте — образец и флаги. Программа сопоставления —
--- patterns, один раз на образец и флаги (кэш). exec по RegExpBuiltinExec: lastIndex
--- читается и пишется только у global (как с ES2015; ES5 обнулял его всегда).
+-- instance — объект RegExp V12 (ECMA-262 §22.2.3, §22.2.7): флаги g i m u y (чужой или повтор — SyntaxError), lastIndex; [[Class]] RegExp, во внутреннем слоте — образец и флаги. Программа сопоставления — patterns,
+-- один раз на образец и флаги (кэш). exec — по журналу: lastIndex читается всегда, а пишется и значит
+-- что-то только у global и sticky.
 --
--- Instance { kinds, weaving, js, problem, cache, compiler, matching }
+-- Instance { kinds, weaving, js, like, calls, problem, cache, compiler, matching }
 --     regexp_of(room, v) -> yes, если v — объект RegExp
---     regexp_checked(source, flags) -> [g, i, m]; образец разобран (и в кэше); SyntaxError —
---         проверка литерала при компиляции (ранняя ошибка, ES5 §16)
---     regexp_made(room, source, flags, shape) -> номер нового RegExp (Strand образца
---         и флагов); SyntaxError
---     regexp_executed(room, h, s) -> захваты (начало и конец каждой группы, -1 — нет) или []
---     captured(room, caps, s, shape) -> номер массива-итога exec (index, input)
---     source_text(source) -> Strand для показа; slot_words(room, h, place) -> Strand: 0 — образец, 1 — флаги; global_of(room, h) -> yes / no
---     last_index_put(room, h, n) — lastIndex = n
--- Внутри: flags_read(flags) -> [g, i, m];
---     program_of(room, h); last_index_of(room, h) -> целое ToInteger
--- LINE_ESCAPES — конец строки → его экран в source
+--     regexp_checked(source, flags) — образец разобран (и в кэше); SyntaxError — проверка литерала при
+--         компиляции (ранняя ошибка)
+--     regexp_filled(room, h, source, flags) — образец и флаги в слоты объекта h (Strand); SyntaxError
+--     regexp_made(room, source, flags, shape) -> номер нового RegExp; SyntaxError
+--     executed(room, log, r, s, shape) -> RegExpExec: массив-итог или null — через exec самого объекта
+--     built_exec(room, log, o, s, shape) -> RegExpBuiltinExec: то же, родной; TypeError — o не RegExp
+--     last_index_put(room, log, o, n) — lastIndex = n; только чтение — TypeError
+--     slot_words(room, h, place) -> Strand: 0 — образец, 1 — флаги
+-- Внутри: flags_read(flags) -> instructions.RegexFlags; program_of(room, h); matched_from(room, log, o, s, place,
+--     shape) -> итог с места place; captured(room, caps, s, shape) -> массив-итог (index, input)
+-- LETTERS — буквы флагов
 
 use core.str
 use core.group
 use matter.datum
 use matter.strand
 use matter.numeric
+use matter.callability
+use builtins.array.arraylike
+use builtins.string.regexp.instructions
 use builtins.string.regexp.patterns
 use builtins.string.regexp.matchers
 
-LINE_ESCAPES = [
-    [10, "n"],
-    [13, "r"],
-    [8232, "u2028"],
-    [8233, "u2029"]
-]
+EXEC = "RegExp.prototype.exec"
+LETTERS = ["g", "i", "m", "u", "y"]
 
 Instance = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
     js = numeric.Numbers {},
+    like = ArrayLike {},
+    calls = Callability {},
     problem = "",
     cache = [],
     compiler = Patterns {},
@@ -53,95 +50,36 @@ Instance = Box {
     }
 
     skill flags_read(flags) {
-        @found = [no, no, no]
-        @letters = [103, 105, 109]
-        drum (weaving.extent(flags)) {
-            @unit = weaving.unit_at(flags, beat)
-            @place = -1
-            drum (3) {
-                (group.get(letters, beat) == unit) {
-                    place = beat
-                }
-            }
-
-            @repeated = no
-            (place >= 0) {
-                repeated = group.get(found, place)
-            }
-            (((place < 0) ○○ (repeated == yes)) == yes) {
-                @written = weaving.unwoven(flags)
-                problem = "RegExp: неверные флаги «{written}»"
-                out error.SyntaxError
-            }
-            found = group.replaced(found, place, yes)
-        }
-        out found
-    }
-
-    skill source_text(source) {
-        @size = weaving.extent(source)
-        (size == 0) {
-            out weaving.woven("(?:)")
+        @written = weaving.unwoven(flags)
+        @found = []
+        drum (LETTERS) {
+            @letter = group.get(LETTERS, beat)
+            found = group.add(found, (str.find(written, letter, 0) >= 0))
         }
 
-        @units = []
-        @inside_class = no
-        @escaped = no
-        drum (size) {
-            @unit = weaving.unit_at(source, beat)
-            @line = ""
-            drum (LINE_ESCAPES) {
-                @row = group.get(LINE_ESCAPES, beat)
-                (group.get(row, 0) == unit) {
-                    line = group.get(row, 1)
-                }
-            }
-            pick {
-                ((line == "") == no) {
-                    @escape_text = "\\{line}"
-                    (escaped == yes) {
-                        escape_text = line
-                    }
-
-                    @escape_strand = weaving.woven(escape_text)
-                    @escape_units = escape_strand.units
-                    units = group.concat(units, escape_units)
-                    escaped = no
-                }
-                (escaped == yes) {
-                    units = group.add(units, unit)
-                    escaped = no
-                }
-                {
-                    @slash = ((unit == 47) ○ (inside_class == no))
-                    (slash == yes) {
-                        units = group.add(units, 92)
-                    }
-
-                    units = group.add(units, unit)
-                    (unit == 92) {
-                        escaped = yes
-                    }
-                    (unit == 91) {
-                        inside_class = yes
-                    }
-                    (unit == 93) {
-                        inside_class = no
-                    }
-                }
+        @known = 0
+        drum (found) {
+            (group.get(found, beat) == yes) {
+                known = known + 1
             }
         }
-
-        out Strand {
-            units = units
+        (known == weaving.extent(flags)) {
+            out instructions.RegexFlags {
+                global = group.get(found, 0),
+                ignore_case = group.get(found, 1),
+                multiline = group.get(found, 2),
+                unicode = group.get(found, 3),
+                sticky = group.get(found, 4)
+            }
         }
+        problem = "RegExp: неверные флаги «{written}»"
+
+        out error.SyntaxError
     }
 
     skill regexp_checked(source, flags) {
-        @found = flags_read(flags)
-        @ignore_case = group.get(found, 1)
-        @multiline = group.get(found, 2)
-        @compiled = compiler.pattern_compiled(source.units, ignore_case, multiline) rescue |err| {
+        @letters = flags_read(flags)
+        @compiled = compiler.pattern_compiled(source.units, letters) rescue |err| {
             problem = compiler.problem
             out err
         }
@@ -151,18 +89,29 @@ Instance = Box {
         @key = "{source_key}/{flags_key}"
         cache = group.add(cache, [key, compiled])
 
-        out found
+        out none
+    }
+
+    skill regexp_filled(room, h, source, flags) {
+        regexp_checked(source, flags)
+        @ready = (room.class_of(h) == "RegExp")
+        room.class_set(h, "RegExp")
+        room.slots_put(h, [kinds.words_of(source), kinds.words_of(flags)])
+
+        (ready == yes) {
+            out none
+        }
+
+        @last_key = weaving.woven("lastIndex")
+        room.put(h, last_key, kinds.figure_of(js.small(0)))
+        room.marked(h, last_key, no, yes, no)
+        out none
     }
 
     skill regexp_made(room, source, flags, shape) {
         regexp_checked(source, flags)
         @made = room.created(shape)
-        room.class_set(made, "RegExp")
-        room.slots_put(made, [kinds.words_of(source), kinds.words_of(flags)])
-
-        @last_key = weaving.woven("lastIndex")
-        room.put(made, last_key, kinds.figure_of(js.small(0)))
-        room.marked(made, last_key, no, yes, no)
+        regexp_filled(room, made, source, flags)
         out made
     }
 
@@ -181,57 +130,86 @@ Instance = Box {
                 out group.get(row, 1)
             }
         }
-        @found = flags_read(flags.words)
+        @source_words = source.words
+        @compiled = compiler.pattern_compiled(source_words.units, flags_read(flags.words))
 
-        @source_units = source.words.units
-        @compiled = compiler.pattern_compiled(source_units, group.get(found, 1), group.get(found, 2))
         cache = group.add(cache, [key, compiled])
         out compiled
     }
 
-    skill global_of(room, h) {
-        @slots = room.slots_of(h)
-        @flags = group.get(slots, 1)
-        @found = flags_read(flags.words)
-        out group.get(found, 0)
-    }
-
-    skill last_index_of(room, h) {
-        @kept = room.looked(h, weaving.woven("lastIndex"))
-        @n = kinds.as_number(kept)
-        out js.integral(n)
-    }
-
-    skill last_index_put(room, h, n) {
-        room.put(h, weaving.woven("lastIndex"), kinds.figure_of(js.small(n)))
+    skill last_index_put(room, log, o, n) {
+        @members = log.members
+        members.member_set(room, o, weaving.woven("lastIndex"), kinds.figure_of(js.small(n)), yes) rescue |err| {
+            log.problem = members.problem
+            out err
+        }
         out none
     }
 
-    skill regexp_executed(room, h, s) {
-        @compiled = program_of(room, h)
-        @global = global_of(room, h)
-        @from = 0
-        (global == yes) {
-            from = last_index_of(room, h)
+    skill executed(room, log, r, s, shape) {
+        @method = log.gotten(room, r, weaving.woven("exec"))
+        @asking = calls.is_callable(room, method)
+        (asking == yes) {
+            asking = ((room.native_of(method.handle) == EXEC) == no)
+        }
+        (asking == no) {
+            out built_exec(room, log, r, s, shape)
         }
 
-        @size = weaving.extent(s)
-        (((from < 0) ○○ (from > size)) == yes) {
-            last_index_put(room, h, 0)
-            out []
+        @found = log.consulted(method, r, [kinds.words_of(s)])
+        ((found.kind == datum.Kind.OBJECT) ○○ (found.kind == datum.Kind.NULL)) {
+            out found
         }
-        @caps = matching.searched(compiled, s.units, from)
-        (group.count(caps) == 0) {
-            (global == yes) {
-                last_index_put(room, h, 0)
+        log.problem = "exec отдал не объект и не null"
+        out error.TypeError
+    }
+
+    skill built_exec(room, log, o, s, shape) {
+        (regexp_of(room, o) == no) {
+            log.problem = "{EXEC}: this — не RegExp"
+            out error.TypeError
+        }
+        @place = like.length_from(log.numbered(log.gotten(room, o, weaving.woven("lastIndex"))))
+        @pages = log.pages
+        (pages.replaying() == yes) {
+            out pages.replayed()
+        }
+
+        out pages.written(matched_from(room, log, o, s, place, shape))
+    }
+
+    skill matched_from(room, log, o, s, place, shape) {
+        @compiled = program_of(room, o.handle)
+        @flags = compiled.flags
+        @moving = (flags.global ○○ flags.sticky)
+        @from = place
+
+        (moving == no) {
+            from = 0
+        }
+
+        @caps = []
+        (from <= weaving.extent(s)) {
+            pick {
+                (flags.sticky == yes) {
+                    caps = matching.matched_at(compiled, s.units, from)
+                }
+                {
+                    caps = matching.searched(compiled, s.units, from)
+                }
             }
-            out []
+        }
+        (group.count(caps) == 0) {
+            (moving == yes) {
+                last_index_put(room, log, o, 0)
+            }
+            out kinds.null_of()
         }
 
-        (global == yes) {
-            last_index_put(room, h, group.get(caps, 1))
+        (moving == yes) {
+            last_index_put(room, log, o, group.get(caps, 1))
         }
-        out caps
+        out kinds.handle_of(captured(room, caps, s, shape))
     }
 
     skill captured(room, caps, s, shape) {

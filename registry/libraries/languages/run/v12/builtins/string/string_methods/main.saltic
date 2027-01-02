@@ -1,23 +1,17 @@
 -- string_methods — методы String.prototype V12 над простыми значениями (ES5.1
 -- §15.5.4): this уже строка, аргументы уже простые (предварительный проход
 -- string.coerce_step; undefined остаётся undefined — у методов он значит своё).
--- Чтение и поиск — ребёнок finding, части и split — slicing, аргументы — given; здесь —
+-- Чтение и поиск — ребёнок finding, части и split — slicing; здесь —
 -- concat, repeat (ES2015 §21.1.3; вне 0…+∞ — RangeError; длиннее LONGEST — RangeError, как у
 -- V8), toLowerCase / toUpperCase и toLocale… (пока латиница, латиница-1, греческий, кириллица;
--- ß → SS и прочие особые случаи Юникода — нет), replace со строкой-образцом и строкой-заменой
--- ($$, $&, $`, $'); замена-функция — у string (зовёт машина); match, search и replace / split
--- с регуляркой — regexp. Ещё части String: code_points — fromCodePoint, code_units —
+-- ß → SS и прочие особые случаи Юникода — нет); match, search, replace, split — delegating. Ещё части String: code_points — fromCodePoint, code_units —
 -- fromCharCode, string_value — valueOf.
 --
--- StringMethods { kinds, weaving, js, problem, given, finds, cuts }
---     method_spec(name) -> описание прохода: s, n, r, «-», «?» (функция — как
---         есть), «+»
---     simple_run(room, name, receiver, args, shape) -> итог функции String над простыми
+-- StringMethods { kinds, weaving, js, problem, finds, cuts }
+--     method_spec(name) -> описание прохода: s, n, «-», «+»
+--     simple_run(room, name, receiver, args) -> итог функции String над простыми
 --         значениями: fromCharCode, fromCodePoint, valueOf, toString или метод прототипа
---     method_run(room, name, receiver, args, shape) -> итог; Unsupported
---         (shape — Array.prototype для split)
---     replaced_text(s, at, match, replacement) -> строка с заменой по
---         шаблону $
+--     method_run(name, receiver, args) -> итог; Unsupported
 --     code_points(args) -> строка из кодов (уже числа); RangeError — не целое, вне 0…10FFFF
 --     code_units(args) -> строка из кодов UTF-16 (по модулю 65536)
 --     string_value(room, name, receiver) -> строка this или его обёртки; TypeError
@@ -29,12 +23,9 @@ use core.group
 use matter.datum
 use matter.strand
 use matter.numeric
-use builtins.string.given
-use builtins.string.finding
-use builtins.string.slicing
+use builtins.string.string_methods.finding
+use builtins.string.string_methods.slicing
 
-LEAD = 55296
-TRAIL = 56320
 PLANE = 65536
 TOP = 1114111
 LONGEST = 536870888
@@ -44,7 +35,6 @@ StringMethods = Box {
     weaving = strand.Strands {},
     js = numeric.Numbers {},
     problem = "",
-    given = Given {},
     finds = Finding {},
     cuts = Slicing {}
 
@@ -66,19 +56,10 @@ StringMethods = Box {
         ((((short == "slice") ○○ (short == "substring")) ○○ (short == "substr")) == yes) {
             out "snn"
         }
-        (short == "split") {
-            out "sns"
-        }
         (((short == "codePointAt") ○○ (short == "repeat")) == yes) {
             out "sn"
         }
 
-        (((short == "includes") ○○ (short == "startsWith")) ○○ (short == "endsWith")) {
-            out "srn"
-        }
-        (short == "replace") {
-            out "ss?"
-        }
         out "s"
     }
 
@@ -145,52 +126,6 @@ StringMethods = Box {
         }
     }
 
-    skill replaced_text(s, at, match, replacement) {
-        @made = []
-        @r = replacement.units
-        @count = group.count(r)
-
-        @k = 0
-        drum (count) {
-            (k < count) {
-                @unit = group.get(r, k)
-                @next = 0
-                (k + 1 < count) {
-                    next = group.get(r, k + 1)
-                }
-                pick {
-                    (((unit == 36) ○ (next == 36)) == yes) {
-                        made = group.add(made, 36)
-                        k = k + 2
-                    }
-                    (((unit == 36) ○ (next == 38)) == yes) {
-                        made = group.concat(made, match.units)
-                        k = k + 2
-                    }
-
-                    (((unit == 36) ○ (next == 96)) == yes) {
-                        made = group.concat(made, group.slice(s.units, 0, at))
-                        k = k + 2
-                    }
-                    (((unit == 36) ○ (next == 39)) == yes) {
-                        made = group.concat(made, group.slice(s.units, at + weaving.extent(match), group.count(s.units)))
-                        k = k + 2
-                    }
-                    {
-                        made = group.add(made, unit)
-                        k = k + 1
-                    }
-                }
-            }
-        }
-
-        @front = group.slice(s.units, 0, at)
-        @back = group.slice(s.units, at + weaving.extent(match), group.count(s.units))
-        out Strand {
-            units = group.concat(group.concat(front, made), back)
-        }
-    }
-
     skill code_points(args) {
         @units = []
         drum (args) {
@@ -202,16 +137,7 @@ StringMethods = Box {
                 out error.RangeError
             }
 
-            pick {
-                (point < PLANE) {
-                    units = group.add(units, point)
-                }
-                {
-                    @rest = point - PLANE
-                    units = group.add(units, LEAD + rest / 1024)
-                    units = group.add(units, TRAIL + rest % 1024)
-                }
-            }
+            units = group.concat(units, weaving.units_of(point))
         }
         out Strand {
             units = units
@@ -252,7 +178,7 @@ StringMethods = Box {
         out kinds.words_of(made)
     }
 
-    skill simple_run(room, name, receiver, args, shape) {
+    skill simple_run(room, name, receiver, args) {
         pick {
             (name == "String.fromCharCode") {
                 out kinds.words_of(code_units(args))
@@ -264,10 +190,10 @@ StringMethods = Box {
                 out string_value(room, name, receiver)
             }
         }
-        out method_run(room, name, receiver, args, shape)
+        out method_run(name, receiver, args)
     }
 
-    skill method_run(room, name, receiver, args, shape) {
+    skill method_run(name, receiver, args) {
         @s = kinds.as_words(receiver)
         @short = str.slice(name, 17, str.bytes(name))
         (group.contains(finding.READERS, short) == yes) {
@@ -278,9 +204,6 @@ StringMethods = Box {
         }
 
         pick {
-            (short == "split") {
-                out cuts.pieces_split(room, s, args, shape)
-            }
             (short == "repeat") {
                 out repeated(s, kinds.as_number(kinds.argument_at(args, 0)))
             }
@@ -297,14 +220,6 @@ StringMethods = Box {
             }
             (((short == "toUpperCase") ○○ (short == "toLocaleUpperCase")) == yes) {
                 out kinds.words_of(case_mapped(s, yes))
-            }
-            (short == "replace") {
-                @pattern = given.text_at(args, 0)
-                @at = weaving.sought(s, pattern, 0)
-                (at < 0) {
-                    out kinds.words_of(s)
-                }
-                out kinds.words_of(replaced_text(s, at, pattern, given.text_at(args, 1)))
             }
         }
         problem = "нет родной функции {name}"
