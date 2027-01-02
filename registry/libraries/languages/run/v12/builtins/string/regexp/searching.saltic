@@ -8,12 +8,16 @@
 -- Аргументы уже простые; замену-функцию зовёт regexp через протокол.
 --
 -- Searches { kinds, weaving, js, problem, objects } — objects: Instance
---     match_run(room, h, s, shape) -> datum.Value; search_run(room, h, s)
---     split_run(room, h, s, limit, shape) -> номер массива
+--     worded_run(room, short, receiver, args, shapes) -> итог match, search или split; shapes —
+--         [RegExp.prototype, Array.prototype]
 --     all_matches(room, h, s) -> захваты всех совпадений replace (global — все)
 --     substituted(caps, s, replacement) -> Strand замены по шаблону $
 --     spliced(s, matches, pieces) -> Strand: s с заменой каждого совпадения
--- Внутри: digit_at(replacement, i) -> цифра или -1
+-- Внутри: match_run(room, h, s, shape) -> datum.Value; search_run(room, h, s); split_run(room, h,
+--     s, limit, shape) -> номер массива; made_from(room, value, shape) -> RegExp из аргумента
+--     match и search; swap_piece(caps, s, replacement, i) -> Piece с места i; sliced_piece(s, from,
+--     to, used) -> Piece; digit_at(replacement, i) -> цифра или -1
+-- Piece { units, used } — кусок замены и сколько знаков шаблона после первого он занял
 
 use core.group
 use matter.datum
@@ -21,12 +25,54 @@ use matter.strand
 use matter.numeric
 use builtins.string.regexp.instance
 
+Piece = Box {
+    units = [],
+    used = 0
+}
+
 Searches = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
     js = numeric.Numbers {},
     problem = "",
     objects = Instance {}
+
+    skill worded_run(room, short, receiver, args, shapes) {
+        @s = kinds.as_words(receiver)
+        @first = kinds.argument_at(args, 0)
+        @array_shape = group.get(shapes, 1)
+        (short == "split") {
+            @limit = 4294967295
+            @bound = kinds.argument_at(args, 1)
+            ((bound.kind == datum.Kind.UNDEFINED) == no) {
+                @bound_number = kinds.as_number(bound)
+                limit = js.unsigned32(bound_number)
+            }
+            out kinds.handle_of(split_run(room, first.handle, s, limit, array_shape))
+        }
+
+        @h = made_from(room, first, group.get(shapes, 0)) rescue |err| {
+            problem = objects.problem
+            out err
+        }
+        (short == "search") {
+            out search_run(room, h, s)
+        }
+        out match_run(room, h, s, array_shape)
+    }
+
+    skill made_from(room, value, shape) {
+        (objects.regexp_of(room, value) == yes) {
+            out value.handle
+        }
+        @source = weaving.woven("")
+        ((value.kind == datum.Kind.UNDEFINED) == no) {
+            source = kinds.as_words(value)
+        }
+
+        @flags = weaving.woven("")
+        out objects.regexp_made(room, source, flags, shape)
+    }
 
     skill match_run(room, h, s, shape) {
         (objects.global_of(room, h) == no) {
@@ -167,84 +213,78 @@ Searches = Box {
     }
 
     skill substituted(caps, s, replacement) {
-        @groups = group.count(caps) / 2 - 1
-        @size = weaving.extent(replacement)
-
         @made = []
         @skip = 0
-        drum (size) {
-            @i = beat
-            @skipped = (skip > 0)
-            (skipped == yes) {
-                skip = skip - 1
-            }
-            (skipped == no) {
-                @unit = weaving.unit_at(replacement, i)
-                @after = weaving.unit_at(replacement, i + 1)
-
-                @piece = []
-                @used = 0
-                (unit == 36) {
-                    (after == 36) {
-                        piece = [36]
-                        used = 1
-                    }
-                    (after == 38) {
-                        @whole = weaving.sliced(s, group.get(caps, 0), group.get(caps, 1))
-                        piece = whole.units
-                        used = 1
-                    }
-                    (after == 96) {
-                        @front = weaving.sliced(s, 0, group.get(caps, 0))
-                        piece = front.units
-                        used = 1
-                    }
-                    (after == 39) {
-                        @back = weaving.sliced(s, group.get(caps, 1), weaving.extent(s))
-                        piece = back.units
-                        used = 1
-                    }
-
-                    @first = digit_at(replacement, i + 1)
-                    @n = -1
-                    (first >= 0) {
-                        n = first
-                        used = 1
-
-                        @second = digit_at(replacement, i + 2)
-                        @wide = first * 10 + second
-                        @two = (((second >= 0) ○ (wide >= 1)) ○ (wide <= groups))
-                        (two == yes) {
-                            n = wide
-                            used = 2
-                        }
-                    }
-                    (n >= 0) {
-                        pick {
-                            (((n >= 1) ○ (n <= groups)) == yes) {
-                                @start = group.get(caps, n * 2)
-                                (start >= 0) {
-                                    @end = group.get(caps, n * 2 + 1)
-                                    @grouped = weaving.sliced(s, start, end)
-                                    piece = grouped.units
-                                }
-                            }
-                            {
-                                used = 0
-                            }
-                        }
-                    }
+        drum (weaving.extent(replacement)) {
+            pick {
+                (skip > 0) {
+                    skip = skip - 1
                 }
-                (used == 0) {
-                    piece = [unit]
+                {
+                    @piece = swap_piece(caps, s, replacement, beat)
+                    made = group.concat(made, piece.units)
+                    skip = piece.used
                 }
-
-                made = group.concat(made, piece)
-                skip = used
             }
         }
         out Strand {
             units = made
+        }
+    }
+
+    skill swap_piece(caps, s, replacement, i) {
+        @unit = weaving.unit_at(replacement, i)
+        @plain = Piece {
+            units = [unit]
+        }
+        ((unit == 36) == no) {
+            out plain
+        }
+
+        @after = weaving.unit_at(replacement, i + 1)
+        pick {
+            (after == 36) {
+                plain.used = 1
+                out plain
+            }
+            (after == 38) {
+                out sliced_piece(s, group.get(caps, 0), group.get(caps, 1), 1)
+            }
+            (after == 96) {
+                out sliced_piece(s, 0, group.get(caps, 0), 1)
+            }
+            (after == 39) {
+                out sliced_piece(s, group.get(caps, 1), weaving.extent(s), 1)
+            }
+        }
+
+        @groups = group.count(caps) / 2 - 1
+        @n = digit_at(replacement, i + 1)
+        @used = 1
+
+        @second = digit_at(replacement, i + 2)
+        @wide = n * 10 + second
+        @two = (((n >= 0) ○ (second >= 0)) ○ ((wide >= 1) ○ (wide <= groups)))
+        (two == yes) {
+            n = wide
+            used = 2
+        }
+
+        (((n < 1) ○○ (n > groups)) == yes) {
+            out plain
+        }
+        out sliced_piece(s, group.get(caps, n * 2), group.get(caps, n * 2 + 1), used)
+    }
+
+    skill sliced_piece(s, from, to, used) {
+        @units = []
+        (from >= 0) {
+            @cut = weaving.sliced(s, from, to)
+            units = cut.units
+        }
+        out Piece {
+            units = units,
+            used = used
         }
     }
 

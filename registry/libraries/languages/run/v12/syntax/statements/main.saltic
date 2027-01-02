@@ -1,12 +1,12 @@
 -- statements — инструкции ES5 (ECMA-262 §12–§13): по первому слову — блок,
--- var (и let / const ES2015), function, class (ES2015, связь как let), if, while, do, for и for-in, continue, break, return, throw,
--- try, switch, with, debugger, метка, выражение. После return, break,
--- continue и throw перевод строки сам ставит «;». Выражения разбирает
+-- var (и let / const ES2015), function, class (ES2015, связь как let), if, while, do, for и for-in,
+-- continue, break, return, throw, try, switch, with, debugger, метка, выражение. После return,
+-- break, continue и throw перевод строки сам ставит «;». Выражения разбирает
 -- expressions; курсор (cursor.Cursor) приходит параметром flow.
 --
 -- Statements { forms } — forms — expressions.Expressions
---     sentence(flow) -> node.Node инструкции; block(flow) -> "block"; дети: binding_patterns — образцы,
---         functions — функции, стрелки, классы и параметры
+--     sentence(flow) -> node.Node инструкции; block(flow) -> "block"; дети: binding_patterns —
+--         образцы, functions — функции, стрелки, классы и параметры
 -- Внутри: declarations_of(flow, no_in, word) — var -> "var"; let / const (ES2015 §13.3.1) ->
 --     "lexical" с text let или const (const и образец без значения — ошибка, кроме for-in и
 --     for-of; образец — "destructure" [образец, значение]); no_in —
@@ -15,7 +15,10 @@
 --     for, for-in и for-of (ES2015 §13.7.5: "forof" — левая часть, итерируемое, тело);
 --     tried(flow) — try ("catch" — имя в text, дети [блок] или [блок, образец]; без «(…)» —
 --     ES2019 optional catch binding, имя пусто); switched(flow) — switch; jumped(flow,
---     word) — continue / break; returned(flow) — return
+--     word) — continue / break; returned(flow) — return; worded(flow, word) — инструкция по первому
+--     слову;
+--     governed(flow, word) — if, while, do, with; bracketed(flow) -> выражение в «(…)»
+-- OPENERS — слова, с которых начинается инструкция
 
 use core.str
 use core.group
@@ -23,6 +26,8 @@ use syntax.token
 use syntax.expressions
 use syntax.statements.functions
 use syntax.statements.binding_patterns
+
+OPENERS = ["var", "let", "const", "function", "class", "if", "while", "do", "for", "continue", "break", "return", "throw", "try", "switch", "with", "debugger"]
 
 Statements = Box {
     forms = Expressions {}
@@ -39,108 +44,8 @@ Statements = Box {
                 out flow.noded("empty", "", [])
             }
         }
-        (here.kind == token.Kind.KEYWORD) {
-            pick {
-                (((word == "var") ○○ (word == "let")) ○○ (word == "const")) {
-                    flow.next()
-                    @list = declarations_of(flow, no, word)
-                    flow.finished()
-                    out list
-                }
-                (word == "function") {
-                    flow.next()
-                    @shapes = Functions {}
-                    out shapes.function_of(flow, "function")
-                }
-                (word == "class") {
-                    flow.next()
-
-                    @shapes = Functions {}
-                    @made = shapes.class_parsed(flow, yes)
-                    @binding = flow.noded("let", made.text, [made])
-                    out flow.noded("lexical", "let", [binding])
-                }
-                (word == "if") {
-                    flow.next()
-                    flow.required("(")
-                    @test = forms.phrase(flow, no)
-                    flow.required(")")
-
-                    @then = body_of(flow)
-                    (flow.is(token.Kind.KEYWORD, "else") == yes) {
-                        flow.next()
-                        @other = body_of(flow)
-                        out flow.noded("if", "", [test, then, other])
-                    }
-                    out flow.noded("if", "", [test, then])
-                }
-                (word == "while") {
-                    flow.next()
-                    flow.required("(")
-
-                    @test = forms.phrase(flow, no)
-                    flow.required(")")
-                    @body = body_of(flow)
-                    out flow.noded("while", "", [test, body])
-                }
-                (word == "do") {
-                    flow.next()
-                    @body = body_of(flow)
-                    (flow.is(token.Kind.KEYWORD, "while") == no) {
-                        out flow.failed("после do ожидалось while")
-                    }
-
-                    flow.next()
-                    flow.required("(")
-                    @test = forms.phrase(flow, no)
-                    flow.required(")")
-
-                    (flow.is(token.Kind.PUNCT, ";") == yes) {
-                        flow.next()
-                    }
-                    out flow.noded("do", "", [body, test])
-                }
-                (word == "for") {
-                    out looped(flow)
-                }
-                ((word == "continue") ○○ (word == "break")) {
-                    out jumped(flow, word)
-                }
-                (word == "return") {
-                    out returned(flow)
-                }
-                (word == "throw") {
-                    flow.next()
-                    @after = flow.current()
-                    (after.fresh_line == yes) {
-                        out flow.failed("после throw не может быть перевода строки")
-                    }
-
-                    @value = forms.phrase(flow, no)
-                    flow.finished()
-                    out flow.noded("throw", "", [value])
-                }
-                (word == "try") {
-                    out tried(flow)
-                }
-                (word == "switch") {
-                    out switched(flow)
-                }
-                (word == "with") {
-                    flow.next()
-                    flow.required("(")
-
-                    @scope = forms.phrase(flow, no)
-                    flow.required(")")
-                    @body = body_of(flow)
-                    out flow.noded("with", "", [scope, body])
-                }
-                (word == "debugger") {
-                    flow.next()
-                    flow.finished()
-                    out flow.noded("debugger", "", [])
-                }
-            }
+        ((here.kind == token.Kind.KEYWORD) ○ (group.contains(OPENERS, word) == yes)) {
+            out worded(flow, word)
         }
 
         ((here.kind == token.Kind.NAME) ○ ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (flow.ahead_text(1) == ":"))) {
@@ -152,6 +57,94 @@ Statements = Box {
         @value = forms.phrase(flow, no)
         flow.finished()
         out flow.noded("expression", "", [value])
+    }
+
+    skill worded(flow, word) {
+        pick {
+            (word == "for") {
+                out looped(flow)
+            }
+            ((word == "continue") ○○ (word == "break")) {
+                out jumped(flow, word)
+            }
+            (word == "return") {
+                out returned(flow)
+            }
+
+            (word == "try") {
+                out tried(flow)
+            }
+            (word == "switch") {
+                out switched(flow)
+            }
+            (((word == "if") ○○ (word == "while")) ○○ ((word == "do") ○○ (word == "with"))) {
+                out governed(flow, word)
+            }
+        }
+
+        flow.next()
+        @shapes = Functions {}
+        pick {
+            (word == "function") {
+                out shapes.function_of(flow, "function")
+            }
+            (word == "class") {
+                @made = shapes.class_parsed(flow, yes)
+                @binding = flow.noded("let", made.text, [made])
+                out flow.noded("lexical", "let", [binding])
+            }
+            (word == "throw") {
+                @after = flow.current()
+                (after.fresh_line == yes) {
+                    out flow.failed("после throw не может быть перевода строки")
+                }
+
+                @value = forms.phrase(flow, no)
+                flow.finished()
+                out flow.noded("throw", "", [value])
+            }
+            (word == "debugger") {
+                flow.finished()
+                out flow.noded("debugger", "", [])
+            }
+        }
+
+        @list = declarations_of(flow, no, word)
+        flow.finished()
+        out list
+    }
+
+    skill governed(flow, word) {
+        flow.next()
+        (word == "do") {
+            @body = body_of(flow)
+            (flow.is(token.Kind.KEYWORD, "while") == no) {
+                out flow.failed("после do ожидалось while")
+            }
+
+            flow.next()
+            @test = bracketed(flow)
+            (flow.is(token.Kind.PUNCT, ";") == yes) {
+                flow.next()
+            }
+            out flow.noded("do", "", [body, test])
+        }
+
+        @head = bracketed(flow)
+        @then = body_of(flow)
+        ((word == "if") ○ (flow.is(token.Kind.KEYWORD, "else") == yes)) {
+            flow.next()
+            @other = body_of(flow)
+            out flow.noded("if", "", [head, then, other])
+        }
+        out flow.noded(word, "", [head, then])
+    }
+
+    skill bracketed(flow) {
+        flow.required("(")
+        @inner = forms.phrase(flow, no)
+        flow.required(")")
+        out inner
     }
 
     skill jumped(flow, word) {

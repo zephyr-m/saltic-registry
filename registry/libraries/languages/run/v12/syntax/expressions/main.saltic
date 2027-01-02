@@ -1,55 +1,41 @@
 -- expressions — выражения ES5 (ECMA-262 §11): запятая, присваивание, ?:,
--- двоичные по старшинству (одна таблица — словарь «знак → ранг» RANKS, а не
--- десять навыков), префиксные и постфиксные, new, поля, индексы, вызовы,
+-- двоичные по старшинству (ребёнок ranking), префиксные и постфиксные, new, поля, индексы, вызовы,
 -- литералы массива (с дырами) и объекта (с get / set), function как выражение.
 -- В for (… in …) и в его начале «in» — не сравнение (no_in). Курсор
 -- (cursor.Cursor) приходит параметром flow.
 --
--- Expressions { ranks } — ranks — словарь знак → ранг (core.dict, полнится сам)
+-- Expressions { ranking, literals } — ranking.Ranking, literals.Literals
 --     phrase(flow, no_in) -> node.Node; assigned(flow, no_in) — без запятой (слева литерал
---         массива или объекта — образец присваивания, ES2015 §12.14.5); key(flow) -> токен имени
---         свойства (у строки — с units); chained(flow, calls) — LeftHandSideExpression: new,
---         «.», «[ ]», вызовы (calls = no — для new), new.target — "newtarget" (§12.3.8), super(…) —
---         "supercall" ["superconstructor", аргументы…], super.x и super[…] — "member" / "index" над
---         "super" (§12.3.5)
+--         массива или объекта — образец присваивания, ES2015 §12.14.5); property_name(flow) ->
+--         имя свойства: "bare", "quoted" (text, units) или "computed" [выражение]; chained(flow,
+--         calls) — LeftHandSideExpression: new, «.», «[ ]», вызовы (calls = no — для new),
+--         new.target — "newtarget" (§12.3.8), super(…) — "supercall" ["superconstructor",
+--         аргументы…], super.x и super[…] — "member" / "index" над "super" (§12.3.5)
 -- Внутри: chosen(flow, no_in) — ?:; tiered(flow, rank, no_in) — двоичные не
---     ниже rank; rank_of(sign) -> ранг или 0; prefixed / suffixed(flow);
+--     ниже rank; prefixed(flow) — одноместные и ++ -- с обеих сторон;
 --     passed(flow) -> аргументы; spread_or_assigned(flow) — элемент или ...выражение (ES2015
---     §12.2.5, §12.3.6: "spread"); basic(flow) — простое; array_of / object_of(flow) (у объекта
+--     §12.2.5, §12.3.6: "spread"); basic(flow) — простое;
+--     template_of(flow) — шаблон; array_of / object_of / property_of(flow) (у объекта
 --     ...x — поле "spread", ES2018; у spread text «,» — за ним запятая; {a = 1} — "cover", только
 --     для образца; get / set — "method")
--- ASSIGN — знаки присваивания; OPS / RANKS — двоичные знаки и их ранги по
---     порядку (1 — ||, 10 — * / %); UNARY_SIGNS, UNARY_WORDS — префиксные;
---     TARGETS — чему можно присвоить; VALUES — слова-значения
+-- ASSIGN — знаки присваивания; UNARY_SIGNS, UNARY_WORDS — префиксные; TARGETS — чему можно
+--     присвоить
 
 use core.str
-use core.dict
 use core.group
 use syntax.token
 use syntax.statements.functions
+use syntax.expressions.ranking
+use syntax.expressions.literals
 
 ASSIGN = ["=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", ">>>=", "&=", "|=", "^="]
-OPS = ["||", "&&", "|", "^", "&", "==", "!=", "===", "!==", "<", ">", "<=", ">=", "instanceof", "in", "<<", ">>", ">>>", "+", "-", "*", "/", "%"]
-RANKS = [1, 2, 3, 4, 5, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 8, 8, 8, 9, 9, 10, 10, 10]
 UNARY_SIGNS = ["!", "~", "+", "-"]
 UNARY_WORDS = ["delete", "void", "typeof"]
 TARGETS = ["name", "member", "index"]
-VALUES = ["this", "null", "true", "false"]
 
 Expressions = Box {
-    ranks = dict.new()
-
-    skill rank_of(sign) {
-        (dict.has(ranks, "||") == no) {
-            drum (OPS) {
-                dict.set(ranks, group.get(OPS, beat), group.get(RANKS, beat))
-            }
-        }
-        (dict.has(ranks, sign) == no) {
-            out 0
-        }
-        out dict.get(ranks, sign)
-    }
+    ranking = Ranking {},
+    literals = Literals {}
 
     skill phrase(flow, no_in) {
         @first = assigned(flow, no_in)
@@ -108,7 +94,7 @@ Expressions = Box {
             @here = flow.current()
             @level = 0
             ((here.kind == token.Kind.PUNCT) ○○ (here.kind == token.Kind.KEYWORD)) {
-                level = rank_of(here.text)
+                level = ranking.rank_of(here.text)
             }
             ((no_in == yes) ○ (here.text == "in")) {
                 level = 0
@@ -135,25 +121,22 @@ Expressions = Box {
         @word = ((here.kind == token.Kind.KEYWORD) ○ (group.contains(UNARY_WORDS, here.text) == yes))
         ((sign == yes) ○○ (word == yes)) {
             flow.next()
-            @value = prefixed(flow)
-            out flow.noded("unary", here.text, [value])
+            @operand = prefixed(flow)
+            out flow.noded("unary", here.text, [operand])
         }
 
         ((here.kind == token.Kind.PUNCT) ○ ((here.text == "++") ○○ (here.text == "--"))) {
             flow.next()
-            @value = prefixed(flow)
-            out flow.noded("update", "{here.text}x", [value])
+            @stepped_first = prefixed(flow)
+            out flow.noded("update", "{here.text}x", [stepped_first])
         }
-        out suffixed(flow)
-    }
 
-    skill suffixed(flow) {
         @value = chained(flow, yes)
-        @here = flow.current()
-        @step = ((here.text == "++") ○○ (here.text == "--"))
-        (((here.kind == token.Kind.PUNCT) ○ (step == yes)) ○ (here.fresh_line == no)) {
+        @after = flow.current()
+        @step = ((after.text == "++") ○○ (after.text == "--"))
+        (((after.kind == token.Kind.PUNCT) ○ (step == yes)) ○ (after.fresh_line == no)) {
             flow.next()
-            out flow.noded("update", "x{here.text}", [value])
+            out flow.noded("update", "x{after.text}", [value])
         }
 
         out value
@@ -163,14 +146,7 @@ Expressions = Box {
         @value = flow.noded("empty", "", [])
         pick {
             (((flow.is(token.Kind.KEYWORD, "new") == yes) ○ (flow.ahead_text(1) == ".")) == yes) {
-                flow.next()
-                flow.next()
-
-                @word = flow.next()
-                ((word.text == "target") == no) {
-                    out flow.failed("после new. ожидалось target")
-                }
-                value = flow.noded("newtarget", "", [])
+                value = literals.new_target(flow)
             }
             (flow.is(token.Kind.KEYWORD, "super") == yes) {
                 flow.next()
@@ -204,23 +180,7 @@ Expressions = Box {
             @opening = ((ahead.kind == token.Kind.TEMPLATE) ○ (str.starts_with(ahead.text, "`") == yes))
             pick {
                 (opening == yes) {
-                    @written = basic(flow)
-                    @pieces = []
-                    @substitutions = []
-                    drum (written.items) {
-                        @part = group.get(written.items, beat)
-                        pick {
-                            ((beat % 2) == 0) {
-                                pieces = group.add(pieces, part)
-                            }
-                            {
-                                substitutions = group.add(substitutions, part)
-                            }
-                        }
-                    }
-
-                    @strings = flow.noded("template_object", "", pieces)
-                    value = flow.noded("call", "", group.concat([value, strings], substitutions))
+                    value = literals.tagged(flow, value, basic(flow))
                 }
                 (flow.is(token.Kind.PUNCT, ".") == yes) {
                     flow.next()
@@ -230,6 +190,7 @@ Expressions = Box {
                     }
                     value = flow.noded("member", field.text, [value])
                 }
+
                 (flow.is(token.Kind.PUNCT, "[") == yes) {
                     flow.next()
                     @index = phrase(flow, no)
@@ -273,68 +234,27 @@ Expressions = Box {
     }
 
     skill basic(flow) {
+        @plain = literals.plain_of(flow)
+        ((plain.kind == "empty") == no) {
+            out plain
+        }
+
         @here = flow.current()
         pick {
-            (here.kind == token.Kind.NAME) {
-                flow.next()
-                out flow.noded("name", here.text, [])
-            }
-            (here.kind == token.Kind.NUMBER) {
-                flow.next()
-                out flow.noded("number", here.text, [])
-            }
-            (here.kind == token.Kind.STRING) {
-                flow.next()
-                @made = flow.noded("string", here.text, [])
-                made.units = here.units
-                out made
-            }
-            (here.kind == token.Kind.REGEX) {
-                flow.next()
-                out flow.noded("regex", here.text, [])
-            }
             (here.kind == token.Kind.TEMPLATE) {
+                out template_of(flow)
+            }
+            (flow.is(token.Kind.KEYWORD, "function") == yes) {
                 flow.next()
-                @first = flow.noded("string", here.text, [])
-                first.units = here.units
-                @parts = [first]
-
-                @open = str.ends_with(here.text, "$\{")
-                drum (group.count(flow.tokens)) {
-                    (open == no) {
-                        leave
-                    }
-
-                    parts = group.add(parts, phrase(flow, no))
-                    @piece = flow.current()
-                    ((piece.kind == token.Kind.TEMPLATE) == no) {
-                        out flow.failed("шаблон не закрыт")
-                    }
-                    flow.next()
-
-                    @text_part = flow.noded("string", piece.text, [])
-                    text_part.units = piece.units
-                    parts = group.add(parts, text_part)
-                    open = str.ends_with(piece.text, "$\{")
-                }
-                out flow.noded("template", "", parts)
+                @rules = Functions {}
+                out rules.function_of(flow, "lambda")
             }
-            (here.kind == token.Kind.KEYWORD) {
-                (group.contains(VALUES, here.text) == yes) {
-                    flow.next()
-                    out flow.noded(here.text, "", [])
-                }
-                (here.text == "function") {
-                    flow.next()
-                    @rules = Functions {}
-                    out rules.function_of(flow, "lambda")
-                }
-                (here.text == "class") {
-                    flow.next()
-                    @rules = Functions {}
-                    out rules.class_parsed(flow, no)
-                }
+            (flow.is(token.Kind.KEYWORD, "class") == yes) {
+                flow.next()
+                @rules = Functions {}
+                out rules.class_parsed(flow, no)
             }
+
             (flow.is(token.Kind.PUNCT, "(") == yes) {
                 flow.next()
                 @inner = phrase(flow, no)
@@ -349,6 +269,33 @@ Expressions = Box {
             }
         }
         out flow.failed("ожидалось выражение")
+    }
+
+    skill template_of(flow) {
+        @here = flow.next()
+        @first = flow.noded("string", here.text, [])
+        first.units = here.units
+        @parts = [first]
+
+        @open = str.ends_with(here.text, "$\{")
+        drum (group.count(flow.tokens)) {
+            (open == no) {
+                leave
+            }
+
+            parts = group.add(parts, phrase(flow, no))
+            @piece = flow.current()
+            ((piece.kind == token.Kind.TEMPLATE) == no) {
+                out flow.failed("шаблон не закрыт")
+            }
+            flow.next()
+
+            @text_part = flow.noded("string", piece.text, [])
+            text_part.units = piece.units
+            parts = group.add(parts, text_part)
+            open = str.ends_with(piece.text, "$\{")
+        }
+        out flow.noded("template", "", parts)
     }
 
     skill array_of(flow) {
@@ -380,98 +327,14 @@ Expressions = Box {
         out flow.noded("array", "", items)
     }
 
-    skill key(flow) {
-        @here = flow.next()
-        @fit = (((here.kind == token.Kind.NAME) ○○ (here.kind == token.Kind.KEYWORD)) ○○ ((here.kind == token.Kind.STRING) ○○ (here.kind == token.Kind.NUMBER)))
-        (fit == no) {
-            out flow.failed("ожидалось имя свойства")
-        }
-        out here
-    }
-
     skill object_of(flow) {
         flow.next()
         @fields = []
-        @closers = [":", "(", ",", "=", "\}"]
         drum (group.count(flow.tokens)) {
             (flow.is(token.Kind.PUNCT, "\}") == yes) {
                 leave
             }
-            @spread = flow.is(token.Kind.PUNCT, "...")
-            (spread == yes) {
-                flow.next()
-            }
-
-            @here = flow.current()
-            @named_accessor = (((here.kind == token.Kind.NAME) ○ (spread == no)) ○ ((here.text == "get") ○○ (here.text == "set")))
-
-            @following = flow.ahead_text(1)
-            @next_closes = ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (group.contains(closers, following) == yes))
-            @accessor = ((named_accessor == yes) ○ (next_closes == no))
-
-            @kind = "init"
-            (accessor == yes) {
-                flow.next()
-                kind = here.text
-            }
-            @computed = ((flow.is(token.Kind.PUNCT, "[") == yes) ○ (spread == no))
-            @key_expression = flow.noded("empty", "", [])
-
-            @key_text = ""
-            @key_units = []
-            @plain_name = no
-            pick {
-                (spread == yes) {
-                    kind = "spread"
-                }
-                (computed == yes) {
-                    flow.next()
-                    key_expression = assigned(flow, no)
-                    flow.required("]")
-                }
-                {
-                    @sign = key(flow)
-                    key_text = sign.text
-                    key_units = sign.units
-                    plain_name = (sign.kind == token.Kind.NAME)
-                }
-            }
-
-            @rules = Functions {}
-            @value = flow.noded("empty", "", [])
-            pick {
-                (spread == yes) {
-                    value = assigned(flow, no)
-                }
-                (accessor == yes) {
-                    value = rules.function_of(flow, "method")
-                    rules.accessor_checked(flow, kind, value)
-                }
-                (flow.is(token.Kind.PUNCT, "(") == yes) {
-                    value = rules.function_of(flow, "method")
-                }
-                (flow.is(token.Kind.PUNCT, ":") == yes) {
-                    flow.next()
-                    value = assigned(flow, no)
-                }
-                (plain_name == yes) {
-                    value = flow.noded("name", key_text, [])
-                    (flow.is(token.Kind.PUNCT, "=") == yes) {
-                        flow.next()
-                        kind = "cover"
-                        value = flow.noded("assign", "=", [value, assigned(flow, no)])
-                    }
-                }
-                {
-                    out flow.failed("ожидалось «:» после имени свойства")
-                }
-            }
-
-            @field = flow.noded(kind, key_text, [value])
-            field.units = key_units
-            (computed == yes) {
-                field.items = [value, key_expression]
-            }
+            @field = property_of(flow)
             fields = group.add(fields, field)
 
             @comma = flow.is(token.Kind.PUNCT, ",")
@@ -489,5 +352,71 @@ Expressions = Box {
 
         flow.required("\}")
         out flow.noded("object", "", fields)
+    }
+
+    skill property_of(flow) {
+        (flow.is(token.Kind.PUNCT, "...") == yes) {
+            flow.next()
+            out flow.noded("spread", "", [assigned(flow, no)])
+        }
+
+        @kind = "init"
+        @accessor = literals.accessor_ahead(flow)
+        (accessor == yes) {
+            @word = flow.next()
+            kind = word.text
+        }
+
+        @name = property_name(flow)
+        @rules = Functions {}
+        @value = flow.noded("empty", "", [])
+        pick {
+            (accessor == yes) {
+                value = rules.function_of(flow, "method")
+                rules.accessor_checked(flow, kind, value)
+            }
+            (flow.is(token.Kind.PUNCT, "(") == yes) {
+                value = rules.function_of(flow, "method")
+            }
+
+            (flow.is(token.Kind.PUNCT, ":") == yes) {
+                flow.next()
+                value = assigned(flow, no)
+            }
+            (name.kind == "bare") {
+                value = flow.noded("name", name.text, [])
+                (flow.is(token.Kind.PUNCT, "=") == yes) {
+                    flow.next()
+                    kind = "cover"
+                    value = flow.noded("assign", "=", [value, assigned(flow, no)])
+                }
+            }
+            {
+                out flow.failed("ожидалось «:» после имени свойства")
+            }
+        }
+
+        @field = flow.noded(kind, name.text, group.concat([value], name.items))
+        field.units = name.units
+        out field
+    }
+
+    skill property_name(flow) {
+        (flow.is(token.Kind.PUNCT, "[") == yes) {
+            flow.next()
+            @expression = assigned(flow, no)
+            flow.required("]")
+            out flow.noded("computed", "", [expression])
+        }
+
+        @sign = literals.property_key(flow)
+        @kind = "quoted"
+        (sign.kind == token.Kind.NAME) {
+            kind = "bare"
+        }
+
+        @made = flow.noded(kind, sign.text, [])
+        made.units = sign.units
+        out made
     }
 }

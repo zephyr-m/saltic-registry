@@ -1,0 +1,118 @@
+-- quantifying — повторы в образце регулярного выражения V12 (ребёнок patterns, ES5.1
+-- §15.10.1): * + ? {n} {n,} {n,m} и «?» после них (нежадный). Annex B: «{» без правильного
+-- повтора — буква. {n,m} с n > m — SyntaxError, причина словами — в problem.
+--
+-- Quantifier { found, least, most, greedy, next } — прочитанный повтор (most -1 — без края),
+--     next — место за ним
+-- Quantifying { escaping, problem } — escapes.Escapes (единица образца по месту)
+--     quantifier_read(units, at) -> Quantifier; SyntaxError
+--     braces_read(units, from) -> [1, min, max, место за «}»] или [0]
+-- Внутри: number_read(units, from) -> [число или -1, место за ним]
+-- CAP — потолок чисел в {n,m}
+
+use core.group
+use builtins.string.regexp.escapes
+
+CAP = 4294967295
+
+Quantifier = Box {
+    found = no,
+    least = 0,
+    most = -1,
+    greedy = yes,
+    next = 0
+}
+
+Quantifying = Box {
+    escaping = Escapes {},
+    problem = ""
+
+    skill quantifier_read(units, at) {
+        @c = escaping.escape_unit(units, at)
+        @made = Quantifier {
+            next = at + 1
+        }
+        pick {
+            (c == 42) {
+                made.found = yes
+            }
+            (c == 43) {
+                made.found = yes
+                made.least = 1
+            }
+            (c == 63) {
+                made.found = yes
+                made.most = 1
+            }
+            (c == 123) {
+                @braces = braces_read(units, at)
+                (group.get(braces, 0) == 1) {
+                    made.found = yes
+                    made.least = group.get(braces, 1)
+                    made.most = group.get(braces, 2)
+                    made.next = group.get(braces, 3)
+                }
+            }
+        }
+        (made.found == no) {
+            made.next = at
+            out made
+        }
+
+        @ordered = ((made.most < 0) ○○ (made.least <= made.most))
+        (ordered == no) {
+            problem = "в повторе \{n,m\} n больше m"
+            out error.SyntaxError
+        }
+        (escaping.escape_unit(units, made.next) == 63) {
+            made.greedy = no
+            made.next = made.next + 1
+        }
+        out made
+    }
+
+    skill braces_read(units, from) {
+        @least_read = number_read(units, from + 1)
+        @least = group.get(least_read, 0)
+        @place = group.get(least_read, 1)
+        (least < 0) {
+            out [0]
+        }
+
+        @sign = escaping.escape_unit(units, place)
+        (sign == 125) {
+            out [1, least, least, place + 1]
+        }
+        ((sign == 44) == no) {
+            out [0]
+        }
+
+        @most_read = number_read(units, place + 1)
+        place = group.get(most_read, 1)
+        ((escaping.escape_unit(units, place) == 125) == no) {
+            out [0]
+        }
+        out [1, least, group.get(most_read, 0), place + 1]
+    }
+
+    skill number_read(units, from) {
+        @place = from
+        @value = -1
+        drum (group.count(units) - from) {
+            @c = escaping.escape_unit(units, place)
+            (((c < 48) ○○ (c > 57)) == yes) {
+                leave
+            }
+
+            (value < 0) {
+                value = 0
+            }
+            value = value * 10 + (c - 48)
+            (value > CAP) {
+                value = CAP
+            }
+            place = place + 1
+        }
+        out [value, place]
+    }
+}

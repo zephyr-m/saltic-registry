@@ -16,6 +16,9 @@
 --         ("superforward": аргументы как есть, без итератора — §14.5.14 шаг 10, ES2022); ранние
 --         ошибки: два конструктора, get / set constructor, static prototype (§14.5.1)
 --     accessor_checked(flow, kind, shape) — у get нет параметров, у set ровно один (ранняя ошибка)
+-- Внутри (части class_parsed): maker_absent(flow, name, derived) -> пустой конструктор;
+--     lone_word(flow) -> yes, если за словом «(»; static_taken(flow) -> yes, если было static;
+--     member_of(flow, fixed) -> "constructor" или узел init / get / set
 --     params_of(flow) -> группа узлов (param_of): "name" (ребёнок — значение по умолчанию, если
 --         есть), "rest" и "destructure" [образец, значение?] (ES2015 §14.1) — от «(» до «)»
 
@@ -129,14 +132,10 @@ Functions = Box {
             flow.next()
             heritage = [forms.chained(flow, yes)]
         }
-        @derived = (group.count(heritage) > 0)
 
         flow.required("\{")
-        @maker = flow.noded("constructor", name, [flow.noded("params", "", []), flow.noded("block", "", [])])
-        (derived == yes) {
-            @forwarded = flow.noded("expression", "", [flow.noded("superforward", "", [])])
-            maker.items = [flow.noded("params", "", []), flow.noded("block", "", [forwarded]), flow.noded("derived", "", [])]
-        }
+        @derived = (group.count(heritage) > 0)
+        @maker = maker_absent(flow, name, derived)
         maker.place = start
 
         @members = []
@@ -146,80 +145,31 @@ Functions = Box {
             (flow.is(token.Kind.PUNCT, "\}") == yes) {
                 leave
             }
-            @spare = flow.is(token.Kind.PUNCT, ";")
-            (spare == yes) {
-                flow.next()
-            }
-            (spare == no) {
-                @lone = ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (flow.ahead_text(1) == "("))
-                @fixed = ((flow.is(token.Kind.KEYWORD, "static") == yes) ○ (lone == no))
-                (fixed == yes) {
+            pick {
+                (flow.is(token.Kind.PUNCT, ";") == yes) {
                     flow.next()
-                    lone = ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (flow.ahead_text(1) == "("))
                 }
-
-                @word = flow.current()
-                @kind = "init"
-                (((word.kind == token.Kind.NAME) ○ ((word.text == "get") ○○ (word.text == "set"))) ○ (lone == no)) {
-                    flow.next()
-                    kind = word.text
-                }
-                @computed = flow.is(token.Kind.PUNCT, "[")
-
-                @key_expression = flow.noded("empty", "", [])
-                @key_text = ""
-                @key_units = []
-                pick {
-                    (computed == yes) {
-                        flow.next()
-                        key_expression = forms.assigned(flow, no)
-                        flow.required("]")
-                    }
-                    {
-                        @sign = forms.key(flow)
-                        key_text = sign.text
-                        key_units = sign.units
-                    }
-                }
-
-                @building = ((((kind == "init") ○ (fixed == no)) ○ (key_text == "constructor")) ○ (computed == no))
-                @named_key = ((computed == no) ○ ((key_text == "constructor") ○○ (key_text == "prototype")))
-                @special_key = ((fixed == no) ○ (key_text == "constructor"))
-                ((fixed == yes) ○ (key_text == "prototype")) {
-                    special_key = yes
-                }
-
-                ((((named_key == yes) ○ (special_key == yes)) ○ (building == no)) == yes) {
-                    out flow.failed("у класса нельзя: static prototype, get / set constructor")
-                }
-                (((building == yes) ○ (built == yes)) == yes) {
-                    out flow.failed("у класса два конструктора")
-                }
-                pick {
-                    (building == yes) {
-                        maker = function_of(flow, "constructor")
-                        built = yes
-                        maker.text = name
-                        (derived == yes) {
-                            maker.items = group.add(maker.items, flow.noded("derived", "", []))
-                        }
-                    }
-                    {
-                        @shape = function_of(flow, "method")
-                        accessor_checked(flow, kind, shape)
-
-                        @member = flow.noded(kind, key_text, [shape])
-                        member.units = key_units
-                        (computed == yes) {
-                            member.items = [shape, key_expression]
-                        }
-                        pick {
-                            (fixed == yes) {
-                                statics = group.add(statics, member)
+                {
+                    @fixed = static_taken(flow)
+                    @member = member_of(flow, fixed)
+                    pick {
+                        (member.kind == "constructor") {
+                            (built == yes) {
+                                out flow.failed("у класса два конструктора")
                             }
-                            {
-                                members = group.add(members, member)
+
+                            built = yes
+                            maker = member
+                            maker.text = name
+                            (derived == yes) {
+                                maker.items = group.add(maker.items, flow.noded("derived", "", []))
                             }
+                        }
+                        (fixed == yes) {
+                            statics = group.add(statics, member)
+                        }
+                        {
+                            members = group.add(members, member)
                         }
                     }
                 }
@@ -229,6 +179,57 @@ Functions = Box {
         flow.required("\}")
         @parts = [maker, flow.noded("members", "", members), flow.noded("statics", "", statics)]
         out flow.noded("class", name, group.concat(parts, heritage))
+    }
+
+    skill maker_absent(flow, name, derived) {
+        @params = flow.noded("params", "", [])
+        (derived == no) {
+            out flow.noded("constructor", name, [params, flow.noded("block", "", [])])
+        }
+        @forwarded = flow.noded("expression", "", [flow.noded("superforward", "", [])])
+        out flow.noded("constructor", name, [params, flow.noded("block", "", [forwarded]), flow.noded("derived", "", [])])
+    }
+
+    skill lone_word(flow) {
+        out ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (flow.ahead_text(1) == "("))
+    }
+
+    skill static_taken(flow) {
+        @fixed = ((flow.is(token.Kind.KEYWORD, "static") == yes) ○ (lone_word(flow) == no))
+        (fixed == yes) {
+            flow.next()
+        }
+        out fixed
+    }
+
+    skill member_of(flow, fixed) {
+        @word = flow.current()
+        @kind = "init"
+        @accessor = ((word.kind == token.Kind.NAME) ○ ((word.text == "get") ○○ (word.text == "set")))
+        ((accessor == yes) ○ (lone_word(flow) == no)) {
+            flow.next()
+            kind = word.text
+        }
+
+        @name = forms.property_name(flow)
+        @plain = ((name.kind == "computed") == no)
+        @constructing = ((plain == yes) ○ ((fixed == no) ○ (name.text == "constructor")))
+
+        @static_shape = ((plain == yes) ○ ((fixed == yes) ○ (name.text == "prototype")))
+        @refused = ((static_shape == yes) ○○ ((constructing == yes) ○ ((kind == "init") == no)))
+        (refused == yes) {
+            out flow.failed("у класса нельзя: static prototype, get / set constructor")
+        }
+        (constructing == yes) {
+            out function_of(flow, "constructor")
+        }
+
+        @shape = function_of(flow, "method")
+        accessor_checked(flow, kind, shape)
+
+        @member = flow.noded(kind, name.text, group.concat([shape], name.items))
+        member.units = name.units
+        out member
     }
 
     skill accessor_checked(flow, kind, shape) {
