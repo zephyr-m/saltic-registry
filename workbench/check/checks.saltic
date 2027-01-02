@@ -1,6 +1,8 @@
 -- checks — прогон проверок пакетов реестра (вместо bash в justfile, решение
--- автора 24.11.2026): каждый registry/**/checks/*.saltic с program() собирается
--- родным x86-64 и запускается из корня реестра. Проверки идут разом (решение
+-- автора 24.11.2026): каждая программа реестра — registry/**/*.saltic с program() — собирается
+-- родным x86-64; те, что в checks/, ещё и запускаются из корня реестра. Прочие (пробы, сборщики
+-- таблиц, hardware) только собираются: tls13 27 не собиралась, а взять её могла одна проба
+-- (02.01.2027). Проверки идут разом (решение
 -- автора 07.12.2026): каждая — своя работа Pool (сборка, затем прогон), разом
 -- не больше, чем ядер и чем влезает в свободную память (место — SLOT байт:
 -- куча проверки HEAP); долгие в прошлый раз — первыми (durations). Пакет-проект
@@ -20,9 +22,10 @@
 --
 -- program() -> none; ChecksFailed (упавшие — списком и журналами), NoSalticHome
 -- Внутри: home() -> путь дома Saltic; passports_broken() -> паспорта, которые jq
---     не читает (05.12.2026; удалённый в дереве, но ещё в индексе — пропуск); sources() -> проверки: в git и новые (не в .gitignore), как паспорта; runnable(path) ->
---     yes, если в файле есть program() (файла нет — no); flat(path) -> имя для .cache;
---     package_of(path) -> папка пакета (до /checks/ или /hardware/); built(command, folder, env, log) -> yes,
+--     не читает (05.12.2026; удалённый в дереве, но ещё в индексе — пропуск); sources() -> файлы с
+--     program(): в git и новые (не в .gitignore), как паспорта; launched(path) -> yes, если программу
+--     и запускать (она в checks/); flat(path) -> имя для .cache;
+--     package_of(path) -> папка пакета (ближайшая вверх с PASSPORT); built(command, folder, env, log) -> yes,
 --     если команда прошла (вывод — в журнал); projects(paths) -> папки
 --     пакетов-проектов (со своим tarantul.json); shown(log) — журнал
 --     целиком на экран; advised(log) — советы архитектора из журнала на экран;
@@ -51,6 +54,7 @@ HOME_KEY = "SALTIC_HOME"
 LOCAL = "TARANTUL_CATALOG"
 LONG = "workbench/check/long.txt"
 MANIFEST = "tarantul.json"
+PASSPORT = "passport.json"
 
 program() {
     @kit = Checks {}
@@ -92,7 +96,7 @@ program() {
             put_aside = put_aside + 1
         }
 
-        (((kit.runnable(candidate) == yes) ○ (fitting == yes)) == yes) {
+        (fitting == yes) {
             runnable = group.add(runnable, candidate)
         }
     }
@@ -144,7 +148,12 @@ program() {
 
         @scratch = "{root}/{RUN}/{name}"
         process.run(["mkdir", "-p", scratch], "", [])
-        runner.enlist(path, [[[compiler, source, binary, HEAP, "x86_64"], folder, []], [[binary], folder, ["SALTIC_SCRATCH={scratch}"]]], needs)
+        @steps = [[[compiler, source, binary, HEAP, "x86_64"], folder, []]]
+        (kit.launched(path) == yes) {
+            steps = group.add(steps, [[binary], folder, ["SALTIC_SCRATCH={scratch}"]])
+        }
+
+        runner.enlist(path, steps, needs)
     }
     @count = 0
     drum (group.count(runner.jobs)) {
@@ -178,7 +187,11 @@ program() {
                         io.show("== [{count}/{total}] {job.name} — не собиралась: tarantul get её пакета упал")
                     }
                     (job.step == 1) {
-                        io.show("== [{count}/{total}] {job.name} — не собралась · ⏱ сборка {build} с")
+                        @outcome = "не собралась"
+                        (job.code == 0) {
+                            outcome = "собралась"
+                        }
+                        io.show("== [{count}/{total}] {job.name} — {outcome} · ⏱ сборка {build} с")
                     }
                     (job.step == 2) {
                         @run = kit.seconds_of(group.get(marks, 1), group.get(marks, 2))
@@ -271,15 +284,12 @@ Checks = Box {
     }
 
     skill sources() {
-        @listed = process.capture(["git", "ls-files", "-co", "--exclude-standard", "registry/*/checks/*.saltic"], "", [])
+        @listed = process.capture(["git", "grep", "--untracked", "-l", "^program(", "--", "registry/*.saltic"], "", [])
         out str.filled_lines(listed.output)
     }
 
-    skill runnable(path) {
-        @text = file.read(path) rescue |err| {
-            ""
-        }
-        out ((str.starts_with(text, "program(") == yes) ○○ (str.contains(text, "\nprogram(") == yes))
+    skill launched(path) {
+        out str.contains(path, "/checks/")
     }
 
     skill flat(path) {
@@ -291,8 +301,23 @@ Checks = Box {
     }
 
     skill package_of(path) {
-        @base = group.get(str.split(path, "/checks/"), 0)
-        out group.get(str.split(base, "/hardware/"), 0)
+        @parts = str.split(path, "/")
+        @depth = group.count(parts)
+
+        drum (depth) {
+            @folder = str.join(group.slice(parts, 0, depth - 1 - beat), "/")
+            @found = yes
+            file.stamp("{folder}/{PASSPORT}") rescue |err| {
+                (err == error.FileMissing) {
+                    found = no
+                }
+            }
+
+            (found == yes) {
+                out folder
+            }
+        }
+        out ""
     }
 
     skill built(command, folder, env, log) {
