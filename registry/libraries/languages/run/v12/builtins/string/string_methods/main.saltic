@@ -3,11 +3,10 @@
 -- string.coerce_step; undefined остаётся undefined — у методов он значит своё).
 -- Чтение и поиск — ребёнок finding, части и split — slicing, теги HTML — wrapping; здесь —
 -- concat, repeat (ES2015 §21.1.3; вне 0…+∞ — RangeError; длиннее LONGEST — RangeError, как у
--- V8), toLowerCase / toUpperCase и toLocale… (пока латиница, латиница-1, греческий, кириллица;
--- ß → SS и прочие особые случаи Юникода — нет); match, search, replace, split — delegating. Ещё части String: code_points — fromCodePoint, code_units —
+-- V8); регистр, normalize и localeCompare — unicoding; match, search, replace, split — delegating. Ещё части String: code_points — fromCodePoint, code_units —
 -- fromCharCode, string_value — valueOf.
 --
--- StringMethods { kinds, weaving, js, problem, finds, cuts, wraps }
+-- StringMethods { kinds, weaving, js, problem, finds, cuts, wraps, letters }
 --     method_spec(name) -> описание прохода: s, n, «-», «+»
 --     simple_run(room, name, receiver, args) -> итог функции String над простыми
 --         значениями: fromCharCode, fromCodePoint, valueOf, toString или метод прототипа
@@ -15,8 +14,7 @@
 --     code_points(args) -> строка из кодов (уже числа); RangeError — не целое, вне 0…10FFFF
 --     code_units(args) -> строка из кодов UTF-16 (по модулю 65536)
 --     string_value(room, name, receiver) -> строка this или его обёртки; TypeError
--- Внутри: case_unit(u, upper) -> код в другом регистре; case_mapped(s, upper);
---     repeated(s, n) -> строка; RangeError
+-- Внутри: repeated(s, n) -> строка; RangeError
 
 use core.str
 use core.group
@@ -26,6 +24,7 @@ use matter.numeric
 use builtins.string.string_methods.finding
 use builtins.string.string_methods.slicing
 use builtins.string.string_methods.wrapping
+use builtins.string.string_methods.unicoding
 
 PLANE = 65536
 TOP = 1114111
@@ -38,7 +37,8 @@ StringMethods = Box {
     problem = "",
     finds = Finding {},
     cuts = Slicing {},
-    wraps = Wrapping {}
+    wraps = Wrapping {},
+    letters = Unicoding {}
 
     skill method_spec(name) {
         @short = str.slice(name, 17, str.bytes(name))
@@ -57,7 +57,7 @@ StringMethods = Box {
             out "ssn"
         }
 
-        (short == "localeCompare") {
+        (((short == "localeCompare") ○○ (short == "normalize")) == yes) {
             out "ss"
         }
         ((((short == "slice") ○○ (short == "substring")) ○○ (short == "substr")) == yes) {
@@ -68,69 +68,6 @@ StringMethods = Box {
         }
 
         out "s"
-    }
-
-    skill case_unit(u, upper) {
-        @low = no
-        @high = no
-        @shift = 32
-        pick {
-            (((u >= 97) ○ (u <= 122)) == yes) {
-                low = yes
-            }
-            (((u >= 65) ○ (u <= 90)) == yes) {
-                high = yes
-            }
-            ((((u >= 224) ○ (u <= 254)) ○ ((u == 247) == no)) == yes) {
-                low = yes
-            }
-            ((((u >= 192) ○ (u <= 222)) ○ ((u == 215) == no)) == yes) {
-                high = yes
-            }
-
-            ((((u >= 945) ○ (u <= 969)) ○ ((u == 962) == no)) == yes) {
-                low = yes
-            }
-            ((((u >= 913) ○ (u <= 937)) ○ ((u == 930) == no)) == yes) {
-                high = yes
-            }
-            (((u >= 1072) ○ (u <= 1103)) == yes) {
-                low = yes
-            }
-
-            (((u >= 1040) ○ (u <= 1071)) == yes) {
-                high = yes
-            }
-            (((u >= 1104) ○ (u <= 1119)) == yes) {
-                low = yes
-                shift = 80
-            }
-            (((u >= 1024) ○ (u <= 1039)) == yes) {
-                high = yes
-                shift = 80
-            }
-        }
-
-        (((upper == yes) ○ (u == 962)) == yes) {
-            out 931
-        }
-        (((upper == yes) ○ (low == yes)) == yes) {
-            out u - shift
-        }
-        (((upper == no) ○ (high == yes)) == yes) {
-            out u + shift
-        }
-        out u
-    }
-
-    skill case_mapped(s, upper) {
-        @units = []
-        drum (s.units) {
-            units = group.add(units, case_unit(group.get(s.units, beat), upper))
-        }
-        out Strand {
-            units = units
-        }
     }
 
     skill code_points(args) {
@@ -204,10 +141,17 @@ StringMethods = Box {
         @s = kinds.as_words(receiver)
         @short = str.slice(name, 17, str.bytes(name))
         (group.contains(finding.READERS, short) == yes) {
-            out finds.found(short, s, args)
+            out finds.finding_run(short, s, args)
         }
         (group.contains(slicing.CUTTING, short) == yes) {
             out cuts.part_of(short, s, args)
+        }
+
+        (group.contains(unicoding.LETTERED, short) == yes) {
+            out letters.shaped(short, s, args) rescue |err| {
+                problem = letters.problem
+                out err
+            }
         }
 
         @row = wraps.tag_row(short)
@@ -225,13 +169,6 @@ StringMethods = Box {
                     made = weaving.concatenated(made, kinds.as_words(group.get(args, beat)))
                 }
                 out kinds.words_of(made)
-            }
-
-            (((short == "toLowerCase") ○○ (short == "toLocaleLowerCase")) == yes) {
-                out kinds.words_of(case_mapped(s, no))
-            }
-            (((short == "toUpperCase") ○○ (short == "toLocaleUpperCase")) == yes) {
-                out kinds.words_of(case_mapped(s, yes))
             }
         }
         problem = "нет родной функции {name}"

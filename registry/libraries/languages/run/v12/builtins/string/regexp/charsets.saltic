@@ -1,23 +1,23 @@
 -- charsets — наборы знаков регулярных выражений V12 (ES5.1 §15.10.2.8, .12):
 -- класс — группа чисел, пары «от, до» включительно (единицы UTF-16, с флагом u — кодовые точки); \d \s \w
 -- и их отрицания, концы строк, знаки слова для \b, Canonicalize при ignoreCase.
--- Регистр — StringMethods.case_unit (одна таблица регистров на V12).
+-- Регистр — по Юникоду, matter.strand.unicode.casing.
 --
--- Charsets { cases } — string_methods.StringMethods
---     canonical(u) -> Canonicalize: верхний регистр одной единицы; если исходная
---         ≥ 128, а итог < 128 — исходная
+-- Charsets { cases, fused } — casing.Casing; fused — yes у флагов i и u вместе: ſ и K — буквы слова
+--     canonical(u, by_points) -> Canonicalize: с флагом u — ключ без учёта регистра, без него — заглавная
+--         в одну букву; если исходная ≥ 128, а итог < 128 — исходная
 --     ranges_have(ranges, u) -> yes, если u в парах
---     class_has(ranges, u, ignore_case) -> yes, если в классе есть знак с тем же
---         Canonicalize, что у u (проверяются u, его верхний и нижний регистр)
+--     class_has(ranges, u, flags) -> yes, если в классе есть знак с тем же Canonicalize, что у u
+--         (проверяется вся родня u)
 --     escape_ranges(letter) -> пары \d \D \s \S \w \W (letter — код буквы)
 --     inverted(ranges) -> дополнение до 0…10FFFF (пары по возрастанию)
---     line_end(u) -> yes для 10, 13, 8232, 8233; word_unit(u) -> yes для [0-9A-Za-z_]
+--     line_end(u) -> yes для 10, 13, 8232, 8233; word_unit(u, flags) -> yes для буквы слова
 -- Внутри: blank_ranges() -> пары из strand.BLANKS (пробелы и концы строк ES5)
--- DIGIT_RANGES, WORD_RANGES — пары \d и \w; TOP — последняя кодовая точка
+-- DIGIT_RANGES, WORD_RANGES, FUSED_WORD — пары \d, \w и \w у iu; TOP — последняя кодовая точка
 
 use core.group
 use matter.strand
-use builtins.string.string_methods
+use matter.strand.unicode.casing
 
 DIGIT_RANGES = [48, 57]
 WORD_RANGES = [
@@ -30,13 +30,18 @@ WORD_RANGES = [
     97,
     122
 ]
+FUSED_WORD = [48, 57, 65, 90, 95, 95, 97, 122, 383, 383, 8490, 8490]
 TOP = 1114111
 
 Charsets = Box {
-    cases = string_methods.StringMethods {}
+    cases = Casing {},
+    fused = no
 
-    skill canonical(u) {
-        @upper = cases.case_unit(u, yes)
+    skill canonical(u, by_points) {
+        (by_points == yes) {
+            out cases.folded(u)
+        }
+        @upper = cases.lone_upper(u)
         (((u >= 128) ○ (upper < 128)) == yes) {
             out u
         }
@@ -55,23 +60,24 @@ Charsets = Box {
         out no
     }
 
-    skill class_has(ranges, u, ignore_case) {
+    skill class_has(ranges, u, flags) {
         (ranges_have(ranges, u) == yes) {
             out yes
         }
-        (ignore_case == no) {
+        (flags.ignore_case == no) {
             out no
         }
 
-        @canon = canonical(u)
-        @canon_kept = (canonical(canon) == canon)
-        (((canon_kept == yes) ○ (ranges_have(ranges, canon) == yes)) == yes) {
-            out yes
+        @canon = canonical(u, flags.unicode)
+        @kin = cases.kindred(u)
+        drum (kin) {
+            @other = group.get(kin, beat)
+            @same = (canonical(other, flags.unicode) == canon)
+            ((same == yes) ○ (ranges_have(ranges, other) == yes)) {
+                out yes
+            }
         }
-
-        @lower = cases.case_unit(canon, no)
-        @lower_kept = (canonical(lower) == canon)
-        out ((lower_kept == yes) ○ (ranges_have(ranges, lower) == yes))
+        out no
     }
 
     skill blank_ranges() {
@@ -119,6 +125,10 @@ Charsets = Box {
     }
 
     skill escape_ranges(letter) {
+        @word = WORD_RANGES
+        (fused == yes) {
+            word = FUSED_WORD
+        }
         pick {
             (letter == 100) {
                 out DIGIT_RANGES
@@ -134,17 +144,20 @@ Charsets = Box {
             }
 
             (letter == 119) {
-                out WORD_RANGES
+                out word
             }
         }
-        out inverted(WORD_RANGES)
+        out inverted(word)
     }
 
     skill line_end(u) {
         out (((u == 10) ○○ (u == 13)) ○○ ((u == 8232) ○○ (u == 8233)))
     }
 
-    skill word_unit(u) {
+    skill word_unit(u, flags) {
+        (((flags.ignore_case == yes) ○ (flags.unicode == yes)) == yes) {
+            out ranges_have(FUSED_WORD, u)
+        }
         out ranges_have(WORD_RANGES, u)
     }
 }

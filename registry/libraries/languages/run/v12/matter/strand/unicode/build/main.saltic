@@ -1,0 +1,64 @@
+-- build — делает matter/strand/unicode/generated/table.saltic из базы символов Юникода (UCD):
+-- UnicodeData.txt (регистр в одну букву, класс сочетания, разложения), SpecialCasing.txt (регистр в
+-- несколько букв), DerivedCoreProperties.txt (Cased и Case_Ignorable — для конечной сигмы),
+-- DerivedNormalizationProps.txt (Full_Composition_Exclusion — что не собирается). Запуск — из папки
+-- пакета, вручную, когда выходит новая версия Юникода:
+--     saltic matter/strand/unicode/build/main.saltic build
+--     ./build <папка UCD> <SpecialCasing.txt> matter/strand/unicode/generated/table.saltic
+-- Таблица — данные Юникода, не код: руками её не правят, только этим сборщиком.
+--
+-- program(folder, special, output) — прочитать UCD, записать output; дети: lettering — регистр,
+-- spelling — разложения и сборки, rows — запись строк таблицы
+
+use io
+use io.file
+use core.str
+use core.group
+use adapter.ucd
+use matter.strand.unicode.build.lettering
+use matter.strand.unicode.build.spelling
+use matter.strand.unicode.build.rows
+
+program(folder, special, output) {
+    @database = ucd.Database {}
+    @entries = database.entries(file.read("{folder}/UnicodeData.txt"), no)
+    @letters = Lettering {}
+    @spells = Spelling {}
+
+    spells.excluded(database.entries(file.read("{folder}/DerivedNormalizationProps.txt"), no))
+
+    drum (entries) {
+        @entry = group.get(entries, beat)
+        @code = group.get(entry, 0)
+        @fields = str.split(group.get(entry, 2), ";")
+        letters.noted(code, group.get(fields, 11), group.get(fields, 12))
+
+        spells.noted(code, group.get(fields, 2), group.get(fields, 4))
+    }
+    letters.gathered()
+
+    @writer = Rows {}
+    @properties = "{folder}/DerivedCoreProperties.txt"
+    @edition = database.version(file.read(properties))
+    @derived = database.entries(file.read(properties), no)
+
+    @specials = database.entries(file.read(special), no)
+    @tables = [
+        writer.numbers("UPPER", letters.upper),
+        writer.numbers("LOWER", letters.lower),
+        writer.numbers("FOLD", letters.fold),
+        writer.texts("ORBITS", letters.orbit_rows()),
+        writer.texts("SPECIAL", letters.special_rows(specials)),
+        writer.numbers("CASED", letters.property_rows(derived, "Cased")),
+        writer.numbers("IGNORABLE", letters.property_rows(derived, "Case_Ignorable")),
+        writer.numbers("CLASSES", spells.classes),
+        writer.texts("DECOMPOSITIONS", spells.decompositions),
+        writer.texts("COMPOSITIONS", spells.composition_rows())
+    ]
+    @body = str.join(tables, "\n")
+
+    @head = "-- matter/strand/unicode/generated/table — СГЕНЕРИРОВАНО matter/strand/unicode/build из базы\n-- символов Юникода {edition} (UnicodeData, DerivedCoreProperties, DerivedNormalizationProps) и\n-- SpecialCasing; руками не править. Все таблицы — по возрастанию кода.\n-- UPPER, LOWER, FOLD — [первая, последняя, сдвиг, шаг]: регистр в одну букву и ключ без учёта\n-- регистра; ORBITS — [ключ, [вся родня]], где родня — не только ключ и его заглавная; SPECIAL —\n-- [код, [строчные], [заглавные]] в несколько букв; CASED, IGNORABLE — [первая, последняя];\n-- CLASSES — [первая, последняя, класс сочетания] (только не 0); DECOMPOSITIONS — [код, 1 у\n-- совместимых и 0 у канонических, [буквы]]; COMPOSITIONS — [a, [[b, код]]].\n\n"
+    file.write(output, "{head}{body}")
+    io.show("build: Юникод {edition} → {output}")
+    out none
+}

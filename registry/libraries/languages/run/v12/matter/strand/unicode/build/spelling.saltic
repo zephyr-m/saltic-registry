@@ -1,0 +1,100 @@
+-- spelling — таблицы нормализации из базы символов Юникода (ребёнок build, UAX #15).
+--
+-- Spelling { classes, decompositions, seconds, closed, writer }
+--     excluded(entries) — запомнить Full_Composition_Exclusion (звать до noted)
+--     noted(code, rank, mapping) — класс сочетания и поле Decomposition_Mapping буквы
+--     composition_rows() -> строки COMPOSITIONS
+-- Внутри: ranked(code, rank) -> classes с ещё одной буквой; paired(code, points) — пара в сборки
+
+use core.str
+use core.num
+use core.group
+use core.dict
+use matter.strand.unicode.build.rows
+
+TOP = 1114111
+
+Spelling = Box {
+    classes = [],
+    decompositions = [],
+    seconds = dict.new(),
+    closed = dict.new(),
+    writer = Rows {}
+
+    skill excluded(entries) {
+        drum (entries) {
+            @entry = group.get(entries, beat)
+            (group.get(entry, 2) == "Full_Composition_Exclusion") {
+                @first = group.get(entry, 0)
+                drum (group.get(entry, 1) - first + 1) {
+                    @code = first + beat
+                    dict.set(closed, "{code}", yes)
+                }
+            }
+        }
+        out none
+    }
+
+    skill ranked(code, rank) {
+        @count = group.count(classes)
+        (count > 0) {
+            @open = group.get(classes, count - 1)
+            ((group.get(open, 1) + 1 == code) ○ (group.get(open, 2) == rank)) {
+                out group.replaced(classes, count - 1, [group.get(open, 0), code, rank])
+            }
+        }
+        out group.add(classes, [code, code, rank])
+    }
+
+    skill noted(code, rank, mapping) {
+        @order = num.from_text(rank)
+        (order > 0) {
+            classes = ranked(code, order)
+        }
+        (str.bytes(mapping) == 0) {
+            out none
+        }
+
+        @tagged = 0
+        @spelled = mapping
+        (str.starts_with(mapping, "<") == yes) {
+            tagged = 1
+            spelled = str.slice(mapping, str.find(mapping, ">", 0) + 1, str.bytes(mapping))
+        }
+        @points = writer.points_of(spelled)
+
+        @list = writer.written(points)
+        decompositions = group.add(decompositions, "[{code}, {tagged}, {list}]")
+
+        @whole = (tagged == 0) ○ (group.count(points) == 2)
+        ((whole == yes) ○ (dict.has(closed, "{code}") == no)) {
+            paired(code, points)
+        }
+        out none
+    }
+
+    skill paired(code, points) {
+        @first = group.get(points, 0)
+        @second = group.get(points, 1)
+        @name = "{first}"
+        @known = []
+
+        (dict.has(seconds, name) == yes) {
+            known = dict.get(seconds, name)
+        }
+        dict.set(seconds, name, group.add(known, "[{second}, {code}]"))
+        out none
+    }
+
+    skill composition_rows() {
+        @made = []
+        drum (TOP + 1) {
+            @first = beat
+            (dict.has(seconds, "{first}") == yes) {
+                @list = str.join(dict.get(seconds, "{first}"), ", ")
+                made = group.add(made, "[{first}, [{list}]]")
+            }
+        }
+        out made
+    }
+}
