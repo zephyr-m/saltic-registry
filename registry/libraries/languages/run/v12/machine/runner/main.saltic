@@ -14,23 +14,23 @@
 --     Object.prototype, брошенное, «CALL — прямой eval», компиляция eval, тихие команды
 --     (stepping), классы (classing), команды с отказом (guarding), что вызывает CALL (из второго
 --     операнда — для причины)
---     executed(code) -> datum.Value — исполнить программу
+--     advanced(code, step) -> yes / no (HALT); thrown(v) — к ближайшей ловушке; caught_value(err) ->
+--         брошенное значение: объект ошибки движка или само (не ошибка JS — наружу); serviced() —
+--         ответ родной функции, ждущей JS. Крутит машину event_loop
 -- Внутри: key_of(v) -> ключ (ToPropertyKey: символ — свой ключ, иначе ToString; TO_KEY);
 --     named_value / received(o, key, receiver) (геттер с this receiver — у GET b 1,
 --     super.x) / property_set / name_set — над scoping (отказ → fault с причиной);
---     fault(kind, reason) — ошибка; called(f, this, args, constructing, made)
---     — вход по ответу calling; advanced(code, step) -> yes / no (HALT) —
---     звено за звеном: сперва частые команды, rare_step — дети quiet, makers, guards и new,
---     keyed_step — ключи и ++, computed(op) — арифметика и сравнения; thrown(v) — исключения
---     (объект ошибки — builtins);
+--     fault(kind, reason) — ошибка (Thrown из родной функции — значение в asks.thrown);
+--     called(f, this, args, constructing) — вход по ответу calling; constructing — new: вместо this —
+--     new.target (undefined — сама f); advanced — звено за звеном: сперва частые команды,
+--     rare_step — дети quiet, makers, guards и new, keyed_step — ключи и ++, computed(op) —
+--     арифметика и сравнения;
 --     primitive(v, hint) — ToPrimitive (valueOf и toString — [[Get]], и геттером); invoked(f, this,
---     args) — вызов посреди команды; sheltered(depth) — крутить машину (без внешних
+--     args, constructing) — вызов посреди команды; sheltered(depth) — крутить машину (без внешних
 --     ловушек), пока кадров больше depth; eval_run(args, direct) — eval: тела
 --     копией в программу (evaluating), свой кадр, итог — RESULT_PUSH;
---     serviced() — протокол «позови и верни» родных функций (builtins.asking: call, number, string,
---     primitive, get — [[Get]] received, set — [[Set]] property_set строго); ES2015 —
---     NEW b 1 — super(…): new.target — свой
---     (calling.aimed)
+--     fulfilled() — просьба builtins.control.asking: call, construct, number, string, primitive,
+--     get — [[Get]] received, set — [[Set]] property_set строго; NEW b 1 — super(…): new.target — свой
 
 use core.str
 use core.group
@@ -44,6 +44,7 @@ use machine.operating
 use machine.calling
 use machine.scoping
 use builtins
+use builtins.control.asking
 use compiling.evaluating
 use machine.registers
 use machine.stepping
@@ -74,7 +75,22 @@ Runner = Box {
 
     skill fault(kind, reason) {
         problem = reason
+        (kind == error.Thrown) {
+            @asks = natives_ops.asks
+            last_thrown = kinds.copied(asks.thrown)
+        }
         out kind
+    }
+
+    skill caught_value(err) {
+        (err == error.Thrown) {
+            out kinds.copied(last_thrown)
+        }
+        @failures = natives_ops.failures
+        (str.bytes(failures.engine_name(err)) == 0) {
+            out err
+        }
+        out failures.error_object(room, err, problem)
     }
 
     skill key_of(v) {
@@ -85,7 +101,7 @@ Runner = Box {
     skill named_value(name) {
         @found = names.recalled(room, regs.scope, name) rescue |err| {
             (err == error.NeedsCall) {
-                out invoked(kinds.handle_of(names.pending), kinds.handle_of(names.holder_now), [])
+                out invoked(kinds.handle_of(names.pending), kinds.handle_of(names.holder_now), [], no)
             }
             out fault(err, names.problem)
         }
@@ -95,7 +111,7 @@ Runner = Box {
     skill received(o, key, receiver) {
         @found = names.fetched(room, o, key) rescue |err| {
             (err == error.NeedsCall) {
-                out invoked(kinds.handle_of(names.pending), receiver, [])
+                out invoked(kinds.handle_of(names.pending), receiver, [], no)
             }
             out fault(err, names.problem)
         }
@@ -105,7 +121,7 @@ Runner = Box {
     skill property_set(o, key, v, strict) {
         names.member_set(room, o, key, v, strict) rescue |err| {
             (err == error.NeedsCall) {
-                invoked(kinds.handle_of(names.pending), o, [v])
+                invoked(kinds.handle_of(names.pending), o, [v], no)
                 out none
             }
             out fault(err, names.problem)
@@ -116,7 +132,7 @@ Runner = Box {
     skill name_set(name, v, strict) {
         names.assigned_name(room, regs.scope, global, name, v, strict) rescue |err| {
             (err == error.NeedsCall) {
-                invoked(kinds.handle_of(names.pending), kinds.handle_of(names.holder_now), [v])
+                invoked(kinds.handle_of(names.pending), kinds.handle_of(names.holder_now), [v], no)
                 out none
             }
             out fault(err, names.problem)
@@ -124,9 +140,26 @@ Runner = Box {
         out none
     }
 
-    skill called(callee, receiver, args, constructing, made) {
-        @target = calls.target_taken()
+    skill called(callee, receiver, args, constructing) {
+        @target = kinds.undefined_of()
+        @made = -1
+        (constructing == yes) {
+            (natives_ops.unbind(room, callee, args) == yes) {
+                callee = kinds.copied(natives_ops.unbound_callee)
+                args = natives_ops.unbound_args
+            }
+            target = kinds.copied(receiver)
+            (target.kind == datum.Kind.UNDEFINED) {
+                target = kinds.copied(callee)
+            }
+
+            made = calls.instance_made(room, callee, target, object_shape) rescue |err| {
+                out fault(err, calls.problem)
+            }
+            receiver = kinds.handle_of(made)
+        }
         @named_call = calling_name
+
         calling_name = ""
 
         @direct = direct_eval
@@ -203,7 +236,7 @@ Runner = Box {
             property_set(asked, key_of(group.get(args, 0)), group.get(args, 1), yes)
             out kinds.undefined_of()
         }
-        out invoked(asks.asked_callee, asks.asked_receiver, args)
+        out invoked(asks.asked_callee, asks.asked_receiver, args, (asks.asked_kind == "construct"))
     }
 
     skill serviced() {
@@ -213,11 +246,26 @@ Runner = Box {
             (asks.depth() < level) {
                 leave
             }
-            @got = fulfilled() rescue |err| {
-                natives_ops.unwound_to(level)
-                out err
+            @catching = (asks.latest() == asking.GUARDED)
+            (catching == yes) {
+                regs.trap_set(regs.pc)
             }
-            @state = natives_ops.resumed(room, got) rescue |err| {
+
+            @broken = no
+            @got = fulfilled() rescue |err| {
+                (catching == no) {
+                    natives_ops.unwound_to(level)
+                    out err
+                }
+                broken = yes
+                regs.unwound(caught_value(err))
+                kinds.copied(regs.unstacked())
+            }
+            (((catching == yes) ○ (broken == no)) == yes) {
+                regs.trap_dropped()
+            }
+
+            @state = natives_ops.resumed(room, got, broken) rescue |err| {
                 ((err == error.NeedsCall) == no) {
                     natives_ops.unwound_to(level)
                     out fault(err, natives_ops.asks.problem)
@@ -238,8 +286,11 @@ Runner = Box {
             @code_now = regs.current_code()
             @step = regs.step_taken(code_now)
             advanced(code_now, step) rescue |err| {
-                regs.handlers = saved
-                out err
+                (group.count(regs.handlers) == 0) {
+                    regs.handlers = saved
+                    out err
+                }
+                regs.unwound(caught_value(err))
             }
         }
 
@@ -247,9 +298,9 @@ Runner = Box {
         out none
     }
 
-    skill invoked(callee, receiver, args) {
+    skill invoked(callee, receiver, args, constructing) {
         @depth = regs.depth()
-        called(callee, receiver, args, no, -1)
+        called(callee, receiver, args, constructing)
         sheltered(depth)
         out kinds.copied(regs.unstacked())
     }
@@ -269,11 +320,8 @@ Runner = Box {
             }
             out fault(err, evals.problem)
         }
-        drum (made.bodies) {
-            regs.body_added(evals.runnable(group.get(made.bodies, beat)))
-        }
+        evals.bodies_loaded(regs, made)
 
-        regs.body_added(evals.runnable(made))
         @place = evals.eval_scope(room, regs.scope, global, direct, made.strict)
         @self = kinds.copied(regs.this_now)
         (direct == no) {
@@ -307,7 +355,7 @@ Runner = Box {
 
             @callable = ((method.kind == datum.Kind.OBJECT) ○ ((room.callable_of(method.handle) == -1) == no))
             (callable == yes) {
-                @made = invoked(method, v, [])
+                @made = invoked(method, v, [], no)
                 ((made.kind == datum.Kind.OBJECT) == no) {
                     out made
                 }
@@ -361,7 +409,7 @@ Runner = Box {
                 @args = quiet.arguments_taken(regs, room, step)
                 @callee = kinds.copied(regs.unstacked())
                 @receiver = kinds.copied(regs.unstacked())
-                called(callee, receiver, args, no, -1)
+                called(callee, receiver, args, no)
             }
             (op == opcode.Op.RETURN) {
                 @value = kinds.copied(regs.unstacked())
@@ -442,15 +490,12 @@ Runner = Box {
             (((op == opcode.Op.NEW) ○○ (op == opcode.Op.NEW_SPREAD)) == yes) {
                 @args = quiet.arguments_taken(regs, room, step)
                 @callee = kinds.copied(regs.unstacked())
-                (natives_ops.unbind(room, callee, args) == yes) {
-                    callee = kinds.copied(natives_ops.unbound_callee)
-                    args = natives_ops.unbound_args
+                @target = kinds.undefined_of()
+                (step.b == 1) {
+                    target = regs.target_now
                 }
 
-                @made = calls.instance_made(room, callee, calls.aimed(callee, step.b, regs.target_now), object_shape) rescue |err| {
-                    out fault(err, calls.problem)
-                }
-                called(callee, kinds.handle_of(made), args, yes, made)
+                called(callee, target, args, yes)
             }
             {
                 keyed_step(code_now, step)
@@ -547,39 +592,5 @@ Runner = Box {
         }
         regs.stacked(ops.combined(op, a, b))
         out none
-    }
-
-    skill executed(code) {
-        global = room.created(-1)
-        object_shape = natives_ops.founded(room, global)
-        names.shapes_taken(natives_ops)
-        calls.wired(natives_ops)
-
-        result = kinds.undefined_of()
-        regs.booted(code, global, kinds.handle_of(global))
-        always {
-            @code_now = regs.current_code()
-            @step = regs.step_taken(code_now)
-            @going = advanced(code_now, step) rescue |err| {
-                @failures = natives_ops.failures
-                @named = (str.bytes(failures.engine_name(err)) > 0)
-                @caught = ((group.count(regs.handlers) > 0) ○ ((named == yes) ○○ (err == error.Thrown)))
-                (caught == no) {
-                    out err
-                }
-
-                (err == error.Thrown) {
-                    thrown(kinds.copied(last_thrown))
-                }
-                ((err == error.Thrown) == no) {
-                    thrown(failures.error_object(room, err, problem))
-                }
-                yes
-            }
-            (going == no) {
-                leave
-            }
-        }
-        out kinds.copied(result)
     }
 }

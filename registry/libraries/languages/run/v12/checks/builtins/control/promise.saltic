@@ -1,0 +1,54 @@
+-- promise — проверка Promise V12 (ECMA-262 §27.2) на программах: порядок работ после скрипта,
+-- цепочка then, catch, finally, чужой then, сам на себя, сборные all, allSettled, any, race,
+-- withResolvers, try, наследник, AggregateError, закрытие итератора при отказе. Журнал —
+-- массив: его текст берётся, когда очередь работ уже пуста. Здесь же — try внутри функции,
+-- которую зовёт встроенный метод.
+--
+-- program() -> none; TestsFailed
+
+use craft.mantis
+use v12
+
+program() {
+    @exam = Mantis {}
+    @js = V12 {}
+
+    exam.equal("работы — после скрипта", js.told("var l = []; Promise.resolve(1).then(function (v) \{ l.push('работа' + v) \}); l.push('скрипт'); l"), "скрипт,работа1")
+    exam.equal("исполнитель — сразу", js.told("var l = []; new Promise(function (r) \{ l.push('внутри'); r() \}); l.push('после'); l"), "внутри,после")
+    exam.equal("очередь по порядку", js.told("var l = []; var p = Promise.resolve(); function put(n) \{ return function () \{ l.push(n) \} \} p.then(put(1)).then(put(3)); p.then(put(2)).then(put(4)); l"), "1,2,3,4")
+
+    exam.equal("цепочка значений", js.told("var l = []; Promise.resolve(1).then(function (v) \{ return v + 1 \}).then(function (v) \{ l.push(v) \}); l"), "2")
+    exam.equal("throw — отказ, catch ловит", js.told("var l = []; Promise.resolve().then(function () \{ throw 'беда' \}).catch(function (e) \{ l.push(e) \}); l"), "беда")
+    exam.equal("ошибка движка — отказ", js.told("var l = []; Promise.resolve().then(function () \{ null.x \}).catch(function (e) \{ l.push(e instanceof TypeError) \}); l"), "true")
+
+    exam.equal("finally пропускает итог", js.told("var l = []; Promise.resolve(7).finally(function () \{ l.push('ф'); return 8 \}).then(function (v) \{ l.push(v) \}); l"), "ф,7")
+    exam.equal("finally пропускает отказ", js.told("var l = []; Promise.reject(7).finally(function () \{\}).catch(function (v) \{ l.push('отказ' + v) \}); l"), "отказ7")
+    exam.equal("чужой then", js.told("var l = []; Promise.resolve(\{ then: function (ok) \{ ok('чужой') \} \}).then(function (v) \{ l.push(v) \}); l"), "чужой")
+
+    exam.equal("сам себя не ждёт", js.told("var l = []; var go; var p = new Promise(function (r) \{ go = r \}); go(p); p.catch(function (e) \{ l.push(e.name) \}); l"), "TypeError")
+    exam.equal("второе решение не в счёт", js.told("var l = []; new Promise(function (ok, no) \{ ok(1); no(2); throw 3 \}).then(function (v) \{ l.push(v) \}); l"), "1")
+    exam.equal("без new — TypeError", js.told("var r; try \{ Promise(function () \{\}) \} catch (e) \{ r = e.name \} r"), "TypeError")
+
+    exam.equal("all по местам", js.told("var l = []; Promise.all([3, Promise.resolve(4), 5]).then(function (v) \{ l.push(v.length, v) \}); l"), "3,3,4,5")
+    exam.equal("all пустой", js.told("var l = []; Promise.all([]).then(function (v) \{ l.push(v.length) \}); l"), "0")
+    exam.equal("all — первый отказ", js.told("var l = []; Promise.all([1, Promise.reject('нет')]).catch(function (e) \{ l.push(e) \}); l"), "нет")
+
+    exam.equal("allSettled", js.told("var l = []; Promise.allSettled([1, Promise.reject(2)]).then(function (v) \{ l.push(v[0].status, v[0].value, v[1].status, v[1].reason) \}); l"), "fulfilled,1,rejected,2")
+    exam.equal("any — первый успех", js.told("var l = []; Promise.any([Promise.reject(1), 2]).then(function (v) \{ l.push(v) \}); l"), "2")
+    exam.equal("any — все отказы", js.told("var l = []; Promise.any([Promise.reject(1), Promise.reject(2)]).catch(function (e) \{ l.push(e.name, e.errors) \}); l"), "AggregateError,1,2")
+
+    exam.equal("race", js.told("var l = []; Promise.race([new Promise(function () \{\}), 2, 3]).then(function (v) \{ l.push(v) \}); l"), "2")
+    exam.equal("не итерируемое — отказ", js.told("var l = []; Promise.all(5).catch(function (e) \{ l.push(e.name) \}); l"), "TypeError")
+    exam.equal("отказ внутри закрывает итератор", js.told("var l = []; var it = \{\}; it[Symbol.iterator] = function () \{ return \{ next: function () \{ return \{ value: 1, done: false \} \}, return: function () \{ l.push('закрыт'); return \{\} \} \} \}; var was = Promise.resolve; Promise.resolve = function () \{ throw 'сбой' \}; Promise.all(it).catch(function (e) \{ l.push(e) \}); Promise.resolve = was; l"), "закрыт,сбой")
+
+    exam.equal("withResolvers", js.told("var l = []; var w = Promise.withResolvers(); w.promise.then(function (v) \{ l.push(v) \}); w.resolve(9); l"), "9")
+    exam.equal("try", js.told("var l = []; Promise.try(function (a) \{ throw a \}, 6).catch(function (e) \{ l.push(e) \}); l"), "6")
+    exam.equal("наследник", js.told("class P extends Promise \{\} (P.resolve(1).then(function () \{\}) instanceof P) + ' ' + (P.all([]) instanceof P)"), "true true")
+
+    exam.equal("AggregateError", js.told("var e = new AggregateError([1, 2], 'две'); e.message + ' ' + e.errors.length + ' ' + (e instanceof Error)"), "две 2 true")
+    exam.equal("имена функций", js.told("Promise.prototype.then.name + ' ' + Promise.all.name + ' ' + Object.getOwnPropertyDescriptor(Promise, Symbol.species).get.name"), "then all get [Symbol.species]")
+    exam.equal("try в колбэке встроенного", js.told("var l = []; [1].forEach(function () \{ try \{ null.x \} catch (e) \{ l.push('пойман') \} \}); l"), "пойман")
+
+    exam.done()
+    out none
+}

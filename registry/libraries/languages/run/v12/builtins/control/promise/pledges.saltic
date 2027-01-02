@@ -1,0 +1,129 @@
+-- pledges — записи Promise V12 и очередь работ (ECMA-262 §27.2.1.3–§27.2.2, §9.5): состояние
+-- хранит запись, объект комнаты знает её номер (слот 0, [[Class]] Promise). Исполнить или
+-- отклонить можно один раз. Реакция — что сделать потом: у ждущего Promise копится, у готового сразу
+-- становится работой. Работа — desk.Step с действием "reaction" или "thenable"; исполняет её event_loop.
+-- Отклонённый Promise без обработчика пока никому не сообщается (HostPromiseRejectionTracker).
+--
+-- Pledge { settled, broken, value, reactions } — готов ли, отклонён ли, итог, ждущие реакции
+-- Reaction { capability, kept, refused } — куда отдать итог (undefined — никуда), обработчики
+--     исполнения и отказа (не функция — итог идёт дальше как есть)
+-- Pledges { kinds, js, kept, jobs, next_job } — записи, очередь и место следующей работы
+--     pledge_made(room, h) — объект h становится ждущим Promise; is_promise(room, v) -> yes / no
+--     settled_as(room, v, value, broken) — исполнить или отклонить; второй раз — ничего
+--     reacted(room, v, capability, on_kept, on_refused) — добавить реакцию
+--     job_put(deed, held) / job_waiting() -> yes / no / job_taken() -> desk.Step
+-- Внутри: pledge_of(room, v) -> запись; reaction_put(pledge, reaction) — работа по готовой записи
+
+use core.group
+use matter.datum
+use matter.numeric
+use builtins.control.promise.desk
+
+CLASS = "Promise"
+
+Pledge = Box {
+    settled = no,
+    broken = no,
+    value = datum.Value {},
+    reactions = []
+}
+
+Reaction = Box {
+    capability = datum.Value {},
+    kept = datum.Value {},
+    refused = datum.Value {}
+}
+
+Pledges = Box {
+    kinds = datum.Values {},
+    js = numeric.Numbers {},
+    kept = [],
+    jobs = [],
+    next_job = 0
+
+    skill pledge_made(room, h) {
+        room.class_set(h, CLASS)
+        room.slots_put(h, [kinds.figure_of(js.small(group.count(kept)))])
+        kept = group.add(kept, Pledge {})
+        out none
+    }
+
+    skill is_promise(room, v) {
+        (v.kind == datum.Kind.OBJECT) {
+            out (room.class_of(v.handle) == CLASS)
+        }
+        out no
+    }
+
+    skill pledge_of(room, v) {
+        @inner = room.slots_of(v.handle)
+        @number = group.get(inner, 0)
+        @figure = number.figure
+        out group.get(kept, figure.whole)
+    }
+
+    skill settled_as(room, v, value, broken) {
+        @pledge = pledge_of(room, v)
+        (pledge.settled == yes) {
+            out none
+        }
+        pledge.settled = yes
+        pledge.broken = broken
+
+        pledge.value = kinds.copied(value)
+
+        @waiting = pledge.reactions
+        pledge.reactions = []
+        drum (waiting) {
+            reaction_put(pledge, group.get(waiting, beat))
+        }
+        out none
+    }
+
+    skill reacted(room, v, capability, on_kept, on_refused) {
+        @pledge = pledge_of(room, v)
+        @reaction = Reaction {
+            capability = kinds.copied(capability),
+            kept = kinds.copied(on_kept),
+            refused = kinds.copied(on_refused)
+        }
+        (pledge.settled == yes) {
+            reaction_put(pledge, reaction)
+            out none
+        }
+        pledge.reactions = group.add(pledge.reactions, reaction)
+
+        out none
+    }
+
+    skill reaction_put(pledge, reaction) {
+        @handler = kinds.copied(reaction.kept)
+        (pledge.broken == yes) {
+            handler = kinds.copied(reaction.refused)
+        }
+        job_put("reaction", [kinds.copied(reaction.capability), handler, kinds.copied(pledge.value), kinds.truth_of(pledge.broken)])
+        out none
+    }
+
+    skill job_put(deed, held) {
+        jobs = group.add(jobs, desk.Step {
+            deed = deed,
+            held = held
+        })
+        out none
+    }
+
+    skill job_waiting() {
+        out (next_job < group.count(jobs))
+    }
+
+    skill job_taken() {
+        @job = group.get(jobs, next_job)
+        next_job = next_job + 1
+        (job_waiting() == no) {
+            jobs = []
+            next_job = 0
+        }
+        out job
+    }
+}

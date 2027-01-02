@@ -1,0 +1,128 @@
+-- desk — стек продолжений Promise V12: приём «продолжения как данные» (Reynolds, defunctionalized
+-- continuation). Родная функция не ждёт внутри себя: кладёт шаг «что делать с ответом» и просит
+-- машину (asking: NeedsCall) — или отдаёт значение сразу, и его получает верхний шаг. Шаг
+-- исполняется один раз и состояния не меняет. Исключение снимает шаги до первого с rescuer.
+--
+-- Step { deed, rescuer, held, args } — имя действия; имя действия для исключения ("" — не ловит);
+--     сохранённые значения; аргументы JS
+-- Desk { kinds, weaving, steps, problem, thrown_out, kind_out, callee_out, receiver_out, args_out,
+--     value_out } — стек; причина TypeError; брошенное при Thrown; просьба машине
+--     followed(deed, rescuer, held, args) — положить шаг; step_popped() -> снять верхний
+--     call_asked(callee, receiver, args) / new_asked(maker, args) / get_asked(v, key) -> NeedsCall:
+--         позвать, построить, прочитать свойство (key — значение: строка или символ)
+--     named_asked(v, name) -> NeedsCall: свойство с именем-текстом; text_asked(v) — ToString
+--     thrown_with(v) -> Thrown со значением v; refused(text) -> TypeError
+--     borrowed(err, module) -> err: просьба и причина соседа (iteration.Iteration) — как своя
+--     frame_dropped() — снять шаги последнего вызова (по ROOT включительно)
+-- Внутри: asked_as(kind, callee, receiver, args) — просьба с функцией
+-- ROOT — имя нижнего шага каждого вызова
+
+use core.group
+use matter.datum
+use matter.strand
+
+ROOT = "root"
+
+Step = Box {
+    deed = "",
+    rescuer = "",
+    held = [],
+    args = []
+}
+
+Desk = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    steps = [],
+    problem = "",
+    thrown_out = datum.Value {},
+    kind_out = "call",
+    callee_out = datum.Value {},
+    receiver_out = datum.Value {},
+    args_out = [],
+    value_out = datum.Value {}
+
+    skill followed(deed, rescuer, held, args) {
+        steps = group.add(steps, Step {
+            deed = deed,
+            rescuer = rescuer,
+            held = held,
+            args = args
+        })
+        out none
+    }
+
+    skill step_popped() {
+        @last = group.count(steps) - 1
+        @step = group.get(steps, last)
+        steps = group.slice(steps, 0, last)
+        out step
+    }
+
+    skill asked_as(kind, callee, receiver, args) {
+        kind_out = kind
+        args_out = args
+        callee_out = kinds.copied(callee)
+        receiver_out = kinds.copied(receiver)
+
+        out error.NeedsCall
+    }
+
+    skill call_asked(callee, receiver, args) {
+        out asked_as("call", callee, receiver, args)
+    }
+
+    skill new_asked(maker, args) {
+        out asked_as("construct", maker, kinds.undefined_of(), args)
+    }
+
+    skill get_asked(v, key) {
+        kind_out = "get"
+        value_out = kinds.copied(v)
+        receiver_out = kinds.copied(v)
+        args_out = [kinds.copied(key)]
+
+        out error.NeedsCall
+    }
+
+    skill text_asked(v) {
+        kind_out = "string"
+        value_out = kinds.copied(v)
+        out error.NeedsCall
+    }
+
+    skill named_asked(v, name) {
+        out get_asked(v, kinds.words_of(weaving.woven(name)))
+    }
+
+    skill thrown_with(v) {
+        thrown_out = kinds.copied(v)
+        out error.Thrown
+    }
+
+    skill refused(text) {
+        problem = text
+        out error.TypeError
+    }
+
+    skill borrowed(err, module) {
+        problem = module.problem
+        kind_out = module.kind_out
+        callee_out = kinds.copied(module.callee_out)
+        receiver_out = kinds.copied(module.receiver_out)
+
+        args_out = module.args_out
+        value_out = kinds.copied(module.value_out)
+        out err
+    }
+
+    skill frame_dropped() {
+        always {
+            @step = step_popped()
+            (step.deed == ROOT) {
+                leave
+            }
+        }
+        out none
+    }
+}

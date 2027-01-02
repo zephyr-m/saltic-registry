@@ -1,0 +1,149 @@
+-- capabilities — кто и как создаёт Promise в V12 (ECMA-262 §27.2.1.5, §27.2.4.7, §7.3.22): пара
+-- исполнить / отклонить, NewPromiseCapability, PromiseResolve, SpeciesConstructor, Invoke.
+-- Возможность (capability) — внутренний объект комнаты: слоты — Promise, resolve, reject. У
+-- родного Promise она строится сразу, у чужого конструктора — через машину. *_begun кладут
+-- шаги в desk.Desk и отдают итог или NeedsCall; ответ получает capable_done.
+--
+-- Capabilities { kinds, weaving, calls, functions, shape, maker, species } — посадка родных функций,
+--     Promise.prototype, сам Promise, Symbol.species
+--     native_holding(room, name, held) -> родная функция со слотами held
+--     pair_made(room, promise) -> [resolve, reject] (§27.2.1.3: общая защёлка — слоты Promise, да/нет)
+--     capability_begun(room, desk, pledges, chosen) -> возможность для конструктора chosen
+--     resolved_begun(room, desk, pledges, chosen, v) -> Promise с итогом v (Promise.resolve)
+--     species_begun(desk, subject) -> конструктор по subject.constructor[Symbol.species]
+--     invoked_begun(desk, subject, name, args) -> итог метода name; called_through(room, desk,
+--         capability, place, v) -> Promise возможности после её resolve (RESOLVE) или reject (REJECT)
+--     capable_done(room, desk, pledges, step, got) -> итог шага из DEEDS
+--     slot_of(room, v, place) -> слот объекта
+-- Внутри: fresh_begun — PromiseResolve с новым Promise
+-- DEEDS — действия модуля; RESOLVE, REJECT — места слотов возможности
+
+use core.group
+use matter.datum
+use matter.strand
+use matter.callability
+use builtins.fundamental.function
+
+RESOLVE = 1
+REJECT = 2
+DEEDS = ["species_read", "species_chosen", "capability_ready", "resolve_same", "resolve_capable", "handed_over", "method_read"]
+
+Capabilities = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    calls = Callability {},
+    functions = function.Functions {},
+    shape = -1,
+    maker = datum.Value {},
+    species = datum.Value {}
+
+    skill slot_of(room, v, place) {
+        out kinds.copied(group.get(room.slots_of(v.handle), place))
+    }
+
+    skill native_holding(room, name, held) {
+        @made = functions.native_made(room, name)
+        room.slots_put(made, held)
+        out kinds.handle_of(made)
+    }
+
+    skill pair_made(room, promise) {
+        @latch = kinds.handle_of(room.created(-1))
+        room.slots_put(latch.handle, [kinds.copied(promise), kinds.truth_of(no)])
+        out [native_holding(room, "Promise%resolving", [kinds.copied(latch)]), native_holding(room, "Promise%rejecting", [kinds.copied(latch)])]
+    }
+
+    skill capability_begun(room, desk, pledges, chosen) {
+        @capability = kinds.handle_of(room.created(-1))
+        (kinds.strictly_equal(chosen, maker) == yes) {
+            @promise = kinds.handle_of(room.created(shape))
+            pledges.pledge_made(room, promise.handle)
+            @pair = pair_made(room, promise)
+            room.slots_put(capability.handle, [promise, group.get(pair, 0), group.get(pair, 1)])
+
+            out capability
+        }
+
+        room.slots_put(capability.handle, [kinds.undefined_of(), kinds.undefined_of(), kinds.undefined_of()])
+        desk.followed("capability_ready", "", [kinds.copied(capability)], [])
+        out desk.new_asked(chosen, [native_holding(room, "Promise%executor", [kinds.copied(capability)])])
+    }
+
+    skill species_begun(desk, subject) {
+        desk.followed("species_read", "", [], [])
+        out desk.named_asked(subject, "constructor")
+    }
+
+    skill invoked_begun(desk, subject, name, args) {
+        desk.followed("method_read", "", [kinds.copied(subject)], args)
+        out desk.named_asked(subject, name)
+    }
+
+    skill resolved_begun(room, desk, pledges, chosen, v) {
+        (pledges.is_promise(room, v) == yes) {
+            desk.followed("resolve_same", "", [kinds.copied(chosen), kinds.copied(v)], [])
+            out desk.named_asked(v, "constructor")
+        }
+        out fresh_begun(room, desk, pledges, chosen, v)
+    }
+
+    skill fresh_begun(room, desk, pledges, chosen, v) {
+        desk.followed("resolve_capable", "", [kinds.copied(v)], [])
+        out capability_begun(room, desk, pledges, chosen)
+    }
+
+    skill called_through(room, desk, capability, place, v) {
+        desk.followed("handed_over", "", [slot_of(room, capability, 0)], [])
+        out desk.call_asked(slot_of(room, capability, place), kinds.undefined_of(), [kinds.copied(v)])
+    }
+
+    skill capable_done(room, desk, pledges, step, got) {
+        @held = step.held
+        @deed = step.deed
+        @empty = ((got.kind == datum.Kind.UNDEFINED) ○○ (got.kind == datum.Kind.NULL))
+        pick {
+            (deed == "species_read") {
+                (got.kind == datum.Kind.UNDEFINED) {
+                    out kinds.copied(maker)
+                }
+                ((got.kind == datum.Kind.OBJECT) == no) {
+                    out desk.refused("Promise: constructor — не объект")
+                }
+                desk.followed("species_chosen", "", [], [])
+                out desk.get_asked(got, species)
+            }
+            (deed == "species_chosen") {
+                (empty == yes) {
+                    out kinds.copied(maker)
+                }
+                out kinds.copied(got)
+            }
+
+            (deed == "capability_ready") {
+                @capability = group.get(held, 0)
+                @resolve = slot_of(room, capability, RESOLVE)
+                @reject = slot_of(room, capability, REJECT)
+                ((calls.is_callable(room, resolve) ○ calls.is_callable(room, reject)) == no) {
+                    out desk.refused("Promise: конструктор не дал функций resolve и reject")
+                }
+
+                room.slots_put(capability.handle, [kinds.copied(got), resolve, reject])
+                out kinds.copied(capability)
+            }
+            (deed == "resolve_same") {
+                (kinds.strictly_equal(got, group.get(held, 0)) == yes) {
+                    out kinds.copied(group.get(held, 1))
+                }
+                out fresh_begun(room, desk, pledges, group.get(held, 0), group.get(held, 1))
+            }
+            (deed == "resolve_capable") {
+                out called_through(room, desk, got, RESOLVE, group.get(held, 0))
+            }
+            (deed == "method_read") {
+                out desk.call_asked(got, group.get(held, 0), step.args)
+            }
+        }
+
+        out kinds.copied(group.get(held, 0))
+    }
+}
