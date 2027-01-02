@@ -7,27 +7,28 @@
 -- o); new — NEW. get / set в литерале — ACCESSOR, у метода — HOME_SET; ...x в литерале —
 -- copier (ES2018); листовые литералы (число, строка, регулярка, куски объекта шаблона, ключ)
 -- — ребёнок literals; шаблон ES2015 — куски строк и подстановки через STRINGIFY и ADD
--- (§12.2.9), у шаблона с тегом — объект шаблона (FREEZE; §13.2.8.3). Класс, super и
+-- (§12.2.9), у шаблона с тегом — объект шаблона, один на место в коде (SITE, FREEZE; §13.2.8.3). Класс, super и
 -- new.target — classes: super.x — GET b 1 над SUPER_BASE (у вызова this — THIS), super.x = v
--- и ++ — пока как this.x (без [[Set]] с получателем); super(…) — NEW b 1 и THIS_BIND.
+-- и ++ — SET и UPDATE_MEMBER с пометкой super; super(…) — NEW b 1 и THIS_BIND.
 --
 -- yield и await (ES2015 §14.4, ES2017 §14.6) — iterating.awaiting, yield* — iterating.delegating.
 --
 -- Expressing { kinds, js, weaving, strict, reserved, problem, literal_ops, class_maker, operator_ops,
---     copier, iterators, binds, delegates } — строгий ли код сейчас; слова, которые здесь не имена
+--     iterators, binds, delegates } — строгий ли код сейчас; слова, которые здесь не имена
 --     (yield, await); причина BadSyntax; дети literals,
---     classes, operators, copying (CopyDataProperties), binding (присваивание, объявления и образцы
+--     classes, operators, binding (присваивание, объявления и образцы
 --     — его берёт и stating: forms.binds; ++, -- и delete — его refs, referencing)
 --     compiled(code, tree) — команды выражения: на стеке остаётся его значение;
 --     named_compiled(code, tree, name) — и имя безымянной функции;
 --     name_in(code, text), syntax_fault(reason), strict_name(name), simple(code, op) — команда
---     без аргументов, reference_put(code, target, writing) — (→ основа ключ) у a.b и a[b] (super
---     для записи — this) — для binding; twinned() -> второй такой же Expressing (строгость и
+--     без аргументов, reference_put(code, target) — (→ основа ключ) у a.b и a[b] — для
+--     binding; twinned() -> второй такой же Expressing (строгость и
 --     контекст super / new.target): его, а не себя, expressing отдаёт binding (решение автора
 --     25.12)
--- Внутри: child(tree, i) -> ребёнок i;
+-- Внутри: child(tree, i) -> ребёнок i; members_put(code, members, hidden) — поля литерала объекта и члены класса
+--     (hidden 1 — неперечисляемые): __proto__: v — прототип (Annex B.3.1)
 --     operated — операции, moulded — шаблоны и класс; constructed — new и super(…); unary_of /
---     branch_of (&&, || и ?:) / listing / furnished / members_put / called_of(code,
+--     branch_of (&&, || и ?:) / listing / called_of(code,
 --     tree) (вызываемое текстом — node.described, в CALL); arguments_put(code, items) -> yes, если
 --     со spread (тогда — массивом);
 --     spread_listed(code, items) — элементы в массив на стеке (APPEND, …spread — iterating)
@@ -38,7 +39,6 @@ use compiling.opcode
 use compiling.bytecode
 use compiling.expressing.binding
 use compiling.expressing.classes
-use compiling.expressing.copying
 use compiling.expressing.literals
 use compiling.expressing.operators
 use compiling.iterating
@@ -58,7 +58,6 @@ Expressing = Box {
     literal_ops = Literals {},
     class_maker = Classes {},
     operator_ops = Operators {},
-    copier = Copying {},
     iterators = Iterating {},
     binds = Binding {},
     delegates = Delegating {}
@@ -125,7 +124,7 @@ Expressing = Box {
                 out none
             }
             (((kind == "member") ○○ (kind == "index")) == yes) {
-                reference_put(code, tree, no)
+                reference_put(code, tree)
                 code.emitted(opcode.Op.GET, 0, class_maker.reading(child(tree, 0)))
                 out none
             }
@@ -140,7 +139,8 @@ Expressing = Box {
                 out listing(code, tree)
             }
             (kind == "object") {
-                out furnished(code, tree)
+                simple(code, opcode.Op.OBJECT)
+                out members_put(code, tree, 0)
             }
             (((kind == "lambda") ○○ ((kind == "arrow") ○○ (kind == "method"))) == yes) {
                 code.emitted(opcode.Op.CLOSURE, code.closure_index(tree.place), 0)
@@ -238,14 +238,26 @@ Expressing = Box {
                 out none
             }
             (kind == "template_object") {
+                code.sites = group.add(code.sites, -1)
+                @site = group.count(code.sites) - 1
+                code.emitted(opcode.Op.SITE, site, 0)
+                simple(code, opcode.Op.DUPLICATE)
+
+                @ready = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+                simple(code, opcode.Op.POP)
+
                 @pieces = literal_ops.template_pieces(tree)
                 listing(code, group.get(pieces, 0))
                 literal_ops.text_constant(code, weaving.woven("raw"))
 
                 listing(code, group.get(pieces, 1))
                 simple(code, opcode.Op.FREEZE)
-                simple(code, opcode.Op.DEFINE)
-                out simple(code, opcode.Op.FREEZE)
+                code.emitted(opcode.Op.DEFINE, 0, 1)
+                simple(code, opcode.Op.FREEZE)
+
+                code.emitted(opcode.Op.SITE_KEEP, site, 0)
+                code.patched(ready, code.here())
+                out none
             }
             (kind == "class") {
                 class_maker.scope_opened(code, tree)
@@ -256,9 +268,9 @@ Expressing = Box {
                 class_maker.class_opened(code, tree)
                 class_maker.prototype_taken(code)
 
-                members_put(code, child(tree, 1))
+                members_put(code, child(tree, 1), 1)
                 simple(code, opcode.Op.POP)
-                members_put(code, child(tree, 2))
+                members_put(code, child(tree, 2), 1)
                 out class_maker.scope_closed(code, tree)
             }
         }
@@ -284,8 +296,7 @@ Expressing = Box {
 
     skill named_compiled(code, tree, name) {
         compiled(code, tree)
-        @anonymous = ((((tree.kind == "lambda") ○○ (tree.kind == "class")) ○ (str.bytes(tree.text) == 0)) ○○ ((tree.kind == "arrow") ○○ (tree.kind == "method")))
-        (anonymous == yes) {
+        (tree.nameless() == yes) {
             code.emitted(opcode.Op.NAME_SET, code.constant(kinds.words_of(name)), 0)
         }
         out none
@@ -344,13 +355,9 @@ Expressing = Box {
         out none
     }
 
-    skill reference_put(code, target, writing) {
+    skill reference_put(code, target) {
         @base = child(target, 0)
         compiled(code, base)
-        (((writing == yes) ○ (base.kind == "super")) == yes) {
-            simple(code, opcode.Op.POP)
-            simple(code, opcode.Op.THIS)
-        }
 
         pick {
             (target.kind == "member") {
@@ -478,79 +485,50 @@ Expressing = Box {
         out simple(code, opcode.Op.DEFINE)
     }
 
-    skill members_put(code, members) {
+    skill members_put(code, members, hidden) {
+        @parented = no
         drum (members.items) {
             @member = child(members, beat)
-            @computed_key = (group.count(member.items) > 1)
-            @member_key = weaving.woven("")
+            @value = child(member, 0)
             pick {
-                (computed_key == yes) {
-                    compiled(code, child(member, 1))
-                    simple(code, opcode.Op.TO_KEY)
+                (member.kind == "cover") {
+                    out syntax_fault("\{a = 1\} — только образец присваивания")
                 }
-                {
-                    member_key = literal_ops.key_of(member)
-                    literal_ops.text_constant(code, member_key)
-                }
-            }
-
-            @member_name = member_key
-            ((member.kind == "init") == no) {
-                @prefix = weaving.woven("{member.kind} ")
-                member_name = weaving.concatenated(prefix, member_key)
-            }
-            @named = (computed_key == no)
-            class_maker.member_put(code, member, member_name, named)
-        }
-        out none
-    }
-
-    skill furnished(code, tree) {
-        simple(code, opcode.Op.OBJECT)
-        drum (tree.items) {
-            @field = child(tree, beat)
-            (field.kind == "cover") {
-                out syntax_fault("\{a = 1\} — только образец присваивания")
-            }
-            @spread = (field.kind == "spread")
-
-            @value = child(field, 0)
-            pick {
-                (spread == yes) {
+                (member.kind == "spread") {
                     compiled(code, value)
+                    simple(code, opcode.Op.COPY_PROPERTIES)
                 }
-                (group.count(field.items) > 1) {
-                    compiled(code, child(field, 1))
-                    simple(code, opcode.Op.TO_KEY)
-                    compiled(code, value)
-                }
-                {
-                    @field_key = literal_ops.key_of(field)
-                    literal_ops.text_constant(code, field_key)
-
-                    @field_name = field_key
-                    ((field.kind == "init") == no) {
-                        @prefix = weaving.woven("{field.kind} ")
-                        field_name = weaving.concatenated(prefix, field_key)
+                (literal_ops.parent_named(member) == yes) {
+                    (parented == yes) {
+                        out syntax_fault("__proto__ в литерале объекта дважды")
                     }
-                    named_compiled(code, value, field_name)
+                    parented = yes
+                    compiled(code, value)
+                    simple(code, opcode.Op.PARENT_SET)
                 }
-            }
-            (value.kind == "method") {
-                code.emitted(opcode.Op.HOME_SET, 0, 2)
-            }
-            pick {
-                (spread == yes) {
-                    copier.properties_copied(code, no)
-                }
-                (field.kind == "init") {
-                    simple(code, opcode.Op.DEFINE)
-                }
-                (field.kind == "get") {
-                    code.emitted(opcode.Op.ACCESSOR, 0, 0)
-                }
+
                 {
-                    code.emitted(opcode.Op.ACCESSOR, 0, 1)
+                    @computed_key = (group.count(member.items) > 1)
+                    @key = weaving.woven("")
+                    pick {
+                        (computed_key == yes) {
+                            compiled(code, child(member, 1))
+                            simple(code, opcode.Op.TO_KEY)
+                        }
+                        {
+                            key = literal_ops.key_of(member)
+                            literal_ops.text_constant(code, key)
+                        }
+                    }
+
+                    compiled(code, value)
+                    (value.nameless() == yes) {
+                        class_maker.title_put(code, member.kind, key, computed_key)
+                    }
+                    (value.kind == "method") {
+                        code.emitted(opcode.Op.HOME_SET, 0, 2)
+                    }
+                    class_maker.slot_put(code, member.kind, hidden)
                 }
             }
         }

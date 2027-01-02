@@ -1,0 +1,194 @@
+-- normalizing — нормальные формы Юникода (UAX #15; ECMA-262 §22.1.3.15 String.prototype.normalize):
+-- разложить, расставить знаки по классу сочетания, собрать. Таблицы — generated/table.
+--
+-- Normalizing { database }
+--     normalized(points, compatible, composing) -> буквы в форме: NFC — no, yes; NFD — no, no;
+--         NFKC — yes, yes; NFKD — yes, no
+-- Внутри: decomposed(points, compatible) -> разложенные; spelled_out(code, compatible) -> буквы одной
+--     буквы до конца; rank_of(code) -> класс сочетания; ordered(points) — канонический порядок;
+--     recombined(points) — сборка; merged(a, b) -> сборка пары или -1
+-- PLAIN — до него буквы во всех формах сами собой; HANGUL, LEAD, VOWEL, TRAIL, LEADS, VOWELS,
+-- TRAILS, SYLLABLES — числа хангыля (Unicode, глава 3.12)
+
+use core.group
+use matter.strand.unicode.generated.table
+use adapter.ucd
+
+PLAIN = 160
+HANGUL = 44032
+LEAD = 4352
+VOWEL = 4449
+TRAIL = 4519
+LEADS = 19
+VOWELS = 21
+TRAILS = 28
+SYLLABLES = 11172
+
+Normalizing = Box {
+    database = ucd.Database {}
+
+    skill normalized(points, compatible, composing) {
+        @plain = yes
+        drum (points) {
+            (group.get(points, beat) >= PLAIN) {
+                plain = no
+                leave
+            }
+        }
+        (plain == yes) {
+            out points
+        }
+
+        @apart = ordered(decomposed(points, compatible))
+        (composing == yes) {
+            out recombined(apart)
+        }
+        out apart
+    }
+
+    skill decomposed(points, compatible) {
+        @made = []
+        drum (points) {
+            @code = group.get(points, beat)
+            pick {
+                (code < PLAIN) {
+                    made = group.add(made, code)
+                }
+                {
+                    made = group.concat(made, spelled_out(code, compatible))
+                }
+            }
+        }
+        out made
+    }
+
+    skill spelled_out(code, compatible) {
+        @syllable = code - HANGUL
+        ((syllable >= 0) ○ (syllable < SYLLABLES)) {
+            @lead = LEAD + syllable / (VOWELS * TRAILS)
+            @vowel = VOWEL + (syllable % (VOWELS * TRAILS)) / TRAILS
+            @trailing = syllable % TRAILS
+            (trailing == 0) {
+                out [lead, vowel]
+            }
+
+            out [lead, vowel, TRAIL + trailing]
+        }
+
+        @place = database.keyed(table.DECOMPOSITIONS, code)
+        (place < 0) {
+            out [code]
+        }
+        @row = group.get(table.DECOMPOSITIONS, place)
+        ((group.get(row, 1) == 1) ○ (compatible == no)) {
+            out [code]
+        }
+
+        out decomposed(group.get(row, 2), compatible)
+    }
+
+    skill rank_of(code) {
+        @place = database.found(table.CLASSES, code)
+        (place < 0) {
+            out 0
+        }
+        out group.get(group.get(table.CLASSES, place), 2)
+    }
+
+    skill ordered(points) {
+        @made = []
+        @ranks = []
+        drum (points) {
+            @code = group.get(points, beat)
+            @rank = rank_of(code)
+            @at = rank_place(ranks, rank)
+            made = inserted(made, at, code)
+
+            ranks = inserted(ranks, at, rank)
+        }
+        out made
+    }
+
+    skill rank_place(ranks, rank) {
+        @count = group.count(ranks)
+        (rank == 0) {
+            out count
+        }
+        drum (count) {
+            @at = count - beat
+            (group.get(ranks, at - 1) <= rank) {
+                out at
+            }
+        }
+        out 0
+    }
+
+    skill inserted(items, at, value) {
+        @count = group.count(items)
+        (at == count) {
+            out group.add(items, value)
+        }
+        @head = group.add(group.slice(items, 0, at), value)
+        out group.concat(head, group.slice(items, at, count))
+    }
+
+    skill recombined(points) {
+        @made = []
+        @starter = -1
+        @last_rank = 0
+        drum (points) {
+            @code = group.get(points, beat)
+            @rank = rank_of(code)
+            @beside = (starter == group.count(made) - 1)
+            @open = ((starter >= 0) ○ ((beside == yes) ○○ (last_rank < rank)))
+
+            @whole = -1
+            (open == yes) {
+                whole = merged(group.get(made, starter), code)
+            }
+            pick {
+                (whole >= 0) {
+                    made = group.replaced(made, starter, whole)
+                }
+                {
+                    (rank == 0) {
+                        starter = group.count(made)
+                    }
+                    last_rank = rank
+                    made = group.add(made, code)
+                }
+            }
+        }
+
+        out made
+    }
+
+    skill merged(a, b) {
+        @lead = a - LEAD
+        @vowel = b - VOWEL
+        (((lead >= 0) ○ (lead < LEADS)) ○ ((vowel >= 0) ○ (vowel < VOWELS))) {
+            out HANGUL + (lead * VOWELS + vowel) * TRAILS
+        }
+
+        @syllable = a - HANGUL
+        @trailing = b - TRAIL
+        @opened = (((syllable >= 0) ○ (syllable < SYLLABLES)) ○ (syllable % TRAILS == 0))
+        ((opened == yes) ○ ((trailing > 0) ○ (trailing < TRAILS))) {
+            out a + trailing
+        }
+
+        @place = database.keyed(table.COMPOSITIONS, a)
+        (place < 0) {
+            out -1
+        }
+        @seconds = group.get(group.get(table.COMPOSITIONS, place), 1)
+        drum (seconds) {
+            @pair = group.get(seconds, beat)
+            (group.get(pair, 0) == b) {
+                out group.get(pair, 1)
+            }
+        }
+
+        out -1
+    }
+}

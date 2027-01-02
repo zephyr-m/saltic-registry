@@ -1,0 +1,94 @@
+-- entering — вход в функцию с непростыми параметрами в коде V12 (ребёнок programming; ECMA-262 §10.2.11
+-- FunctionDeclarationInstantiation): значение по умолчанию, образец или остаток. Параметры — в своём
+-- окружении: рождаются в мёртвой зоне и оживают слева направо; var из eval в параметрах остаётся снаружи,
+-- var тела — в следующем окружении и начинает со значения одноимённого параметра. Аргументы машина
+-- кладёт в скрытые «%paramN» (machine.calling).
+--
+-- Entering { weaving, scopes, signs } — strand.Strands, blocks.Blocks, parameters.Parameters
+--     params_entered(forms, code, params, items) — params — узел со списком, items — инструкции тела
+-- Внутри: param_put(forms, code, param, at) — один параметр; listing_moved(code) — arguments рядом с
+--     параметрами
+
+use core.group
+use compiling.blocks
+use compiling.opcode
+use compiling.programming.parameters
+use matter.strand
+
+LISTING = "arguments"
+
+Entering = Box {
+    weaving = strand.Strands {},
+    scopes = Blocks {},
+    signs = Parameters {}
+
+    skill params_entered(forms, code, params, items) {
+        @names = signs.declared_in(params)
+        @listed = ((code.arrow == no) ○ (group.contains(names, LISTING) == no))
+        @listing = code.named(weaving.woven(LISTING))
+        (listed == yes) {
+            code.emitted(opcode.Op.LOAD, listing, 0)
+        }
+
+        code.emitted(opcode.Op.BLOCK_ENTER, 0, 0)
+        (listed == yes) {
+            code.emitted(opcode.Op.LEXICAL, listing, 0)
+            code.emitted(opcode.Op.LEXICAL_INIT, listing, 0)
+            names = group.add(names, LISTING)
+        }
+        drum (signs.declared_in(params)) {
+            code.emitted(opcode.Op.LEXICAL, code.named(weaving.woven(group.get(names, beat))), 0)
+        }
+        drum (params.items) {
+            param_put(forms, code, group.get(params.items, beat), beat)
+        }
+
+        code.emitted(opcode.Op.VARS_ENTER, 0, 0)
+        @inner = scopes.declared_here(items)
+        drum (inner) {
+            @name = group.get(inner, beat)
+            (group.contains(names, name) == yes) {
+                @slot = code.named(weaving.woven(name))
+                code.emitted(opcode.Op.LOAD, slot, 0)
+                code.emitted(opcode.Op.DECLARE, slot, 0)
+                code.emitted(opcode.Op.STORE, slot, 0)
+
+                code.emitted(opcode.Op.POP, 0, 0)
+            }
+        }
+        out none
+    }
+
+    skill param_put(forms, code, param, at) {
+        @binds = forms.binds
+        code.emitted(opcode.Op.LOAD, code.named(weaving.woven(signs.raw_name(at))), 0)
+
+        @plain = (param.kind == "name")
+        @fallback_at = 1
+        (plain == yes) {
+            fallback_at = 0
+        }
+        (group.count(param.items) > fallback_at) {
+            code.emitted(opcode.Op.DUPLICATE, 0, 0)
+            code.emitted(opcode.Op.UNDEFINED, 0, 0)
+            code.emitted(opcode.Op.STRICT_EQUAL, 0, 0)
+            @skip = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
+
+            code.emitted(opcode.Op.POP, 0, 0)
+            pick {
+                (plain == yes) {
+                    forms.named_compiled(code, group.get(param.items, fallback_at), weaving.woven(param.text))
+                }
+                {
+                    forms.compiled(code, group.get(param.items, fallback_at))
+                }
+            }
+            code.patched(skip, code.here())
+        }
+
+        (plain == yes) {
+            out binds.bound(forms, code, param, "lexical")
+        }
+        out binds.bound(forms, code, group.get(param.items, 0), "lexical")
+    }
+}

@@ -1,0 +1,173 @@
+-- species — каким конструктором заводить итог метода V12 (SpeciesConstructor, ECMA-262 §7.3.22) и проверка
+-- того, что он завёл (TypedArrayCreateFromCtor, §23.2.4.2). Идёт по журналу (journal); скрытые
+-- объекты движка — log.intrinsics: скрипт их не подменит.
+--
+-- Species { kinds, weaving, js, calls }
+--     species_of(room, log, o, fallback) -> o.constructor[Symbol.species] или fallback; TypeError
+--     intrinsic(room, log, name) -> скрытый объект или символ движка по имени
+--     window_checked(room, log, v) -> комната массива байтов (heap.Room); не он или буфер отсоединён — TypeError
+--     windowed(room, v) -> yes, если v — массив байтов; sighted(room, v) -> и буфер на месте
+--     binary_made(room, log, maker, args) -> новый массив байтов от maker; короче просьбы — TypeError
+--     binary_like(room, log, o, args) -> то же от species у o (по умолчанию — конструктор его вида)
+--     listed_told(room, log, v) -> IsArray через журнал; отозванный Proxy — TypeError
+--     list_made(room, log, play, count, shape) — ArraySpeciesCreate (§10.4.2.3): итог в play.made, play.foreign —
+--         завёл его чужой конструктор; item_yielded(room, log, doors, play, at, v) — элемент итога, span_yielded — его длина
+-- Внутри: list_maker(room, log, o, own) -> конструктор итога: own (Array) или из species
+
+use core.group
+use matter.callability
+use matter.datum
+use matter.exotic.elements
+use matter.numeric
+use matter.strand
+use machine.scoping.warding
+use builtins.array.arraylike
+
+Species = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    calls = Callability {},
+    wards = Warding {},
+    like = ArrayLike {}
+
+    skill intrinsic(room, log, name) {
+        out room.own(log.intrinsics, weaving.woven(name))
+    }
+
+    skill species_of(room, log, o, fallback) {
+        @maker = log.gotten(room, o, weaving.woven("constructor"))
+        (maker.kind == datum.Kind.UNDEFINED) {
+            out kinds.copied(fallback)
+        }
+        ((maker.kind == datum.Kind.OBJECT) == no) {
+            log.problem = "constructor — не объект"
+            out error.TypeError
+        }
+
+        @chosen = log.gotten(room, maker, kinds.symbol_key(intrinsic(room, log, "species")))
+        ((chosen.kind == datum.Kind.UNDEFINED) ○○ (chosen.kind == datum.Kind.NULL)) {
+            out kinds.copied(fallback)
+        }
+        (calls.is_constructor(room, chosen) == no) {
+            log.problem = "constructor[Symbol.species] — не конструктор"
+            out error.TypeError
+        }
+        out chosen
+    }
+
+    skill windowed(room, v) {
+        ((v.kind == datum.Kind.OBJECT) == no) {
+            out no
+        }
+        @cell = group.get(room.rooms, v.handle)
+        out (cell.window >= 0)
+    }
+
+    skill sighted(room, v) {
+        (windowed(room, v) == no) {
+            out no
+        }
+        @windows = room.windows
+        out (windows.blind(group.get(room.rooms, v.handle)) == no)
+    }
+
+    skill window_checked(room, log, v) {
+        (sighted(room, v) == no) {
+            log.problem = "не массив байтов или его буфер отсоединён"
+            out error.TypeError
+        }
+        out group.get(room.rooms, v.handle)
+    }
+
+    skill binary_made(room, log, maker, args) {
+        @made = log.newly_made(maker, args, maker)
+        @cell = window_checked(room, log, made)
+        @windows = room.windows
+        @asked = kinds.argument_at(args, 0)
+
+        ((asked.kind == datum.Kind.NUMBER) ○ (windows.span_of(cell) < js.integral(asked.figure))) {
+            log.problem = "конструктор завёл массив короче просьбы"
+            out error.TypeError
+        }
+        out made
+    }
+
+    skill binary_like(room, log, o, args) {
+        @windows = room.windows
+        @pane = windows.pane_of(group.get(room.rooms, o.handle))
+        @name = group.get(elements.KINDS, pane.kind)
+        out binary_made(room, log, species_of(room, log, o, intrinsic(room, log, "{name}Array")), args)
+    }
+
+    skill listed_told(room, log, v) {
+        @pages = log.pages
+        (pages.replaying() == yes) {
+            out kinds.truthy(pages.replayed())
+        }
+        @listed = wards.is_listed(room, v) rescue |err| {
+            log.problem = "Proxy отозван"
+            out err
+        }
+        out kinds.truthy(pages.written(kinds.truth_of(listed)))
+    }
+
+    skill list_made(room, log, play, count, shape) {
+        @o = play.receiver
+        @own = intrinsic(room, log, "Array")
+        @maker = own
+        (listed_told(room, log, o) == yes) {
+            maker = list_maker(room, log, o, own)
+        }
+
+        play.foreign = ((maker.handle == own.handle) == no)
+        (play.foreign == yes) {
+            @made = log.newly_made(maker, [kinds.figure_of(js.small(count))], maker)
+            play.made = made.handle
+            out none
+        }
+        play.made = like.array_made(room, shape)
+        like.span_sized(room, log, play.made, count)
+
+        out none
+    }
+
+    skill list_maker(room, log, o, own) {
+        @maker = log.gotten(room, o, weaving.woven("constructor"))
+        (maker.kind == datum.Kind.OBJECT) {
+            maker = log.gotten(room, maker, kinds.symbol_key(intrinsic(room, log, "species")))
+            (maker.kind == datum.Kind.NULL) {
+                out own
+            }
+        }
+        (maker.kind == datum.Kind.UNDEFINED) {
+            out own
+        }
+
+        (calls.is_constructor(room, maker) == no) {
+            log.problem = "constructor массива — не конструктор"
+            out error.TypeError
+        }
+        out maker
+    }
+
+    skill item_yielded(room, log, doors, play, at, v) {
+        @key = like.slot_key(at)
+        (play.foreign == yes) {
+            @wanting = doors.wanting
+            doors.forced(room, log, kinds.handle_of(play.made), key, wanting.plain_want(v))
+            out none
+        }
+        room.put(play.made, key, v)
+        out none
+    }
+
+    skill span_yielded(room, log, play, count) {
+        (play.foreign == yes) {
+            like.span_kept(room, log, kinds.handle_of(play.made), count)
+            out none
+        }
+        like.span_sized(room, log, play.made, count)
+        out none
+    }
+}

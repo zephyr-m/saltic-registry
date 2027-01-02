@@ -6,8 +6,12 @@
 -- Wanting { kinds, weaving, js, calls }
 --     wanted_read(room, log, d) -> Wanted; TypeError — не объект, get или set не функция, get / set
 --         вместе с value / writable
+--     want_from(room, d) -> Wanted из готового описания (свои поля, мимо JS; не объект — пустое);
+--     completed(want) -> недостающие поля по умолчанию (CompletePropertyDescriptor)
+--     plain_want(v) -> данные, открытое всем (CreateDataProperty)
 --     span_wanted(log, want) — value для length массива: число или RangeError (§15.4.5.1)
--- Внутри: field_read(room, log, d, name) -> поле или HOLE, если его нет; half_checked(room, log, v)
+-- Внутри: want_gathered(…) — собрать из шести полей, own_field(room, d, name), blanked(v) — HOLE: undefined;
+--     field_read(room, log, d, name) -> поле или HOLE, если его нет; half_checked(room, log, v)
 
 use matter.datum
 use matter.strand
@@ -46,6 +50,33 @@ Wanting = Box {
         out log.gotten(room, d, key)
     }
 
+    skill want_gathered(shown, loose, value, open, getter, setter) {
+        @has_shown = ((shown.kind == datum.Kind.HOLE) == no)
+        @has_open = ((open.kind == datum.Kind.HOLE) == no)
+        @has_loose = ((loose.kind == datum.Kind.HOLE) == no)
+        out Wanted {
+            getter = blanked(getter),
+            setter = blanked(setter),
+            value = blanked(value),
+            shown = (has_shown ○ kinds.truthy(shown)),
+            open = (has_open ○ kinds.truthy(open)),
+            loose = (has_loose ○ kinds.truthy(loose)),
+            has_get = ((getter.kind == datum.Kind.HOLE) == no),
+            has_set = ((setter.kind == datum.Kind.HOLE) == no),
+            has_value = ((value.kind == datum.Kind.HOLE) == no),
+            has_shown = has_shown,
+            has_open = has_open,
+            has_loose = has_loose
+        }
+    }
+
+    skill blanked(v) {
+        (v.kind == datum.Kind.HOLE) {
+            out kinds.undefined_of()
+        }
+        out kinds.copied(v)
+    }
+
     skill wanted_read(room, log, d) {
         ((d.kind == datum.Kind.OBJECT) == no) {
             log.problem = "описание свойства — не объект"
@@ -62,24 +93,7 @@ Wanting = Box {
         @setter = field_read(room, log, d, "set")
         half_checked(room, log, setter)
 
-        @has_shown = ((shown.kind == datum.Kind.HOLE) == no)
-        @has_open = ((open.kind == datum.Kind.HOLE) == no)
-        @has_loose = ((loose.kind == datum.Kind.HOLE) == no)
-        @want = Wanted {
-            getter = getter,
-            setter = setter,
-            value = value,
-            shown = (has_shown ○ kinds.truthy(shown)),
-            open = (has_open ○ kinds.truthy(open)),
-            loose = (has_loose ○ kinds.truthy(loose)),
-            has_get = ((getter.kind == datum.Kind.HOLE) == no),
-            has_set = ((setter.kind == datum.Kind.HOLE) == no),
-            has_value = ((value.kind == datum.Kind.HOLE) == no),
-            has_shown = has_shown,
-            has_open = has_open,
-            has_loose = has_loose
-        }
-
+        @want = want_gathered(shown, loose, value, open, getter, setter)
         @as_accessor = (want.has_get ○○ want.has_set)
         @as_data = (want.has_value ○○ want.has_open)
         (((as_accessor == yes) ○ (as_data == yes)) == yes) {
@@ -88,6 +102,58 @@ Wanting = Box {
         }
 
         out want
+    }
+
+    skill own_field(room, d, name) {
+        @key = weaving.woven(name)
+        (room.has_own(d.handle, key) == no) {
+            out datum.Value {
+                kind = datum.Kind.HOLE
+            }
+        }
+        out room.own(d.handle, key)
+    }
+
+    skill want_from(room, d) {
+        ((d.kind == datum.Kind.OBJECT) == no) {
+            out Wanted {}
+        }
+        @shown = own_field(room, d, "enumerable")
+        @loose = own_field(room, d, "configurable")
+        @value = own_field(room, d, "value")
+
+        @open = own_field(room, d, "writable")
+        @getter = own_field(room, d, "get")
+        @setter = own_field(room, d, "set")
+        out want_gathered(shown, loose, value, open, getter, setter)
+    }
+
+    skill completed(want) {
+        ((want.has_get == no) ○ (want.has_set == no)) {
+            want.has_value = yes
+            want.has_open = yes
+        }
+        ((want.has_get == yes) ○○ (want.has_set == yes)) {
+            want.has_get = yes
+            want.has_set = yes
+        }
+        want.has_shown = yes
+        want.has_loose = yes
+
+        out want
+    }
+
+    skill plain_want(v) {
+        out Wanted {
+            value = kinds.copied(v),
+            shown = yes,
+            open = yes,
+            loose = yes,
+            has_value = yes,
+            has_shown = yes,
+            has_open = yes,
+            has_loose = yes
+        }
     }
 
     skill half_checked(room, log, v) {

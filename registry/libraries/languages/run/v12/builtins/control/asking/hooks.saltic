@@ -1,0 +1,237 @@
+-- hooks — символы-крючки V12 (well-known symbols, ECMA-262 §6.1.5.1), которые язык спрашивает у объекта сам:
+-- instanceof — @@hasInstance, превращение в простое — @@toPrimitive у Date, имя внутри with —
+-- @@unscopables; геттеры @@species. Идёт по журналу (journal). Крючки RegExp исполняет regexp, species у
+-- итогов — species, @@toStringTag — object.describing.
+--
+-- Hooks { kinds, weaving, calls, species }
+--     hooks_founded(room, global, functions, symbols, intrinsics) — посадить крючки и скрытые функции машины
+--     hook_named(name) -> yes у функций отсюда; hook_run(room, log, doors) -> итог верхнего вызова журнала
+--     hook_of(room, log, v, name) -> GetMethod(v, Symbol.name): функция или undefined; TypeError
+-- Внутри: instance_told(room, log, doors, v, maker) — InstanceofOperator; ordinary_told — OrdinaryHasInstance;
+--     scoped_told(room, log, o, key) — есть ли имя у объекта with и не спрятано ли; primitive_told(room, log, o, hint) —
+--     ToPrimitive, simplified — OrdinaryToPrimitive, dated_told — у Date
+-- INSTANCE, WITHIN, SIMPLE — скрытые функции для машины; HOOKS — [объект, символ]; SPECIES — у кого геттер
+
+use core.group
+use matter.callability
+use matter.datum
+use matter.strand
+use builtins.control.asking.species
+
+INSTANCE = "Hook%instance"
+WITHIN = "Hook%within"
+SIMPLE = "Hook%simple"
+DATED = "Date.prototype[Symbol.toPrimitive]"
+JUDGED = "Function.prototype[Symbol.hasInstance]"
+HOOKS = [["Date", "toPrimitive"], ["Function", "hasInstance"], ["RegExp", "match"], ["RegExp", "replace"], ["RegExp", "search"], ["RegExp", "split"]]
+SPECIES = ["Array", "RegExp"]
+TAGGED = ["Math", "JSON", "Reflect"]
+SPECIES_END = "[Symbol.species]"
+HIDDEN_NAMES = ["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"]
+
+Hooks = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    calls = Callability {},
+    species = Species {}
+
+    skill hooks_founded(room, global, functions, symbols, intrinsics) {
+        functions.planted_each(room, intrinsics, "", [INSTANCE, WITHIN, SIMPLE])
+        drum (HOOKS) {
+            @row = group.get(HOOKS, beat)
+            @symbol = group.get(row, 1)
+            @owner = group.get(row, 0)
+
+            @maker = room.own(global, weaving.woven(owner))
+            @shape = room.own(maker.handle, weaving.woven("prototype"))
+            @made = functions.native_made(room, "{owner}.prototype[Symbol.{symbol}]")
+            @key = symbols.known_key(room, symbol)
+
+            room.put(shape.handle, key, kinds.handle_of(made))
+            room.marked(shape.handle, key, no, (owner == "RegExp"), ((owner == "Function") == no))
+        }
+        drum (SPECIES) {
+            @owner = group.get(SPECIES, beat)
+            @maker = room.own(global, weaving.woven(owner))
+            functions.half_planted(room, maker.handle, symbols.known_key(room, "species"), "get", "{owner}{SPECIES_END}")
+            room.put(intrinsics, weaving.woven(owner), maker)
+        }
+
+        drum (TAGGED) {
+            @owner = group.get(TAGGED, beat)
+            @o = room.own(global, weaving.woven(owner))
+            functions.tag_planted(room, o.handle, symbols.known_key(room, "toStringTag"), owner)
+        }
+
+        @list = room.own(intrinsics, weaving.woven("Array"))
+        @listed = room.own(list.handle, weaving.woven("prototype"))
+        @hidden = room.created(-1)
+        drum (HIDDEN_NAMES) {
+            room.put(hidden, weaving.woven(group.get(HIDDEN_NAMES, beat)), kinds.truth_of(yes))
+        }
+
+        @hidden_key = symbols.known_key(room, "unscopables")
+        room.put(listed.handle, hidden_key, kinds.handle_of(hidden))
+        room.marked(listed.handle, hidden_key, no, no, yes)
+        out none
+    }
+
+    skill hook_named(name) {
+        out ((group.contains([INSTANCE, WITHIN, SIMPLE, DATED, JUDGED], name) == yes) ○○ (species_named(name) == yes))
+    }
+
+    skill species_named(name) {
+        drum (SPECIES) {
+            @owner = group.get(SPECIES, beat)
+            (name == "{owner}{SPECIES_END}") {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill hook_run(room, log, doors) {
+        @pages = log.pages
+        @play = pages.current()
+        @first = kinds.argument_at(play.args, 0)
+        pick {
+            (play.name == INSTANCE) {
+                out kinds.truth_of(instance_told(room, log, doors, first, kinds.argument_at(play.args, 1)))
+            }
+            (play.name == JUDGED) {
+                out kinds.truth_of(ordinary_told(room, log, doors, first, play.raw))
+            }
+            (play.name == WITHIN) {
+                out kinds.truth_of(scoped_told(room, log, first, kinds.key_from(kinds.argument_at(play.args, 1))))
+            }
+            (play.name == SIMPLE) {
+                out primitive_told(room, log, first, kinds.argument_at(play.args, 1))
+            }
+
+            (play.name == DATED) {
+                out dated_told(room, log, play.raw, first)
+            }
+        }
+
+        out kinds.copied(play.raw)
+    }
+
+    skill hook_of(room, log, v, name) {
+        @found = log.gotten(room, v, kinds.symbol_key(species.intrinsic(room, log, name)))
+        ((found.kind == datum.Kind.UNDEFINED) ○○ (found.kind == datum.Kind.NULL)) {
+            out kinds.undefined_of()
+        }
+        (calls.is_callable(room, found) == no) {
+            log.problem = "[Symbol.{name}] — не функция"
+            out error.TypeError
+        }
+        out found
+    }
+
+    skill instance_told(room, log, doors, v, maker) {
+        ((maker.kind == datum.Kind.OBJECT) == no) {
+            log.problem = "справа от instanceof — не объект"
+            out error.TypeError
+        }
+        @judge = hook_of(room, log, maker, "hasInstance")
+        ((judge.kind == datum.Kind.UNDEFINED) == no) {
+            out kinds.truthy(log.consulted(judge, maker, [kinds.copied(v)]))
+        }
+
+        (calls.is_callable(room, maker) == no) {
+            log.problem = "справа от instanceof — не функция"
+            out error.TypeError
+        }
+        out ordinary_told(room, log, doors, v, maker)
+    }
+
+    skill ordinary_told(room, log, doors, v, maker) {
+        (calls.is_callable(room, maker) == no) {
+            out no
+        }
+        (room.native_of(maker.handle) == "Function.bound") {
+            out instance_told(room, log, doors, v, group.get(room.slots_of(maker.handle), 0))
+        }
+        ((v.kind == datum.Kind.OBJECT) == no) {
+            out no
+        }
+
+        @shape = log.gotten(room, maker, weaving.woven("prototype"))
+        ((shape.kind == datum.Kind.OBJECT) == no) {
+            log.problem = "у функции справа от instanceof нет prototype"
+            out error.TypeError
+        }
+        @kin = doors.kin
+        @at = kinds.copied(v)
+
+        always {
+            at = kin.parent_of(room, log, at)
+            ((at.kind == datum.Kind.OBJECT) == no) {
+                out no
+            }
+            (at.handle == shape.handle) {
+                out yes
+            }
+        }
+    }
+
+    skill scoped_told(room, log, o, key) {
+        (log.present(room, o, key) == no) {
+            out no
+        }
+        @hidden = log.gotten(room, o, kinds.symbol_key(species.intrinsic(room, log, "unscopables")))
+        ((hidden.kind == datum.Kind.OBJECT) == no) {
+            out yes
+        }
+        out (kinds.truthy(log.gotten(room, hidden, key)) == no)
+    }
+
+    skill primitive_told(room, log, o, hint) {
+        @hook = hook_of(room, log, o, "toPrimitive")
+        (hook.kind == datum.Kind.UNDEFINED) {
+            out simplified(room, log, o, hint)
+        }
+        @made = log.consulted(hook, o, [kinds.copied(hint)])
+        (made.kind == datum.Kind.OBJECT) {
+            log.problem = "[Symbol.toPrimitive] отдал объект"
+            out error.TypeError
+        }
+
+        out made
+    }
+
+    skill dated_told(room, log, o, hint) {
+        @word = ""
+        (hint.kind == datum.Kind.STRING) {
+            word = weaving.unwoven(hint.words)
+        }
+        (((o.kind == datum.Kind.OBJECT) ○ (group.contains(["string", "default", "number"], word) == yes)) == no) {
+            log.problem = "{DATED}: this — не объект или неверная подсказка"
+            out error.TypeError
+        }
+        (word == "default") {
+            word = "string"
+        }
+
+        out simplified(room, log, o, kinds.words_of(weaving.woven(word)))
+    }
+
+    skill simplified(room, log, o, hint) {
+        @order = ["valueOf", "toString"]
+        (weaving.unwoven(hint.words) == "string") {
+            order = ["toString", "valueOf"]
+        }
+        drum (order) {
+            @method = log.gotten(room, o, weaving.woven(group.get(order, beat)))
+            (calls.is_callable(room, method) == yes) {
+                @made = log.consulted(method, o, [])
+                ((made.kind == datum.Kind.OBJECT) == no) {
+                    out made
+                }
+            }
+        }
+        log.problem = "объект не превращается в простое значение"
+
+        out error.TypeError
+    }
+}

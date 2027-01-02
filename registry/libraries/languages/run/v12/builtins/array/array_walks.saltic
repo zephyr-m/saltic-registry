@@ -6,8 +6,7 @@
 -- журнал (builtins.control.asking.journal), виток цикла кончается контрольной точкой.
 --
 -- Walks { kinds, js, calls, like }
---     walk_named(name) -> yes, если метод — обход
---     walk_run(room, log, shape) -> итог верхнего вызова журнала или NeedsCall; TypeError (колбэк не
+--     walk_run(room, log, doors, shape) -> итог верхнего вызова журнала или NeedsCall; TypeError (колбэк не
 --         функция, reduce пустого без начала); shape — Array.prototype
 -- Внутри: walk_opened — длина, колбэк, итог-массив; walk_turn — один элемент; fold_turn — то же у
 --     reduce; turn_judged(room, play, seen, got) — ответ колбэка: yes — обход окончен; walk_finished —
@@ -18,18 +17,14 @@ use matter.datum
 use matter.numeric
 use matter.callability
 use builtins.array.arraylike
-
-METHODS = ["forEach", "map", "filter", "every", "some", "reduce", "reduceRight", "find", "findIndex"]
+use builtins.control.asking.species
 
 Walks = Box {
     kinds = datum.Values {},
     js = numeric.Numbers {},
     calls = Callability {},
-    like = ArrayLike {}
-
-    skill walk_named(name) {
-        out group.contains(METHODS, like.method_of(name))
-    }
+    like = ArrayLike {},
+    species = Species {}
 
     skill folding(method) {
         out ((method == "reduce") ○○ (method == "reduceRight"))
@@ -39,7 +34,7 @@ Walks = Box {
         out ((method == "find") ○○ (method == "findIndex"))
     }
 
-    skill walk_run(room, log, shape) {
+    skill walk_run(room, log, doors, shape) {
         @pages = log.pages
         @play = pages.current()
         @method = like.method_of(play.name)
@@ -54,13 +49,16 @@ Walks = Box {
                     fold_turn(room, log, play, method)
                 }
                 {
-                    ended = walk_turn(room, log, play, method)
+                    ended = walk_turn(room, log, doors, play, method)
                 }
             }
             (ended == yes) {
                 out kinds.copied(play.held)
             }
             pages.kept(play.at + 1)
+        }
+        ((method == "filter") ○ (play.binary == yes)) {
+            filter_poured(room, log, doors, play)
         }
         out walk_finished(log, play, method)
     }
@@ -74,11 +72,15 @@ Walks = Box {
             log.problem = "{method}: колбэк — не функция"
             out error.TypeError
         }
-        (((method == "map") ○○ (method == "filter")) == yes) {
-            play.made = like.array_made(room, shape)
+        (play.binary == yes) {
+            binary_opened(room, log, play, method)
         }
-        (method == "map") {
-            like.span_sized(room, log, play.made, play.total)
+        ((play.binary == no) ○ ((method == "map") ○○ (method == "filter"))) {
+            @count = play.total
+            (method == "filter") {
+                count = 0
+            }
+            species.list_made(room, log, play, count, shape)
         }
 
         (((folding(method) == yes) ○ (group.count(play.args) > 1)) == yes) {
@@ -89,11 +91,46 @@ Walks = Box {
         out none
     }
 
-    skill walk_turn(room, log, play, method) {
+    skill binary_opened(room, log, play, method) {
+        (method == "map") {
+            @made = species.binary_like(room, log, play.receiver, [kinds.figure_of(js.small(play.total))])
+            play.made = made.handle
+        }
+        out none
+    }
+
+    skill item_here(room, log, play, key) {
+        (play.binary == yes) {
+            out yes
+        }
+        out log.present(room, play.receiver, key)
+    }
+
+    skill yield_put(room, log, doors, play, at, v) {
+        (play.binary == yes) {
+            log.altered_to(room, kinds.handle_of(play.made), like.slot_key(at), v)
+            out none
+        }
+        species.item_yielded(room, log, doors, play, at, v)
+        out none
+    }
+
+    skill filter_poured(room, log, doors, play) {
+        @count = kinds.figure_of(js.small(group.count(play.parts)))
+        @made = species.binary_like(room, log, play.receiver, [count])
+        play.made = made.handle
+        drum (play.parts) {
+            yield_put(room, log, doors, play, beat, group.get(play.parts, beat))
+        }
+
+        out none
+    }
+
+    skill walk_turn(room, log, doors, play, method) {
         @key = like.slot_key(play.at)
         @here = seeking(method)
         (here == no) {
-            here = log.present(room, play.receiver, key)
+            here = item_here(room, log, play, key)
         }
         (here == no) {
             out no
@@ -105,17 +142,22 @@ Walks = Box {
         @self = kinds.argument_at(play.args, 1)
 
         @got = log.consulted(callback, self, [kinds.copied(seen), index, kinds.copied(play.receiver)])
-        out turn_judged(room, play, method, seen, got)
+        out turn_judged(room, log, doors, play, method, seen, got)
     }
 
-    skill turn_judged(room, play, method, seen, got) {
+    skill turn_judged(room, log, doors, play, method, seen, got) {
         @agreed = kinds.truthy(got)
         pick {
             (method == "map") {
-                room.put(play.made, like.slot_key(play.at), got)
+                yield_put(room, log, doors, play, play.at, got)
             }
             (((method == "filter") ○ (agreed == yes)) == yes) {
-                room.put(play.made, like.slot_key(play.count), seen)
+                (play.binary == no) {
+                    species.item_yielded(room, log, doors, play, play.count, seen)
+                }
+                (play.binary == yes) {
+                    play.parts = group.add(play.parts, kinds.copied(seen))
+                }
                 play.count = play.count + 1
             }
             (((method == "every") ○ (agreed == no)) == yes) {
@@ -145,7 +187,7 @@ Walks = Box {
             place = play.total - 1 - play.at
         }
         @key = like.slot_key(place)
-        (log.present(room, play.receiver, key) == no) {
+        (item_here(room, log, play, key) == no) {
             out none
         }
 

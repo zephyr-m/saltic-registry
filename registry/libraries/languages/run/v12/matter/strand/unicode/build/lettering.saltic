@@ -1,0 +1,188 @@
+-- lettering — таблицы регистра из базы символов Юникода (ребёнок build).
+--
+-- Lettering { upper, lower, fold, letters, capitals, smalls, keys, circles, writer }
+--     noted(code, up, down) — буква и её поля Simple_Uppercase и Simple_Lowercase («» — нет)
+--     gathered() — после всех букв: ключ без учёта регистра — строчная от заглавной (simple case
+--         folding с точностью до имени ключа), отрезки fold и круги родни
+--     orbit_rows(), special_rows(entries), property_rows(entries, property) -> строки ORBITS,
+--         SPECIAL (только безусловные), CASED и IGNORABLE
+-- Внутри: shifted(runs, code, moved) -> runs с ещё одной буквой (как CaseRanges у Go: соседи через
+--     одну — шаг 2); key_of(code) -> ключ; joined_circle(key, code) — буква в круг;
+--     place_among(codes, code) и placed(items, at, value) — вставка по возрастанию: SpecialCasing не по коду
+-- LONE — İ и ı: родни без учёта регистра нет (CaseFolding, строки T); KIN — родня только по
+-- CaseFolding (строки S с Юникода 15.1): ΐ, ΰ, ﬅ
+
+use core.str
+use core.num
+use core.group
+use core.dict
+use matter.strand.unicode.build.rows
+
+LONE = [304, 305]
+KIN = [[912, 8147], [944, 8163], [64262, 64261]]
+
+Lettering = Box {
+    upper = [],
+    lower = [],
+    fold = [],
+    letters = [],
+    capitals = dict.new(),
+    smalls = dict.new(),
+    keys = [],
+    circles = dict.new(),
+    writer = Rows {}
+
+    skill shifted(runs, code, moved) {
+        @count = group.count(runs)
+        (count > 0) {
+            @open = group.get(runs, count - 1)
+            @first = group.get(open, 0)
+            @last = group.get(open, 1)
+            @stride = group.get(open, 3)
+
+            @gap = code - last
+            @second = (first == last) ○ (gap <= 2)
+            @steady = (first < last) ○ (gap == stride)
+            @near = (second == yes) ○○ (steady == yes)
+
+            ((near == yes) ○ (group.get(open, 2) == moved)) {
+                out group.replaced(runs, count - 1, [first, code, moved, gap])
+            }
+        }
+        out group.add(runs, [code, code, moved, 1])
+    }
+
+    skill noted(code, up, down) {
+        (str.bytes(up) > 0) {
+            @capital = num.from_hex(up)
+            dict.set(capitals, "{code}", capital)
+            upper = shifted(upper, code, capital - code)
+        }
+        (str.bytes(down) > 0) {
+            @small = num.from_hex(down)
+            dict.set(smalls, "{code}", small)
+            lower = shifted(lower, code, small - code)
+        }
+
+        @kin = no
+        drum (KIN) {
+            (group.contains(group.get(KIN, beat), code) == yes) {
+                kin = yes
+            }
+        }
+        @lettered = (str.bytes(up) > 0) ○○ (str.bytes(down) > 0) ○○ (kin == yes)
+        ((lettered == yes) ○ (group.contains(LONE, code) == no)) {
+            letters = group.add(letters, code)
+        }
+
+        out none
+    }
+
+    skill key_of(code) {
+        drum (KIN) {
+            @pair = group.get(KIN, beat)
+            (group.contains(pair, code) == yes) {
+                out group.get(pair, 0)
+            }
+        }
+
+        @capital = code
+        (dict.has(capitals, "{code}") == yes) {
+            capital = dict.get(capitals, "{code}")
+        }
+        (dict.has(smalls, "{capital}") == yes) {
+            out dict.get(smalls, "{capital}")
+        }
+        out capital
+    }
+
+    skill joined_circle(key, code) {
+        @name = "{key}"
+        (dict.has(circles, name) == no) {
+            keys = group.add(keys, key)
+            dict.set(circles, name, [key])
+        }
+        @circle = dict.get(circles, name)
+        (group.contains(circle, code) == no) {
+            dict.set(circles, name, group.add(circle, code))
+        }
+
+        out none
+    }
+
+    skill gathered() {
+        drum (letters) {
+            @code = group.get(letters, beat)
+            @key = key_of(code)
+            joined_circle(key, code)
+            ((key == code) == no) {
+                fold = shifted(fold, code, key - code)
+            }
+        }
+        out none
+    }
+
+    skill orbit_rows() {
+        @made = []
+        drum (letters) {
+            @key = group.get(letters, beat)
+            (dict.has(circles, "{key}") == yes) {
+                @circle = dict.get(circles, "{key}")
+                @pair = [key]
+                (dict.has(capitals, "{key}") == yes) {
+                    pair = group.add(pair, dict.get(capitals, "{key}"))
+                }
+
+                (group.same(circle, pair) == no) {
+                    @list = writer.written(circle)
+                    made = group.add(made, "[{key}, {list}]")
+                }
+            }
+        }
+        out made
+    }
+
+    skill place_among(codes, code) {
+        drum (codes) {
+            (group.get(codes, beat) > code) {
+                out beat
+            }
+        }
+        out group.count(codes)
+    }
+
+    skill placed(items, at, value) {
+        @head = group.add(group.slice(items, 0, at), value)
+        out group.concat(head, group.slice(items, at, group.count(items)))
+    }
+
+    skill special_rows(entries) {
+        @made = []
+        @codes = []
+        drum (entries) {
+            @entry = group.get(entries, beat)
+            @code = group.get(entry, 0)
+            @fields = str.split(group.get(entry, 2), ";")
+            (group.count(fields) == 4) {
+                @small = writer.written(writer.points_of(group.get(fields, 0)))
+                @capital = writer.written(writer.points_of(group.get(fields, 2)))
+                @at = place_among(codes, code)
+                made = placed(made, at, "[{code}, {small}, {capital}]")
+
+                codes = placed(codes, at, code)
+            }
+        }
+        out made
+    }
+
+    skill property_rows(entries, property) {
+        @made = []
+        drum (entries) {
+            @entry = group.get(entries, beat)
+            (group.get(entry, 2) == property) {
+                made = group.add(made, [group.get(entry, 0), group.get(entry, 1)])
+            }
+        }
+        out made
+    }
+}

@@ -6,19 +6,24 @@
 --
 -- Evaluating { wobbles, reading, compiling, problem, kinds } — parser.Parser,
 --     programming.Programming, причина отказа
---     eval_code(source, offset, strict) -> bytecode.Code (source — Strand): тело eval (в конце —
+--     eval_opened(regs, room, source, global, direct) — собрать код и встать в его начало (прямой eval —
+--         с окружением и this вызвавшего; global — окружение скриптов, под ним глобальный объект)
+--     script_loaded(regs, code) -> номер тела скрипта: первый становится программой, следующие дописываются
+--     eval_code(source, offset, outside) -> bytecode.Code (source — Strand, outside — код вызвавшего): тело eval (в конце —
 --         RESULT_PUSH и RETURN), в bodies — тела его функций; BadSource,
 --         BadSyntax, Unsupported
 --     eval_scope(room, scope, global, direct, strict) -> окружение eval: прямой —
 --         текущее, косвенный — глобальное; строгий — своё поверх
 --     bodies_loaded(regs, made) — тела кода eval и он сам — в список тел программы
+--     module_loaded(regs, source) -> entries.ModuleTree (source — текст): модуль — в список тел программы,
+--         предпоследнее — объявления, последнее — тело; BadSource, BadSyntax, Unsupported
 --     runnable(code) -> bytecode.Code — копия для машины: команды, константы,
 --         имена, параметры, строгость (словари компиляции и тела не берёт;
 --         у Box один хозяин — тело из кода eval в общий список кладётся копией)
 
 use syntax.parser
 use compiling.programming
-use matter.wobbling
+use matter.strand.wobbling
 use core.group
 use compiling.opcode
 use compiling.bytecode
@@ -63,7 +68,10 @@ Evaluating = Box {
             simple = code.simple,
             arity = code.arity,
             shown_name = code.shown_name,
-            flavor = code.flavor
+            flavor = code.flavor,
+            super_props = code.super_props,
+            targets = code.targets,
+            sites = group.slice(code.sites, 0, group.count(code.sites))
         }
         drum (code.steps) {
             @step = group.get(code.steps, beat)
@@ -92,14 +100,55 @@ Evaluating = Box {
         out made
     }
 
-    skill eval_code(source, offset, strict) {
+    skill script_loaded(regs, code) {
+        (regs.bodies_count() == 0) {
+            regs.plan = code
+            out -1
+        }
+        bodies_loaded(regs, code)
+        out regs.bodies_count() - 1
+    }
+
+    skill eval_opened(regs, room, source, global, direct) {
+        @outside = bytecode.Code {}
+        (direct == yes) {
+            outside = regs.current_code()
+        }
+        @made = eval_code(source, regs.bodies_count(), outside)
+        bodies_loaded(regs, made)
+
+        @place = eval_scope(room, regs.scope, global, direct, made.strict)
+        @self = kinds.copied(regs.this_now)
+        (direct == no) {
+            self = kinds.handle_of(room.prototype_of(global))
+        }
+        regs.framed(no, -1)
+
+        regs.went_to(regs.bodies_count() - 1, place, self)
+        out none
+    }
+
+    skill module_loaded(regs, source) {
+        @tree = reading.module(source) rescue |err| {
+            problem = reading.problem
+            out err
+        }
+        @made = compiling.module_compiled(tree, regs.bodies_count()) rescue |err| {
+            problem = compiling.reason()
+            out err
+        }
+        bodies_loaded(regs, made)
+        out tree
+    }
+
+    skill eval_code(source, offset, outside) {
         problem = ""
         @text = wobbles.spelled(source.units)
         @tree = reading.script(text) rescue |err| {
             problem = reading.problem
             out parse_error(err)
         }
-        @made = compiling.eval_compiled(tree, offset, strict) rescue |err| {
+        @made = compiling.eval_compiled(tree, offset, outside.strict, outside) rescue |err| {
             problem = compiling.reason()
             out parse_error(err)
         }

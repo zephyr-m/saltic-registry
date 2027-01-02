@@ -1,0 +1,184 @@
+-- trapping — ловушки Proxy V12 (ECMA-262 §10.5; ребёнок reflection): позвать ловушку и проверить, что
+-- её ответ не спорит с целью (инварианты §6.1.7.3). Ловушки нет — та же операция над целью через Reflect.*.
+--
+-- Trapping { kinds, weaving, calls, wards, wanting, like, vets }
+--     trap_run(room, log, doors, short, o, key, rest) -> итог операции short над Proxy o (rest —
+--         аргументы ловушки после цели); TypeError — отозван, ловушка — не функция, ответ нарушает инвариант
+--     trap_applied(room, log, o, self, given, listed), trap_built(room, log, o, given, listed, target) — вызов и new
+--         (given — аргументы, listed — они же массивом JS)
+-- Внутри: trap_found(room, log, o, short) -> ловушка или undefined; keys_gathered, keys_checked — ownKeys;
+--     ответы против цели сверяет ребёнок vetting
+
+use core.group
+use matter.datum
+use matter.strand
+use matter.callability
+use machine.scoping.warding
+use builtins.array.arraylike
+use builtins.fundamental.object.describing.wanting
+use builtins.fundamental.reflection.vetting
+
+Trapping = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    calls = Callability {},
+    wards = Warding {},
+    wanting = Wanting {},
+    like = ArrayLike {},
+    vets = Vetting {},
+    array_shape = -1
+
+    skill trap_found(room, log, o, short) {
+        @keeper = wards.ward_keeper(room, o.handle)
+        ((keeper.kind == datum.Kind.OBJECT) == no) {
+            log.problem = "{short}: Proxy отозван"
+            out error.TypeError
+        }
+        @trap = log.gotten(room, keeper, weaving.woven(short))
+        ((trap.kind == datum.Kind.UNDEFINED) ○○ (trap.kind == datum.Kind.NULL)) {
+            out kinds.undefined_of()
+        }
+
+        (calls.is_callable(room, trap) == no) {
+            log.problem = "Proxy: ловушка {short} — не функция"
+            out error.TypeError
+        }
+        out trap
+    }
+
+    skill trap_applied(room, log, o, self, given, listed) {
+        @trap = trap_found(room, log, o, "apply")
+        @target = wards.ward_target(room, o.handle)
+        (trap.kind == datum.Kind.UNDEFINED) {
+            out log.consulted(target, self, given)
+        }
+        @keeper = wards.ward_keeper(room, o.handle)
+
+        out log.consulted(trap, keeper, [target, kinds.copied(self), kinds.copied(listed)])
+    }
+
+    skill trap_built(room, log, o, given, listed, target) {
+        @trap = trap_found(room, log, o, "construct")
+        @inner = wards.ward_target(room, o.handle)
+        (trap.kind == datum.Kind.UNDEFINED) {
+            out log.newly_made(inner, given, target)
+        }
+        @keeper = wards.ward_keeper(room, o.handle)
+
+        @made = log.consulted(trap, keeper, [inner, kinds.copied(listed), kinds.copied(target)])
+        ((made.kind == datum.Kind.OBJECT) == no) {
+            out vets.trap_refused(log, "construct")
+        }
+        out made
+    }
+
+    skill trap_run(room, log, doors, short, o, key, rest) {
+        @kin = doors.kin
+        (short == "ownKeys") {
+            out keys_gathered(room, log, doors, o)
+        }
+        @trap = trap_found(room, log, o, short)
+        @target = wards.ward_target(room, o.handle)
+
+        (trap.kind == datum.Kind.UNDEFINED) {
+            out doors.reflected(room, log, target, short, rest)
+        }
+
+        @keeper = wards.ward_keeper(room, o.handle)
+        @answer = log.consulted(trap, keeper, group.concat([kinds.copied(target)], rest))
+        pick {
+            (short == "getPrototypeOf") {
+                out vets.parent_checked(room, log, doors, target, answer)
+            }
+            (short == "setPrototypeOf") {
+                out vets.moved_checked(room, log, doors, target, answer, group.get(rest, 0))
+            }
+            (short == "isExtensible") {
+                @open = kinds.truthy(answer)
+                ((kin.extensible_at(room, log, target) == open) == no) {
+                    out vets.trap_refused(log, short)
+                }
+                out kinds.truth_of(open)
+            }
+            (short == "preventExtensions") {
+                @closed = kinds.truthy(answer)
+                ((closed == yes) ○ (kin.extensible_at(room, log, target) == yes)) {
+                    out vets.trap_refused(log, short)
+                }
+                out kinds.truth_of(closed)
+            }
+        }
+        out vets.property_checked(room, log, doors, short, target, key, answer, rest)
+    }
+
+    skill keys_gathered(room, log, doors, o) {
+        @pages = log.pages
+        @play = pages.current()
+        @target = wards.ward_target(room, o.handle)
+        (play.at < 0) {
+            (play.holding == no) {
+                @trap = trap_found(room, log, o, "ownKeys")
+                (trap.kind == datum.Kind.UNDEFINED) {
+                    out doors.reflected(room, log, target, "ownKeys", [])
+                }
+                @answer = log.consulted(trap, wards.ward_keeper(room, o.handle), [target])
+                ((answer.kind == datum.Kind.OBJECT) == no) {
+                    out vets.trap_refused(log, "ownKeys")
+                }
+
+                play.held = answer
+                play.holding = yes
+                pages.kept(-1)
+            }
+            play.total = like.span_read(room, log, play.held)
+            pages.kept(0)
+        }
+
+        drum (play.total - play.at) {
+            @item = log.gotten(room, play.held, like.slot_key(play.at))
+            @named = ((item.kind == datum.Kind.STRING) ○○ (item.kind == datum.Kind.SYMBOL))
+            @key = kinds.key_value(weaving.woven(""))
+            (named == yes) {
+                key = item
+            }
+
+            @text = weaving.key_text(kinds.key_from(key))
+            ((named == no) ○○ (group.contains(play.marks, text) == yes)) {
+                out vets.trap_refused(log, "ownKeys")
+            }
+            play.marks = group.add(play.marks, text)
+            play.parts = group.add(play.parts, kinds.copied(item))
+
+            pages.kept(play.at + 1)
+        }
+        keys_checked(room, log, doors, target, play.marks)
+        out like.array_valued(room, array_shape, play.parts)
+    }
+
+    skill keys_checked(room, log, doors, target, texts) {
+        @kin = doors.kin
+        @open = kin.extensible_at(room, log, target)
+        @own = doors.keys_of(room, log, target)
+        @matched = 0
+
+        drum (own) {
+            @key = group.get(own, beat)
+            @listed = group.contains(texts, weaving.key_text(key))
+            (listed == yes) {
+                matched = matched + 1
+            }
+            @found = doors.own_described(room, log, target, key)
+
+            @kept = wanting.want_from(room, found)
+            @needed = ((open == no) ○○ ((found.kind == datum.Kind.OBJECT) ○ (kept.loose == no)))
+            ((needed == yes) ○ (listed == no)) {
+                out vets.trap_refused(log, "ownKeys")
+            }
+        }
+
+        ((open == no) ○ (matched < group.count(texts))) {
+            out vets.trap_refused(log, "ownKeys")
+        }
+        out none
+    }
+}

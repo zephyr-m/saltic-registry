@@ -1,0 +1,198 @@
+-- string_methods — методы String.prototype V12 над простыми значениями (ES5.1
+-- §15.5.4): this уже строка, аргументы уже простые (предварительный проход
+-- string.coerce_step; undefined остаётся undefined — у методов он значит своё).
+-- Чтение и поиск — ребёнок finding, части и split — slicing, теги HTML — wrapping; здесь —
+-- concat, repeat (ES2015 §21.1.3; вне 0…+∞ — RangeError; длиннее LONGEST — RangeError, как у
+-- V8); регистр, normalize и localeCompare — unicoding; match, search, replace, split — delegating. Ещё части String: code_points — fromCodePoint, code_units —
+-- fromCharCode, string_value — valueOf.
+--
+-- StringMethods { kinds, weaving, js, problem, finds, cuts, wraps, letters }
+--     method_spec(name) -> описание прохода: s, n, «-», «+»
+--     simple_run(room, name, receiver, args) -> итог функции String над простыми
+--         значениями: fromCharCode, fromCodePoint, valueOf, toString или метод прототипа
+--     method_run(name, receiver, args) -> итог; Unsupported
+--     code_points(args) -> строка из кодов (уже числа); RangeError — не целое, вне 0…10FFFF
+--     code_units(args) -> строка из кодов UTF-16 (по модулю 65536)
+--     string_value(room, name, receiver) -> строка this или его обёртки; TypeError
+-- Внутри: repeated(s, n) -> строка; RangeError
+
+use core.str
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+use builtins.string.string_methods.finding
+use builtins.string.string_methods.slicing
+use builtins.string.string_methods.wrapping
+use builtins.string.string_methods.unicoding
+
+PLANE = 65536
+TOP = 1114111
+LONGEST = 536870888
+
+StringMethods = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    problem = "",
+    finds = Finding {},
+    cuts = Slicing {},
+    wraps = Wrapping {},
+    letters = Unicoding {}
+
+    skill method_spec(name) {
+        @short = str.slice(name, 17, str.bytes(name))
+        (((short == "charAt") ○○ (short == "charCodeAt")) == yes) {
+            out "sn"
+        }
+        (short == "concat") {
+            out "ss+"
+        }
+        @row = wraps.tag_row(short)
+
+        (group.count(row) > 0) {
+            out "ss"
+        }
+        (((short == "indexOf") ○○ (short == "lastIndexOf")) == yes) {
+            out "ssn"
+        }
+
+        (((short == "localeCompare") ○○ (short == "normalize")) == yes) {
+            out "ss"
+        }
+        ((((short == "slice") ○○ (short == "substring")) ○○ (short == "substr")) == yes) {
+            out "snn"
+        }
+        (((short == "codePointAt") ○○ (short == "repeat")) == yes) {
+            out "sn"
+        }
+
+        out "s"
+    }
+
+    skill code_points(args) {
+        @units = []
+        drum (args) {
+            @n = kinds.as_number(group.get(args, beat))
+            @point = js.integral(n)
+            @whole = js.same_value(js.small(point), n)
+            ((((whole == yes) ○ (point >= 0)) ○ (point <= TOP)) == no) {
+                problem = "fromCodePoint: не код Юникода"
+                out error.RangeError
+            }
+
+            units = group.concat(units, weaving.units_of(point))
+        }
+        out Strand {
+            units = units
+        }
+    }
+
+    skill repeated(s, n) {
+        @endless = ((js.is_nan(n) == no) ○ (js.is_nan(js.subtracted(n, n)) == yes))
+        @count = js.integral(n)
+        (((count < 0) ○○ (endless == yes)) == yes) {
+            problem = "repeat: число повторов вне 0…+∞"
+            out error.RangeError
+        }
+
+        @size = weaving.extent(s)
+        (((count == 0) ○○ (size == 0)) == yes) {
+            out kinds.words_of(weaving.woven(""))
+        }
+        (count > LONGEST / size) {
+            problem = "repeat: строка длиннее предела"
+            out error.RangeError
+        }
+
+        @made = weaving.woven("")
+        @piece = s
+        drum (64) {
+            (count == 0) {
+                leave
+            }
+            (count % 2 == 1) {
+                made = weaving.concatenated(made, piece)
+            }
+            count = count / 2
+            (count > 0) {
+                piece = weaving.concatenated(piece, piece)
+            }
+        }
+        out kinds.words_of(made)
+    }
+
+    skill simple_run(room, name, receiver, args) {
+        pick {
+            (name == "String.fromCharCode") {
+                out kinds.words_of(code_units(args))
+            }
+            (name == "String.fromCodePoint") {
+                out kinds.words_of(code_points(args))
+            }
+            (((name == "String.prototype.toString") ○○ (name == "String.prototype.valueOf")) == yes) {
+                out string_value(room, name, receiver)
+            }
+        }
+        out method_run(name, receiver, args)
+    }
+
+    skill method_run(name, receiver, args) {
+        @s = kinds.as_words(receiver)
+        @short = str.slice(name, 17, str.bytes(name))
+        (group.contains(finding.READERS, short) == yes) {
+            out finds.finding_run(short, s, args)
+        }
+        (group.contains(slicing.CUTTING, short) == yes) {
+            out cuts.part_of(short, s, args)
+        }
+
+        (group.contains(unicoding.LETTERED, short) == yes) {
+            out letters.shaped(short, s, args) rescue |err| {
+                problem = letters.problem
+                out err
+            }
+        }
+
+        @row = wraps.tag_row(short)
+        (group.count(row) > 0) {
+            out wraps.tagged(row, s, args)
+        }
+
+        pick {
+            (short == "repeat") {
+                out repeated(s, kinds.as_number(kinds.argument_at(args, 0)))
+            }
+            (short == "concat") {
+                @made = s
+                drum (args) {
+                    made = weaving.concatenated(made, kinds.as_words(group.get(args, beat)))
+                }
+                out kinds.words_of(made)
+            }
+        }
+        problem = "нет родной функции {name}"
+        out error.Unsupported
+    }
+
+    skill code_units(args) {
+        @units = []
+        drum (args) {
+            units = group.add(units, js.unsigned32(kinds.as_number(group.get(args, beat))) % PLANE)
+        }
+        out Strand {
+            units = units
+        }
+    }
+
+    skill string_value(room, name, receiver) {
+        (receiver.kind == datum.Kind.STRING) {
+            out kinds.copied(receiver)
+        }
+        (((receiver.kind == datum.Kind.OBJECT) ○ (room.class_of(receiver.handle) == "String")) == yes) {
+            out kinds.copied(group.get(room.slots_of(receiver.handle), 0))
+        }
+        problem = "{name}: this — не строка"
+        out error.TypeError
+    }
+}

@@ -4,28 +4,32 @@
 -- отдаёт готовым, второй раз не исполняя. Чтобы цикл не проходил всё заново, каждый его виток
 -- кончается контрольной точкой (pages.kept): место сохранено, журнал пуст — N элементов стоят N шагов.
 --
--- Journal { kinds, pages, members, problem, kind_out, callee_out, receiver_out, args_out,
---     value_out } — pages: playing.Plays, записи вызовов
---     gotten(room, o, key) -> Get; altered_to(room, o, key, v) — Set с throw = true;
+-- Journal { kinds, pages, members, wards, problem, intrinsics, kind_out, callee_out, receiver_out, args_out,
+--     value_out, thrown_out } — thrown_out — брошенное в JS, pages: playing.Plays, записи вызовов; intrinsics — скрытый объект
+--     движка: функции Reflect.*, конструкторы, символы (well-known intrinsics, §6.1.7.4)
+--     gotten(room, o, key) -> Get; gotten_for(room, o, key, receiver) — с другим this у геттера; altered_to(room, o, key, v) — Set с throw = true;
 --     removed(room, o, key) — DeletePropertyOrThrow; present(room, o, key) -> HasProperty; numbered(v) -> ToNumber числом numeric.Number;
---     lettered(v) -> ToString; keyed(v) -> ToPropertyKey; consulted(callee, self, args) -> Call; frame_dropped() — вызов окончен
--- Внутри: requested(kind, v, self, args) — просьба машине; told_apart(err) — причина отказа от
---     membering
+--     lettered(v) -> ToString; key_text(v) -> ToPropertyKey; consulted(callee, self, args) -> Call; newly_made(callee, args, target) -> Construct; frame_dropped() — вызов окончен
+-- Внутри: requested(kind, v, self, args) — просьба машине; вид и аргументы
 
 use matter.datum
 use machine.scoping.membering
+use machine.scoping.warding
 use builtins.control.asking.playing
 
 Journal = Box {
     kinds = datum.Values {},
     pages = playing.Plays {},
     members = Membering {},
+    wards = Warding {},
     problem = "",
+    intrinsics = -1,
     kind_out = "call",
     callee_out = datum.Value {},
     receiver_out = datum.Value {},
     args_out = [],
-    value_out = datum.Value {}
+    value_out = datum.Value {},
+    thrown_out = datum.Value {}
 
     skill requested(kind, v, self, args) {
         kind_out = kind
@@ -37,20 +41,20 @@ Journal = Box {
         out error.NeedsCall
     }
 
-    skill told_apart(err) {
-        problem = members.problem
-        out err
+    skill gotten(room, o, key) {
+        out gotten_for(room, o, key, o)
     }
 
-    skill gotten(room, o, key) {
+    skill gotten_for(room, o, key, receiver) {
         (pages.replaying() == yes) {
             out pages.replayed()
         }
         @found = members.fetched(room, o, key) rescue |err| {
             (err == error.NeedsCall) {
-                out requested("get", o, o, [kinds.key_value(key)])
+                out requested("get", o, receiver, [kinds.key_value(key)])
             }
-            out told_apart(err)
+            problem = members.problem
+            out err
         }
         out pages.written(found)
     }
@@ -64,7 +68,8 @@ Journal = Box {
             (err == error.NeedsCall) {
                 out requested("set", o, o, [kinds.key_value(key), kinds.copied(v)])
             }
-            out told_apart(err)
+            problem = members.problem
+            out err
         }
         pages.written(v)
         out none
@@ -72,24 +77,34 @@ Journal = Box {
 
     skill present(room, o, key) {
         (pages.replaying() == yes) {
-            @answer = pages.replayed()
-            out answer.truth
+            out kinds.truthy(pages.replayed())
         }
-        @here = (room.holder_of(o.handle, key) >= 0)
-        pages.written(kinds.truth_of(here))
-        out here
+        @holder = room.holder_of(o.handle, key)
+        (wards.warded(room, holder) == yes) {
+            out requested("call", wards.door(room, holder, "has"), o, [kinds.handle_of(holder), kinds.key_value(key)])
+        }
+        pages.written(kinds.truth_of((holder >= 0)))
+
+        out (holder >= 0)
     }
 
     skill removed(room, o, key) {
         (pages.replaying() == yes) {
-            pages.replayed()
+            (kinds.truthy(pages.replayed()) == no) {
+                problem = "свойство не удаляется"
+                out error.TypeError
+            }
             out none
+        }
+        (wards.warded(room, o.handle) == yes) {
+            out requested("call", wards.door(room, o.handle, "deleteProperty"), o, [kinds.copied(o), kinds.key_value(key)])
         }
         (room.erased(o.handle, key) == no) {
             problem = "свойство не удаляется (configurable: false)"
             out error.TypeError
         }
-        pages.written(kinds.undefined_of())
+        pages.written(kinds.truth_of(yes))
+
         out none
     }
 
@@ -103,7 +118,7 @@ Journal = Box {
         out kinds.as_number(v)
     }
 
-    skill keyed(v) {
+    skill key_text(v) {
         (v.kind == datum.Kind.OBJECT) {
             (pages.replaying() == no) {
                 out requested("key", v, v, [])
@@ -126,6 +141,13 @@ Journal = Box {
     skill consulted(callee, self, args) {
         (pages.replaying() == no) {
             out requested("call", callee, self, args)
+        }
+        out pages.replayed()
+    }
+
+    skill newly_made(callee, args, target) {
+        (pages.replaying() == no) {
+            out requested("construct", callee, target, args)
         }
         out pages.replayed()
     }

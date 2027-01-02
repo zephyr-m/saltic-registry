@@ -2,7 +2,7 @@
 -- чтобы зависший или упавший тест не ронял прогон). Склеивает обвязку
 -- harness/assert.js, sta.js и includes с тестом («use strict» — у onlyStrict;
 -- raw — тест как есть), исполняет и печатает одну строку:
---   PASS · FAIL <причина> · SKIP <почему> (module, features не из meta.SUPPORTED,
+--   PASS · FAIL <причина> · SKIP <почему> (features не из meta.SUPPORTED,
 --   нет файла обвязки).
 -- negative: parse / early — ждём SyntaxError разбора (BadSource лексера, BadSyntax парсера
 -- или SyntaxError); runtime — брошенную
@@ -12,7 +12,7 @@
 -- судим после всех работ Promise (FINISHED — успех).
 --
 -- program(root, path) — root — папка test262, path — файл теста
--- Conformer — хозяин: async_verdict(js) -> строка итога async-теста; verdict(js, err, card) -> строка итога;
+-- Conformer — хозяин: module_run(js, path) — модуль и соседи из его папки (module_fetched); host_put(js) — $262 (INTERPRETING.md): detachArrayBuffer, global; async_verdict(js) -> строка итога async-теста; verdict(js, err, card) -> строка итога;
 --     thrown_name(js) -> имя конструктора брошенного (как у test262);
 --     field_shown(js, value, key) -> поле объекта текстом или «»
 
@@ -20,6 +20,7 @@ use io
 use io.file
 use core.str
 use core.group
+use builtins.collections.binary.buffers
 use conformance.meta
 use v12
 
@@ -27,6 +28,51 @@ PRINTING = "var $said = ''; function print(text) \{ $said += text; \}"
 FINISHED = "Test262:AsyncTestComplete"
 
 Conformer = Box {
+    known = []
+
+    skill host_put(js) {
+        @engine = js.machine
+        @words = engine.weaving
+        @kinds = engine.kinds
+        @room = engine.room
+
+        @natives = engine.natives_ops
+        @played = natives.played
+        @log = played.log
+
+        @host = room.created(engine.object_shape)
+        room.put(host, words.woven("detachArrayBuffer"), room.own(log.intrinsics, words.woven(buffers.DETACH)))
+        room.put(host, words.woven("global"), kinds.handle_of(engine.global))
+        room.put_hidden(engine.global, words.woven("$262"), kinds.handle_of(host))
+
+        out none
+    }
+
+    skill module_run(js, path) {
+        known = []
+        module_fetched(js, path)
+        out js.module_evaluated(path)
+    }
+
+    skill module_fetched(js, address) {
+        (group.contains(known, address) == yes) {
+            out none
+        }
+        known = group.add(known, address)
+        @folder = str.slice(address, 0, str.last_find(address, "/"))
+
+        @wanted = js.module_added(address, file.read(address))
+        drum (wanted) {
+            @request = group.get(wanted, beat)
+            @name = str.without_prefix(request, "./")
+            @target = "{folder}/{name}"
+            js.module_tied(address, request, target)
+
+            module_fetched(js, target)
+        }
+        out none
+    }
+
     skill async_verdict(js) {
         @engine = js.machine
         @words = engine.weaving
@@ -81,7 +127,7 @@ Conformer = Box {
             said = field_shown(js, last, "message")
         }
 
-        @early = ((card.phase == "parse") ○○ (card.phase == "early"))
+        @early = ((card.phase == "parse") ○○ ((card.phase == "early") ○○ (card.phase == "resolution")))
         (early == yes) {
             @parsed_badly = ((name == "BadSyntax") ○○ (name == "BadSource"))
             (((parsed_badly == yes) ○○ (name == "SyntaxError")) == yes) {
@@ -102,10 +148,7 @@ program(root, path) {
     @text = file.read(path)
     @card = Meta {}
     card.meta_read(text)
-    (group.contains(card.flags, "module") == yes) {
-        io.show("SKIP module")
-        out none
-    }
+    @modular = group.contains(card.flags, "module")
 
     @missing = card.unsupported()
     (group.count(missing) > 0) {
@@ -114,6 +157,10 @@ program(root, path) {
         out none
     }
     @source = text
+    (modular == yes) {
+        source = ""
+    }
+
     (group.contains(card.flags, "raw") == no) {
         @parts = []
         @needed = group.concat(["assert.js", "sta.js"], card.includes)
@@ -132,7 +179,9 @@ program(root, path) {
             parts = group.add(parts, body)
         }
 
-        parts = group.add(parts, text)
+        (modular == no) {
+            parts = group.add(parts, text)
+        }
         source = str.join(parts, "\n")
         (group.contains(card.flags, "onlyStrict") == yes) {
             source = "\"use strict\";\n{source}"
@@ -141,9 +190,18 @@ program(root, path) {
 
     @js = V12 {}
     @judge = Conformer {}
-    js.evaluated(source) rescue |err| {
+    js.global_opened()
+    judge.host_put(js)
+
+    js.script_evaluated(source) rescue |err| {
         io.show(judge.verdict(js, err, card))
         out none
+    }
+    (modular == yes) {
+        judge.module_run(js, path) rescue |err| {
+            io.show(judge.verdict(js, err, card))
+            out none
+        }
     }
     (str.bytes(card.phase) > 0) {
         io.show("FAIL ждали {card.kind}, а прошло")

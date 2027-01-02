@@ -1,0 +1,163 @@
+-- exporting — export в разборе V12 (ECMA-262 §16.2.3): объявление после export остаётся обычной инструкцией
+-- тела, связь уходит в tree.exports.
+--
+-- Exporting { clauses } — clauses.Clauses; tree — entries.ModuleTree, rules — statements.Statements
+--     exported(flow, tree, rules) -> инструкции тела, которые даёт export (у списка и «*» — ни одной)
+-- Внутри: star_exported, list_exported — export * и export {…}; defaulted — export default; exposed — связь
+--     в tree.exports, дважды одно имя — ранняя ошибка
+
+use core.str
+use core.group
+use syntax.token
+use syntax.linkage.clauses
+use syntax.linkage.entries
+use syntax.statements.functions
+
+Exporting = Box {
+    clauses = Clauses {}
+
+    skill exported(flow, tree, rules) {
+        flow.next()
+        pick {
+            (flow.is(token.Kind.KEYWORD, "default") == yes) {
+                out [defaulted(flow, tree, rules)]
+            }
+            (flow.is(token.Kind.PUNCT, entries.ALL) == yes) {
+                out star_exported(flow, tree)
+            }
+            (flow.is(token.Kind.PUNCT, "\{") == yes) {
+                out list_exported(flow, tree)
+            }
+        }
+
+        @stated = rules.sentence(flow)
+        @names = []
+        (stated.kind == "function") {
+            names = [stated.text]
+        }
+        ((stated.kind == "var") ○○ (stated.kind == "lexical")) {
+            drum (stated.items) {
+                @one = group.get(stated.items, beat)
+                names = group.concat(names, one.bound_names())
+            }
+        }
+
+        (group.count(names) == 0) {
+            out flow.failed("после export ожидалось объявление")
+        }
+
+        drum (names) {
+            exposed(flow, tree, entries.Entry {
+                local_name = group.get(names, beat),
+                export_name = group.get(names, beat)
+            })
+        }
+        out [stated]
+    }
+
+    skill star_exported(flow, tree) {
+        flow.next()
+        @shown = ""
+        (flow.is(token.Kind.NAME, "as") == yes) {
+            flow.next()
+            @here = clauses.named(flow)
+            shown = here.text
+        }
+        @request = clauses.origin(flow, tree)
+
+        exposed(flow, tree, entries.Entry {
+            request = request,
+            import_name = entries.ALL,
+            export_name = shown
+        })
+        out []
+    }
+
+    skill list_exported(flow, tree) {
+        @pairs = clauses.pairs_listed(flow)
+        @request = ""
+        pick {
+            (flow.is(token.Kind.NAME, "from") == yes) {
+                request = clauses.origin(flow, tree)
+            }
+            {
+                flow.finished()
+            }
+        }
+
+        drum (pairs) {
+            @pair = group.get(pairs, beat)
+            @entry = entries.Entry {
+                request = request,
+                export_name = group.get(pair, 1)
+            }
+            pick {
+                (request == "") {
+                    entry.local_name = group.get(pair, 0)
+                }
+                {
+                    entry.import_name = group.get(pair, 0)
+                }
+            }
+            exposed(flow, tree, entry)
+        }
+        out []
+    }
+
+    skill exposed(flow, tree, entry) {
+        drum (tree.exports) {
+            @other = group.get(tree.exports, beat)
+            ((other.export_name == entry.export_name) ○ (str.bytes(entry.export_name) > 0)) {
+                out flow.failed("export: {entry.export_name} уже есть")
+            }
+        }
+        tree.exports = group.add(tree.exports, entry)
+        out none
+    }
+
+    skill defaulted(flow, tree, rules) {
+        flow.next()
+        @forms = rules.forms
+        @pauses = forms.pauses
+        @flavor = ""
+
+        (pauses.async_function_ahead(flow) == yes) {
+            flow.next()
+            flavor = "async"
+        }
+
+        @shapes = Functions {}
+        @value = flow.noded("empty", "", [])
+        pick {
+            (flow.is(token.Kind.KEYWORD, "function") == yes) {
+                flow.next()
+                value = shapes.function_of(flow, "lambda", flavor)
+                value.kind = "function"
+            }
+            (flow.is(token.Kind.KEYWORD, "class") == yes) {
+                flow.next()
+                value = shapes.class_parsed(flow, no)
+            }
+            {
+                value = forms.assigned(flow, no)
+                flow.finished()
+            }
+        }
+
+        @name = entries.DEFAULT
+        @declared = ((value.kind == "function") ○○ (value.kind == "class"))
+        ((declared == yes) ○ ((str.bytes(value.text) > 0) ○ (value.enclosed == no))) {
+            name = value.text
+        }
+        exposed(flow, tree, entries.Entry {
+            local_name = name,
+            export_name = "default"
+        })
+
+        (value.kind == "function") {
+            value.text = name
+            out value
+        }
+        out flow.noded("lexical", "let", [flow.noded("let", name, [value])])
+    }
+}

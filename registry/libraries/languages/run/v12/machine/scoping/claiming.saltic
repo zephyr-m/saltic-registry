@@ -1,0 +1,132 @@
+-- claiming — объявление имён в окружении V12 (ребёнок scoping; ECMA-262 §9.1.1.4, §16.1.7, §19.2.1.3):
+-- var, функции и проверка имён скрипта и eval до первого объявления. Сначала проверяются все имена, потом
+-- объявляются: отказ ничего не оставляет.
+--
+-- Claiming { kinds, weaving, lexicals, problem }
+--     claimed(room, global, scope, name, kind) — можно ли объявить: kind — LEXICAL, VARIABLE, FUNCTION;
+--         SyntaxError — имя уже занято через let / const, TypeError — глобальный объект не даёт
+--     name_declared(room, global, scope, name, mode) — var со значением undefined, если такого нет; mode —
+--         OWN (функция и модуль: здесь же), LOOSE (eval: имя можно удалить, §19.2.1.3), SCRIPT; с HOISTED —
+--         функция блока (Annex B.3.3): имя занято — молча мимо
+--     function_kept(room, global, scope, name, v, mode) — значение объявленной функции
+-- Внутри: crossed(room, scope, name) -> yes, если между scope и окружением var есть let / const с этим
+--     именем; definable(room, h, name, kind) -> даёт ли глобальный объект
+-- LOOSE_MARK — начало служебного имени пометки «объявлено в eval»
+
+use matter.datum
+use matter.strand
+use machine.scoping.lexical
+
+LOOSE_MARK = "%loose "
+LEXICAL = 0
+VARIABLE = 1
+FUNCTION = 2
+OWN = 0
+LOOSE = 1
+SCRIPT = 2
+HOISTED = 3
+
+Claiming = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    lexicals = lexical.Lexicals {},
+    problem = ""
+
+    skill claim_refused(kind, name, reason) {
+        @text = weaving.unwoven(name)
+        problem = "{text}{reason}"
+        out kind
+    }
+
+    skill crossed(room, scope, name) {
+        @outer = lexicals.outer_scope(room, scope)
+        @at = scope
+        always {
+            (at == outer) {
+                out no
+            }
+            ((room.has_own(at, name) == yes) ○ (lexicals.is_lexical(room, at) == yes)) {
+                (room.configurable(at, name) == no) {
+                    out yes
+                }
+            }
+            at = room.prototype_of(at)
+        }
+        out no
+    }
+
+    skill definable(room, h, name, kind) {
+        (room.has_own(h, name) == no) {
+            out room.extensible(h)
+        }
+        ((kind == VARIABLE) ○○ (room.configurable(h, name) == yes)) {
+            out yes
+        }
+        (room.is_accessor(h, name) == yes) {
+            out no
+        }
+        out ((room.writable(h, name) == yes) ○ (room.enumerable(h, name) == yes))
+    }
+
+    skill claimed(room, global, scope, name, kind) {
+        (kind == LEXICAL) {
+            @taken = room.has_own(scope, name)
+            (room.has_own(global, name) == yes) {
+                taken = ((taken == yes) ○○ (room.configurable(global, name) == no))
+            }
+            (taken == yes) {
+                out claim_refused(error.SyntaxError, name, " уже объявлено")
+            }
+            out none
+        }
+
+        (crossed(room, scope, name) == yes) {
+            out claim_refused(error.SyntaxError, name, " уже объявлено через let или const")
+        }
+        @outer = lexicals.outer_scope(room, scope)
+        ((outer == global) ○ (definable(room, global, name, kind) == no)) {
+            out claim_refused(error.TypeError, name, ": глобальный объект не даёт объявить")
+        }
+        out none
+    }
+
+    skill name_declared(room, global, scope, name, mode) {
+        @at = scope
+        @deletable = ((mode == LOOSE) ○○ (mode == (LOOSE + HOISTED)))
+        ((mode == OWN) == no) {
+            at = lexicals.outer_scope(room, scope)
+        }
+        (room.has_own(at, name) == yes) {
+            out none
+        }
+
+        (mode >= HOISTED) {
+            @barred = ((at == global) ○ (room.extensible(at) == no))
+            ((barred == yes) ○○ (crossed(room, scope, name) == yes)) {
+                out none
+            }
+        }
+
+        room.put(at, name, kinds.undefined_of())
+        pick {
+            (at == global) {
+                room.marked(at, name, yes, yes, deletable)
+            }
+            (deletable == yes) {
+                room.engine_put(at, weaving.concatenated(weaving.woven(LOOSE_MARK), name), kinds.truth_of(yes))
+            }
+        }
+        out none
+    }
+
+    skill function_kept(room, global, scope, name, v, mode) {
+        @at = lexicals.outer_scope(room, scope)
+        @fresh = ((at == global) ○ (room.configurable(at, name) == yes))
+        room.put(at, name, v)
+        (fresh == yes) {
+            room.marked(at, name, yes, yes, (mode == LOOSE))
+        }
+
+        out none
+    }
+}

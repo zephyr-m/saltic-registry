@@ -1,0 +1,189 @@
+-- vetting — ответ ловушки Proxy против его цели V12 (инварианты, ECMA-262 §6.1.7.3, §10.5; ребёнок trapping):
+-- неизменяемое у цели ловушка не подменит, нерасширяемую цель не дополнит.
+--
+-- Vetting { kinds, weaving, sames, wanting } — каждый навык отдаёт проверенный ответ или TypeError:
+--     parent_checked(room, log, doors, target, answer) — getPrototypeOf; moved_checked(room, log, doors,
+--         target, answer, parent) — setPrototypeOf; property_checked(room, log, doors, short, target, key,
+--         answer, rest) — операции со свойством; trap_refused(log, short) — сам отказ
+-- Внутри: same_read, same_written(kept, v) — неизменяемое у цели; shown_checked — getOwnPropertyDescriptor;
+--     defined_checked — defineProperty; trial_fits(room, log, doors, want, kept, known, open) ->
+--     IsCompatiblePropertyDescriptor: то же описание принимает пробный объект
+
+use core.group
+use matter.datum
+use matter.strand
+use matter.sameness
+use builtins.fundamental.object.describing.wanting
+
+Vetting = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    sames = Sameness {},
+    wanting = Wanting {}
+
+    skill trap_refused(log, short) {
+        log.problem = "Proxy: ответ ловушки {short} спорит с целью"
+        out error.TypeError
+    }
+
+    skill parent_checked(room, log, doors, target, answer) {
+        @kin = doors.kin
+        ((answer.kind == datum.Kind.OBJECT) ○○ (answer.kind == datum.Kind.NULL)) {
+            (kin.extensible_at(room, log, target) == yes) {
+                out answer
+            }
+            (sames.same_kept(answer, kin.parent_of(room, log, target)) == yes) {
+                out answer
+            }
+        }
+        out trap_refused(log, "getPrototypeOf")
+    }
+
+    skill moved_checked(room, log, doors, target, answer, parent) {
+        @kin = doors.kin
+        (kinds.truthy(answer) == no) {
+            out kinds.truth_of(no)
+        }
+        (kin.extensible_at(room, log, target) == yes) {
+            out kinds.truth_of(yes)
+        }
+        (sames.same_kept(parent, kin.parent_of(room, log, target)) == no) {
+            out trap_refused(log, "setPrototypeOf")
+        }
+
+        out kinds.truth_of(yes)
+    }
+
+    skill property_checked(room, log, doors, short, target, key, answer, rest) {
+        @kin = doors.kin
+        @agreed = kinds.truthy(answer)
+        @passive = (((short == "set") ○○ (short == "deleteProperty")) ○○ (short == "defineProperty"))
+        ((passive == yes) ○ (agreed == no)) {
+            out kinds.truth_of(no)
+        }
+
+        ((short == "has") ○ (agreed == yes)) {
+            out kinds.truth_of(yes)
+        }
+
+        @strange = ((answer.kind == datum.Kind.OBJECT) ○○ (answer.kind == datum.Kind.UNDEFINED))
+        ((short == "getOwnPropertyDescriptor") ○ (strange == no)) {
+            out trap_refused(log, short)
+        }
+
+        @found = doors.own_described(room, log, target, key)
+        @kept = wanting.want_from(room, found)
+        @known = (found.kind == datum.Kind.OBJECT)
+        pick {
+            (short == "get") {
+                ((known == yes) ○ (same_read(kept, answer) == no)) {
+                    out trap_refused(log, short)
+                }
+                out answer
+            }
+            (short == "set") {
+                ((known == yes) ○ (same_written(kept, group.get(rest, 1)) == no)) {
+                    out trap_refused(log, short)
+                }
+                out kinds.truth_of(yes)
+            }
+            (short == "getOwnPropertyDescriptor") {
+                out shown_checked(room, log, doors, target, kept, known, answer)
+            }
+            (short == "defineProperty") {
+                @want = wanting.want_from(room, group.get(rest, 1))
+                out defined_checked(room, log, doors, target, kept, known, want)
+            }
+        }
+
+        (known == yes) {
+            ((kept.loose == no) ○○ (kin.extensible_at(room, log, target) == no)) {
+                out trap_refused(log, short)
+            }
+        }
+        out kinds.truth_of((short == "deleteProperty"))
+    }
+
+    skill same_read(kept, answer) {
+        (kept.loose == yes) {
+            out yes
+        }
+        (kept.has_get == yes) {
+            @getter = kept.getter
+            out ((getter.kind == datum.Kind.OBJECT) ○○ (answer.kind == datum.Kind.UNDEFINED))
+        }
+        out ((kept.open == yes) ○○ (sames.same_kept(answer, kept.value) == yes))
+    }
+
+    skill same_written(kept, v) {
+        (kept.loose == yes) {
+            out yes
+        }
+        (kept.has_set == yes) {
+            @setter = kept.setter
+            out (setter.kind == datum.Kind.OBJECT)
+        }
+        out ((kept.open == yes) ○○ (sames.same_kept(v, kept.value) == yes))
+    }
+
+    skill shown_checked(room, log, doors, target, kept, known, answer) {
+        @kin = doors.kin
+        (answer.kind == datum.Kind.UNDEFINED) {
+            (known == yes) {
+                ((kept.loose == no) ○○ (kin.extensible_at(room, log, target) == no)) {
+                    out trap_refused(log, "getOwnPropertyDescriptor")
+                }
+            }
+            out answer
+        }
+
+        @open = kin.extensible_at(room, log, target)
+        @want = wanting.completed(wanting.wanted_read(room, log, answer))
+        @fit = trial_fits(room, log, doors, want, kept, known, open)
+        ((fit == yes) ○ (want.loose == no)) {
+            fit = ((known == yes) ○ (kept.loose == no))
+            ((want.has_open == yes) ○ ((want.open == no) ○ (kept.open == yes))) {
+                fit = no
+            }
+        }
+
+        (fit == no) {
+            out trap_refused(log, "getOwnPropertyDescriptor")
+        }
+        out doors.recorded(room, log, want)
+    }
+
+    skill defined_checked(room, log, doors, target, kept, known, want) {
+        @kin = doors.kin
+        @open = kin.extensible_at(room, log, target)
+        @fastened = ((want.has_loose == yes) ○ (want.loose == no))
+        @fit = trial_fits(room, log, doors, want, kept, known, open)
+
+        ((fastened == yes) ○ ((known == no) ○○ (kept.loose == yes))) {
+            fit = no
+        }
+
+        @was_open = ((kept.has_open == yes) ○ ((kept.loose == no) ○ (kept.open == yes)))
+        ((was_open == yes) ○ ((want.has_open == yes) ○ (want.open == no))) {
+            fit = no
+        }
+        (fit == no) {
+            out trap_refused(log, "defineProperty")
+        }
+        out kinds.truth_of(yes)
+    }
+
+    skill trial_fits(room, log, doors, want, kept, known, open) {
+        @describes = doors.describes
+        @trial = room.created(-1)
+        @key = weaving.woven("trial")
+        (known == yes) {
+            describes.property_defined(room, log, trial, key, kept)
+        }
+
+        (open == no) {
+            room.closed_off(trial)
+        }
+        out describes.property_defined(room, log, trial, key, want)
+    }
+}

@@ -1,0 +1,97 @@
+-- finishing — тихие команды, которые доводят готовое значение (ребёнок stepping): NAME_SET (имя безымянной
+-- функции, §9.2.11), PARENT_SET (__proto__: v в литерале, Annex B.3.1), SITE и SITE_KEEP (объект шаблона с
+-- тегом: один на место в коде, §12.2.9.3).
+--
+-- Finishing { kinds, weaving }
+--     value_finished(regs, room, code_now, step) -> yes, если команда — отсюда и сделана
+-- Внутри: named_once(room, v, name) — имя, если его ещё нет; key_title(room, v, place) -> имя функции по
+--     ключу (символ — «[описание]»), place — номер в PREFIXES
+
+use core.group
+use compiling.opcode
+use matter.datum
+use matter.strand
+
+PREFIXES = ["", "get ", "set "]
+
+Finishing = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {}
+
+    skill value_finished(regs, room, code_now, step) {
+        @op = step.op
+        pick {
+            (op == opcode.Op.NAME_SET) {
+                @given = kinds.undefined_of()
+                pick {
+                    (step.b == 0) {
+                        given = code_now.constant_at(step.a)
+                    }
+                    {
+                        given = kinds.words_of(key_title(room, regs.peeked(1), step.b - 1))
+                    }
+                }
+                named_once(room, regs.peeked(0), given)
+            }
+            (op == opcode.Op.PARENT_SET) {
+                @parent = regs.unstacked()
+                @o = regs.peeked(0)
+                (parent.kind == datum.Kind.OBJECT) {
+                    room.prototype_set(o.handle, parent.handle)
+                }
+                (parent.kind == datum.Kind.NULL) {
+                    room.prototype_set(o.handle, -1)
+                }
+            }
+
+            (op == opcode.Op.SITE) {
+                @kept = group.get(code_now.sites, step.a)
+                @shown = kinds.undefined_of()
+                (kept >= 0) {
+                    shown = kinds.handle_of(kept)
+                }
+                regs.stacked(shown)
+            }
+            (op == opcode.Op.SITE_KEEP) {
+                @o = regs.peeked(0)
+                code_now.sites = group.replaced(code_now.sites, step.a, o.handle)
+            }
+            {
+                out no
+            }
+        }
+        out yes
+    }
+
+    skill named_once(room, v, name) {
+        ((v.kind == datum.Kind.OBJECT) == no) {
+            out none
+        }
+
+        @name_key = weaving.woven("name")
+        @current = room.own(v.handle, name_key)
+        @blank = ((current.kind == datum.Kind.STRING) ○ (weaving.extent(current.words) == 0))
+        (blank == yes) {
+            room.marked(v.handle, name_key, no, yes, yes)
+            room.put(v.handle, name_key, name)
+            room.marked(v.handle, name_key, no, no, yes)
+        }
+
+        out none
+    }
+
+    skill key_title(room, v, place) {
+        @key = kinds.key_from(v)
+        @title = key
+        (kinds.keyed_symbol(key) == yes) {
+            @symbol = kinds.key_value(key)
+            @described = group.get(room.slots_of(symbol.handle), 0)
+            title = weaving.woven("")
+            (described.kind == datum.Kind.STRING) {
+                @opened = weaving.concatenated(weaving.woven("["), described.words)
+                title = weaving.concatenated(opened, weaving.woven("]"))
+            }
+        }
+        out weaving.concatenated(weaving.woven(group.get(PREFIXES, place)), title)
+    }
+}
