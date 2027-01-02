@@ -1,29 +1,22 @@
 -- object — Object и Object.prototype V12 (ES5.1 §15.2): Object(v) (обёртки простых значений делает
 -- builtins.object_boxed), valueOf (ToObject — тоже он) и toString («[object Object]», у функции —
 -- Function, иначе [[Class]]; у простых — Number, Boolean, String; у undefined и null — Undefined и
--- Null, §15.2.4.2), isPrototypeOf, getPrototypeOf, getOwnPropertyNames и keys. Описания свойств,
--- hasOwnProperty, propertyIsEnumerable, toLocaleString — ребёнок describing (идёт по журналу,
--- builtins.control.journaled); preventExtensions, seal, freeze и их проверки — ребёнок integrity; assign —
--- ребёнок assign (зовёт builtins). ES2015: getOwnPropertySymbols (§19.1.2.8), «[object Symbol]»; names
--- и keys символов не видят; Object.is — SameValue; setPrototypeOf (§19.1.2.18: нерасширяемый или
--- круг — TypeError).
+-- Null, §15.2.4.2), is — SameValue. Остальное идёт по журналу (builtins.control.journaled): описания свойств,
+-- hasOwnProperty, propertyIsEnumerable, toLocaleString — ребёнок describing; списки ключей и прототип —
+-- listing; preventExtensions, seal, freeze и их проверки — integrity; assign — assign.
 --
--- Objects { kinds, weaving, problem, guard, sames }
---     object_called(room, name, receiver, args, shape, array_shape) -> datum.Value;
+-- Objects { kinds, weaving, problem, sames }
+--     object_called(room, name, receiver, args, shape) -> datum.Value;
 --         TypeError, незнакомое имя — Unsupported (shape — Object.prototype)
 --     object_founded(room, global, shape, functions) -> Object (MAKER_NAMES — его методы)
 --     class_word(room, receiver) -> вид значения для toString
--- Внутри: of_prototype(room, short, receiver, args) — методы Object.prototype; prototype_moved(room,
---     args) — setPrototypeOf; prototype_given(room, args) — getPrototypeOf; prototype_tested —
---     isPrototypeOf; keys_listed(room, args, array_shape, which) -> массив ключей
+-- Внутри: of_prototype(room, short, receiver) — методы Object.prototype
 
 use core.str
 use core.group
 use matter.datum
 use matter.strand
 use matter.sameness
-use builtins.array.arraylike
-use builtins.fundamental.object.integrity
 
 MAKER_NAMES = ["assign", "is", "setPrototypeOf", "defineProperty", "defineProperties", "getOwnPropertyDescriptor", "getOwnPropertyNames", "getOwnPropertySymbols", "getPrototypeOf", "keys", "create", "preventExtensions", "isExtensible", "seal", "isSealed", "freeze", "isFrozen"]
 PROTOTYPE = "Object.prototype."
@@ -32,7 +25,6 @@ Objects = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
     problem = "",
-    guard = Integrity {},
     sames = Sameness {}
 
     skill object_founded(room, global, shape, functions) {
@@ -45,9 +37,9 @@ Objects = Box {
         out maker
     }
 
-    skill object_called(room, name, receiver, args, shape, array_shape) {
+    skill object_called(room, name, receiver, args, shape) {
         (str.starts_with(name, PROTOTYPE) == yes) {
-            out of_prototype(room, str.without_prefix(name, PROTOTYPE), receiver, args)
+            out of_prototype(room, str.without_prefix(name, PROTOTYPE), receiver)
         }
         @o = kinds.argument_at(args, 0)
         (name == "Object") {
@@ -57,50 +49,20 @@ Objects = Box {
             out kinds.handle_of(room.created(shape))
         }
 
-        @short = str.without_prefix(name, "Object.")
-        (guard.integrity_named(name) == yes) {
-            @made = guard.integrity_called(room, name, args) rescue |err| {
-                problem = guard.problem
-                out err
-            }
-            out made
-        }
-
-        pick {
-            (short == "is") {
-                out kinds.truth_of(sames.same_kept(o, kinds.argument_at(args, 1)))
-            }
-            (short == "setPrototypeOf") {
-                out prototype_moved(room, args)
-            }
-            (short == "getPrototypeOf") {
-                out prototype_given(room, args)
-            }
-
-            (short == "getOwnPropertyNames") {
-                out keys_listed(room, args, array_shape, "names")
-            }
-            (short == "keys") {
-                out keys_listed(room, args, array_shape, "keys")
-            }
-            (short == "getOwnPropertySymbols") {
-                out keys_listed(room, args, array_shape, "symbols")
-            }
+        (name == "Object.is") {
+            out kinds.truth_of(sames.same_kept(o, kinds.argument_at(args, 1)))
         }
         problem = "нет родной функции {name}"
         out error.Unsupported
     }
 
-    skill of_prototype(room, short, receiver, args) {
+    skill of_prototype(room, short, receiver) {
         pick {
             (short == "toString") {
                 @word = class_word(room, receiver)
                 out kinds.words_of(weaving.woven("[object {word}]"))
             }
 
-            (short == "isPrototypeOf") {
-                out prototype_tested(room, receiver, args)
-            }
         }
         problem = "нет родной функции {PROTOTYPE}{short}"
         out error.Unsupported
@@ -139,110 +101,5 @@ Objects = Box {
             }
         }
         out "Function"
-    }
-
-    skill prototype_moved(room, args) {
-        @o = kinds.argument_at(args, 0)
-        @parent = kinds.argument_at(args, 1)
-        @missing = ((o.kind == datum.Kind.UNDEFINED) ○○ (o.kind == datum.Kind.NULL))
-
-        @shaped = ((parent.kind == datum.Kind.OBJECT) ○○ (parent.kind == datum.Kind.NULL))
-        (((missing == yes) ○○ (shaped == no)) == yes) {
-            problem = "setPrototypeOf: объект — не undefined и не null, прототип — объект или null"
-            out error.TypeError
-        }
-        ((o.kind == datum.Kind.OBJECT) == no) {
-            out o
-        }
-
-        @wanted = -1
-        (parent.kind == datum.Kind.OBJECT) {
-            wanted = parent.handle
-        }
-        @at = wanted
-        always {
-            ((at < 0) ○○ (at == o.handle)) {
-                leave
-            }
-            at = room.prototype_of(at)
-        }
-
-        @moved = ((room.prototype_of(o.handle) == wanted) == no)
-        @refused = ((room.extensible(o.handle) == no) ○○ (at == o.handle))
-        (((moved == yes) ○ (refused == yes)) == yes) {
-            problem = "setPrototypeOf: объект нерасширяем или прототип даёт круг"
-            out error.TypeError
-        }
-
-        room.prototype_set(o.handle, wanted)
-        out o
-    }
-
-    skill prototype_given(room, args) {
-        @o = kinds.argument_at(args, 0)
-        ((o.kind == datum.Kind.OBJECT) == no) {
-            problem = "getPrototypeOf: не объект"
-            out error.TypeError
-        }
-
-        @parent = room.prototype_of(o.handle)
-        (parent < 0) {
-            out kinds.null_of()
-        }
-        out kinds.handle_of(parent)
-    }
-
-    skill prototype_tested(room, receiver, args) {
-        @v = kinds.argument_at(args, 0)
-        ((v.kind == datum.Kind.OBJECT) == no) {
-            out kinds.truth_of(no)
-        }
-        @missing = ((receiver.kind == datum.Kind.UNDEFINED) ○○ (receiver.kind == datum.Kind.NULL))
-        (missing == yes) {
-            problem = "isPrototypeOf: this — undefined или null"
-            out error.TypeError
-        }
-
-        ((receiver.kind == datum.Kind.OBJECT) == no) {
-            out kinds.truth_of(no)
-        }
-        @at = room.prototype_of(v.handle)
-        always {
-            (at < 0) {
-                leave
-            }
-            (at == receiver.handle) {
-                out kinds.truth_of(yes)
-            }
-            at = room.prototype_of(at)
-        }
-        out kinds.truth_of(no)
-    }
-
-    skill keys_listed(room, args, array_shape, which) {
-        @o = kinds.argument_at(args, 0)
-        ((o.kind == datum.Kind.OBJECT) == no) {
-            problem = "список ключей: не объект"
-            out error.TypeError
-        }
-        @keys = room.own_keys(o.handle)
-        (which == "keys") {
-            keys = room.shown_keys(o.handle)
-        }
-
-        @symbolic = (which == "symbols")
-        @like = ArrayLike {}
-        @made = like.array_made(room, array_shape)
-        @count = 0
-
-        drum (keys) {
-            @key = group.get(keys, beat)
-            (kinds.keyed_symbol(key) == symbolic) {
-                room.put(made, like.slot_key(count), kinds.key_value(key))
-                count = count + 1
-            }
-        }
-        like.span_put(room, made, count)
-        out kinds.handle_of(made)
     }
 }

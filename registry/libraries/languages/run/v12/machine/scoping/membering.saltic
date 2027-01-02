@@ -3,23 +3,24 @@
 -- JS не зовёт: геттер и сеттер — NeedsCall, функция — в pending, позовёт машина. Комнату
 -- (heap.Heap) получает параметром; отказ — ошибка, причина — в problem.
 --
--- Membering { kinds, weaving, js, problem, pending, string_shape, number_shape, boolean_shape,
+-- Membering { kinds, weaving, js, wards, problem, pending, passed, string_shape, number_shape, boolean_shape,
 --     symbol_shape } — прототипы простых
 --     base_required(o, k) — основа undefined или null и ключ — объект: TypeError до ToPropertyKey (§13.3.3)
 --     fetched(room, o, key) -> свойство; у undefined и null — TypeError
 --     member_set(room, o, key, v, strict) — записать (не writable или нет set — тихо мимо, у
 --         строгого — TypeError)
---     listed(room, o, shape) -> массив ключей for-in (прототип массива
---         — shape): перечисляемые по цепочке, ближний ключ закрывает дальний, даже скрытый
+--     inside(room, o, key) -> in: истина или ложь значением; deleted(room, o, key) -> yes или no
 --     spanning(room, o, key) -> yes, если это length массива
---     visible(room, o, key) -> yes, если for-in ещё покажет ключ (не удалён во время обхода)
--- Внутри: shape_of(o) -> прототип простого или -1; held(room, holder, key) -> значение или
+--     passing(plain, tail) -> аргументы для pending: plain у геттера и сеттера; у Reflect.* — passed
+--         (Proxy и ключ) и за ними tail
+-- Внутри: door_asked(room, holder, name, key) — ключ дошёл до Proxy: NeedsCall к Reflect.name; shape_of(o) -> прототип простого или -1; held(room, holder, key) -> значение или
 --     NeedsCall; set_refused(strict, reason) — TypeError у строгого
 
 use core.group
 use matter.datum
 use matter.strand
 use matter.numeric
+use machine.scoping.warding
 
 Membering = Box {
     kinds = datum.Values {},
@@ -27,6 +28,8 @@ Membering = Box {
     js = numeric.Numbers {},
     problem = "",
     pending = -1,
+    passed = [],
+    wards = Warding {},
     string_shape = -1,
     number_shape = -1,
     boolean_shape = -1,
@@ -68,9 +71,27 @@ Membering = Box {
         out -1
     }
 
+    skill door_asked(room, holder, name, key) {
+        @door = wards.door(room, holder, name)
+        pending = door.handle
+        passed = [kinds.handle_of(holder), kinds.key_value(key)]
+        out error.NeedsCall
+    }
+
+    skill passing(plain, tail) {
+        (group.count(passed) == 0) {
+            out plain
+        }
+        out wards.copies(group.concat(passed, tail))
+    }
+
     skill held(room, holder, key) {
         (holder < 0) {
             out kinds.undefined_of()
+        }
+        passed = []
+        (wards.warded(room, holder) == yes) {
+            out door_asked(room, holder, "get", key)
         }
         (room.is_accessor(holder, key) == no) {
             out room.own(holder, key)
@@ -120,7 +141,11 @@ Membering = Box {
             start = shape_of(o)
         }
 
+        passed = []
         @holder = room.holder_of(start, key)
+        (wards.warded(room, holder) == yes) {
+            out door_asked(room, holder, "set", key)
+        }
         (holder >= 0) {
             (room.is_accessor(holder, key) == yes) {
                 pending = room.setter_of(holder, key)
@@ -166,47 +191,18 @@ Membering = Box {
         out room.is_array(o.handle)
     }
 
-    skill visible(room, o, key) {
-        ((o.kind == datum.Kind.OBJECT) == no) {
-            out yes
-        }
+    skill inside(room, o, key) {
         @holder = room.holder_of(o.handle, key)
-        (holder < 0) {
-            out no
+        (wards.warded(room, holder) == yes) {
+            out door_asked(room, holder, "has", key)
         }
-        out room.enumerable(holder, key)
+        out kinds.truth_of((holder >= 0))
     }
 
-    skill listed(room, o, shape) {
-        @made = room.created(shape)
-        room.arrayed(made)
-        @count = 0
-        @seen = []
-
-        @at = -1
-        (o.kind == datum.Kind.OBJECT) {
-            at = o.handle
+    skill deleted(room, o, key) {
+        (wards.warded(room, o.handle) == yes) {
+            out door_asked(room, o.handle, "deleteProperty", key)
         }
-        drum (group.count(room.rooms) + 1) {
-            (at < 0) {
-                leave
-            }
-            @keys = room.own_keys(at)
-            drum (keys) {
-                @key = group.get(keys, beat)
-                @text = weaving.keyed(key)
-                @fresh = ((kinds.keyed_symbol(key) == no) ○ (group.contains(seen, text) == no))
-                (fresh == yes) {
-                    seen = group.add(seen, text)
-                }
-
-                ((fresh == yes) ○ (room.enumerable(at, key) == yes)) {
-                    room.put(made, weaving.phrased(js.small(count)), kinds.words_of(key))
-                    count = count + 1
-                }
-            }
-            at = room.prototype_of(at)
-        }
-        out kinds.handle_of(made)
+        out room.erased(o.handle, key)
     }
 }

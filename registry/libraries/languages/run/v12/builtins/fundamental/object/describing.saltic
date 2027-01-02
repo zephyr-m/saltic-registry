@@ -5,13 +5,16 @@
 -- ToNumber. defineProperties и create сначала читают все описания, потом применяют: одно описание —
 -- один виток с контрольной точкой.
 --
--- Describing { kinds, weaving, sames, wanting }
---     describe_run(room, log, shape) -> итог верхнего вызова журнала; TypeError, RangeError (shape —
---         Object.prototype)
--- Внутри: each_defined(room, log, play, name) — defineProperties и create, each_opened — их начало;
---     property_defined(room, log, o, key, want) — DefinePropertyOrThrow (want — wanting.Wanted):
---     change_checked — неизменяемое не трогаем, want_applied — записать;
---     descriptor_made(room, h, key, shape); own_tested(room, log, play, name)
+-- Describing { kinds, weaving, sames, wanting, shape } — shape — Object.prototype
+--     describe_run(room, log, doors) -> итог верхнего вызова журнала; TypeError, RangeError (doors —
+--         asking.doors: Proxy и обычный объект одной дверью)
+--     property_defined(room, log, h, key, want) -> ValidateAndApplyPropertyDescriptor: yes или no,
+--         причина — log.problem (want — wanting.Wanted); span_touched(room, h, key, want) -> это запись length массива
+--     descriptor_made(room, h, key) -> описание объектом или undefined; want_shown(room, want) -> описание
+--         из want (FromPropertyDescriptor)
+-- Внутри: each_defined(room, log, doors, play) — defineProperties и create, each_opened — их начало;
+--     change_checked — неизменяемое не трогаем, want_applied — записать; grown(room, h, key) — можно ли
+--     добавить свойство; own_tested(room, log, doors, play); half_shown(h, getter) — get или set
 -- PROPERTY_MAKERS — имена функций отсюда
 
 use core.str
@@ -27,9 +30,10 @@ Describing = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
     sames = Sameness {},
-    wanting = Wanting {}
+    wanting = Wanting {},
+    shape = -1
 
-    skill describe_run(room, log, shape) {
+    skill describe_run(room, log, doors) {
         @pages = log.pages
         @play = pages.current()
         @name = play.name
@@ -41,10 +45,10 @@ Describing = Box {
                 out log.consulted(teller, play.raw, [])
             }
             (str.starts_with(name, "Object.prototype.") == yes) {
-                out own_tested(room, log, play, name)
+                out own_tested(room, log, doors, play)
             }
-            (((name == "Object.defineProperties") ○○ (name == "Object.create")) == yes) {
-                out each_defined(room, log, play, name)
+            ((name == "Object.defineProperties") ○○ (name == "Object.create")) {
+                out each_defined(room, log, doors, play)
             }
         }
 
@@ -54,54 +58,50 @@ Describing = Box {
         }
         @key = log.keyed(kinds.argument_at(play.args, 1))
         (name == "Object.getOwnPropertyDescriptor") {
-            out descriptor_made(room, o.handle, key, shape)
+            out doors.own_described(room, log, o, key)
         }
 
         @want = wanting.wanted_read(room, log, kinds.argument_at(play.args, 2))
-        property_defined(room, log, o, key, want)
+        doors.forced(room, log, o, key, want)
         out o
     }
 
-    skill own_tested(room, log, play, name) {
+    skill own_tested(room, log, doors, play) {
         @key = log.keyed(kinds.argument_at(play.args, 0))
         @o = play.receiver
         ((o.kind == datum.Kind.OBJECT) == no) {
-            log.problem = "{name}: this — undefined или null"
+            log.problem = "{play.name}: this — undefined или null"
             out error.TypeError
         }
 
-        @owned = room.has_own(o.handle, key)
-        (((owned == yes) ○ (name == "Object.prototype.propertyIsEnumerable")) == yes) {
-            out kinds.truth_of(room.enumerable(o.handle, key))
+        (play.name == "Object.prototype.propertyIsEnumerable") {
+            out kinds.truth_of(doors.shown_at(room, log, o, key))
         }
-        out kinds.truth_of(owned)
+        out kinds.truth_of(doors.owned(room, log, o, key))
     }
 
-    skill each_opened(room, log, play, name) {
+    skill each_opened(room, log, doors, play) {
+        @name = play.name
         @o = kinds.argument_at(play.args, 0)
         @creating = (name == "Object.create")
         @usable = ((o.kind == datum.Kind.OBJECT) ○○ ((creating == yes) ○ (o.kind == datum.Kind.NULL)))
+
         (usable == no) {
             log.problem = "{name}: первый аргумент — не объект"
             out error.TypeError
         }
 
-        play.made = o.handle
-        (creating == yes) {
-            play.made = room.created(o.handle)
-        }
-
         @given = kinds.argument_at(play.args, 1)
         @skipped = ((creating == yes) ○ (given.kind == datum.Kind.UNDEFINED))
         @missing = ((given.kind == datum.Kind.UNDEFINED) ○○ (given.kind == datum.Kind.NULL))
-        (((missing == yes) ○ (skipped == no)) == yes) {
+        ((missing == yes) ○ (skipped == no)) {
             log.problem = "{name}: описания — undefined или null"
             out error.TypeError
         }
 
         @keys = []
         (given.kind == datum.Kind.OBJECT) {
-            keys = room.own_keys(given.handle)
+            keys = doors.keys_of(room, log, given)
         }
         (given.kind == datum.Kind.STRING) {
             (weaving.extent(given.words) > 0) {
@@ -112,24 +112,25 @@ Describing = Box {
         play.names = keys
 
         play.total = group.count(keys)
+
+        play.made = o.handle
+        (creating == yes) {
+            play.made = room.created(o.handle)
+        }
         out none
     }
 
-    skill each_defined(room, log, play, name) {
+    skill each_defined(room, log, doors, play) {
         @pages = log.pages
         (play.at < 0) {
-            each_opened(room, log, play, name)
+            each_opened(room, log, doors, play)
             pages.kept(0)
         }
 
         @properties = kinds.argument_at(play.args, 1)
         drum (play.total - play.at) {
             @key = group.get(play.names, play.at)
-            @shown = no
-            (room.has_own(properties.handle, key) == yes) {
-                shown = room.enumerable(properties.handle, key)
-            }
-            (shown == yes) {
+            (doors.shown_at(room, log, properties, key) == yes) {
                 @want = wanting.wanted_read(room, log, log.gotten(room, properties, key))
                 want.key = Strand {
                     units = key.units
@@ -143,51 +144,56 @@ Describing = Box {
         @made = kinds.handle_of(play.made)
         drum (play.total + group.count(play.parts) - play.at) {
             @part = group.get(play.parts, play.at - play.total)
-            property_defined(room, log, made, part.key, part)
+            doors.forced(room, log, made, part.key, part)
             pages.kept(play.at + 1)
         }
 
         out made
     }
 
-    skill property_defined(room, log, o, key, want) {
-        @h = o.handle
-        @listed = room.is_array(h)
-        @spanning = ((listed == yes) ○ (weaving.unwoven(key) == "length"))
-        (((spanning == yes) ○ (want.has_value == yes)) == yes) {
-            wanting.span_wanted(log, want)
+    skill span_touched(room, h, key, want) {
+        (room.is_array(h) == no) {
+            out no
         }
+        out ((want.has_value == yes) ○ (weaving.unwoven(key) == "length"))
+    }
 
+    skill grown(room, h, key) {
+        (room.extensible(h) == no) {
+            out no
+        }
+        (room.is_array(h) == no) {
+            out yes
+        }
+        @beyond = (room.array_index(key) >= room.array_length(h))
+        @fixed = (room.writable(h, weaving.woven("length")) == no)
+
+        out (((beyond == yes) ○ (fixed == yes)) == no)
+    }
+
+    skill property_defined(room, log, h, key, want) {
         @existing = room.has_own(h, key)
-        (existing == no) {
-            @closed = (room.extensible(h) == no)
-            (listed == yes) {
-                @beyond = (room.array_index(key) >= room.array_length(h))
-                @fixed = (room.writable(h, weaving.woven("length")) == no)
-                closed = ((closed == yes) ○○ ((beyond == yes) ○ (fixed == yes)))
-            }
-            (closed == yes) {
-                log.problem = "объект нерасширяем — нового свойства не добавить"
-                out error.TypeError
-            }
+        ((existing == no) ○ (grown(room, h, key) == no)) {
+            log.problem = "объект нерасширяем — нового свойства не добавить"
+            out no
         }
         (existing == yes) {
-            (room.configurable(h, key) == no) {
-                change_checked(room, log, h, key, want)
+            @loose = room.configurable(h, key)
+            ((loose == no) ○ (change_checked(room, h, key, want) == no)) {
+                log.problem = "свойство неизменяемо (configurable: false)"
+                out no
             }
         }
 
         want_applied(room, h, key, want, existing)
-        (((spanning == yes) ○ (want.has_value == yes)) == yes) {
-            (kinds.strictly_equal(room.own(h, key), want.value) == no) {
-                log.problem = "длину не уменьшить: элемент не удаляется"
-                out error.TypeError
-            }
+        (span_touched(room, h, key, want) == yes) {
+            log.problem = "длину не уменьшить: элемент не удаляется"
+            out kinds.strictly_equal(room.own(h, key), want.value)
         }
-        out none
+        out yes
     }
 
-    skill change_checked(room, log, h, key, want) {
+    skill change_checked(room, h, key, want) {
         @was_accessor = room.is_accessor(h, key)
         @to_accessor = ((was_accessor == no) ○ ((want.has_get ○○ want.has_set) == yes))
         @to_data = ((was_accessor == yes) ○ ((want.has_value ○○ want.has_open) == yes))
@@ -206,11 +212,7 @@ Describing = Box {
             refused = ((refused == yes) ○○ ((new_get ○○ new_set) == yes))
         }
 
-        (refused == yes) {
-            log.problem = "свойство неизменяемо (configurable: false)"
-            out error.TypeError
-        }
-        out none
+        out (refused == no)
     }
 
     skill want_applied(room, h, key, want, existing) {
@@ -252,33 +254,61 @@ Describing = Box {
         out none
     }
 
-    skill descriptor_made(room, h, key, shape) {
+    skill half_shown(h) {
+        (h < 0) {
+            out kinds.undefined_of()
+        }
+        out kinds.handle_of(h)
+    }
+
+    skill descriptor_made(room, h, key) {
         (room.has_own(h, key) == no) {
             out kinds.undefined_of()
         }
-        @made = room.created(shape)
+        @want = wanting.Wanted {
+            shown = room.enumerable(h, key),
+            loose = room.configurable(h, key),
+            has_shown = yes,
+            has_loose = yes
+        }
         pick {
             (room.is_accessor(h, key) == yes) {
-                @getter = kinds.undefined_of()
-                @setter = kinds.undefined_of()
-                (room.getter_of(h, key) >= 0) {
-                    getter = kinds.handle_of(room.getter_of(h, key))
-                }
-                (room.setter_of(h, key) >= 0) {
-                    setter = kinds.handle_of(room.setter_of(h, key))
-                }
-
-                room.put(made, weaving.woven("get"), getter)
-                room.put(made, weaving.woven("set"), setter)
+                want.getter = half_shown(room.getter_of(h, key))
+                want.setter = half_shown(room.setter_of(h, key))
+                want.has_get = yes
+                want.has_set = yes
             }
             {
-                room.put(made, weaving.woven("value"), room.own(h, key))
-                room.put(made, weaving.woven("writable"), kinds.truth_of(room.writable(h, key)))
+                want.value = room.own(h, key)
+                want.open = room.writable(h, key)
+                want.has_value = yes
+                want.has_open = yes
             }
         }
+        out want_shown(room, want)
+    }
 
-        room.put(made, weaving.woven("enumerable"), kinds.truth_of(room.enumerable(h, key)))
-        room.put(made, weaving.woven("configurable"), kinds.truth_of(room.configurable(h, key)))
+    skill want_shown(room, want) {
+        @made = room.created(shape)
+        (want.has_value == yes) {
+            room.put(made, weaving.woven("value"), want.value)
+        }
+        (want.has_open == yes) {
+            room.put(made, weaving.woven("writable"), kinds.truth_of(want.open))
+        }
+        (want.has_get == yes) {
+            room.put(made, weaving.woven("get"), want.getter)
+        }
+
+        (want.has_set == yes) {
+            room.put(made, weaving.woven("set"), want.setter)
+        }
+        (want.has_shown == yes) {
+            room.put(made, weaving.woven("enumerable"), kinds.truth_of(want.shown))
+        }
+        (want.has_loose == yes) {
+            room.put(made, weaving.woven("configurable"), kinds.truth_of(want.loose))
+        }
         out kinds.handle_of(made)
     }
 }

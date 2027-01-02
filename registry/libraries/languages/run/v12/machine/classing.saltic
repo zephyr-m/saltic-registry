@@ -17,6 +17,8 @@
 -- Classing { kinds, weaving, problem }
 --     classed(regs, room, step, shapes) -> yes, если команда — отсюда и сделана; shapes —
 --         [Object.prototype, Function.prototype, Array.prototype]; ReferenceError, TypeError
+--     late_made(room, plan, callee, target) -> yes, если prototype у new.target читать рано: производный
+--         класс (this даст super()) или не конструктор
 -- Внутри: declined(kind, reason) -> ошибка с причиной; descends(room, subject, maker) -> yes / no;
 --     constructor(room, v) -> yes у функции, которую можно new (не стрелка и не метод);
 --     above_of(room, h) -> прототип объекта h или null; this_bound — THIS_BIND; super_base ->
@@ -28,29 +30,19 @@ use core.group
 use compiling.opcode
 use matter.datum
 use matter.strand
-use machine.calling
+use matter.callability
 
 HOME = "%home"
 
 Classing = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
+    fits = Callability {},
     problem = ""
 
     skill declined(kind, reason) {
         problem = reason
         out kind
-    }
-
-    skill constructor(room, v) {
-        ((v.kind == datum.Kind.OBJECT) == no) {
-            out no
-        }
-        (room.callable_of(v.handle) == -1) {
-            out no
-        }
-        @refused_key = weaving.woven(calling.NOT_CONSTRUCTOR)
-        out (room.engine_has(v.handle, refused_key) == no)
     }
 
     skill descends(room, subject, maker) {
@@ -83,6 +75,23 @@ Classing = Box {
             at = room.prototype_of(at)
         }
         out no
+    }
+
+    skill late_made(room, plan, callee, target) {
+        ((target.kind == datum.Kind.OBJECT) == no) {
+            out yes
+        }
+        (fits.is_constructor(room, callee) == no) {
+            out yes
+        }
+        @index = room.callable_of(callee.handle)
+        (index < 0) {
+            out no
+        }
+
+        @shape = group.get(plan.bodies, index)
+
+        out shape.derived
     }
 
     skill classed(regs, room, step, shapes) {
@@ -121,7 +130,7 @@ Classing = Box {
 
             (op == opcode.Op.HERITAGE) {
                 @parent = regs.peeked(0)
-                @fit = ((parent.kind == datum.Kind.NULL) ○○ (constructor(room, parent) == yes))
+                @fit = ((parent.kind == datum.Kind.NULL) ○○ (fits.is_constructor(room, parent) == yes))
                 (fit == no) {
                     out declined(error.TypeError, "class extends: наследуемое — не конструктор и не null")
                 }

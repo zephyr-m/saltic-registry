@@ -1,155 +1,73 @@
--- assign — Object.assign V12 (ES2015 §19.1.2.1, ребёнок object): цель уже ToObject
--- (обёртку простого делает builtins), undefined и null — TypeError; источники по
--- очереди: undefined и null пропускаются, у строки — её индексы, у объекта — свои
--- ключи (heap.own_keys: индексы, строки, символы), перечисляемые на миг чтения.
--- Get(from, key) и Set(to, key, v, true) делает машина своим путём — просьбы протокола
--- «позови и верни» "get" и "set" (builtins.control.asking; решение автора 26.12, ZEP-200): геттеры,
--- сеттеры, прототипы, только чтение, нерасширяемость — как у a.b и a.b = v в строгом коде.
+-- assign — Object.assign V12 (ES2015 §19.1.2.1, ребёнок object): цель уже ToObject (обёртку простого
+-- делает builtins), undefined и null — TypeError; источники по очереди: undefined и null пропускаются,
+-- у строки — её индексы, у объекта — свои ключи, перечисляемые на миг чтения. Идёт по журналу
+-- (builtins.control.asking.journal): Get и Set(throw = true) — геттеры, сеттеры, Proxy; один ключ — один
+-- виток с контрольной точкой.
 --
--- AssignFrame { target, sources, at, keys, step, source, key, phase } — кадр: цель,
---     источники, какой сейчас, его ключи, какой ключ, сам источник, ключ и фаза ожидания
--- Assigns { kinds, weaving, js, problem, frames, kind_out, callee_out, receiver_out,
---     args_out, value_out }
---     assign_called(room, args) -> цель или NeedsCall; TypeError
---     assign_resumed(room, got) -> цель или NeedsCall; frame_dropped()
--- Внутри: assign_step(room) — ключи по очереди (key_taken(room, frame) — один ключ);
---     source_opened(room, frame) — ключи следующего источника
+-- Assigns { kinds, weaving, like } — assign_run(room, log, doors) -> цель; TypeError
+-- Внутри: source_keys(room, log, doors, source) — ключи источника; source_copied(room, log, doors, play,
+--     target, source) — перенести его свойства
 
 use core.group
 use matter.datum
 use matter.strand
-use matter.numeric
-
-AssignFrame = Box {
-    target = datum.Value {},
-    sources = [],
-    at = -1,
-    keys = [],
-    step = 0,
-    source = datum.Value {},
-    key = Strand {},
-    phase = ""
-}
+use builtins.array.arraylike
 
 Assigns = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
-    js = numeric.Numbers {},
-    problem = "",
-    frames = [],
-    kind_out = "call",
-    callee_out = datum.Value {},
-    receiver_out = datum.Value {},
-    args_out = [],
-    value_out = datum.Value {}
+    like = ArrayLike {}
 
-    skill assign_called(room, args) {
-        @target = kinds.argument_at(args, 0)
+    skill assign_run(room, log, doors) {
+        @pages = log.pages
+        @play = pages.current()
+        @target = kinds.argument_at(play.args, 0)
         ((target.kind == datum.Kind.OBJECT) == no) {
-            problem = "Object.assign: цель — undefined или null"
+            log.problem = "Object.assign: цель — undefined или null"
             out error.TypeError
         }
-        @sources = []
-        drum (group.count(args) - 1) {
-            sources = group.add(sources, kinds.copied(group.get(args, beat + 1)))
-        }
 
-        frames = group.add(frames, AssignFrame {
-            target = kinds.copied(target),
-            sources = sources
-        })
-        out assign_step(room)
-    }
-
-    skill assign_resumed(room, got) {
-        @frame = group.get(frames, group.count(frames) - 1)
-        (frame.phase == "get") {
-            frame.phase = "set"
-            kind_out = "set"
-
-            value_out = kinds.copied(frame.target)
-            receiver_out = kinds.copied(frame.target)
-            args_out = [kinds.key_value(frame.key), kinds.copied(got)]
-            out error.NeedsCall
-        }
-        out assign_step(room)
-    }
-
-    skill frame_dropped() {
-        frames = group.slice(frames, 0, group.count(frames) - 1)
-        out none
-    }
-
-    skill source_opened(room, frame) {
-        frame.at = frame.at + 1
-        frame.step = 0
-        frame.keys = []
-        (frame.at >= group.count(frame.sources)) {
-            out none
-        }
-
-        @source = group.get(frame.sources, frame.at)
-        frame.source = kinds.copied(source)
-        pick {
-            (source.kind == datum.Kind.OBJECT) {
-                frame.keys = room.own_keys(source.handle)
-            }
-            (source.kind == datum.Kind.STRING) {
-                drum (weaving.extent(source.words)) {
-                    frame.keys = group.add(frame.keys, weaving.phrased(js.small(beat)))
-                }
+        drum (play.args) {
+            (beat > play.count) {
+                source_copied(room, log, doors, play, target, group.get(play.args, beat))
+                play.count = beat
+                pages.kept(-1)
             }
         }
-        out none
+        out target
     }
 
-    skill assign_step(room) {
-        @frame = group.get(frames, group.count(frames) - 1)
-        frame.phase = ""
-        always {
-            pick {
-                (frame.step < group.count(frame.keys)) {
-                    key_taken(room, frame) rescue |err| {
-                        out err
-                    }
-                }
-                (frame.at + 1 < group.count(frame.sources)) {
-                    source_opened(room, frame)
-                }
-                {
-                    leave
-                }
-            }
-        }
-
-        @made = kinds.copied(frame.target)
-        frame_dropped()
-        out made
-    }
-
-    skill key_taken(room, frame) {
-        @key = group.get(frame.keys, frame.step)
-        frame.step = frame.step + 1
-        @source = frame.source
+    skill source_keys(room, log, doors, source) {
         (source.kind == datum.Kind.OBJECT) {
-            @shown = no
-            (room.has_own(source.handle, key) == yes) {
-                shown = room.enumerable(source.handle, key)
-            }
-            (shown == no) {
-                out none
+            out doors.keys_of(room, log, source)
+        }
+        @keys = []
+        (source.kind == datum.Kind.STRING) {
+            drum (weaving.extent(source.words)) {
+                keys = group.add(keys, like.slot_key(beat))
             }
         }
+        out keys
+    }
 
-        frame.key = Strand {
-            units = key.units
+    skill source_copied(room, log, doors, play, target, source) {
+        @pages = log.pages
+        (play.at < 0) {
+            play.names = source_keys(room, log, doors, source)
+            pages.kept(0)
         }
-        frame.phase = "get"
-        kind_out = "get"
+        drum (group.count(play.names) - play.at) {
+            @key = group.get(play.names, play.at)
+            @shown = yes
+            (source.kind == datum.Kind.OBJECT) {
+                shown = doors.shown_at(room, log, source, key)
+            }
+            (shown == yes) {
+                log.altered_to(room, target, key, log.gotten(room, source, key))
+            }
 
-        value_out = kinds.copied(source)
-        receiver_out = kinds.copied(source)
-        args_out = [kinds.key_value(key)]
-        out error.NeedsCall
+            pages.kept(play.at + 1)
+        }
+        out none
     }
 }

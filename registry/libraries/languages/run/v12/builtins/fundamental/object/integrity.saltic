@@ -6,15 +6,18 @@
 -- нерасширяемого объекта не пишет машина (scoping.member_set: тихо или TypeError
 -- в строгом) и defineProperty (TypeError).
 --
--- Integrity { kinds, problem }
---     integrity_named(name) -> yes, если функция отсюда
---     integrity_called(room, name, args) -> datum.Value; TypeError
--- Внутри: plain_answer(name, o) — ответ о простом значении; locked_down(room, h, frozen) — seal / freeze; tested(room, h, frozen)
---     -> yes, если запечатан (frozen — и заморожен)
+-- Integrity { kinds, wards, wanting }
+--     integrity_run(room, log, doors) -> итог верхнего вызова журнала; TypeError
+--     locked_down(room, h, frozen) — seal или freeze обычного объекта разом
+-- Внутри: plain_answer(name, o) — ответ о простом значении; tested(room, h, frozen) -> yes, если запечатан
+--     (frozen — и заморожен); locked_at, tested_at(room, log, doors, o, frozen) — то же у любого: Proxy
+--     отвечает по ключу
 -- NAMES — имена родных функций
 
 use core.group
 use matter.datum
+use machine.scoping.warding
+use builtins.fundamental.object.wanting
 
 NAMES = [
     "Object.preventExtensions",
@@ -27,11 +30,8 @@ NAMES = [
 
 Integrity = Box {
     kinds = datum.Values {},
-    problem = ""
-
-    skill integrity_named(name) {
-        out group.contains(NAMES, name)
-    }
+    wards = Warding {},
+    wanting = Wanting {}
 
     skill locked_down(room, h, frozen) {
         @keys = room.own_keys(h)
@@ -80,32 +80,81 @@ Integrity = Box {
         out o
     }
 
-    skill integrity_called(room, name, args) {
-        @o = kinds.argument_at(args, 0)
+    skill integrity_run(room, log, doors) {
+        @kin = doors.kin
+        @pages = log.pages
+        @play = pages.current()
+        @name = play.name
+
+        @o = kinds.argument_at(play.args, 0)
+
         ((o.kind == datum.Kind.OBJECT) == no) {
             out plain_answer(name, o)
         }
-        @h = o.handle
-        (name == "Object.preventExtensions") {
-            room.closed_off(h)
-            out o
+
+        pick {
+            (name == "Object.isExtensible") {
+                out kinds.truth_of(kin.extensible_at(room, log, o))
+            }
+            (name == "Object.isSealed") {
+                out kinds.truth_of(tested_at(room, log, doors, o, no))
+            }
+            (name == "Object.isFrozen") {
+                out kinds.truth_of(tested_at(room, log, doors, o, yes))
+            }
+        }
+        (kin.closed_at(room, log, o) == no) {
+            out error.TypeError
+        }
+        ((name == "Object.preventExtensions") == no) {
+            locked_at(room, log, doors, o, (name == "Object.freeze"))
+        }
+        out o
+    }
+
+    skill locked_at(room, log, doors, o, frozen) {
+        (wards.warded(room, o.handle) == no) {
+            out locked_down(room, o.handle, frozen)
+        }
+        @keys = doors.keys_of(room, log, o)
+        drum (keys) {
+            @key = group.get(keys, beat)
+            @want = wanting.Wanted {
+                has_loose = yes
+            }
+            @known = yes
+            (frozen == yes) {
+                @found = doors.own_described(room, log, o, key)
+                known = (found.kind == datum.Kind.OBJECT)
+                @kept = wanting.want_from(room, found)
+                want.has_open = (kept.has_get == no)
+            }
+
+            (known == yes) {
+                doors.forced(room, log, o, key, want)
+            }
+        }
+        out none
+    }
+
+    skill tested_at(room, log, doors, o, frozen) {
+        @kin = doors.kin
+        (wards.warded(room, o.handle) == no) {
+            out tested(room, o.handle, frozen)
+        }
+        (kin.extensible_at(room, log, o) == yes) {
+            out no
+        }
+        @keys = doors.keys_of(room, log, o)
+
+        drum (keys) {
+            @found = doors.own_described(room, log, o, group.get(keys, beat))
+            @kept = wanting.want_from(room, found)
+            ((kept.loose == yes) ○○ ((frozen == yes) ○ (kept.open == yes))) {
+                out no
+            }
         }
 
-        (name == "Object.seal") {
-            locked_down(room, h, no)
-            out o
-        }
-        (name == "Object.freeze") {
-            locked_down(room, h, yes)
-            out o
-        }
-
-        (name == "Object.isExtensible") {
-            out kinds.truth_of(room.extensible(h))
-        }
-        (name == "Object.isSealed") {
-            out kinds.truth_of(tested(room, h, no))
-        }
-        out kinds.truth_of(tested(room, h, yes))
+        out yes
     }
 }

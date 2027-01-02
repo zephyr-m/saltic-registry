@@ -1,0 +1,331 @@
+-- reflection — Reflect и Proxy V12 (ECMA-262 §28.1, §28.2): Reflect.* — внутренние методы объекта функциями,
+-- идут по журналу (builtins.control.asking.journal) через двери (asking.doors). Над Proxy ту же операцию
+-- ведут его ловушки — ребёнок trapping; запись по цепочке прототипов — ребёнок assigning.
+-- Машина и двери зовут эти же функции, встретив Proxy (machine.scoping.warding), — второго пути нет.
+--
+-- Reflection { kinds, weaving, calls, like, wards, traps, sets, intrinsics, problem } — intrinsics — скрытый
+--     объект с функциями Reflect.* (скрипт его не видит и не подменит)
+--     reflection_founded(room, global, base, functions) — завести Reflect и Proxy (base — Object.prototype)
+--     reflect_run(room, log, doors, lists) -> итог верхнего вызова журнала; TypeError (lists —
+--         applying.Applying: аргументы из массива)
+--     ward_called(room, name, callee, args, constructing, functions) -> Proxy, Proxy.revocable и отзыв; TypeError
+--     rerouted(room, callee, receiver, args, constructing) -> yes, если вызван Proxy: вместо него звать door_out
+--         (Reflect.apply или construct) с args_out; у new receiver — new.target
+--     door_named(room, short) -> функция Reflect.short из скрытого объекта
+-- Внутри: plain_run(room, log, doors, play, short, key) — над обычным объектом; summoned(room, log,
+--     play, lists, short) — apply и construct; walked_keys(room, log, doors, o) — ключи for-in по
+--     цепочке, где есть Proxy, level_walked — один объект цепочки; listing(room, keys) -> массив ключей; receiver_given(play, n, o)
+-- REFLECTED — имена Reflect.*; LISTED — ключи for-in (скрытая); WARDERS — Proxy
+
+use core.str
+use core.group
+use matter.datum
+use matter.strand
+use matter.callability
+use machine.scoping.warding
+use builtins.array.arraylike
+use builtins.fundamental.object.wanting
+use builtins.fundamental.reflection.assigning
+use builtins.fundamental.reflection.trapping
+
+PREFIX = "Reflect."
+REFLECTED = ["apply", "construct", "defineProperty", "deleteProperty", "get", "getOwnPropertyDescriptor", "getPrototypeOf", "has", "isExtensible", "ownKeys", "preventExtensions", "set", "setPrototypeOf"]
+KEYED = ["defineProperty", "deleteProperty", "get", "getOwnPropertyDescriptor", "has", "set"]
+LISTED = "%listed"
+WARDERS = ["Proxy", "Proxy.revocable", "Proxy%revoke"]
+CALLED = "Proxy%called"
+
+Reflection = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    calls = Callability {},
+    like = ArrayLike {},
+    wards = Warding {},
+    wanting = Wanting {},
+    traps = Trapping {},
+    sets = Assigning {},
+    intrinsics = -1,
+    shape = -1,
+    array_shape = -1,
+    door_out = datum.Value {},
+    args_out = [],
+    problem = ""
+
+    skill reflection_founded(room, global, base, functions) {
+        shape = base
+        @shown = room.created(base)
+        room.put_hidden(global, weaving.woven("Reflect"), kinds.handle_of(shown))
+        intrinsics = room.created(-1)
+
+        drum (REFLECTED) {
+            @short = group.get(REFLECTED, beat)
+            @made = functions.native_planted(room, shown, short, "{PREFIX}{short}")
+            room.put(intrinsics, weaving.woven(short), kinds.handle_of(made))
+        }
+        functions.native_planted(room, intrinsics, LISTED, "{PREFIX}{LISTED}")
+
+        @maker = functions.native_planted(room, global, "Proxy", "Proxy")
+        functions.native_planted(room, maker, "revocable", "Proxy.revocable")
+        out shown
+    }
+
+    skill door_named(room, short) {
+        out room.own(intrinsics, weaving.woven(short))
+    }
+
+    skill rerouted(room, callee, receiver, args, constructing) {
+        (calls.is_callable(room, callee) == no) {
+            out no
+        }
+        (wards.warded(room, callee.handle) == no) {
+            out no
+        }
+        @listed = like.array_valued(room, array_shape, wards.copies(args))
+        args_out = [kinds.copied(callee), kinds.copied(receiver), listed]
+
+        door_out = wards.door(room, callee.handle, "apply")
+        (constructing == yes) {
+            door_out = wards.door(room, callee.handle, "construct")
+            args_out = [kinds.copied(callee), listed]
+            (receiver.kind == datum.Kind.OBJECT) {
+                args_out = group.add(args_out, kinds.copied(receiver))
+            }
+        }
+        out yes
+    }
+
+    skill ward_called(room, name, callee, args, constructing, functions) {
+        (name == "Proxy%revoke") {
+            @inner = room.slots_of(callee.handle)
+            @held = group.get(inner, 0)
+            (held.kind == datum.Kind.OBJECT) {
+                wards.revoked(room, held.handle)
+            }
+            room.slots_put(callee.handle, [kinds.null_of()])
+
+            out kinds.undefined_of()
+        }
+        ((name == "Proxy") ○ (constructing == no)) {
+            problem = "Proxy без new"
+            out error.TypeError
+        }
+
+        @made = ward_opened(room, kinds.argument_at(args, 0), kinds.argument_at(args, 1))
+        (name == "Proxy") {
+            out kinds.handle_of(made)
+        }
+        @revoke = functions.native_made(room, "Proxy%revoke")
+        room.slots_put(revoke, [kinds.handle_of(made)])
+
+        @pair = room.created(shape)
+        room.put(pair, weaving.woven("proxy"), kinds.handle_of(made))
+        room.put(pair, weaving.woven("revoke"), kinds.handle_of(revoke))
+        out kinds.handle_of(pair)
+    }
+
+    skill ward_opened(room, target, keeper) {
+        ((target.kind == datum.Kind.OBJECT) ○ (keeper.kind == datum.Kind.OBJECT)) {
+            @made = wards.ward_made(room, target, keeper, intrinsics)
+            (calls.is_callable(room, target) == yes) {
+                room.made_native(made, CALLED)
+            }
+            (calls.is_constructor(room, target) == no) {
+                calls.maker_refused(room, made)
+            }
+            out made
+        }
+        problem = "Proxy: цель и ловушки — объекты"
+        out error.TypeError
+    }
+
+    skill reflect_run(room, log, doors, lists) {
+        @pages = log.pages
+        @play = pages.current()
+        @short = str.without_prefix(play.name, PREFIX)
+        @o = kinds.argument_at(play.args, 0)
+
+        ((o.kind == datum.Kind.OBJECT) == no) {
+            log.problem = "{play.name}: не объект"
+            out error.TypeError
+        }
+
+        ((short == "apply") ○○ (short == "construct")) {
+            out summoned(room, log, play, lists, short)
+        }
+        (short == LISTED) {
+            out like.keys_valued(room, array_shape, walked_keys(room, log, doors, o))
+        }
+        @key = weaving.woven("")
+        (group.contains(KEYED, short) == yes) {
+            key = log.keyed(kinds.argument_at(play.args, 1))
+        }
+
+        @rest = rest_given(room, log, doors, play, short, key)
+        (wards.warded(room, o.handle) == yes) {
+            out traps.trap_run(room, log, doors, short, o, key, rest)
+        }
+        out plain_run(room, log, doors, short, o, key, rest)
+    }
+
+    skill rest_given(room, log, doors, play, short, key) {
+        @receiver = kinds.argument_at(play.args, 0)
+        pick {
+            (short == "get") {
+                (group.count(play.args) > 2) {
+                    receiver = group.get(play.args, 2)
+                }
+                out [kinds.key_value(key), kinds.copied(receiver)]
+            }
+            (short == "set") {
+                (group.count(play.args) > 3) {
+                    receiver = group.get(play.args, 3)
+                }
+                out [kinds.key_value(key), kinds.argument_at(play.args, 2), kinds.copied(receiver)]
+            }
+            (short == "defineProperty") {
+                @want = wanting.wanted_read(room, log, kinds.argument_at(play.args, 2))
+                out [kinds.key_value(key), doors.recorded(room, log, want)]
+            }
+            (short == "setPrototypeOf") {
+                @parent = kinds.argument_at(play.args, 1)
+                ((parent.kind == datum.Kind.OBJECT) ○○ (parent.kind == datum.Kind.NULL)) {
+                    out [parent]
+                }
+                log.problem = "Reflect.setPrototypeOf: прототип — не объект и не null"
+                out error.TypeError
+            }
+
+            (group.contains(KEYED, short) == yes) {
+                out [kinds.key_value(key)]
+            }
+        }
+        out []
+    }
+
+    skill plain_run(room, log, doors, short, o, key, rest) {
+        @kin = doors.kin
+        pick {
+            (short == "get") {
+                out log.gotten_for(room, o, key, group.get(rest, 1))
+            }
+            (short == "set") {
+                out kinds.truth_of(sets.chain_assigned(room, log, doors, o, key, group.get(rest, 1), group.get(rest, 2)))
+            }
+            (short == "has") {
+                out kinds.truth_of(log.present(room, o, key))
+            }
+            (short == "deleteProperty") {
+                out kinds.truth_of(doors.own_deleted(room, log, o, key))
+            }
+
+            (short == "getOwnPropertyDescriptor") {
+                out doors.own_described(room, log, o, key)
+            }
+            (short == "defineProperty") {
+                @want = wanting.want_from(room, group.get(rest, 1))
+                out kinds.truth_of(doors.defined(room, log, o, key, want))
+            }
+            (short == "ownKeys") {
+                out like.keys_valued(room, array_shape, room.own_keys(o.handle))
+            }
+            (short == "getPrototypeOf") {
+                out kin.parent_of(room, log, o)
+            }
+
+            (short == "setPrototypeOf") {
+                out kinds.truth_of(kin.parent_moved(room, log, o, group.get(rest, 0)))
+            }
+            (short == "isExtensible") {
+                out kinds.truth_of(kin.extensible_at(room, log, o))
+            }
+        }
+        out kinds.truth_of(kin.closed_at(room, log, o))
+    }
+
+    skill summoned(room, log, play, lists, short) {
+        @callee = group.get(play.args, 0)
+        @building = (short == "construct")
+        @target = callee
+        ((building == yes) ○ (group.count(play.args) > 2)) {
+            target = group.get(play.args, 2)
+        }
+
+        @fit = calls.is_callable(room, callee)
+        (building == yes) {
+            fit = ((calls.is_constructor(room, callee) == yes) ○ (calls.is_constructor(room, target) == yes))
+        }
+        (fit == no) {
+            log.problem = "{play.name}: не функция или не конструктор"
+            out error.TypeError
+        }
+
+        @place = 2
+        (building == yes) {
+            place = 1
+        }
+        @given = lists.list_gathered(room, log, play, kinds.argument_at(play.args, place))
+        (wards.warded(room, callee.handle) == yes) {
+            (play.holding == no) {
+                play.held = like.array_valued(room, array_shape, given)
+                play.holding = yes
+            }
+            (building == yes) {
+                out traps.trap_built(room, log, callee, given, play.held, target)
+            }
+            out traps.trap_applied(room, log, callee, kinds.argument_at(play.args, 1), given, play.held)
+        }
+
+        (building == yes) {
+            out log.newly_made(callee, given, target)
+        }
+        out log.consulted(callee, kinds.argument_at(play.args, 1), given)
+    }
+
+    skill walked_keys(room, log, doors, o) {
+        @pages = log.pages
+        @play = pages.current()
+        (play.at < 0) {
+            play.held = kinds.copied(o)
+            pages.kept(0)
+        }
+        always {
+            @at = play.held
+            ((at.kind == datum.Kind.OBJECT) == no) {
+                leave
+            }
+            level_walked(room, log, doors, play, at)
+            pages.kept(play.at + 1)
+        }
+
+        out play.names
+    }
+
+    skill level_walked(room, log, doors, play, at) {
+        @own = doors.keys_of(room, log, at)
+        @seen = play.marks
+        @keys = play.names
+        drum (own) {
+            @key = group.get(own, beat)
+            @text = weaving.keyed(key)
+            @found = kinds.undefined_of()
+            ((kinds.keyed_symbol(key) == no) ○ (group.contains(seen, text) == no)) {
+                found = doors.own_described(room, log, at, key)
+            }
+
+            (found.kind == datum.Kind.OBJECT) {
+                seen = group.add(seen, text)
+                @shown = room.own(found.handle, weaving.woven("enumerable"))
+                (shown.truth == yes) {
+                    keys = group.add(keys, key)
+                }
+            }
+        }
+
+        @kin = doors.kin
+        play.held = kin.parent_of(room, log, at)
+        play.marks = seen
+        play.names = keys
+
+        out none
+    }
+}

@@ -23,8 +23,8 @@
 --         NeedsCall — машина исполняет просьбу, ответ — resumed(room, got, broken), итог —
 --         asks.given(); broken — вместо ответа пришло исключение (только ждущему asking.GUARDED);
 --     unwound_to(level) — снять ждущих до глубины level;
---     unbind(room, callee, args) -> yes у связанной: цель и аргументы — в unbound_*;
---     constructs(name) -> yes, если родная функция — конструктор (MAKERS и ошибки)
+--     redirected(room, callee, receiver, args, constructing) -> yes, если звать надо другое (unbound_callee,
+--         unbound_args, unbound_new): у new связанной функции — её цель, у Proxy — Reflect.apply или construct
 -- Внутри: dropped_at(kind, wanted, module) — снять кадр ждущего модуля при размотке;
 --     native_called и resumed идут по семьям, звено за звеном: text_native — строки, символы,
 --     регулярки, ошибки, JSON, URI, за ним figure_native — числа, даты, Math; array_native и
@@ -38,9 +38,9 @@ use matter.datum
 use matter.strand
 use matter.numeric
 use builtins.fundamental.object
-use builtins.fundamental.object.assign
 use builtins.fundamental.errors
 use builtins.fundamental.function
+use builtins.fundamental.reflection
 use builtins.array
 use builtins.string
 use builtins.string.uri
@@ -60,24 +60,6 @@ use builtins.control.promise
 use builtins.control.generators
 use builtins.fundamental.composing
 
-MAKERS = [
-    "RegExp",
-    "Date",
-    "Object",
-    "Function",
-    "Array",
-    "String",
-    "Number",
-    "Boolean",
-    "Map",
-    "Set",
-    "WeakMap",
-    "WeakSet",
-    "Promise",
-    "GeneratorFunction",
-    "AsyncFunction",
-    "AsyncGeneratorFunction"
-]
 BOXING = ["Object.assign", "Object.getPrototypeOf", "Object.keys", "Object.getOwnPropertyNames", "Object.getOwnPropertySymbols", "Object.getOwnPropertyDescriptor"]
 
 Builtins = Box {
@@ -88,7 +70,6 @@ Builtins = Box {
     played = Journaled {},
     shape = -1,
     objects = object.Objects {},
-    merges = assign.Assigns {},
     failures = Errors {},
     functions = function.Functions {},
     arrays = array.Arrays {},
@@ -115,7 +96,8 @@ Builtins = Box {
     function_shape = -1,
     array_shape = -1,
     unbound_callee = datum.Value {},
-    unbound_args = []
+    unbound_args = [],
+    unbound_new = no
 
     skill founded(room, global) {
         room.put(global, weaving.woven("undefined"), kinds.undefined_of())
@@ -166,19 +148,9 @@ Builtins = Box {
         generations.generators_founded(room, shape, functions, symbols, iterations)
         arrays.iterator_keyed(symbols.known_key(room, "iterator"))
 
-        played.object_shape = shape
-        played.array_shape = array_shape
+        played.journaled_founded(room, global, shape, array_shape, functions)
 
         out shape
-    }
-
-    skill constructs(name) {
-        (group.contains(MAKERS, name) == yes) {
-            out yes
-        }
-        @erroring = failures.error_named(name)
-        @method = (name == errors.TO_STRING)
-        out ((erroring == yes) ○ (method == no))
     }
 
     skill dropped_at(kind, wanted, module) {
@@ -197,6 +169,13 @@ Builtins = Box {
         }
 
         pick {
+            (group.contains(reflection.WARDERS, name) == yes) {
+                @reflects = played.reflects
+                @warded = reflects.ward_called(room, name, callee, args, constructing, functions) rescue |err| {
+                    out asks.declined(err, reflects.problem)
+                }
+                out warded
+            }
             (iterations.iterator_named(name) == yes) {
                 @stepped = iterations.iterator_called(room, name, target) rescue |err| {
                     out asks.declined(err, iterations.problem)
@@ -215,6 +194,7 @@ Builtins = Box {
                 }
                 out promised
             }
+
             (played.journaled_named(name) == yes) {
                 @walked = played.journaled_called(room, name, object_boxed(room, receiver), receiver, args) rescue |err| {
                     out asks.deferred(err, "journal", played.log)
@@ -350,27 +330,37 @@ Builtins = Box {
             }
             out object_boxed(room, receiver)
         }
-        (name == "Object.assign") {
-            @merged = merges.assign_called(room, args) rescue |err| {
-                out asks.deferred(err, "assign", merges)
-            }
-            out merged
-        }
-        @made = objects.object_called(room, name, receiver, args, shape, array_shape) rescue |err| {
+        @made = objects.object_called(room, name, receiver, args, shape) rescue |err| {
             out asks.declined(err, objects.problem)
         }
         out made
     }
 
-    skill unbind(room, callee, args) {
-        @was = functions.unbound(room, callee, args)
-        unbound_callee = kinds.copied(functions.unbound_callee)
-
-        @given = functions.unbound_args
-        unbound_args = []
-        drum (given) {
-            unbound_args = group.add(unbound_args, kinds.copied(group.get(given, beat)))
+    skill redirected(room, callee, receiver, args, constructing) {
+        unbound_new = constructing
+        @goal = kinds.copied(callee)
+        @was = no
+        (constructing == yes) {
+            was = functions.unbound(room, callee, args)
+            (was == yes) {
+                goal = kinds.copied(functions.unbound_callee)
+                args = functions.unbound_args
+            }
         }
+
+        @reflects = played.reflects
+        @wards = reflects.wards
+        (reflects.rerouted(room, goal, receiver, args, constructing) == yes) {
+            unbound_callee = kinds.copied(reflects.door_out)
+            unbound_args = wards.copies(reflects.args_out)
+            unbound_new = no
+            out yes
+        }
+        (was == yes) {
+            unbound_callee = goal
+            unbound_args = wards.copies(args)
+        }
+
         out was
     }
 
@@ -402,12 +392,6 @@ Builtins = Box {
                     out asks.pending_kept(err, arrays)
                 }
                 out asks.answered(made)
-            }
-            (kind == "assign") {
-                @merged = merges.assign_resumed(room, got) rescue |err| {
-                    out asks.pending_kept(err, merges)
-                }
-                out asks.answered(merged)
             }
             (kind == "pass") {
                 out asks.answered(got)
@@ -498,7 +482,6 @@ Builtins = Box {
             dropped_at(kind, "uri", addresses)
             dropped_at(kind, "number", figures)
             dropped_at(kind, "collection", keepers)
-            dropped_at(kind, "assign", merges)
 
             dropped_at(kind, asking.GUARDED, promises)
 
