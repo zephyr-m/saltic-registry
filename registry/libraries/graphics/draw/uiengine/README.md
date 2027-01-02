@@ -268,7 +268,8 @@ window.pad_lost()                                       — отключился
 Страница — `nodus-deck` (`top` — шапка). Шапка и полоса внизу — один `mode-bar` (`height`, `gap`).
 Список, журнал и правки — `side-list`: `grow` — во всю ширину, `id` со `scroll` — прокрутка. Колонка
 кода — `editor`: `grow` — доля ширины (обязателен), `id` со `slide` — сдвиг вбок. Отметка строки
-дерева — `mark` у `lab-…-row`. Проверка — `checks/residents/desk.saltic`.
+дерева — `mark` у `lab-…-row`. Поле, которое ещё и выбирают щелчком, — `spot` у
+`labeled-field`. Проверка — `checks/residents/desk.saltic`.
 
 ## Кэш растра (draw/rasters)
 
