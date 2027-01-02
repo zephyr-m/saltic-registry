@@ -1,0 +1,78 @@
+-- clauses — общие части import и export в разборе V12 (ECMA-262 §16.2.2, §16.2.3): откуда и что.
+--
+-- Clauses { weaving } — tree — entries.ModuleTree
+--     module_named(flow, tree) -> модуль в кавычках, он же — в tree.requests; origin(flow, tree) -> то же после from
+--     pairs_listed(flow) -> пары {a as b}: [имя слева, имя справа, годится ли правое для привязки]
+--     word_taken(flow, word) — слово from или as; named(flow) -> токен любого имени, и слова языка
+
+use core.group
+use matter.strand
+use syntax.token
+
+Clauses = Box {
+    weaving = strand.Strands {}
+
+    skill module_named(flow, tree) {
+        @here = flow.current()
+        ((here.kind == token.Kind.STRING) == no) {
+            out flow.failed("ожидался модуль в кавычках")
+        }
+        flow.next()
+        flow.finished()
+
+        @request = weaving.unwoven(Strand {
+            units = here.units
+        })
+        (group.contains(tree.requests, request) == no) {
+            tree.requests = group.add(tree.requests, request)
+        }
+        out request
+    }
+
+    skill word_taken(flow, word) {
+        (flow.is(token.Kind.NAME, word) == no) {
+            out flow.failed("ожидалось {word}")
+        }
+        flow.next()
+        out none
+    }
+
+    skill origin(flow, tree) {
+        word_taken(flow, "from")
+        out module_named(flow, tree)
+    }
+
+    skill named(flow) {
+        @here = flow.next()
+        (group.contains([token.Kind.NAME, token.Kind.KEYWORD, token.Kind.ESCAPED], here.kind) == no) {
+            out flow.failed("ожидалось имя")
+        }
+        out here
+    }
+
+    skill pairs_listed(flow) {
+        @pairs = []
+        flow.required("\{")
+        drum (flow.limit) {
+            (flow.is(token.Kind.PUNCT, "\}") == yes) {
+                leave
+            }
+            @left = named(flow)
+            @right = left
+            (flow.is(token.Kind.NAME, "as") == yes) {
+                flow.next()
+                right = named(flow)
+            }
+
+            pairs = group.add(pairs, [left.text, right.text, (right.kind == token.Kind.NAME)])
+
+            (flow.is(token.Kind.PUNCT, ",") == no) {
+                leave
+            }
+            flow.next()
+        }
+        flow.required("\}")
+
+        out pairs
+    }
+}

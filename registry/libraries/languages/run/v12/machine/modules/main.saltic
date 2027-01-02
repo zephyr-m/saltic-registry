@@ -1,0 +1,234 @@
+-- modules — модули V12 (ECMA-262 §16.2.1.6 Source Text Module Records): связать и исполнить. Оба этапа —
+-- один обход в глубину по Тарьяну (InnerModuleLinking и InnerModuleEvaluation): сперва соседи, потом сам;
+-- модули круга готовы вместе. При связывании заводятся окружения, функции и живые привязки
+-- (matter.exotic.aliasing), при исполнении идут тела. Упавший модуль отдаёт ту же ошибку и второй раз.
+--
+-- Текст движок не ищет: source_added говорит, какие модули нужны, хозяин приносит их и называет target_tied.
+-- Modules { links, problem, kinds, weaving, aliases, trail } — graph.Graph, что не так, обход
+--     source_added(engine, address, source) -> нужные модули, как названы в тексте; BadSource, BadSyntax
+--     target_tied(address, request, target) — request модуля address — это модуль target (не назван — адрес и есть request)
+--     graph_evaluated(engine, address) — связать и исполнить; Thrown — значение в engine.last_thrown
+-- Внутри: depth_walked(engine, at, goal) — обход до goal; settled(engine, record, place, goal) — сам модуль;
+--     linked — связать; ran(engine, index, scope) — исполнить тело; sure(engine, found, entry, name) —
+--     имя найдено одно, иначе SyntaxError; put_found(engine, h, key, found) — живая привязка; whole_made —
+--     пространство имён (§10.4.6) в окружении модуля под именем WHOLE
+
+use core.dict
+use core.group
+use matter.datum
+use matter.strand
+use matter.exotic.aliasing
+use syntax.linkage.entries
+use machine.modules.graph
+
+Modules = Box {
+    links = Graph {},
+    problem = "",
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    aliases = Aliasing {},
+    trail = []
+
+    skill source_added(engine, address, source) {
+        @evals = engine.evals
+        @regs = engine.regs
+        @tree = evals.module_loaded(regs, source) rescue |err| {
+            problem = evals.problem
+            out err
+        }
+
+        @names = engine.names
+        @lexicals = names.lexicals
+        @last = regs.bodies_count() - 1
+        links.added(address, graph.ModuleRecord {
+            scope = lexicals.block_scope(engine.room, engine.global),
+            opening = last - 1,
+            body = last,
+            imports = tree.imports,
+            exports = tree.exports,
+            requests = tree.requests
+        })
+
+        out tree.requests
+    }
+
+    skill target_tied(address, request, target) {
+        @record = group.get(links.records, links.at(address))
+        dict.set(record.ties, request, target)
+        out none
+    }
+
+    skill graph_evaluated(engine, address) {
+        @regs = engine.regs
+        regs.trap_set(regs.pc)
+        @goals = [graph.LINKED, graph.RAN]
+        drum (goals) {
+            @goal = group.get(goals, beat)
+            depth_walked(engine, links.at(address), goal) rescue |err| {
+                @natives = engine.natives_ops
+                @failures = natives.failures
+                regs.unwound(failures.caught_object(engine.room, err, engine.problem, engine.last_thrown))
+
+                engine.last_thrown = kinds.copied(regs.unstacked())
+                problem = engine.problem
+                given_up(engine.last_thrown, goal)
+                out error.Thrown
+            }
+        }
+
+        regs.trap_dropped()
+        out none
+    }
+
+    skill given_up(thrown, goal) {
+        drum (trail) {
+            @record = group.get(links.records, group.get(trail, beat))
+            record.walking = no
+            (goal == graph.RAN) {
+                record.state = goal
+                record.failed = yes
+                record.failure = kinds.copied(thrown)
+            }
+        }
+        trail = []
+        out none
+    }
+
+    skill depth_walked(engine, place, goal) {
+        @record = group.get(links.records, place)
+        (record.failed == yes) {
+            engine.last_thrown = kinds.copied(record.failure)
+            out error.Thrown
+        }
+        ((record.walking == yes) ○○ (record.state >= goal)) {
+            out none
+        }
+
+        @depth = group.count(trail)
+        trail = group.add(trail, place)
+        record.walking = yes
+        record.order = depth
+
+        record.lowest = depth
+
+        drum (record.requests) {
+            @next = links.next_of(record, group.get(record.requests, beat)) rescue |err| {
+                out engine.fault(err, links.problem)
+            }
+            depth_walked(engine, next, goal)
+            @other = group.get(links.records, next)
+            ((other.walking == yes) ○ (other.lowest < record.lowest)) {
+                record.lowest = other.lowest
+            }
+        }
+
+        pick {
+            (goal == graph.LINKED) {
+                linked(engine, record, place)
+            }
+            {
+                ran(engine, record.body, record.scope)
+            }
+        }
+        (record.lowest == record.order) {
+            @circle = group.slice(trail, depth, group.count(trail))
+            drum (circle) {
+                @done = group.get(links.records, group.get(circle, beat))
+                done.walking = no
+                done.state = goal
+            }
+            trail = group.slice(trail, 0, depth)
+        }
+        out none
+    }
+
+    skill ran(engine, index, scope) {
+        @regs = engine.regs
+        @depth = regs.depth()
+        regs.framed(no, -1)
+        regs.went_to(index, scope, kinds.undefined_of())
+
+        engine.sheltered(depth)
+        regs.unstacked()
+        out none
+    }
+
+    skill linked(engine, record, place) {
+        drum (record.exports) {
+            @shown = group.get(record.exports, beat)
+            @passing = ((shown.request == "") ○○ (shown.import_name == entries.ALL))
+            (passing == no) {
+                sure(engine, links.found_of(place, shown.export_name), shown, shown.import_name)
+            }
+        }
+
+        drum (record.imports) {
+            @taken = group.get(record.imports, beat)
+            @next = links.next_of(record, taken.request)
+            @found = graph.Found {
+                owner = next,
+                name = graph.WHOLE
+            }
+            ((taken.import_name == entries.ALL) == no) {
+                found = links.found_of(next, taken.import_name)
+                sure(engine, found, taken, taken.import_name)
+            }
+
+            put_found(engine, record.scope, weaving.woven(taken.local_name), found)
+        }
+        out ran(engine, record.opening, record.scope)
+    }
+
+    skill sure(engine, found, entry, name) {
+        (found.ambiguous == yes) {
+            out engine.fault(error.SyntaxError, "модуль {entry.request}: имя {name} неоднозначно")
+        }
+        (found.owner < 0) {
+            out engine.fault(error.SyntaxError, "модуль {entry.request} не отдаёт имя {name}")
+        }
+        out none
+    }
+
+    skill put_found(engine, h, key, found) {
+        @room = engine.room
+        (found.name == graph.WHOLE) {
+            whole_made(engine, found.owner)
+        }
+        @owner = group.get(links.records, found.owner)
+        aliases.tied(room, h, key, owner.scope, weaving.woven(found.name))
+
+        room.marked(h, key, yes, no, no)
+        out none
+    }
+
+    skill whole_made(engine, place) {
+        @room = engine.room
+        @record = group.get(links.records, place)
+        @slot = weaving.woven(graph.WHOLE)
+        (room.has_own(record.scope, slot) == yes) {
+            out none
+        }
+
+        @made = room.created(-1)
+        room.class_set(made, aliasing.NAMESPACE)
+        room.put(record.scope, slot, kinds.handle_of(made))
+
+        @names = links.names_of(place)
+        drum (names) {
+            @name = group.get(names, beat)
+            @found = links.found_of(place, name)
+            (found.owner >= 0) {
+                put_found(engine, made, weaving.woven(name), found)
+            }
+        }
+
+        @natives = engine.natives_ops
+        @symbols = natives.symbols
+        @tag = symbols.known_key(room, "toStringTag")
+        room.put(made, tag, kinds.words_of(weaving.woven(aliasing.NAMESPACE)))
+
+        room.marked(made, tag, no, no, no)
+        room.closed_off(made)
+        out none
+    }
+}

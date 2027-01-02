@@ -10,8 +10,12 @@
 --     lexical_names(items) -> группа [имя, const?] объявлений списка; BadSyntax
 --     block_opened(code, items, nested) -> yes, если у списка свои let / const (команды
 --         выпущены); BadSyntax
+--     module_opened(code, items, imported) -> имена модуля, кроме var: то же без своего окружения — его заводит
+--         machine.modules; функции верхнего уровня — лексические (§16.2.1.6.4); imported — имена import
 --     clashed(lexical, names) — BadSyntax, если имя let / const есть среди var-имён
 --     catch_checked(catcher) — BadSyntax, если let / const или функция блока catch — имя его параметра
+-- Внутри: vars_apart(items, lexical, functions) — var не повторяет имён блока; scope_filled — привязки в
+--     мёртвой зоне, функции сразу
 --     hoisted(items, found) -> имена var списка (вглубь, кроме функций и классов)
 
 use core.group
@@ -194,6 +198,34 @@ Blocks = Box {
         (declared_count == 0) {
             out no
         }
+        vars_apart(items, lexical, functions)
+        code.emitted(opcode.Op.BLOCK_ENTER, 0, 0)
+
+        scope_filled(code, items, lexical, functions)
+        out yes
+    }
+
+    skill module_opened(code, items, imported) {
+        @lexical = lexical_names(items)
+        clashed(lexical, imported)
+        @taken = lexical
+        drum (imported) {
+            taken = group.add(taken, [group.get(imported, beat), yes])
+        }
+
+        @functions = block_functions(items, taken, yes)
+        vars_apart(items, taken, functions)
+        scope_filled(code, items, lexical, functions)
+
+        @names = functions
+        drum (taken) {
+            @pair = group.get(taken, beat)
+            names = group.add(names, group.get(pair, 0))
+        }
+        out names
+    }
+
+    skill vars_apart(items, lexical, functions) {
         @names = hoisted(items, [])
         clashed(lexical, names)
 
@@ -204,7 +236,10 @@ Blocks = Box {
                 out error.BadSyntax
             }
         }
-        code.emitted(opcode.Op.BLOCK_ENTER, 0, 0)
+        out none
+    }
+
+    skill scope_filled(code, items, lexical, functions) {
         drum (lexical) {
             @pair = group.get(lexical, beat)
             @name = weaving.woven(group.get(pair, 0))
@@ -222,9 +257,12 @@ Blocks = Box {
             code.emitted(opcode.Op.LEXICAL, function_slot, 0)
         }
 
+        (group.count(functions) == 0) {
+            out none
+        }
         drum (items) {
             @item = group.get(items, beat)
-            (((nested == yes) ○ (item.kind == "function")) == yes) {
+            (item.kind == "function") {
                 @body = code.closure_index(item.place)
                 @item_text = weaving.woven(item.text)
                 @item_slot = code.named(item_text)
@@ -233,6 +271,6 @@ Blocks = Box {
                 code.emitted(opcode.Op.LEXICAL_INIT, item_slot, 0)
             }
         }
-        out yes
+        out none
     }
 }

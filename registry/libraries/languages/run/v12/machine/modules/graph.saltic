@@ -1,0 +1,194 @@
+-- graph — граф модулей V12 (ECMA-262 §16.2.1.6): записи модулей, кто кого просит и чьё это имя.
+-- Кода не исполняет, комнату не трогает — только записи после разбора.
+--
+-- ModuleRecord { scope, opening, body, imports, exports, requests, ties, state, walking, order, lowest, failed,
+--     failure } — окружение; номера тел: объявления и само тело; связи (entries.Entry); нужные модули; ties —
+--     «как назван → адрес»; сделано (FRESH, LINKED, RAN); order и lowest — обход Тарьяна; чем упал
+-- Found { owner, name, ambiguous } — ResolvedBinding Record: модуль (-1 — нет) и имя в его окружении
+--     (WHOLE — он весь); ambiguous — два export * дали разное
+-- Graph { records, places, problem, seen, weaving } — записи, «адрес → номер», что не так
+--     added(address, record); at(address) -> номер; next_of(record, request) -> номер соседа (TypeError — хозяин
+--         его не дал); found_of(at, name) -> Found — ResolveExport; names_of(at) -> имена наружу по порядку
+--         единиц UTF-16 — GetExportedNames
+-- Внутри: export_sought(at, name), names_under(at) — то же рекурсией, seen — где уже были; starred(record, name)
+
+use core.dict
+use core.group
+use matter.strand
+use matter.datum
+use syntax.linkage.entries
+
+FRESH = 0
+LINKED = 1
+RAN = 2
+WHOLE = "*namespace*"
+
+ModuleRecord = Box {
+    scope = -1,
+    opening = -1,
+    body = -1,
+    imports = [],
+    exports = [],
+    requests = [],
+    ties = dict.new(),
+    state = FRESH,
+    walking = no,
+    order = 0,
+    lowest = 0,
+    failed = no,
+    failure = datum.Value {}
+}
+
+Found = Box {
+    owner = -1,
+    name = "",
+    ambiguous = no
+}
+
+Graph = Box {
+    records = [],
+    places = dict.new(),
+    problem = "",
+    seen = [],
+    weaving = strand.Strands {}
+
+    skill added(address, record) {
+        dict.set(places, address, group.count(records))
+        records = group.add(records, record)
+        out none
+    }
+
+    skill at(address) {
+        (dict.has(places, address) == no) {
+            problem = "модуль {address} не дан"
+            out error.TypeError
+        }
+        out dict.get(places, address)
+    }
+
+    skill next_of(record, request) {
+        @address = request
+        (dict.has(record.ties, request) == yes) {
+            address = dict.get(record.ties, request)
+        }
+        out at(address)
+    }
+
+    skill found_of(place, name) {
+        seen = []
+        out export_sought(place, name)
+    }
+
+    skill export_sought(place, name) {
+        @mark = "{place} {name}"
+        (group.contains(seen, mark) == yes) {
+            out Found {}
+        }
+        seen = group.add(seen, mark)
+
+        @record = group.get(records, place)
+        drum (record.exports) {
+            @entry = group.get(record.exports, beat)
+            (entry.export_name == name) {
+                (entry.request == "") {
+                    out Found {
+                        owner = place,
+                        name = entry.local_name
+                    }
+                }
+                @next = next_of(record, entry.request)
+                (entry.import_name == entries.ALL) {
+                    out Found {
+                        owner = next,
+                        name = WHOLE
+                    }
+                }
+                out export_sought(next, entry.import_name)
+            }
+        }
+
+        (name == "default") {
+            out Found {}
+        }
+        out starred(record, name)
+    }
+
+    skill starred(record, name) {
+        @star = Found {}
+        drum (record.exports) {
+            @entry = group.get(record.exports, beat)
+            (entry.export_name == "") {
+                @one = export_sought(next_of(record, entry.request), name)
+                @same = ((one.owner == star.owner) ○ (one.name == star.name))
+                pick {
+                    (one.ambiguous == yes) {
+                        out one
+                    }
+                    (one.owner < 0) {
+                        same = yes
+                    }
+                    (star.owner < 0) {
+                        star = one
+                    }
+                    (same == no) {
+                        out Found {
+                            ambiguous = yes
+                        }
+                    }
+                }
+            }
+        }
+        out star
+    }
+
+    skill names_of(place) {
+        seen = []
+        @names = names_under(place)
+        @sorted = []
+        drum (names) {
+            @name = group.get(names, beat)
+            @before = []
+            @after = []
+            drum (sorted) {
+                @other = group.get(sorted, beat)
+                pick {
+                    (weaving.precedes(weaving.woven(other), weaving.woven(name)) == yes) {
+                        before = group.add(before, other)
+                    }
+                    {
+                        after = group.add(after, other)
+                    }
+                }
+            }
+
+            sorted = group.concat(group.add(before, name), after)
+        }
+
+        out sorted
+    }
+
+    skill names_under(place) {
+        (group.contains(seen, "{place}") == yes) {
+            out []
+        }
+        seen = group.add(seen, "{place}")
+
+        @record = group.get(records, place)
+        @names = []
+        drum (record.exports) {
+            @entry = group.get(record.exports, beat)
+            @given = [entry.export_name]
+            (entry.export_name == "") {
+                given = names_under(next_of(record, entry.request))
+            }
+            drum (given) {
+                @name = group.get(given, beat)
+                @skipped = ((entry.export_name == "") ○ (name == "default"))
+                ((skipped == no) ○ (group.contains(names, name) == no)) {
+                    names = group.add(names, name)
+                }
+            }
+        }
+        out names
+    }
+}

@@ -23,6 +23,10 @@
 --     параметров по умолчанию (аргумент undefined — вычислить) и параметров-образцов (ES2015
 --     §14.1.19: аргумент — в скрытом «%paramN», имена образца — var тела); reason() -> причина;
 --     eval_compiled(tree, offset, strict) -> тело eval (номера тел — с offset, base)
+--     module_compiled(tree, offset) -> тело модуля (tree — entries.ModuleTree), последним в bodies — его
+--         объявления: их исполняют при связывании (ECMA-262 §16.2.1.6.4); await в модуле — не имя (banned)
+--     begun(offset, strict, words) — начать сборку; module_names_put(code, tree) — var, let, функции и
+--         проверка, что каждый export объявлен
 
 use core.group
 use core.str
@@ -43,45 +47,115 @@ Programming = Box {
     loose = 0,
     scopes = Blocks {},
     shells = Enveloping {},
-    signs = Parameters {}
+    signs = Parameters {},
+    banned = []
 
     skill programmed(tree) {
         @code = bytecode.Code {}
-        strict_now = no
-        rules.loops = []
-        @results = rules.results
-
-        results.valued = yes
-
-        bodies = []
+        begun(0, no, [])
+        loose = 0
         prepared(code, tree.items)
+
         code.emitted(opcode.Op.HALT, 0, 0)
         code.bodies = bodies
-
         bodies = []
         out code
     }
 
-    skill eval_compiled(tree, offset, strict) {
-        @code = bytecode.Code {}
-        rules.loops = []
-        bodies = []
+    skill begun(offset, strict, words) {
+        @forms = rules.forms
         @results = rules.results
-
+        rules.loops = []
         results.valued = yes
 
-        loose = 1
+        bodies = []
         base = offset
         strict_now = strict
+        banned = words
 
+        forms.reserved = words
+        out none
+    }
+
+    skill module_compiled(tree, offset) {
+        @opening = bytecode.Code {
+            strict = yes
+        }
+        @code = bytecode.Code {
+            strict = yes
+        }
+        begun(offset, yes, ["await"])
+        loose = 0
+
+        @forms = rules.forms
+        @results = rules.results
+        results.valued = no
+        forms.strict = yes
+
+        drum (tree.items) {
+            @item = group.get(tree.items, beat)
+            @place = code
+            (item.kind == "function") {
+                place = opening
+            }
+            functions_in(place, [item])
+        }
+        module_names_put(opening, tree)
+        opening.emitted(opcode.Op.UNDEFINED, 0, 0)
+        opening.emitted(opcode.Op.RETURN, 0, 0)
+
+        drum (tree.items) {
+            @item = group.get(tree.items, beat)
+            ((item.kind == "function") == no) {
+                rules.stated(code, item)
+            }
+        }
+        code.emitted(opcode.Op.UNDEFINED, 0, 0)
+        code.emitted(opcode.Op.RETURN, 0, 0)
+        bodies = group.add(bodies, opening)
+
+        code.bodies = bodies
+        bodies = []
+
+        out code
+    }
+
+    skill module_names_put(code, tree) {
+        @forms = rules.forms
+        @names = scopes.hoisted(tree.items, [])
+        drum (names) {
+            code.emitted(opcode.Op.DECLARE, forms.name_in(code, group.get(names, beat)), 0)
+        }
+        @apart = scopes.module_opened(code, tree.items, tree.imported) rescue |err| {
+            out forms.syntax_fault(scopes.problem)
+        }
+
+        names = group.concat(names, apart)
+        drum (names) {
+            forms.strict_name(group.get(names, beat))
+            forms.name_in(code, group.get(names, beat))
+        }
+        drum (tree.exports) {
+            @shown = group.get(tree.exports, beat)
+            @lost = ((shown.request == "") ○ (group.contains(names, shown.local_name) == no))
+            (lost == yes) {
+                out forms.syntax_fault("export: {shown.local_name} в модуле не объявлено")
+            }
+        }
+        out none
+    }
+
+    skill eval_compiled(tree, offset, strict) {
+        @code = bytecode.Code {}
+        begun(offset, strict, [])
+        loose = 1
         prepared(code, tree.items)
+
         code.emitted(opcode.Op.RESULT_PUSH, 0, 0)
         code.emitted(opcode.Op.RETURN, 0, 0)
         code.bodies = bodies
-
         bodies = []
-        base = 0
-        loose = 0
+
         out code
     }
 
@@ -156,9 +230,14 @@ Programming = Box {
                     code.closure_noted(item.place, body_of(item))
                 }
                 (item.kind == "class") {
+                    (str.bytes(item.text) > 0) {
+                        @forms = rules.forms
+                        forms.name_in(code, item.text)
+                    }
                     @outer_strict = strict_now
                     strict_now = yes
                     functions_in(code, item.items)
+
                     strict_now = outer_strict
                 }
                 {
@@ -184,7 +263,7 @@ Programming = Box {
         body.classy = (tree.kind == "constructor")
 
         body.derived = (group.count(tree.items) > 2)
-        body.shown_name = tree.text
+        body.shown_name = tree.spoken_name()
         @fallbacks = signs.pattern_params(body, group.get(tree.items, 0))
         @saved_loops = rules.loops
 
@@ -230,10 +309,10 @@ Programming = Box {
         @forms = rules.forms
         @maker = forms.class_maker
         @outer = [maker.super_calls, maker.super_props, maker.targets, forms.reserved]
-        forms.reserved = []
+        forms.reserved = banned
 
         ((tree.flavor == "generator") ○○ (tree.flavor == "async_generator")) {
-            forms.reserved = ["yield"]
+            forms.reserved = group.add(forms.reserved, "yield")
         }
         ((tree.flavor == "async") ○○ (tree.flavor == "async_generator")) {
             forms.reserved = group.add(forms.reserved, "await")
