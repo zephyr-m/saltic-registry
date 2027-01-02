@@ -2,7 +2,8 @@
 -- (§11.8.6) и регулярка /…/флаги (§11.8.5). Место в тексте — scanning.Scanning, приходит параметром
 -- scan. Значение строки — сразу единицы UTF-16.
 --
--- Quoting { text_ops, weaving, naming } — Text (UTF-8), strand.Strands, naming.Naming
+-- Quoting { text_ops, weaving, naming, fault } — Text (UTF-8), strand.Strands, naming.Naming, неверный экран последнего шаблона
+--         ("" — все верны): шаблону с тегом он не мешает (ES2018 §12.9.6)
 --     quote_read(scan, quote) -> [единицы, открыто]: от кавычки до кавычки; шаблон — от «`» (96) или «}»
 --         (125) до «`» или «${» (открыто — yes); перевод строки внутри шаблона — часть значения
 --         (CR LF — LF)
@@ -10,7 +11,8 @@
 --     regex_expected(tokens) -> yes, если «/» после этих токенов похож на начало регулярки
 -- Внутри: breaking_taken(scan) — конец строки внутри литерала; letter_taken(scan) -> единицы знака;
 --     escape(scan) -> единицы одного экрана; octal_escape(scan, c) -> восьмеричный (Annex B.1.2);
---     octal_refused(scan) — в шаблоне его нет
+--     octal_refused(scan) — в шаблоне его нет; escape_taken(scan, template), template_escape(scan) — экран; в шаблоне
+--     неверный — не отказ, а fault
 -- SINGLE — экраны из одной буквы (n t r b f v) и их единицы; VALUED — слова, после которых «/» —
 --     деление, CLOSERS — такие знаки
 
@@ -35,12 +37,15 @@ SINGLE = [
 Quoting = Box {
     text_ops = Text {},
     weaving = strand.Strands {},
-    naming = Naming {}
+    naming = Naming {},
+    fault = ""
 
     skill quote_read(scan, quote) {
         @units = []
         @template = ((quote == 96) ○○ (quote == 125))
+        fault = ""
         scan.at = scan.at + 1
+
         drum (str.bytes(scan.source) - scan.at + 1) {
             @c = scan.octet(scan.at)
             @broken = ((c == 10) ○○ (c == 13))
@@ -62,10 +67,7 @@ Quoting = Box {
                     out scan.failed("строка не закрыта")
                 }
                 (c == 92) {
-                    (template == yes) {
-                        octal_refused(scan)
-                    }
-                    units = group.concat(units, escape(scan))
+                    units = group.concat(units, escape_taken(scan, template))
                 }
                 (c < 128) {
                     units = group.add(units, c)
@@ -78,6 +80,26 @@ Quoting = Box {
         }
 
         out scan.failed("строка не закрыта")
+    }
+
+    skill escape_taken(scan, template) {
+        (template == no) {
+            out escape(scan)
+        }
+        @start = scan.at
+        @units = []
+        units = template_escape(scan) rescue |err| {
+            fault = scan.problem
+            scan.at = start + 2
+            []
+        }
+
+        out units
+    }
+
+    skill template_escape(scan) {
+        octal_refused(scan)
+        out escape(scan)
     }
 
     skill letter_taken(scan) {
