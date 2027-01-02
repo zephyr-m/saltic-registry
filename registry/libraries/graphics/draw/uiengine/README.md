@@ -236,7 +236,7 @@ readout, hint, gap, trend, mono-cut) и его хозяин `library/frames.salt
 "ceiling": 0, "width", "height", "tone"}}`; ceiling 0 — по наибольшему значению; под
 графиком — тонкая черта `line`. Точки считает атлас (box `plot`, jtml/read/plots).
 
-Проверки — `checks/frames.saltic`, `checks/lines/trend.saltic`.
+Проверки — `checks/residents/frames.saltic`, `checks/lines/trend.saltic`.
 
 ## Геймпад
 
@@ -260,7 +260,15 @@ window.pad_lost()                                       — отключился
 который назвался чужим именем, сам не узнаётся: человек меняет раскладку щелчком по шапке.
 «NS*» — буквы Nintendo у геймпада, что шлёт коды по букве, а не по месту.
 
-Проверка — `checks/gamepad.saltic`.
+Проверка — `checks/residents/gamepad.saltic`.
+
+## Рабочий стол программы
+
+Программа вроде SalticIDE собирается из готовых жителей (uiengine 75, ZEP-499), своих ей не нужно.
+Страница — `nodus-deck` (`top` — шапка). Шапка и полоса внизу — один `mode-bar` (`height`, `gap`).
+Список, журнал и правки — `side-list`: `grow` — во всю ширину, `id` со `scroll` — прокрутка. Колонка
+кода — `editor`: `grow` — доля ширины (обязателен), `id` со `slide` — сдвиг вбок. Отметка строки
+дерева — `mark` у `lab-…-row`. Проверка — `checks/residents/desk.saltic`.
 
 ## Кэш растра (draw/rasters)
 
