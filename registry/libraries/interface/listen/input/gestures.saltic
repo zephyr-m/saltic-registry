@@ -21,7 +21,8 @@
 --     зажатых кнопок
 -- Внутри: tapped(time) — клик (рядом и вскоре после прошлого — ещё двойной); fingered(change,
 --     axis, prefix) / recounted(change) / aged(time) — точка пальца, число пальцев, такт;
---     finger_middle() / finger_span()
+--     finger_middle() / finger_span() / finger_pinched(time); gesture_at(kind, time) — жест на месте
+--     указателя; keys_read(change) — клавиши и набор
 -- Имена нижнего ядра (README): POINTER_X, POINTER_Y, POINTER_LEFT, POINTER_WHEEL, POINTER_WHEEL_X,
 --     POINTER_LEFT_HELD, POINTER_MIDDLE_HELD, POINTER_RIGHT, TYPED, KEY, CTRL, HELD, FINGERS,
 --     FINGER_X, FINGER_Y; DOUBLE_TIME, NEAR — двойной клик; FINGER — подпись тяги пальцем;
@@ -111,6 +112,16 @@ Reader = Box {
     regrip = no,
     events_ops = Events {}
 
+    skill gesture_at(kind, time) {
+        out Gesture {
+            kind = kind,
+            x = x,
+            y = y,
+            ctrl = ctrl,
+            time = time
+        }
+    }
+
     skill read(change) {
         pick {
             (change.id == POINTER_X) {
@@ -136,27 +147,11 @@ Reader = Box {
                 (middle_moved == yes) {
                     out []
                 }
-                out [
-                    Gesture {
-                        kind = Kind.MIDDLE,
-                        x = x,
-                        y = y,
-                        ctrl = ctrl,
-                        time = change.time
-                    }
-                ]
+                out [gesture_at(Kind.MIDDLE, change.time)]
             }
 
             (change.id == POINTER_RIGHT) {
-                out [
-                    Gesture {
-                        kind = Kind.RIGHT,
-                        x = x,
-                        y = y,
-                        ctrl = ctrl,
-                        time = change.time
-                    }
-                ]
+                out [gesture_at(Kind.RIGHT, change.time)]
             }
             (change.id == POINTER_LEFT) {
                 out tapped(change.time)
@@ -169,33 +164,18 @@ Reader = Box {
                 out aged(change.time)
             }
             (change.id == POINTER_WHEEL) {
-                @step = change.number - wheel
+                @turned = gesture_at(Kind.WHEEL, change.time)
+                turned.amount = change.number - wheel
                 wheel = change.number
-                out [Gesture {
-                    kind = Kind.WHEEL,
-                    x = x,
-                    y = y,
-                    amount = step,
-                    ctrl = ctrl,
-                    time = change.time
-                }]
+                out [turned]
             }
             (change.id == POINTER_WHEEL_X) {
-                @step_x = change.number - wheel_x
+                @turned = gesture_at(Kind.WHEEL, change.time)
+                turned.amount = change.number - wheel_x
+
+                turned.across = yes
                 wheel_x = change.number
-                out [Gesture {
-                    kind = Kind.WHEEL,
-                    x = x,
-                    y = y,
-                    amount = step_x,
-                    ctrl = ctrl,
-                    time = change.time,
-                    across = yes
-                }]
-            }
-            (change.id == CTRL) {
-                ctrl = (change.number == 1)
-                out []
+                out [turned]
             }
         }
         (str.starts_with(change.id, FINGER_X) == yes) {
@@ -204,45 +184,33 @@ Reader = Box {
         (str.starts_with(change.id, FINGER_Y) == yes) {
             out fingered(change, 1, FINGER_Y)
         }
+        out keys_read(change)
+    }
+
+    skill keys_read(change) {
+        (change.id == CTRL) {
+            ctrl = (change.number == 1)
+            out []
+        }
         (str.starts_with(change.id, HELD) == yes) {
-            out [Gesture {
-                kind = Kind.HOLD,
-                x = x,
-                y = y,
-                amount = change.number,
-                text = str.without_prefix(change.id, HELD),
-                ctrl = ctrl,
-                time = change.time
-            }]
+            @held = gesture_at(Kind.HOLD, change.time)
+            held.amount = change.number
+            held.text = str.without_prefix(change.id, HELD)
+            out [held]
         }
 
         (str.starts_with(change.id, KEY) == yes) {
-            out [
-                Gesture {
-                    kind = Kind.PRESS,
-                    x = x,
-                    y = y,
-                    text = str.without_prefix(change.id, KEY),
-                    ctrl = ctrl,
-                    time = change.time
-                }
-            ]
+            @pressed = gesture_at(Kind.PRESS, change.time)
+            pressed.text = str.without_prefix(change.id, KEY)
+            out [pressed]
         }
         (change.id == TYPED) {
-            @kind = Kind.TYPE
+            @typed = gesture_at(Kind.TYPE, change.time)
             (ctrl == yes) {
-                kind = Kind.PRESS
+                typed.kind = Kind.PRESS
             }
-            out [
-                Gesture {
-                    kind = kind,
-                    x = x,
-                    y = y,
-                    text = change.text,
-                    ctrl = ctrl,
-                    time = change.time
-                }
-            ]
+            typed.text = change.text
+            out [typed]
         }
         out []
     }
@@ -366,27 +334,33 @@ Reader = Box {
         x = mid_x
         y = mid_y
         (lying >= 2) {
-            @wide = finger_span()
-            @step = 0
-            (wide * 10000 >= span * GROW * GROW) {
-                step = 1
-            }
-            (wide * GROW * GROW <= span * 10000) {
-                step = 0 - 1
-            }
-
-            ((step == 0) == no) {
-                span = wide
-                made = group.add(made, Gesture {
-                    kind = Kind.PINCH,
-                    x = x,
-                    y = y,
-                    amount = step,
-                    time = change.time
-                })
-            }
+            made = group.concat(made, finger_pinched(change.time))
         }
         out made
+    }
+
+    skill finger_pinched(time) {
+        @wide = finger_span()
+        @step = 0
+        (wide * 10000 >= span * GROW * GROW) {
+            step = 1
+        }
+
+        (wide * GROW * GROW <= span * 10000) {
+            step = 0 - 1
+        }
+        (step == 0) {
+            out []
+        }
+
+        span = wide
+        out [Gesture {
+            kind = Kind.PINCH,
+            x = x,
+            y = y,
+            amount = step,
+            time = time
+        }]
     }
 
     skill recounted(change) {

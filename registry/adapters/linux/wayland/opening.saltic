@@ -1,0 +1,166 @@
+-- opening — запросы, которыми открывается окно Wayland, и ответы сервера на них (ребёнок screen, 02.01.2027:
+-- wayland_sized перерос 64 строки). Порядок шагов держит screen.wayland_sized.
+--
+-- Opening — globals_asked(fd) — реестр объявлений и sync;
+--     globals_bound(link) -> "" или чего не хватило: композитор, shm, оболочка;
+--     window_asked(fd, name) — поверхность, окно xdg, заголовок name и app_id;
+--     input_asked(link) — место, указатель, клавиатура и пустой commit поверхности;
+--     picture_shared(link) -> адрес точек окна: memfd, пул и wl_buffer размера link;
+--         ошибка ядра — как есть, на экран — шаг, который сорвался
+--     object_heard(link, packet, at, object) — первое событие объекта окна: ошибка, объявление,
+--         ответ на sync, ping, configure, отпущенный кадр видеокарты
+-- Внутри: named_asked(fd, object, opcode, id) — запрос, который создаёт объект id;
+--     text_asked(fd, opcode, text) — строка окну xdg_toplevel
+
+use io
+use core.str
+use core.bytes
+use core.group
+use core.socket
+use core.descriptor
+use registry.adapters.linux.wayland.talk
+use registry.adapters.linux.wayland.screen
+use registry.adapters.linux.wayland.message
+use registry.adapters.linux.wayland.identity
+
+Opening = Box {
+    message_ops = Message {},
+    talk_ops = Talk {},
+    identity_ops = Identity {}
+
+    skill named_asked(fd, object, opcode, id) {
+        @asked = message_ops.request(object, opcode, 12)
+        message_ops.put_number(asked, 8, id)
+        out talk_ops.send_buffer(fd, asked)
+    }
+
+    skill text_asked(fd, opcode, text) {
+        @length = str.bytes(text) + 1
+        @asked = message_ops.request(screen.TOPLEVEL, opcode, 12 + (length + 3) / 4 * 4)
+        message_ops.put_text(asked, 8, text)
+        out talk_ops.send_buffer(fd, asked)
+    }
+
+    skill globals_asked(fd) {
+        named_asked(fd, screen.DISPLAY, 1, screen.REGISTRY)
+        named_asked(fd, screen.DISPLAY, 0, screen.CALLBACK)
+        out none
+    }
+
+    skill globals_bound(link) {
+        (link.way_compositor_name == 0) {
+            out "нет композитора"
+        }
+        (link.way_shm_name == 0) {
+            out "нет shm"
+        }
+        (link.way_shell_name == 0) {
+            out "нет оболочки"
+        }
+
+        @fd = link.way_fd
+        (talk_ops.bind(fd, link.way_compositor_name, "wl_compositor", talk_ops.cap(link.way_compositor_version, 4), screen.COMPOSITOR) < 0) {
+            out "bind композитора"
+        }
+
+        (talk_ops.bind(fd, link.way_shm_name, "wl_shm", talk_ops.cap(link.way_shm_version, 1), screen.SHM) < 0) {
+            out "bind shm"
+        }
+        (talk_ops.bind(fd, link.way_shell_name, "xdg_wm_base", talk_ops.cap(link.way_shell_version, 1), screen.SHELL) < 0) {
+            out "bind оболочки"
+        }
+        out ""
+    }
+
+    skill window_asked(fd, name) {
+        named_asked(fd, screen.COMPOSITOR, 0, screen.SURFACE)
+
+        @xdg = message_ops.request(screen.SHELL, 2, 16)
+        message_ops.put_number(xdg, 8, screen.XDG_SURFACE)
+        message_ops.put_number(xdg, 12, screen.SURFACE)
+        talk_ops.send_buffer(fd, xdg)
+
+        named_asked(fd, screen.XDG_SURFACE, 1, screen.TOPLEVEL)
+        text_asked(fd, 2, name)
+        text_asked(fd, 3, identity_ops.app_id())
+        out none
+    }
+
+    skill input_asked(link) {
+        @fd = link.way_fd
+        talk_ops.bind(fd, link.way_seat_name, "wl_seat", 1, screen.SEAT)
+        named_asked(fd, screen.SEAT, 0, screen.POINTER)
+        named_asked(fd, screen.SEAT, 1, screen.KEYBOARD)
+
+        @bare = message_ops.request(screen.SURFACE, 6, 8)
+        out talk_ops.send_buffer(fd, bare)
+    }
+
+    skill picture_shared(link) {
+        @pixels = link.way_width * link.way_height * screen.PIXEL
+        @memfd = descriptor.memory("saltic-screen") rescue |err| {
+            io.show("memfd: {err}")
+            out err
+        }
+        link.way_memfd = memfd
+        @sized = descriptor.resize(memfd, pixels) rescue |err| {
+            io.show("размер: {err}")
+            out err
+        }
+
+        @pool = message_ops.request(screen.SHM, 0, 16)
+        message_ops.put_number(pool, 8, screen.POOL)
+        message_ops.put_number(pool, 12, pixels)
+        @pooled = socket.send(link.way_fd, pool, 16, memfd) rescue |err| {
+            io.show("пул: {err}")
+            out err
+        }
+
+        @made = message_ops.request(screen.POOL, 0, 32)
+        message_ops.put_number(made, 8, screen.BUFFER)
+
+        message_ops.put_number(made, 16, link.way_width)
+        message_ops.put_number(made, 20, link.way_height)
+        message_ops.put_number(made, 24, link.way_width * screen.PIXEL)
+        message_ops.put_number(made, 28, screen.FORMAT_BGR)
+
+        talk_ops.send_buffer(link.way_fd, made)
+        out descriptor.map(memfd, pixels, 0) rescue |err| {
+            io.show("память: {err}")
+            out err
+        }
+    }
+
+    skill object_heard(link, packet, at, object) {
+        pick {
+            (object == screen.DISPLAY) {
+                link.way_failed = yes
+                @failed_object = message_ops.number_at(packet, at + 8)
+                @failed_code = message_ops.number_at(packet, at + 12)
+
+                @told = message_ops.number_at(packet, at + 16)
+                @said = str.from_bytes(bytes.slice(packet, at + 20, at + 20 + told - 1))
+                link.way_error = "объект {failed_object}, код {failed_code}: {said}"
+            }
+            (object == screen.REGISTRY) {
+                talk_ops.remember(link, packet, at)
+            }
+            (object == screen.CALLBACK) {
+                link.way_synced = yes
+            }
+
+            (object == screen.SHELL) {
+                link.way_ping = message_ops.number_at(packet, at + 8)
+                link.way_pinged = yes
+            }
+            (object == screen.XDG_SURFACE) {
+                link.way_serial = message_ops.number_at(packet, at + 8)
+                link.way_configured = yes
+            }
+            (group.contains(link.way_frames, object) == yes) {
+                link.way_released = group.add(link.way_released, object)
+            }
+        }
+        out none
+    }
+}

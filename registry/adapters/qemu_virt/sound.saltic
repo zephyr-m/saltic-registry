@@ -7,6 +7,7 @@
 -- Sound { ready, status, device, control, event, tx, rx, stream, voices } —
 --     status: этап открытия (1…13), 14 — устройство отвергло период
 -- sound_open() -> Sound; ready = no и status при неудаче
+--     (память очередей — подряд с SOUND_MEMORY_CONTROL, по номеру очереди)
 -- sound_update(sound) — дозаполняет отыгранные периоды
 -- sound_note_on(sound, voice_index, half_frames) / sound_note_off(sound,
 --     voice_index) -> yes/no; sound_all_notes_off(sound)
@@ -35,11 +36,9 @@ SOUND_QUEUE_CONTROL = 0
 SOUND_QUEUE_EVENT = 1
 SOUND_QUEUE_TX = 2
 SOUND_QUEUE_RX = 3
+SOUND_QUEUES = 4
 
 SOUND_MEMORY_CONTROL = 2
-SOUND_MEMORY_EVENT = 3
-SOUND_MEMORY_TX = 4
-SOUND_MEMORY_RX = 5
 SOUND_MEMORY_PCM = 6
 
 SOUND_REQUEST = 0
@@ -222,90 +221,65 @@ SoundKit = Box {
     }
 
     skill sound_open() {
+        @sound = Sound {}
         @device = virtio_mmio_ops.virtio_find(VIRTIO_SOUND_DEVICE)
         (group.count(device) < 2) {
-            out Sound {
-                status = 1
-            }
+            sound.status = 1
+            out sound
         }
+
         @streams = num.from(mem.load32(virtio_mmio_ops.virtio_place(device), usize.from(virtio_mmio.VIRTIO_DEVICE_CONFIG + VIRTIO_SOUND_CONFIG_STREAMS)))
         (streams < 1) {
-            out Sound {
-                status = 2
-            }
+            sound.status = 2
+            out sound
+        }
+        (virtio_mmio_ops.virtio_prepare(device) == no) {
+            sound.status = 3
+            out sound
         }
 
-        @prepared = virtio_mmio_ops.virtio_prepare(device)
-        (prepared == no) {
-            out Sound {
-                status = 3
+        @queues = []
+        drum (SOUND_QUEUES) {
+            @queue = virtio_mmio_ops.virtio_open_empty_queue(device, beat, SOUND_MEMORY_CONTROL + beat)
+            (queue.ready == no) {
+                sound.status = 4 + beat
+                out sound
             }
+            queues = group.add(queues, queue)
         }
 
-        @control = virtio_mmio_ops.virtio_open_empty_queue(device, SOUND_QUEUE_CONTROL, SOUND_MEMORY_CONTROL)
-        (control.ready == no) {
-            out Sound {
-                status = 4
-            }
-        }
+        sound.device = device
+        sound.control = group.get(queues, SOUND_QUEUE_CONTROL)
+        sound.event = group.get(queues, SOUND_QUEUE_EVENT)
 
-        @event = virtio_mmio_ops.virtio_open_empty_queue(device, SOUND_QUEUE_EVENT, SOUND_MEMORY_EVENT)
-        (event.ready == no) {
-            out Sound {
-                status = 5
-            }
-        }
+        sound.tx = group.get(queues, SOUND_QUEUE_TX)
+        sound.rx = group.get(queues, SOUND_QUEUE_RX)
+        sound.voices = sound_new_voices()
 
-        @tx = virtio_mmio_ops.virtio_open_empty_queue(device, SOUND_QUEUE_TX, SOUND_MEMORY_TX)
-        (tx.ready == no) {
-            out Sound {
-                status = 6
-            }
-        }
-
-        @rx = virtio_mmio_ops.virtio_open_empty_queue(device, SOUND_QUEUE_RX, SOUND_MEMORY_RX)
-        (rx.ready == no) {
-            out Sound {
-                status = 7
-            }
-        }
-
-        sound_populate_events(event)
+        sound_populate_events(sound.event)
         virtio_mmio_ops.virtio_activate(device)
-        virtio_mmio_ops.virtio_notify(event)
+        virtio_mmio_ops.virtio_notify(sound.event)
 
-        @sound = Sound {
-            status = 8,
-            device = device,
-            control = control,
-            event = event,
-            tx = tx,
-            rx = rx,
-            voices = sound_new_voices()
+        (sound_query_output(sound) == no) {
+            sound.status = 9
+            out sound
         }
-
-        @output = sound_query_output(sound)
-        (output == no) {
-            sound.status = 9 out sound
+        (sound_set_params(sound) == no) {
+            sound.status = 10
+            out sound
         }
-
-        @params = sound_set_params(sound)
-        (params == no) {
-            sound.status = 10 out sound
-        }
-
-        @prepared_pcm = sound_pcm_command(sound, SOUND_PCM_PREPARE)
-        (prepared_pcm == no) {
-            sound.status = 11 out sound
+        (sound_pcm_command(sound, SOUND_PCM_PREPARE) == no) {
+            sound.status = 11
+            out sound
         }
 
         drum (SOUND_PERIOD_COUNT) {
             sound_fill_period(sound, beat)
             sound_submit_period(sound, beat)
         }
-        @started = sound_pcm_command(sound, SOUND_PCM_START)
-        (started == no) {
-            sound.status = 12 out sound
+        (sound_pcm_command(sound, SOUND_PCM_START) == no) {
+            sound.status = 12
+            out sound
         }
 
         sound.ready = yes

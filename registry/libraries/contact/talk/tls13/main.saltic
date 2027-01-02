@@ -25,7 +25,10 @@
 --         закрыл — Closed; KeyUpdate — rekeying.posted; NewSessionTicket — в ticket
 --     rekey(asked) — свой KeyUpdate; на 1.2 — NoKeyUpdate; waiting(ms) -> yes, если
 --         incoming есть с чего начать (transport.waiting); close()
--- Внутри: heard(); chain(message) — цепочка DER и stapled листа; handshake(host);
+-- Внутри: heard(); chain(message) — цепочка DER и stapled листа; handshake(host) —
+--     приветствие и повтор; server_proven(theirs, suite, secret) -> [секрет рукопожатия, секрет
+--     клиента, набор] — ключи и сообщения сервера до Finished; client_proven(host, proven,
+--     changed) — цепочка, свой Finished, ключи данных;
 --     bargained(host, random, ours, theirs) — TLS 1.2 (old — legacy.Legacy); ROOTS —
 --     корни; CHUNK, PIECE — байт чтения и записи; HANDSHAKE, CHANGE, ALERT,
 --     APPLICATION; FINISHED, CERTIFICATE, VERIFY, ENCRYPTED — типы сообщений
@@ -150,7 +153,7 @@ Tls13 = Box {
         @session = shares.fresh(32)
 
         @chosen = offer
-        @secret = shares.fresh(greet.secret_width(chosen))
+        @secret = shares.fresh(shares.secret_width(chosen))
 
         recall.offers(ticket, host, recall.clock())
         ahead.allowed(ticket, recall.offered, bytes.count(advance))
@@ -180,7 +183,7 @@ Tls13 = Box {
 
             (kind > 0) {
                 chosen = kind
-                secret = shares.fresh(greet.secret_width(chosen))
+                secret = shares.fresh(shares.secret_width(chosen))
             }
 
             ahead.eager = no
@@ -199,23 +202,30 @@ Tls13 = Box {
             }
         }
 
+        @proven = server_proven(theirs, suite, secret)
+        client_proven(host, proven, changed)
+    }
+
+    skill server_proven(theirs, suite, secret) {
         transcript = group.add(transcript, theirs)
+
         @answer = greet.server(theirs)
+        @named = group.get(answer, 2)
         keying = group.get(answer, 0)
         (group.contains(greet.sent, keying) == no) {
             out error.UnsupportedGroup
         }
 
-        (((suite == 0) ○○ (suite == group.get(answer, 2))) == no) {
+        (((suite == 0) ○○ (suite == named)) == no) {
             out error.UnsupportedSuite
         }
 
-        plan.suited(group.get(answer, 2))
-        layer.suited(group.get(answer, 2))
-        channel.suited(group.get(answer, 2))
-        renewal.suited(group.get(answer, 2))
+        plan.suited(named)
+        layer.suited(named)
+        channel.suited(named)
+        renewal.suited(named)
 
-        plan.psk = recall.granted(group.get(answer, 3), group.get(answer, 2))
+        plan.psk = recall.granted(group.get(answer, 3), named)
         resumed = group.get(answer, 3)
 
         @stage = plan.handshake(shares.agreed(keying, secret, group.get(answer, 1)))
@@ -240,7 +250,7 @@ Tls13 = Box {
             (kind == ENCRYPTED) {
                 protocol = greet.selected(next, protocols)
                 landed = ahead.welcomed(next)
-                ((landed) ○ (((resumed) ○ (group.get(answer, 2) == ticket.suite)) == no)) {
+                ((landed) ○ (((resumed) ○ (named == ticket.suite)) == no)) {
                     out error.IllegalParameter
                 }
             }
@@ -261,7 +271,12 @@ Tls13 = Box {
             }
             transcript = group.add(transcript, next)
         }
+        out [stage, client_side, named]
+    }
 
+    skill client_proven(host, proven, changed) {
+        @stage = group.get(proven, 0)
+        @client_side = group.get(proven, 1)
         (resumed == no) {
             @now = guard.instant()
             guard.vouched(certificates, host, now)
@@ -287,7 +302,7 @@ Tls13 = Box {
 
         renewal.armed(plan.traffic(top, "c ap traffic", second), plan.traffic(top, "s ap traffic", second), channel)
         transcript = group.add(transcript, closing)
-        recall.founded(plan.traffic(top, "res master", heard()), group.get(answer, 2), host)
+        recall.founded(plan.traffic(top, "res master", heard()), group.get(proven, 2), host)
     }
 
     skill bargained(host, random, ours, theirs) {
@@ -314,7 +329,7 @@ Tls13 = Box {
 
         @kind = old.chosen
         keying = kind
-        @secret = shares.fresh(greet.secret_width(kind))
+        @secret = shares.fresh(shares.secret_width(kind))
         line.send(old.answered(shares.offered(kind, secret), shares.agreed(kind, secret, old.point)))
 
         @changed = no
