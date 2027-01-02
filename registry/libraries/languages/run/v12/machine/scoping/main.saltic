@@ -8,8 +8,9 @@
 -- своим прототипом: в нём видны и унаследованные имена. Блок ES2015 (lexicals): чтение и запись
 -- привязки в мёртвой зоне — ReferenceError, запись в const — TypeError.
 --
--- Scoping { kinds, weaving, problem, pending, from_with, global, lexicals, members, walks } — причина
---     последнего отказа, геттер или сеттер для машины, нашлось ли имя в with, глобальный объект
+-- Scoping { kinds, weaving, problem, pending, from_with, global, script_scope, lexicals, claims, members, walks } — причина
+--     последнего отказа, геттер или сеттер для машины, нашлось ли имя в with, глобальный объект,
+--     окружение let и const всех скриптов над ним (§9.1.1.4)
 --     shapes_taken(natives, global) — прототипы простых и глобальный объект при запуске
 --     holder(room, scope, name) -> окружение (или объект with) с именем или -1; home(room, scope,
 --         name) — то же и для служебного «%…» (is_engine: оно в слоте окружения)
@@ -17,24 +18,23 @@
 --         ReferenceError, если at — -1
 --     assigned_name(room, at, name, v, strict) — записать в at (-1 — в глобальное; строгий код и
 --         нет такого имени — ReferenceError)
---     name_declared(room, scope, name, loose) — var; loose — из eval: имя можно удалить (§10.5)
---     function_kept(room, scope, name, v, loose) — объявление function
+--     var_declared(room, scope, name, mode) — var или служебное имя; name_claimed(room, scope, name, kind) —
+--         можно ли объявить (ребёнок claiming)
 --     forgotten(room, scope, name) -> вышло ли delete имени
 --     implicit_this(room, scope, name) -> объект with или undefined;
 --     judged(room, within) — ответ на вопрос про имя у объекта with (holder дал NeedsCall: имя может решить JS —
 --         Proxy или @@unscopables; asked — окружение): следующий поиск этого имени продолжится с ответа
 -- Внутри: name_refused(kind, name, reason) -> ошибка с причиной «имя: …»
--- LOOSE — начало служебного имени пометки «объявлено в eval»
 
 use core.group
 use matter.datum
 use matter.strand
 use machine.scoping.lexical
+use machine.scoping.claiming
 use machine.scoping.membering
 use machine.scoping.walking
 
 ENGINE_MARK = 37
-LOOSE = "%loose "
 UNSETTLED = -2
 
 Scoping = Box {
@@ -48,7 +48,9 @@ Scoping = Box {
     settled = UNSETTLED,
     resumed = UNSETTLED,
     global = -1,
+    script_scope = -1,
     lexicals = lexical.Lexicals {},
+    claims = Claiming {},
     members = Membering {},
     walks = Walking {}
 
@@ -195,51 +197,19 @@ Scoping = Box {
         out kinds.undefined_of()
     }
 
-    skill name_declared(room, scope, name, loose) {
+    skill var_declared(room, scope, name, mode) {
         (is_engine(name) == yes) {
             room.engine_put(scope, name, kinds.undefined_of())
             out none
         }
-        @at = scope
-        (loose == yes) {
-            at = lexicals.outer_scope(room, scope)
-        }
-        (room.has_own(at, name) == yes) {
-            out none
-        }
-
-        (room.extensible(at) == no) {
-            out name_refused(error.TypeError, name, ": окружение нерасширяемо — var не объявить (ES5 §10.5)")
-        }
-        room.put(at, name, kinds.undefined_of())
-        pick {
-            (at == global) {
-                room.marked(at, name, yes, yes, loose)
-            }
-            (loose == yes) {
-                room.engine_put(at, weaving.concatenated(weaving.woven(LOOSE), name), kinds.truth_of(yes))
-            }
-        }
-        out none
+        out claims.name_declared(room, global, scope, name, mode)
     }
 
-    skill function_kept(room, scope, name, v, loose) {
-        @at = lexicals.outer_scope(room, scope)
-        ((at == global) ○ (room.configurable(at, name) == yes)) {
-            room.put(at, name, v)
-            room.marked(at, name, yes, yes, loose)
-            out none
+    skill name_claimed(room, scope, name, kind) {
+        claims.claimed(room, global, scope, name, kind) rescue |err| {
+            problem = claims.problem
+            out err
         }
-
-        @plain = (room.is_accessor(at, name) == no)
-        (plain == yes) {
-            plain = ((room.writable(at, name) == yes) ○ (room.enumerable(at, name) == yes))
-        }
-        (plain == no) {
-            out name_refused(error.TypeError, name, ": глобальное свойство не заменить функцией")
-        }
-        room.put(at, name, v)
-
         out none
     }
 
@@ -252,7 +222,7 @@ Scoping = Box {
             out room.erased(found, name)
         }
 
-        (room.engine_has(found, weaving.concatenated(weaving.woven(LOOSE), name)) == no) {
+        (room.engine_has(found, weaving.concatenated(weaving.woven(claiming.LOOSE_MARK), name)) == no) {
             out no
         }
         out room.erased(found, name)

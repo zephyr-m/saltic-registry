@@ -14,13 +14,13 @@
 --     Object.prototype, скрытый объект движка (log.intrinsics), брошенное, «CALL — прямой eval», компиляция eval, тихие команды
 --     (stepping), классы (classing), команды с отказом, генераторы и async-функции (guarding,
 --     suspending), что вызывает CALL (из второго операнда — для причины)
---     advanced(code, step) -> yes / no (HALT); thrown(v) — к ближайшей ловушке;
+--     advanced(code, step) — одна команда; thrown(v) — к ближайшей ловушке;
 --         ответ родной функции, ждущей JS. Крутит машину event_loop
 -- Внутри: pursued(err, module, self, plain, tail, strict) — свойство ведёт в JS: геттер, сеттер или Proxy
 --     (module.pending с аргументами members.passing); строгий код и отказ Proxy — TypeError; key_reached(o, k) -> ключ (ToPropertyKey: символ — свой ключ, иначе ToString; основа o
 --     проверяется раньше ключа-объекта);
 --     named_value(at, name) / name_set(at, name, v, strict) — имя, найденное в at (scoping.home);
---     received(o, k, receiver) (геттер с this receiver — у GET b 1, super.x) / property_set —
+--     received(o, k, receiver) (геттер с this receiver — у GET b 1, super.x) / property_set (above — super.x = v: пишет Reflect.set с this вызова) —
 --     над scoping и membering (отказ → fault с причиной);
 --     fault(kind, reason) — ошибка (Thrown из родной функции — значение в asks.thrown);
 --     called(f, this, args, constructing) — вход по ответу calling; constructing — new: вместо this —
@@ -113,13 +113,22 @@ Runner = Box {
         out found
     }
 
-    skill property_set(o, k, v, strict) {
+    skill property_set(o, k, v, strict, above) {
         @members = names.members
         @key = key_reached(o, k)
+        (above == yes) {
+            @given = [kinds.copied(o), kinds.key_value(key), kinds.copied(v), kinds.copied(regs.this_now)]
+            @agreed = invoked(room.own(hidden, weaving.woven("set")), kinds.undefined_of(), given, no)
+            ((strict == yes) ○ (kinds.truthy(agreed) == no)) {
+                out fault(error.TypeError, "строгий режим: super.x не записать")
+            }
+            out none
+        }
         (((v.kind == datum.Kind.OBJECT) ○ (members.spanning(room, o, key) == yes)) == yes) {
             primitive(v, "number")
             v = kinds.figure_of(kinds.as_number(primitive(v, "number")))
         }
+
         members.member_set(room, o, key, v, strict) rescue |err| {
             pursued(err, members, o, [v], [kinds.copied(v), kinds.copied(o)], strict)
             out none
@@ -251,7 +260,7 @@ Runner = Box {
         }
 
         (asks.asked_kind == "set") {
-            property_set(asked, group.get(args, 0), group.get(args, 1), yes)
+            property_set(asked, group.get(args, 0), group.get(args, 1), yes, no)
             out kinds.undefined_of()
         }
         out invoked(asks.asked_callee, asks.asked_receiver, args, (asks.asked_kind == "construct"))
@@ -341,7 +350,7 @@ Runner = Box {
         }
 
         @depth = regs.depth()
-        evals.eval_opened(regs, room, source.words, global, direct) rescue |err| {
+        evals.eval_opened(regs, room, source.words, names.script_scope, direct) rescue |err| {
             out fault(err, evals.problem)
         }
 
@@ -389,7 +398,7 @@ Runner = Box {
                 @k = regs.unstacked()
 
                 @o = regs.unstacked()
-                property_set(o, k, v, code_now.strict)
+                property_set(o, k, v, code_now.strict, (step.b == 1))
                 regs.stacked(v)
             }
 
@@ -403,10 +412,6 @@ Runner = Box {
             }
             (op == opcode.Op.RETURN) {
                 @value = kinds.copied(regs.unstacked())
-                (regs.depth() == 0) {
-                    result = value
-                    out no
-                }
                 regs.returned(value) rescue |err| {
                     out fault(err, regs.problem)
                 }
@@ -421,15 +426,11 @@ Runner = Box {
             (op == opcode.Op.EVAL_MARK) {
                 direct_eval = yes
             }
-            (op == opcode.Op.HALT) {
-                out no
-            }
-
             {
                 rare_step(code_now, step)
             }
         }
-        out yes
+        out none
     }
 
     skill rare_step(code_now, step) {
@@ -545,10 +546,16 @@ Runner = Box {
             (op == opcode.Op.UPDATE_MEMBER) {
                 @k = regs.unstacked()
                 @o = regs.unstacked()
+                @receiver = o
+                @above = (step.a == 1)
+
+                (above == yes) {
+                    receiver = regs.this_now
+                }
 
                 @key = kinds.words_of(key_reached(o, k))
-                @pair = ops.updated(kinds.as_number(primitive(received(o, key, o), "number")), step.b)
-                property_set(o, key, group.get(pair, 1), code_now.strict)
+                @pair = ops.updated(kinds.as_number(primitive(received(o, key, receiver), "number")), step.b)
+                property_set(o, key, group.get(pair, 1), code_now.strict, above)
                 regs.stacked(group.get(pair, 0))
             }
 

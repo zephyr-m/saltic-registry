@@ -3,10 +3,10 @@
 -- очереди. Стоит над машиной: сам команд не исполняет, машину получает параметром. Непойманная
 -- ошибка скрипта — наружу, работы после неё не идут. Таймеров (setTimeout) пока нет.
 --
--- EventLoop — realm_opened(engine) — завести глобальный объект со встроенными (Realm, §9.3);
+-- EventLoop — realm_opened(engine) — завести глобальный объект со встроенными (Realm, §9.3) и окружение скриптов;
 --     script_run(engine, code) -> datum.Value: исполнить в нём программу и все работы, итог —
 --     значение последней инструкции-выражения скрипта; engine — machine.runner.Runner
--- Внутри: script_done(engine) — команды скрипта до конца; jobs_done(engine) — работы до пустой
+-- Внутри: jobs_done(engine) — работы до пустой
 --     очереди; job_begun(natives, room) — начать одну (NeedsCall — доделает машина)
 
 use core.group
@@ -22,6 +22,9 @@ EventLoop = Box {
 
         @names = engine.names
         names.shapes_taken(natives, global)
+        @lexicals = names.lexicals
+        names.script_scope = lexicals.block_scope(room, global)
+
         @symbols = natives.symbols
         names.unscopables = symbols.known_key(room, "unscopables")
 
@@ -43,35 +46,26 @@ EventLoop = Box {
     skill script_run(engine, code) {
         @kinds = engine.kinds
         @regs = engine.regs
-        engine.result = kinds.undefined_of()
-        regs.booted(code, engine.global, kinds.handle_of(engine.global))
+        @names = engine.names
+        @evals = engine.evals
 
-        script_done(engine)
-        @answer = kinds.copied(engine.result)
+        engine.result = kinds.undefined_of()
+
+        @depth = regs.depth()
+        regs.trap_set(regs.pc)
+        regs.framed(no, -1)
+        regs.went_to(evals.script_loaded(regs, code), names.script_scope, kinds.handle_of(engine.global))
+
+        engine.sheltered(depth) rescue |err| {
+            regs.unwound(kinds.undefined_of())
+            regs.unstacked()
+            out err
+        }
+        regs.trap_dropped()
+
+        @answer = kinds.copied(regs.unstacked())
         jobs_done(engine)
         out answer
-    }
-
-    skill script_done(engine) {
-        @regs = engine.regs
-        @natives = engine.natives_ops
-        @failures = natives.failures
-        always {
-            @code_now = regs.current_code()
-            @step = regs.step_taken(code_now)
-            @going = engine.advanced(code_now, step) rescue |err| {
-                (group.count(regs.handlers) == 0) {
-                    out err
-                }
-                regs.unwound(failures.caught_object(engine.room, err, engine.problem, engine.last_thrown))
-                yes
-            }
-            (going == no) {
-                leave
-            }
-        }
-
-        out none
     }
 
     skill job_begun(natives, room) {

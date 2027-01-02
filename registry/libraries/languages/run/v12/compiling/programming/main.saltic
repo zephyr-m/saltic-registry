@@ -12,21 +12,19 @@
 -- у стрелки — снаружи (contexts_set / contexts_back).
 -- У генератора и async-функции начало и конец тела — stating.enveloping; yield и await там — не имена
 -- (forms.reserved).
--- Programming { rules, weaving, bodies, strict_now, base, loose, scopes, shells, signs } —
---     stating.Stating, strand.Strands, тела функций программы; loose — 1, если объявляет eval
---     programmed(tree) -> bytecode.Code — вся программа (с bodies)
--- Внутри: prepared(code, items) — всплытие var, окружение let / const тела (blocks: до
+-- Programming { rules, weaving, bodies, strict_now, base, mode, scopes, shells, names, entry, signs, banned } —
+--     stating.Stating, strand.Strands, тела функций программы; mode — кто объявляет имена (claiming: OWN, LOOSE, SCRIPT)
+--     programmed(tree, offset) -> bytecode.Code — скрипт (с bodies; их номера — с offset)
+-- Внутри: text_compiled(tree) — общее у скрипта и eval; prepared(code, items, known) — имена (declaring), окружение let / const тела (blocks: до
 --     объявлений function — их замыкания видят let; var и let одного имени — BadSyntax),
 --     функции, инструкции;
 --     functions_in(code, items) — тела всех функций внутри; body_of(tree) ->
---     номер тела (имена var — blocks.hoisted); defaults_put(code, fallbacks) — пролог значений
---     параметров по умолчанию (аргумент undefined — вычислить) и параметров-образцов (ES2015
---     §14.1.19: аргумент — в скрытом «%paramN», имена образца — var тела); reason() -> причина;
---     eval_compiled(tree, offset, strict) -> тело eval (номера тел — с offset, base)
+--     номер тела (имена var — blocks.hoisted); known — имена параметров; непростые параметры — entering; reason() -> причина;
+--     eval_compiled(tree, offset, strict, outside) -> тело eval (номера тел — с offset, base; outside — код
+--         вызвавшего: можно ли super.x и new.target)
 --     module_compiled(tree, offset) -> тело модуля (tree — entries.ModuleTree), последним в bodies — его
 --         объявления: их исполняют при связывании (ECMA-262 §16.2.1.6.4); await в модуле — не имя (banned)
---     begun(offset, strict, words) — начать сборку; module_names_put(code, tree) — var, let, функции и
---         проверка, что каждый export объявлен
+--     begun(offset, strict, words) — начать сборку
 
 use core.group
 use core.str
@@ -35,7 +33,10 @@ use compiling.bytecode
 use compiling.stating
 use compiling.stating.enveloping
 use compiling.blocks
+use compiling.programming.declaring
+use compiling.programming.entering
 use compiling.programming.parameters
+use machine.scoping.claiming
 use matter.strand
 
 Programming = Box {
@@ -44,19 +45,26 @@ Programming = Box {
     bodies = [],
     strict_now = no,
     base = 0,
-    loose = 0,
+    mode = claiming.OWN,
     scopes = Blocks {},
     shells = Enveloping {},
+    names = Declaring {},
+    entry = Entering {},
     signs = Parameters {},
     banned = []
 
-    skill programmed(tree) {
-        @code = bytecode.Code {}
-        begun(0, no, [])
-        loose = 0
-        prepared(code, tree.items)
+    skill programmed(tree, offset) {
+        begun(offset, no, [])
+        mode = claiming.SCRIPT
+        out text_compiled(tree)
+    }
 
-        code.emitted(opcode.Op.HALT, 0, 0)
+    skill text_compiled(tree) {
+        @code = bytecode.Code {}
+        prepared(code, tree.items, [])
+        code.emitted(opcode.Op.RESULT_PUSH, 0, 0)
+        code.emitted(opcode.Op.RETURN, 0, 0)
+
         code.bodies = bodies
         bodies = []
         out code
@@ -85,7 +93,7 @@ Programming = Box {
             strict = yes
         }
         begun(offset, yes, ["await"])
-        loose = 0
+        mode = claiming.OWN
 
         @forms = rules.forms
         @results = rules.results
@@ -100,7 +108,7 @@ Programming = Box {
             }
             functions_in(place, [item])
         }
-        module_names_put(opening, tree)
+        names.module_names_put(forms, opening, tree)
         opening.emitted(opcode.Op.UNDEFINED, 0, 0)
         opening.emitted(opcode.Op.RETURN, 0, 0)
 
@@ -120,46 +128,24 @@ Programming = Box {
         out code
     }
 
-    skill module_names_put(code, tree) {
-        @forms = rules.forms
-        @names = scopes.hoisted(tree.items, [])
-        drum (names) {
-            code.emitted(opcode.Op.DECLARE, forms.name_in(code, group.get(names, beat)), 0)
-        }
-        @apart = scopes.module_opened(code, tree.items, tree.imported) rescue |err| {
-            out forms.syntax_fault(scopes.problem)
-        }
-
-        names = group.concat(names, apart)
-        drum (names) {
-            forms.strict_name(group.get(names, beat))
-            forms.name_in(code, group.get(names, beat))
-        }
-        drum (tree.exports) {
-            @shown = group.get(tree.exports, beat)
-            @lost = ((shown.request == "") ○ (group.contains(names, shown.local_name) == no))
-            (lost == yes) {
-                out forms.syntax_fault("export: {shown.local_name} в модуле не объявлено")
-            }
-        }
-        out none
-    }
-
-    skill eval_compiled(tree, offset, strict) {
-        @code = bytecode.Code {}
+    skill eval_compiled(tree, offset, strict, outside) {
         begun(offset, strict, [])
-        loose = 1
-        prepared(code, tree.items)
+        mode = claiming.LOOSE
+        @forms = rules.forms
+        @maker = forms.class_maker
 
-        code.emitted(opcode.Op.RESULT_PUSH, 0, 0)
-        code.emitted(opcode.Op.RETURN, 0, 0)
-        code.bodies = bodies
-        bodies = []
+        maker.super_props = outside.super_props
+        maker.targets = outside.targets
+        @code = text_compiled(tree) rescue |err| {
+            out err
+        }
+        maker.super_props = no
 
+        maker.targets = no
         out code
     }
 
-    skill prepared(code, items) {
+    skill prepared(code, items, known) {
         code.strict = (strict_now ○○ signs.directed(items))
         strict_now = code.strict
 
@@ -167,51 +153,25 @@ Programming = Box {
         forms.strict = code.strict
         functions_in(code, items)
 
-        @names = scopes.declared_here(items)
-        drum (names) {
-            @name = group.get(names, beat)
-            forms.strict_name(name)
-            code.emitted(opcode.Op.DECLARE, forms.name_in(code, name), loose)
-        }
-
-        @lexical = scopes.lexical_names(items) rescue |err| {
-            out forms.syntax_fault(scopes.problem)
-        }
-        @apart = scopes.clashed(lexical, names) rescue |err| {
-            out forms.syntax_fault(scopes.problem)
-        }
-        (code.strict == no) {
-            @annex = scopes.annexed(items, [], no, [])
-            drum (annex) {
-                @annex_name = group.get(annex, beat)
-                @lexical_taken = no
-                drum (lexical) {
-                    @pair = group.get(lexical, beat)
-                    (group.get(pair, 0) == annex_name) {
-                        lexical_taken = yes
-                    }
-                }
-
-                @free = ((group.contains(names, annex_name) == no) ○ (lexical_taken == no))
-                (free == yes) {
-                    @annex_text = weaving.woven(annex_name)
-                    @annex_slot = code.named(annex_text)
-                    code.emitted(opcode.Op.DECLARE, annex_slot, loose)
+        @lexical = names.names_declared(forms, code, items, mode, known)
+        pick {
+            (mode == claiming.SCRIPT) {
+                scopes.scope_filled(code, items, lexical, [])
+            }
+            {
+                @scoped = scopes.block_opened(code, items, no) rescue |err| {
+                    out forms.syntax_fault(scopes.problem)
                 }
             }
         }
 
-        @scoped = scopes.block_opened(code, items, no) rescue |err| {
-            out forms.syntax_fault(scopes.problem)
-        }
         @binds = forms.binds
         drum (items) {
             @item = group.get(items, beat)
             (item.kind == "function") {
-                binds.function_declared(forms, code, item, loose)
+                binds.function_declared(forms, code, item, mode)
             }
         }
-
         drum (items) {
             @item = group.get(items, beat)
             ((item.kind == "function") == no) {
@@ -264,25 +224,31 @@ Programming = Box {
 
         body.derived = (group.count(tree.items) > 2)
         body.shown_name = tree.spoken_name()
-        @fallbacks = signs.pattern_params(body, group.get(tree.items, 0))
-        @saved_loops = rules.loops
+        @params = group.get(tree.items, 0)
+        signs.pattern_params(body, params)
 
+        @saved_loops = rules.loops
         @saved_strict = strict_now
 
         @results = rules.results
-        @outside = [loose, results.valued]
-        loose = 0
+        @outer_mode = mode
+        @valued = results.valued
+        mode = claiming.OWN
+
         results.valued = no
 
         rules.loops = []
 
         @block = group.get(tree.items, 1)
-        @outer = contexts_set(tree, body.derived)
+        @outer = contexts_set(tree, body)
         shells.opening_put(body)
-        defaults_put(body, fallbacks)
+        (body.simple == no) {
+            functions_in(body, params.items)
+            entry.params_entered(rules.forms, body, params, block.items)
+        }
 
         shells.start_put(body)
-        prepared(body, block.items)
+        prepared(body, block.items, signs.declared_in(params))
 
         body.emitted(opcode.Op.UNDEFINED, 0, 0)
         rules.conclusion_put(body)
@@ -290,8 +256,8 @@ Programming = Box {
         rules.exits_put(body)
 
         rules.loops = saved_loops
-        loose = group.get(outside, 0)
-        results.valued = group.get(outside, 1)
+        mode = outer_mode
+        results.valued = valued
         @forms = rules.forms
 
         signs.checked(forms, body, tree)
@@ -304,8 +270,7 @@ Programming = Box {
         out base + group.count(bodies) - 1
     }
 
-
-    skill contexts_set(tree, derived) {
+    skill contexts_set(tree, body) {
         @forms = rules.forms
         @maker = forms.class_maker
         @outer = [maker.super_calls, maker.super_props, maker.targets, forms.reserved]
@@ -319,10 +284,12 @@ Programming = Box {
         }
 
         ((tree.kind == "arrow") == no) {
-            maker.super_calls = derived
+            maker.super_calls = body.derived
             maker.super_props = ((tree.kind == "method") ○○ (tree.kind == "constructor"))
             maker.targets = yes
         }
+        body.super_props = maker.super_props
+        body.targets = maker.targets
         out outer
     }
 
@@ -334,43 +301,6 @@ Programming = Box {
         maker.super_props = group.get(outer, 1)
         maker.targets = group.get(outer, 2)
         forms.reserved = group.get(outer, 3)
-
-        out none
-    }
-
-    skill defaults_put(code, fallbacks) {
-        functions_in(code, fallbacks)
-        @forms = rules.forms
-        @binds = forms.binds
-        drum (fallbacks) {
-            @param = group.get(fallbacks, beat)
-            @patterned = (param.kind == "destructure")
-            @fallback_at = 0
-            (patterned == yes) {
-                fallback_at = 1
-            }
-
-            @slot = code.named(weaving.woven(param.text))
-            (group.count(param.items) > fallback_at) {
-                code.emitted(opcode.Op.LOAD, slot, 0)
-                code.emitted(opcode.Op.UNDEFINED, 0, 0)
-                code.emitted(opcode.Op.STRICT_EQUAL, 0, 0)
-                @skip = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
-
-                forms.compiled(code, group.get(param.items, fallback_at))
-                code.emitted(opcode.Op.STORE, slot, 0)
-                code.emitted(opcode.Op.POP, 0, 0)
-                code.patched(skip, code.here())
-            }
-            (patterned == yes) {
-                @names = param.bound_names()
-                drum (names) {
-                    code.emitted(opcode.Op.DECLARE, code.named(weaving.woven(group.get(names, beat))), 0)
-                }
-                code.emitted(opcode.Op.LOAD, slot, 0)
-                binds.bound(forms, code, group.get(param.items, 0), "var")
-            }
-        }
 
         out none
     }
