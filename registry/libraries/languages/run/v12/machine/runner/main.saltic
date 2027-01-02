@@ -8,10 +8,10 @@
 -- name и message, без — ошибки Saltic; непойманный throw — Thrown (в problem).
 --
 -- Runner { room, regs, kinds, ops, weaving, js, global, result, problem,
---     calls, names, natives_ops, object_shape, last_thrown, direct_eval,
+--     calls, names, natives_ops, object_shape, hidden, last_thrown, direct_eval,
 --     evals, quiet, makers, guards, calling_name } — комната, регистры, значения, команды, строки,
 --     числа, глобальное окружение, итог, что не так, вызовы, имена, родные функции,
---     Object.prototype, брошенное, «CALL — прямой eval», компиляция eval, тихие команды
+--     Object.prototype, скрытый объект движка (log.intrinsics), брошенное, «CALL — прямой eval», компиляция eval, тихие команды
 --     (stepping), классы (classing), команды с отказом, генераторы и async-функции (guarding,
 --     suspending), что вызывает CALL (из второго операнда — для причины)
 --     advanced(code, step) -> yes / no (HALT); thrown(v) — к ближайшей ловушке;
@@ -53,9 +53,8 @@ use machine.registers
 use machine.stepping
 use machine.classing
 use machine.runner.guarding
+use builtins.control.asking.hooks
 
-WORDING = ["string", "key"]
-SETTLING = ["number", "primitive", "string", "key"]
 
 Runner = Box {
     room = Heap {},
@@ -71,6 +70,7 @@ Runner = Box {
     names = Scoping {},
     natives_ops = Builtins {},
     object_shape = -1,
+    hidden = -1,
     last_thrown = datum.Value {},
     direct_eval = no,
     evals = Evaluating {},
@@ -140,6 +140,19 @@ Runner = Box {
             out fault(error.TypeError, "строгий режим: Proxy отказал")
         }
         out answer
+    }
+
+    skill name_home(name) {
+        always {
+            @at = names.home(room, regs.scope, name) rescue |err| {
+                scoping.UNSETTLED
+            }
+            ((at == scoping.UNSETTLED) == no) {
+                out at
+            }
+            @within = invoked(room.own(hidden, weaving.woven(hooks.WITHIN)), kinds.undefined_of(), [kinds.handle_of(room.bound_of(names.asked)), kinds.key_value(name)], no)
+            names.judged(room, kinds.truthy(within))
+        }
     }
 
     skill name_set(at, name, v, strict) {
@@ -229,11 +242,8 @@ Runner = Box {
         @asked = asks.asked_value
         @args = asks.asked_args
 
-        (group.contains(SETTLING, asks.asked_kind) == yes) {
-            @hint = "number"
-            (group.contains(WORDING, asks.asked_kind) == yes) {
-                hint = "string"
-            }
+        @hint = ops.hint_for(asks.asked_kind)
+        (str.bytes(hint) > 0) {
             out ops.answer_made(asks.asked_kind, primitive(asked, hint))
         }
         (asks.asked_kind == "get") {
@@ -350,34 +360,7 @@ Runner = Box {
         ((v.kind == datum.Kind.OBJECT) == no) {
             out kinds.copied(v)
         }
-        @dated = (room.class_of(v.handle) == "Date")
-        @order = ops.primitive_order(hint, dated)
-
-        drum (order) {
-            @method_name = group.get(order, beat)
-            @method_key = kinds.words_of(weaving.woven(method_name))
-            @method = received(v, method_key, v)
-
-            @callable = ((method.kind == datum.Kind.OBJECT) ○ ((room.callable_of(method.handle) == -1) == no))
-            (callable == yes) {
-                @made = invoked(method, v, [], no)
-                ((made.kind == datum.Kind.OBJECT) == no) {
-                    out made
-                }
-            }
-        }
-        out fault(error.TypeError, "объект не превращается в простое значение")
-    }
-
-    skill thrown(v) {
-        problem = ""
-        (regs.unwound(v) == no) {
-            @failures = natives_ops.failures
-            problem = failures.uncaught_text(room, v)
-            last_thrown = kinds.copied(v)
-            out error.Thrown
-        }
-        out none
+        out invoked(room.own(hidden, weaving.woven(hooks.SIMPLE)), kinds.undefined_of(), [kinds.copied(v), kinds.words_of(weaving.woven(hint))], no)
     }
 
     skill advanced(code_now, step) {
@@ -385,11 +368,11 @@ Runner = Box {
         pick {
             (op == opcode.Op.LOAD) {
                 @name = code_now.name_at(step.a)
-                regs.stacked(named_value(names.home(room, regs.scope, name), name))
+                regs.stacked(named_value(name_home(name), name))
             }
             (op == opcode.Op.STORE) {
                 @name = code_now.name_at(step.a)
-                name_set(names.home(room, regs.scope, name), name, regs.peeked(0), code_now.strict)
+                name_set(name_home(name), name, regs.peeked(0), code_now.strict)
             }
             (op == opcode.Op.GET) {
                 @k = regs.unstacked()
@@ -452,7 +435,11 @@ Runner = Box {
     skill rare_step(code_now, step) {
         @shapes = [object_shape, natives_ops.function_shape, natives_ops.array_shape]
         @done = quiet.carried(regs, room, names, calls, code_now, step, shapes) rescue |err| {
-            out fault(err, names.problem)
+            ((err == error.NeedsCall) == no) {
+                out fault(err, names.problem)
+            }
+            names.settled = name_home(code_now.name_at(step.a))
+            quiet.carried(regs, room, names, calls, code_now, step, shapes)
         }
         (done == yes) {
             out none
@@ -481,7 +468,7 @@ Runner = Box {
             (op == opcode.Op.TYPEOF_NAME) {
                 @name = code_now.name_at(step.a)
                 @kind = "undefined"
-                @place = names.holder(room, regs.scope, name)
+                @place = name_home(name)
                 (place >= 0) {
                     kind = calls.kind_name(room, named_value(place, name))
                 }
@@ -521,11 +508,15 @@ Runner = Box {
         @op = step.op
         pick {
             (op == opcode.Op.THROW) {
-                thrown(kinds.copied(regs.unstacked()))
+                @asks = natives_ops.asks
+                asks.thrown = kinds.copied(regs.unstacked())
+
+                @failures = natives_ops.failures
+                out fault(error.Thrown, failures.uncaught_text(room, asks.thrown))
             }
             (op == opcode.Op.UPDATE_NAME) {
                 @name = code_now.name_at(step.a)
-                @place = names.home(room, regs.scope, name)
+                @place = name_home(name)
                 @pair = ops.updated(kinds.as_number(primitive(named_value(place, name), "number")), step.b)
                 name_set(place, name, group.get(pair, 1), code_now.strict)
 
@@ -546,9 +537,7 @@ Runner = Box {
                 @walks = names.walks
                 @subject = natives_ops.object_boxed(room, regs.unstacked())
                 @listing = walks.listed(room, subject, natives_ops.array_shape) rescue |err| {
-                    @played = natives_ops.played
-                    @reflects = played.reflects
-                    invoked(reflects.door_named(room, reflection.LISTED), subject, [subject], no)
+                    invoked(room.own(hidden, weaving.woven(reflection.LISTED)), kinds.undefined_of(), [subject], no)
                 }
                 regs.stacked(listing)
             }
@@ -595,6 +584,10 @@ Runner = Box {
         }
 
         @a = kinds.copied(regs.unstacked())
+        (op == opcode.Op.INSTANCEOF) {
+            regs.stacked(invoked(room.own(hidden, weaving.woven(hooks.INSTANCE)), kinds.undefined_of(), [a, b], no))
+            out none
+        }
         @hint = ops.sides_converted(op, a, b)
         (ops.left_converted == yes) {
             a = primitive(a, hint)

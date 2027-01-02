@@ -21,7 +21,8 @@
 --     function_kept(room, scope, name, v, loose) — объявление function
 --     forgotten(room, scope, name) -> вышло ли delete имени
 --     implicit_this(room, scope, name) -> объект with или undefined;
---     with_scope(room, scope, target) -> окружение
+--     judged(room, within) — ответ на вопрос про имя у объекта with (holder дал NeedsCall: имя может решить JS —
+--         Proxy или @@unscopables; asked — окружение): следующий поиск этого имени продолжится с ответа
 -- Внутри: name_refused(kind, name, reason) -> ошибка с причиной «имя: …»
 -- LOOSE — начало служебного имени пометки «объявлено в eval»
 
@@ -34,6 +35,7 @@ use machine.scoping.walking
 
 ENGINE_MARK = 37
 LOOSE = "%loose "
+UNSETTLED = -2
 
 Scoping = Box {
     kinds = datum.Values {},
@@ -41,6 +43,10 @@ Scoping = Box {
     problem = "",
     pending = -1,
     from_with = no,
+    unscopables = Strand {},
+    asked = -1,
+    settled = UNSETTLED,
+    resumed = UNSETTLED,
     global = -1,
     lexicals = lexical.Lexicals {},
     members = Membering {},
@@ -81,18 +87,40 @@ Scoping = Box {
     }
 
     skill holder(room, scope, name) {
+        ((settled == UNSETTLED) == no) {
+            @place = settled
+            settled = UNSETTLED
+            out place
+        }
         @at = scope
+        ((resumed == UNSETTLED) == no) {
+            at = resumed
+            resumed = UNSETTLED
+        }
         from_with = no
+
         drum (group.count(room.rooms) + 1) {
             (at < 0) {
                 leave
             }
 
             @target = room.bound_of(at)
-            ((target >= 0) ○ (room.holder_of(target, name) >= 0)) {
+            @place = -1
+            (target >= 0) {
+                place = room.holder_of(target, name)
+            }
+            (place >= 0) {
+                @wards = members.wards
+                @asking = ((wards.warded(room, place) == yes) ○○ (room.holder_of(target, unscopables) >= 0))
+                (asking == yes) {
+                    asked = at
+                    out error.NeedsCall
+                }
                 from_with = yes
+
                 out target
             }
+
             ((target < 0) ○ (room.has_own(at, name) == yes)) {
                 out at
             }
@@ -102,6 +130,7 @@ Scoping = Box {
 
             at = room.prototype_of(at)
         }
+
         out -1
     }
 
@@ -229,13 +258,14 @@ Scoping = Box {
         out room.erased(found, name)
     }
 
-    skill with_scope(room, scope, target) {
-        ((target.kind == datum.Kind.OBJECT) == no) {
-            problem = "with: undefined и null — не объекты"
-            out error.TypeError
+    skill judged(room, within) {
+        (within == yes) {
+            settled = room.bound_of(asked)
+            from_with = yes
         }
-        @made = room.created(scope)
-        room.bound_made(made, target.handle)
-        out made
+        (within == no) {
+            resumed = room.prototype_of(asked)
+        }
+        out none
     }
 }
