@@ -26,6 +26,7 @@
 --     прозрачность (0 — непрозрачная, 255 — пустая), цвет уже умножен: итог — цвет + под
 --     ним × прозрачность / 255 (кэш растра Attacus); no — точки как есть
 -- Всякое «/ 255» смешивания — к ближайшему, как UNORM8 видеокарты: ребёнок graphics/rounding
+-- Обрезка куска и смешивание точки у canvas_copy — ребёнок graphics/copying
 -- canvas_stretch(from, to, part, place) — part [x, y, ширина, высота] холста from растянут или
 --     сжат в place [x, y, ширина, высота] холста to (ближайшая точка, 07.12.2026: масштаб Mind
 --     без пересборки); обрезка по краям обоих холстов, вне from — точки to не трогаются
@@ -37,6 +38,7 @@ use core.group
 use core.usize
 use core.address
 use core.u32
+use registry.libraries.graphics.draw.graphics.copying
 use registry.libraries.graphics.draw.graphics.edges
 use registry.libraries.graphics.draw.graphics.rounding
 
@@ -57,7 +59,8 @@ Screen = Box {
 
 Graphics = Box {
     edges_ops = Edges {},
-    rounding_ops = Rounding {}
+    rounding_ops = Rounding {},
+    copying_ops = Copying {}
 
     skill color(screen, red, green, blue) {
         (screen.format == FORMAT_RGB) {
@@ -106,12 +109,7 @@ Graphics = Box {
             drum (width) {
                 @at = usize.from(row + beat * PIXEL_BYTES)
                 @under = num.from(mem.load32(base, at))
-
-                @b = rounding_ops.divided(blue + under % 256 * back, 255)
-                @g = rounding_ops.divided(green + under / 256 % 256 * back, 255)
-                @r = rounding_ops.divided(red + under / 65536 % 256 * back, 255)
-
-                mem.store32(base, at, u32.from(r * 65536 + g * 256 + b))
+                mem.store32(base, at, u32.from(rounding_ops.canvas_mixed(under, back, blue, green, red)))
             }
         }
         out none
@@ -255,12 +253,7 @@ Graphics = Box {
             ((inside == yes) ○ (solid == no)) {
                 @at = usize.from((y * screen.stride + x) * PIXEL_BYTES)
                 @under = num.from(mem.load32(base, at))
-
-                @b = rounding_ops.divided(blue + under % 256 * back, 255)
-                @g = rounding_ops.divided(green + under / 256 % 256 * back, 255)
-                @r = rounding_ops.divided(red + under / 65536 % 256 * back, 255)
-
-                mem.store32(base, at, u32.from(r * 65536 + g * 256 + b))
+                mem.store32(base, at, u32.from(rounding_ops.canvas_mixed(under, back, blue, green, red)))
             }
 
             @twice = drift * 2
@@ -320,82 +313,30 @@ Graphics = Box {
     }
 
     skill canvas_copy(from, to, part, at, blended) {
-        @sx = group.get(part, 0)
-        @sy = group.get(part, 1)
-        @width = group.get(part, 2)
-        @height = group.get(part, 3)
-
-        @dx = group.get(at, 0)
-        @dy = group.get(at, 1)
-
-        (sx < 0) {
-            dx = dx - sx
-            width = width + sx
-            sx = 0
-        }
-        (sy < 0) {
-            dy = dy - sy
-            height = height + sy
-            sy = 0
-        }
-
-        (dx < 0) {
-            sx = sx - dx
-            width = width + dx
-            dx = 0
-        }
-        (dy < 0) {
-            sy = sy - dy
-            height = height + dy
-            dy = 0
-        }
-
-        (sx + width > from.width) {
-            width = from.width - sx
-        }
-        (sy + height > from.height) {
-            height = from.height - sy
-        }
-
-        (dx + width > to.width) {
-            width = to.width - dx
-        }
-        (dy + height > to.height) {
-            height = to.height - dy
-        }
-
-        ((width <= 0) ○○ (height <= 0)) {
+        @spot = copying_ops.part_within(from, to, part, at)
+        (group.count(spot) == 0) {
             out none
         }
 
+        @sx = group.get(spot, 0)
+        @sy = group.get(spot, 1)
+        @dx = group.get(spot, 2)
+        @dy = group.get(spot, 3)
+
+        @width = group.get(spot, 4)
         @source = address.from(from.memory)
         @target = address.from(to.memory)
-        drum (height) {
+        drum (group.get(spot, 5)) {
             @read = ((sy + beat) * from.stride + sx) * PIXEL_BYTES
             @write = ((dy + beat) * to.stride + dx) * PIXEL_BYTES
             drum (width) {
-                @here = usize.from(read + beat * PIXEL_BYTES)
-                @there = usize.from(write + beat * PIXEL_BYTES)
+                @shift = beat * PIXEL_BYTES
                 pick {
                     (blended == no) {
-                        mem.store32(target, there, mem.load32(source, here))
+                        mem.store32(target, usize.from(write + shift), mem.load32(source, usize.from(read + shift)))
                     }
                     {
-                        @clear = num.from(mem.load8(source, usize.from(read + beat * PIXEL_BYTES + 3)))
-                        pick {
-                            (clear == 0) {
-                                mem.store32(target, there, mem.load32(source, here))
-                            }
-                            (clear < 255) {
-                                @under = num.from(mem.load32(target, there))
-
-                                @b = num.from(mem.load8(source, here)) + rounding_ops.divided(under % 256 * clear, 255)
-                                @g = num.from(mem.load8(source, usize.from(read + beat * PIXEL_BYTES + 1))) + rounding_ops.divided(under / 256 % 256 * clear, 255)
-                                @r = num.from(mem.load8(source, usize.from(read + beat * PIXEL_BYTES + 2))) + rounding_ops.divided(under / 65536 % 256 * clear, 255)
-
-                                mem.store32(target, there, u32.from(r * 65536 + g * 256 + b))
-                            }
-                        }
+                        copying_ops.layer_over(source, read + shift, target, write + shift)
                     }
                 }
             }
