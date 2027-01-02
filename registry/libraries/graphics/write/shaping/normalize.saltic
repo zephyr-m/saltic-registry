@@ -4,48 +4,42 @@
 --    раскладывается каноническим разложением рекурсивно, если в шрифте есть части. Нет
 --    ни буквы, ни частей: пробел Zs — пробелом шрифта с типом ширины (space_type), U+2011
 --    — буквой U+2010. Кластер с селектором варианта не раскладывается;
--- 2) перестановка меток по изменённому классу сочетания (_hb_modified_combining_class:
---    еврейские и арабские классы переставлены), устойчиво, отрезки до 32 меток;
---    у иврита — ещё reorder_marks_hebrew, у арабского — reorder_marks_arabic (метки-
---    модификаторы MODIFIERS классов 220 и 230 — вперёд, класс 25 и 26);
+-- 2) перестановка меток по изменённому классу сочетания, устойчиво; у иврита и арабского —
+--    свои правила (ordering);
 -- 3) сборка: метка собирается с основой, если между ними нет метки с классом не меньше и
 --    в шрифте есть готовая буква; у иврита без GPOS mark — ещё формы из FB1D…FB4E
 --    (compose_hebrew); у indic и use метка с меткой не собирается (разбитые матры), у
 --    indic ещё U+09AF U+09BC → U+09DF (compose_indic, compose_use). Кластеры — в меньший.
 --
--- Normalize { letters, face } — хозяин:
+-- Normalize { letters, face, marking } — хозяин:
 --     normalized(items, font, shaper, gpos_mark) -> буфер после трёх кругов (shaping.shaper_of)
 --     decomposed(items, font, shaper) -> круг 1; reordered(items, shaper) -> круг 2;
 --     recomposed(items, font, shaper, gpos_mark) -> круг 3
---     sorted_marks(marks, shaper) -> метки по классу (устойчиво; иврит, арабский — свои)
 --     unfolded(font, code, shortest, shaper) -> [[код, буква]] или [] (у indic KEPT не
 --     раскладываются); decided(font, item, shortest, shaper) -> буквы на место item
 --     fresh(item, code, glyph) -> glyphrun.Item в кластере item со свойствами code
---     class_of_mark(item) -> изменённый класс сочетания (0 — не метка)
 --     joined_pair(a, b, shaper, gpos_mark) -> сборка или 0; space_type(code) -> тип пробела
 --     widened(items, font) — ширины запасных пробелов после ширин букв: от кегля (em),
 --     цифры, точки или половина пробела (_hb_ot_shape_fallback_spaces)
--- KEPT — 0931, 09DC, 09DD, 0B94; REMAP — [класс, изменённый]; MODIFIERS — арабские
---     метки-модификаторы; HEBREW — [b, a, сборка] форм иврита; SPACES — [код, тип]:
+-- KEPT — 0931, 09DC, 09DD, 0B94;
+--     HEBREW — [b, a, сборка] форм иврита; SPACES — [код, тип]:
 --     1…16 — em / тип, QUARTER — 4/18 em, PLAIN — как есть, FIGURE — цифра,
---     PUNCTUATION — точка, NARROW — половина; MARKS — 32 (HB_OT_SHAPE_MAX_COMBINING_MARKS)
+--     PUNCTUATION — точка, NARROW — половина
 
 use core.num
 use core.group
 use glyphrun
 use charinfo
+use ordering
 use adapter.fonts
 
-MARKS = 32
 KEPT = [2353, 2524, 2525, 2964]
 QUARTER = 17
 PLAIN = 18
 FIGURE = 19
 PUNCTUATION = 20
 NARROW = 21
-REMAP = [[10, 22], [11, 15], [12, 16], [13, 17], [14, 23], [15, 18], [16, 19], [17, 20], [18, 21], [19, 14], [20, 24], [21, 12], [22, 25], [23, 13], [24, 10], [25, 11], [27, 28], [28, 29], [29, 30], [30, 31], [31, 32], [32, 33], [33, 27], [84, 4], [91, 5], [103, 3], [130, 132], [132, 131]]
 SPACES = [[32, 18], [160, 18], [8192, 2], [8193, 1], [8194, 2], [8195, 1], [8196, 3], [8197, 4], [8198, 6], [8199, 19], [8200, 20], [8201, 5], [8202, 16], [8239, 21], [8287, 17], [12288, 1]]
-MODIFIERS = [1620, 1621, 1624, 1756, 1763, 1767, 1768, 2250, 2251, 2253, 2254, 2255, 2259, 2291, 69364, 69366, 69369]
 HEBREW = [
     [1460, 1497, 64285], [1463, 1522, 64287], [1463, 1488, 64302], [1464, 1488, 64303],
     [1465, 1493, 64331], [1468, 64298, 64300], [1468, 64299, 64301],
@@ -61,33 +55,8 @@ HEBREW = [
 
 Normalize = Box {
     letters = Charinfo {},
-    face = fonts.Typeface {}
-
-    skill class_of_mark(item) {
-        (letters.mark(item.category) == no) {
-            out 0
-        }
-        (item.combining >= 0) {
-            out item.combining
-        }
-
-        @code = item.code
-        ((code == 6752) ○○ (code == 4038)) {
-            out 254
-        }
-        (code == 3897) {
-            out 127
-        }
-
-        @raw = letters.combining(code)
-        drum (REMAP) {
-            @pair = group.get(REMAP, beat)
-            (group.get(pair, 0) == raw) {
-                out group.get(pair, 1)
-            }
-        }
-        out raw
-    }
+    face = fonts.Typeface {},
+    marking = Ordering {}
 
     skill space_type(code) {
         drum (SPACES) {
@@ -244,151 +213,21 @@ Normalize = Box {
         out made
     }
 
-    skill sorted_marks(marks, shaper) {
-        @run = []
-        drum (marks) {
-            @next = group.get(marks, beat)
-            @place = group.count(run)
-            (group.count(marks) <= MARKS) {
-                always {
-                    (place == 0) {
-                        leave
-                    }
-                    @before = group.get(run, place - 1)
-                    (class_of_mark(before) <= class_of_mark(next)) {
-                        leave
-                    }
-                    place = place - 1
-                }
-            }
-
-            @lowest = next.cluster
-            drum (group.count(run) - place) {
-                @moved = group.get(run, place + beat)
-                (moved.cluster < lowest) {
-                    lowest = moved.cluster
-                }
-            }
-            drum (group.count(run) - place) {
-                @moved = group.get(run, place + beat)
-                moved.cluster = lowest
-            }
-            next.cluster = lowest
-
-            @head = group.slice(run, 0, place)
-            @tail = group.slice(run, place, group.count(run))
-            run = group.concat(group.add(head, next), tail)
-        }
-        (shaper == "arabic") {
-            @start = 0
-            @at = 0
-            @count = group.count(run)
-            drum ([220, 230]) {
-                @wanted = group.get([220, 230], beat)
-                always {
-                    (at >= count) {
-                        leave
-                    }
-                    (class_of_mark(group.get(run, at)) >= wanted) {
-                        leave
-                    }
-                    at = at + 1
-                }
-
-                @last = at
-                always {
-                    (last >= count) {
-                        leave
-                    }
-
-                    @candidate = group.get(run, last)
-                    @modifier = (class_of_mark(candidate) == wanted) ○ group.contains(MODIFIERS, candidate.code)
-                    (modifier == no) {
-                        leave
-                    }
-                    last = last + 1
-                }
-                (last > at) {
-                    @opening = group.get(run, start)
-                    @lowest = opening.cluster
-                    drum (last - start) {
-                        @merged = group.get(run, start + beat)
-                        (merged.cluster < lowest) {
-                            lowest = merged.cluster
-                        }
-                    }
-                    drum (last - start) {
-                        @merged = group.get(run, start + beat)
-                        merged.cluster = lowest
-                    }
-
-                    @moved = group.slice(run, at, last)
-                    @kept = group.slice(run, start, at)
-                    @shifted = group.concat(group.concat(group.slice(run, 0, start), moved), kept)
-                    run = group.concat(shifted, group.slice(run, last, count))
-
-                    @renumbered = 25
-                    (wanted == 230) {
-                        renumbered = 26
-                    }
-
-                    drum (last - at) {
-                        @renamed = group.get(run, start + beat)
-                        renamed.combining = renumbered
-                    }
-                    start = start + last - at
-                    at = last
-                }
-            }
-        }
-
-        (shaper == "hebrew") {
-            @swapped = no
-            drum (group.count(run)) {
-                @at_mark = beat
-                @ready = (at_mark >= 2) ○ (swapped == no)
-                (ready == yes) {
-                    @first = class_of_mark(group.get(run, at_mark - 2))
-                    @second = class_of_mark(group.get(run, at_mark - 1))
-                    @third = class_of_mark(group.get(run, at_mark))
-
-                    @vowel = (first == 20) ○○ (first == 21)
-                    @point = (second == 22) ○○ (second == 23)
-                    @below = (third == 25) ○○ (third == 220)
-                    ((vowel ○ point ○ below) == yes) {
-                        @left = group.get(run, at_mark - 1)
-                        @right = group.get(run, at_mark)
-                        @least = left.cluster
-                        (right.cluster < least) {
-                            least = right.cluster
-                        }
-
-                        left.cluster = least
-                        right.cluster = least
-                        run = group.replaced(group.replaced(run, at_mark - 1, right), at_mark, left)
-                        swapped = yes
-                    }
-                }
-            }
-        }
-        out run
-    }
-
     skill reordered(items, shaper) {
         @made = []
         @marks = []
         drum (items) {
             @item = group.get(items, beat)
-            (class_of_mark(item) > 0) {
+            (marking.class_of_mark(item) > 0) {
                 marks = group.add(marks, item)
             }
-            (class_of_mark(item) == 0) {
-                made = group.concat(made, sorted_marks(marks, shaper))
+            (marking.class_of_mark(item) == 0) {
+                made = group.concat(made, marking.sorted_marks(marks, shaper))
                 marks = []
                 made = group.add(made, item)
             }
         }
-        out group.concat(made, sorted_marks(marks, shaper))
+        out group.concat(made, marking.sorted_marks(marks, shaper))
     }
 
     skill joined_pair(a, b, shaper, gpos_mark) {
@@ -432,7 +271,7 @@ Normalize = Box {
             @joined = no
             (letters.mark(item.category) == yes) {
                 @previous = group.get(made, group.count(made) - 1)
-                @open = (starter == group.count(made) - 1) ○○ (class_of_mark(previous) < class_of_mark(item))
+                @open = (starter == group.count(made) - 1) ○○ (marking.class_of_mark(previous) < marking.class_of_mark(item))
                 (open == yes) {
                     @base = group.get(made, starter)
                     @composed = joined_pair(base.code, item.code, shaper, gpos_mark)
@@ -461,7 +300,7 @@ Normalize = Box {
             }
             (joined == no) {
                 made = group.add(made, item)
-                (class_of_mark(item) == 0) {
+                (marking.class_of_mark(item) == 0) {
                     starter = group.count(made) - 1
                 }
             }
