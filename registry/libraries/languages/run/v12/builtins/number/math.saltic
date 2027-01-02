@@ -5,24 +5,23 @@
 -- ieee754 — точно округлённо, бит в бит на всех целях. Каждый аргумент — ToNumber
 -- слева направо; объект превращает машина — протокол «позови и верни»
 -- (просьба "number", кадр MathFrame ждёт ответа). pow — как ES, не как IEEE:
--- y = NaN — NaN, |x| = 1 и y = ±∞ — NaN. round — floor(x + 0.5) точно, без
--- двойного округления; от −0.5 до −0 — −0. random — 52 случайных бита ядра ОС.
+-- y = NaN — NaN, |x| = 1 и y = ±∞ — NaN. random — 52 случайных бита ядра ОС.
 -- ES2015 (§20.2.2): sign, trunc, cbrt, log2, log10, log1p, expm1, sinh, cosh,
--- tanh, asinh, acosh, atanh — точно округлённо (ieee754); fround — к float32 и
--- обратно; clz32, imul — по ToUint32; hypot — ±∞ сильнее NaN, больше двух
--- аргументов — попарно (округление на каждом шаге, как у V8 — не точно).
+-- tanh, asinh, acosh, atanh — точно округлённо (ieee754); clz32, imul — по ToUint32; hypot — ±∞
+-- сильнее NaN, больше двух аргументов — попарно (округление на каждом шаге, как у V8 — не точно).
 --
 -- MathFrame { name, given, at } — функция, аргументы, кого ждём
--- Maths { kinds, js, weaving, floats, frames, value_out } — значения, числа V12, ieee754
+-- Maths { kinds, js, weaving, floats, unary, frames, value_out } — значения, числа V12, ieee754
 --     через переходник adapter/ieee754 (хозяева пакета — у витрины: sums, wholes_made(),
 --     growth, powers, angles, curves, radicals, order, encoder)
 --     math_constants(room, holder) — константы Math
 --     math_called(name, args) -> итог или NeedsCall (объект — в value_out)
 --     math_resumed(got) -> дальше с числом got; frame_dropped()
 --     math_founded(room, global, shape, functions) -> объект Math (константы и функции)
--- Внутри: math_run(name, numbers) -> datum.Value; rounded_js(f) — round по ES;
---     extreme(numbers, most) — max / min; random_value(); bits_run(short, first,
---     second) — clz32, imul, sign; hypot_of(numbers); single_rounded(f) — fround
+-- Внутри: math_run(name, numbers) -> datum.Value (от одного числа — ребёнок
+--     unary); raised(first, second) — pow; extreme(numbers, most) — max / min;
+--     random_value(); bits_run(short, first, second) — clz32, imul, sign; hypot_of(numbers)
+-- EXACT — функции, что целое число считают без ieee754
 
 use core.str
 use core.group
@@ -30,6 +29,7 @@ use core.bytes
 use core.process
 use matter.datum
 use matter.numeric
+use builtins.number.unary
 use adapter.ieee754
 use matter.strand
 
@@ -38,6 +38,7 @@ WRAP = 4294967296
 HALF_WRAP = 2147483648
 SIXTEEN = 65536
 FUNCTIONS = ["abs", "acos", "asin", "atan", "atan2", "ceil", "cos", "exp", "floor", "log", "max", "min", "pow", "random", "round", "sin", "sqrt", "tan", "sign", "trunc", "cbrt", "log2", "log10", "log1p", "expm1", "hypot", "clz32", "imul", "fround", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh"]
+EXACT = ["abs", "floor", "ceil", "round", "trunc"]
 
 MathFrame = Box {
     name = "",
@@ -50,6 +51,7 @@ Maths = Box {
     js = numeric.Numbers {},
     weaving = strand.Strands {},
     floats = ieee754.Floats {},
+    unary = Unary {},
     frames = [],
     value_out = datum.Value {}
 
@@ -126,172 +128,67 @@ Maths = Box {
     }
 
     skill math_run(name, numbers) {
-        @ieee = floats.package
-        @encoder = ieee.encoder
-        @exact = ieee.sums
-
         @short = str.slice(name, 5, str.bytes(name))
-        (short == "max") {
-            out kinds.figure_of(extreme(numbers, yes))
-        }
-        (short == "min") {
-            out kinds.figure_of(extreme(numbers, no))
-        }
-        (short == "random") {
-            out kinds.figure_of(random_value())
-        }
-
         @first = js.nan()
         (group.count(numbers) > 0) {
             first = group.get(numbers, 0)
         }
+
         @second = js.nan()
         (group.count(numbers) > 1) {
             second = group.get(numbers, 1)
         }
 
-        (short == "pow") {
-            (js.is_nan(second) == yes) {
-                out kinds.figure_of(js.nan())
-            }
-            @y = js.wide_of(second)
-            @one = (js.same_value(js.small(1), first) ○○ js.same_value(js.small(-1), first))
-            ((one == yes) ○ (ieee.kind_of(y) == "infinite")) {
-                out kinds.figure_of(js.nan())
-            }
-
-            @powers = ieee.powers_made()
-            out kinds.figure_of(js.floating(powers.powered(js.wide_of(first), y)))
-        }
-        (short == "atan2") {
-            @angles = ieee.angles_made()
-            out kinds.figure_of(js.floating(angles.arctangent_of(js.wide_of(first), js.wide_of(second))))
-        }
-        (short == "hypot") {
-            out kinds.figure_of(hypot_of(numbers))
-        }
-        (((short == "clz32") ○○ (short == "imul")) ○○ (short == "sign")) {
-            out kinds.figure_of(bits_run(short, first, second))
-        }
-
-        (((short == "abs") ○ (first.exact == yes)) == yes) {
-            @size = first.whole
-            (size < 0) {
-                size = 0 - size
-            }
-            out kinds.figure_of(js.small(size))
-        }
-        @integral = (((short == "floor") ○○ (short == "ceil")) ○○ ((short == "round") ○○ (short == "trunc")))
-        (((integral == yes) ○ (first.exact == yes)) == yes) {
-            out kinds.figure_of(js.small(first.whole))
-        }
-
-        @f = js.wide_of(first)
         pick {
-            (short == "trunc") {
-                @wholes = ieee.wholes_made()
-                f = wholes.truncated(f)
+            (short == "max") {
+                out kinds.figure_of(extreme(numbers, yes))
             }
-            (short == "cbrt") {
-                @radicals = ieee.radicals_made()
-                f = radicals.cube_root(f)
+            (short == "min") {
+                out kinds.figure_of(extreme(numbers, no))
             }
-            (short == "log2") {
-                @growth = ieee.growth_made()
-                f = growth.binary_logarithm(f)
+            (short == "random") {
+                out kinds.figure_of(random_value())
             }
-            (short == "log10") {
-                @growth = ieee.growth_made()
-                f = growth.decimal_logarithm(f)
+            (short == "pow") {
+                out kinds.figure_of(raised(first, second))
             }
-            (short == "log1p") {
-                @growth = ieee.growth_made()
-                f = growth.logarithm_one_plus(f)
+
+            (short == "atan2") {
+                @ieee = floats.package
+                @angles = ieee.angles_made()
+                out kinds.figure_of(js.floating(angles.arctangent_of(js.wide_of(first), js.wide_of(second))))
             }
-            (short == "expm1") {
-                @growth = ieee.growth_made()
-                f = growth.exponential_minus_one(f)
+            (short == "hypot") {
+                out kinds.figure_of(hypot_of(numbers))
             }
-            (short == "fround") {
-                f = single_rounded(f)
+            (((short == "clz32") ○○ (short == "imul")) ○○ (short == "sign")) {
+                out kinds.figure_of(bits_run(short, first, second))
             }
-            (short == "sinh") {
-                @curves = ieee.curves_made()
-                f = curves.hyperbolic_sine(f)
-            }
-            (short == "cosh") {
-                @curves = ieee.curves_made()
-                f = curves.hyperbolic_cosine(f)
-            }
-            (short == "tanh") {
-                @curves = ieee.curves_made()
-                f = curves.hyperbolic_tangent(f)
-            }
-            (short == "asinh") {
-                @curves = ieee.curves_made()
-                f = curves.area_sine(f)
-            }
-            (short == "acosh") {
-                @curves = ieee.curves_made()
-                f = curves.area_cosine(f)
-            }
-            (short == "atanh") {
-                @curves = ieee.curves_made()
-                f = curves.area_tangent(f)
-            }
-            (short == "abs") {
-                (f.negative == yes) {
-                    f = encoder.sign_flipped(f)
+            (((first.exact == yes) ○ (group.contains(EXACT, short) == yes)) == yes) {
+                @whole = first.whole
+                (((short == "abs") ○ (whole < 0)) == yes) {
+                    whole = 0 - whole
                 }
-            }
-            (short == "floor") {
-                @wholes = ieee.wholes_made()
-                f = wholes.floored(f)
-            }
-            (short == "ceil") {
-                @wholes = ieee.wholes_made()
-                f = wholes.ceiled(f)
-            }
-            (short == "round") {
-                f = rounded_js(f)
-            }
-            (short == "sqrt") {
-                f = exact.square_root(f)
-            }
-            (short == "exp") {
-                @growth = ieee.growth_made()
-                f = growth.exponential(f)
-            }
-            (short == "log") {
-                @growth = ieee.growth_made()
-                f = growth.natural_logarithm(f)
-            }
-            (short == "sin") {
-                @angles = ieee.angles_made()
-                f = angles.sine(f)
-            }
-            (short == "cos") {
-                @angles = ieee.angles_made()
-                f = angles.cosine(f)
-            }
-            (short == "tan") {
-                @angles = ieee.angles_made()
-                f = angles.tangent(f)
-            }
-            (short == "asin") {
-                @angles = ieee.angles_made()
-                f = angles.arcsine(f)
-            }
-            (short == "acos") {
-                @angles = ieee.angles_made()
-                f = angles.arccosine(f)
-            }
-            (short == "atan") {
-                @angles = ieee.angles_made()
-                f = angles.arctangent(f)
+                out kinds.figure_of(js.small(whole))
             }
         }
-        out kinds.figure_of(js.floating(f))
+        out kinds.figure_of(js.floating(unary.unary_value(floats.package, short, js.wide_of(first))))
+    }
+
+    skill raised(first, second) {
+        (js.is_nan(second) == yes) {
+            out js.nan()
+        }
+
+        @ieee = floats.package
+        @y = js.wide_of(second)
+        @one = (js.same_value(js.small(1), first) ○○ js.same_value(js.small(-1), first))
+        ((one == yes) ○ (ieee.kind_of(y) == "infinite")) {
+            out js.nan()
+        }
+
+        @powers = ieee.powers_made()
+        out js.floating(powers.powered(js.wide_of(first), y))
     }
 
     skill bits_run(short, first, second) {
@@ -351,49 +248,6 @@ Maths = Box {
             made = radicals.hypotenuse(made, js.wide_of(group.get(numbers, beat)))
         }
         out js.floating(made)
-    }
-
-    skill single_rounded(f) {
-        @ieee = floats.package
-        @encoder = ieee.encoder
-        ((ieee.kind_of(f) == "finite") == no) {
-            out f
-        }
-
-        @narrow = encoder.floated(ieee.single(), f.negative, f.significand, f.exponent)
-        (ieee.kind_of(narrow) == "finite") {
-            out encoder.floated(f.layout, narrow.negative, narrow.significand, narrow.exponent)
-        }
-        (ieee.kind_of(narrow) == "infinite") {
-            out encoder.endless(f.layout, f.negative)
-        }
-        out encoder.zero_of(f.layout, f.negative)
-    }
-
-    skill rounded_js(f) {
-        @ieee = floats.package
-        @exact = ieee.sums
-        @wholes = ieee.wholes_made()
-
-        @order = ieee.order
-        @encoder = ieee.encoder
-        ((ieee.kind_of(f) == "finite") == no) {
-            out f
-        }
-
-        @low = wholes.floored(f)
-        @rest = exact.difference(f, low)
-        @half = encoder.unhexed(f.layout, "3FE0000000000000")
-
-        @result = low
-        (order.less(rest, half) == no) {
-            result = exact.sum(low, exact.integer(f.layout, 1))
-        }
-        (((ieee.kind_of(result) == "zero") ○ (f.negative == yes)) == yes) {
-            @zero = exact.integer(f.layout, 0)
-            out encoder.sign_flipped(zero)
-        }
-        out result
     }
 
     skill extreme(numbers, most) {

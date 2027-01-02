@@ -1,0 +1,232 @@
+-- altering — методы Array.prototype, которые меняют сам массив (ES5.1 §15.4.4 и ES2015 §22.1.3;
+-- у fill и copyWithin аргументы — числа без valueOf, как у slice): push, pop, shift, unshift,
+-- splice, reverse, fill, copyWithin. Дыры (нет индекса) сохраняются: перенос дыры стирает цель.
+-- Берёт array.
+--
+-- Altering { kinds, js, like }
+--     altered(room, short, h, args, receiver, shape) -> итог метода short (имя без
+--         «Array.prototype.») над объектом h; shape — Array.prototype для splice
+-- Внутри: tail_added, tail_taken — push, pop; head_taken, head_added — shift, unshift;
+--     spliced_out — splice: cut_size(args, left) -> сколько вырезать, gap_fitted — сдвинуть
+--     хвост под число вставленных; turned — reverse; array_filled; copied_within;
+--     moved(room, h, from, to) — перенести элемент или дырку
+-- CHANGING — имена методов отсюда
+
+use core.group
+use matter.datum
+use matter.numeric
+use builtins.array.arraylike
+
+CHANGING = ["push", "pop", "shift", "unshift", "splice", "reverse", "fill", "copyWithin"]
+
+Altering = Box {
+    kinds = datum.Values {},
+    js = numeric.Numbers {},
+    like = ArrayLike {}
+
+    skill altered(room, short, h, args, receiver, shape) {
+        @size = like.size_of(room, h)
+        pick {
+            (short == "push") {
+                out tail_added(room, h, size, args)
+            }
+            (short == "pop") {
+                out tail_taken(room, h, size)
+            }
+            (short == "shift") {
+                out head_taken(room, h, size)
+            }
+            (short == "unshift") {
+                out head_added(room, h, size, args)
+            }
+
+            (short == "splice") {
+                out spliced_out(room, h, size, args, shape)
+            }
+            (short == "reverse") {
+                turned(room, h, size)
+            }
+            (short == "fill") {
+                array_filled(room, h, size, args)
+            }
+            {
+                copied_within(room, h, size, args)
+            }
+        }
+        out kinds.copied(receiver)
+    }
+
+    skill tail_added(room, h, size, args) {
+        drum (args) {
+            room.put(h, like.slot_key(size + beat), group.get(args, beat))
+        }
+        like.span_put(room, h, size + group.count(args))
+        out kinds.figure_of(js.small(size + group.count(args)))
+    }
+
+    skill tail_taken(room, h, size) {
+        (size == 0) {
+            like.span_put(room, h, 0)
+            out kinds.undefined_of()
+        }
+
+        @last = kinds.copied(like.item_at(room, h, size - 1))
+        room.erased(h, like.slot_key(size - 1))
+        like.span_put(room, h, size - 1)
+        out last
+    }
+
+    skill head_taken(room, h, size) {
+        (size == 0) {
+            like.span_put(room, h, 0)
+            out kinds.undefined_of()
+        }
+        @first = kinds.copied(like.item_at(room, h, 0))
+        drum (size - 1) {
+            moved(room, h, beat + 1, beat)
+        }
+
+        room.erased(h, like.slot_key(size - 1))
+        like.span_put(room, h, size - 1)
+        out first
+    }
+
+    skill head_added(room, h, size, args) {
+        @count = group.count(args)
+        drum (size) {
+            moved(room, h, size - 1 - beat, size - 1 - beat + count)
+        }
+        drum (args) {
+            room.put(h, like.slot_key(beat), group.get(args, beat))
+        }
+
+        like.span_put(room, h, size + count)
+        out kinds.figure_of(js.small(size + count))
+    }
+
+    skill spliced_out(room, h, size, args, shape) {
+        @start = like.clamped(kinds.argument_at(args, 0), size, 0)
+        @wanted = cut_size(args, size - start)
+        @removed = like.array_made(room, shape)
+        like.run_copied(room, h, start, wanted, removed, 0)
+
+        like.span_put(room, removed, wanted)
+        @count = group.count(args) - 2
+        (count < 0) {
+            count = 0
+        }
+
+        gap_fitted(room, h, size, start, wanted, count)
+        drum (count) {
+            room.put(h, like.slot_key(start + beat), group.get(args, beat + 2))
+        }
+        like.span_put(room, h, size - wanted + count)
+        out kinds.handle_of(removed)
+    }
+
+    skill cut_size(args, left) {
+        (group.count(args) == 1) {
+            out left
+        }
+        @wanted = 0
+        (group.count(args) > 1) {
+            wanted = js.integral(kinds.as_number(group.get(args, 1)))
+        }
+
+        (wanted < 0) {
+            wanted = 0
+        }
+        (wanted > left) {
+            wanted = left
+        }
+        out wanted
+    }
+
+    skill gap_fitted(room, h, size, start, wanted, count) {
+        @rest = size - start - wanted
+        (count < wanted) {
+            drum (rest) {
+                moved(room, h, start + wanted + beat, start + count + beat)
+            }
+            drum (wanted - count) {
+                room.erased(h, like.slot_key(size - 1 - beat))
+            }
+        }
+        (count > wanted) {
+            drum (rest) {
+                @k = size - 1 - beat
+                moved(room, h, k, k - wanted + count)
+            }
+        }
+        out none
+    }
+
+    skill turned(room, h, size) {
+        drum (size / 2) {
+            @low = beat
+            @high = size - 1 - beat
+            @low_here = like.has_at(room, h, low)
+            @low_value = kinds.copied(like.item_at(room, h, low))
+
+            moved(room, h, high, low)
+            (low_here == yes) {
+                room.put(h, like.slot_key(high), low_value)
+            }
+            (low_here == no) {
+                room.erased(h, like.slot_key(high))
+            }
+        }
+        out none
+    }
+
+    skill array_filled(room, h, size, args) {
+        @value = kinds.argument_at(args, 0)
+        @from = like.clamped(kinds.argument_at(args, 1), size, 0)
+        @to = like.clamped(kinds.argument_at(args, 2), size, size)
+        @count = to - from
+
+        (count < 0) {
+            count = 0
+        }
+        drum (count) {
+            room.put(h, like.slot_key(from + beat), value)
+        }
+        out none
+    }
+
+    skill copied_within(room, h, size, args) {
+        @to = like.clamped(kinds.argument_at(args, 0), size, 0)
+        @from = like.clamped(kinds.argument_at(args, 1), size, 0)
+        @last = like.clamped(kinds.argument_at(args, 2), size, size)
+        @count = last - from
+
+        (size - to < count) {
+            count = size - to
+        }
+        (count < 0) {
+            count = 0
+        }
+
+        @step = 1
+        @overlapping = ((from < to) ○ (to < from + count))
+        (overlapping == yes) {
+            step = -1
+            from = from + count - 1
+            to = to + count - 1
+        }
+
+        drum (count) {
+            moved(room, h, from + beat * step, to + beat * step)
+        }
+        out none
+    }
+
+    skill moved(room, h, from, to) {
+        (like.has_at(room, h, from) == yes) {
+            room.put(h, like.slot_key(to), like.item_at(room, h, from))
+            out none
+        }
+        room.erased(h, like.slot_key(to))
+        out none
+    }
+}

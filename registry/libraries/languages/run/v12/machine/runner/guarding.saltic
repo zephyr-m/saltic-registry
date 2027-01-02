@@ -1,0 +1,65 @@
+-- guarding — команды машины V12, которые могут отказать, но JS не зовут (ребёнок runner):
+-- REQUIRE_OBJECT (итераторы: ждали объект; a 1 — образец объекта: лишь бы не undefined и не
+-- null), FREEZE (заморозить объект шаблона), REGEXP (литерал регулярки), WITH_ENTER (окружение
+-- with). Регистры, комнату и соседей получает параметрами; причина отказа — в problem.
+--
+-- Guarding { kinds, problem }
+--     guarded(regs, room, names, natives, step) -> yes, если команда — отсюда и сделана;
+--         TypeError, SyntaxError
+-- Внутри: declined(kind, reason) -> ошибка с причиной
+
+use compiling.opcode
+use matter.datum
+
+Guarding = Box {
+    kinds = datum.Values {},
+    problem = ""
+
+    skill guarded(regs, room, names, natives, step) {
+        @op = step.op
+        pick {
+            (op == opcode.Op.REQUIRE_OBJECT) {
+                @checked = regs.peeked(0)
+                @empty = ((checked.kind == datum.Kind.UNDEFINED) ○○ (checked.kind == datum.Kind.NULL))
+                @fit = ((checked.kind == datum.Kind.OBJECT) ○○ ((step.a == 1) ○ (empty == no)))
+                (fit == no) {
+                    out declined(error.TypeError, "ждали объект (у образца объекта — не null и не undefined)")
+                }
+            }
+            (op == opcode.Op.FREEZE) {
+                @objects = natives.objects
+                @guard = objects.guard
+                @frozen = guard.integrity_called(room, "Object.freeze", [regs.unstacked()]) rescue |err| {
+                    out declined(err, guard.problem)
+                }
+                regs.stacked(frozen)
+            }
+
+            (op == opcode.Op.REGEXP) {
+                @flags = regs.unstacked()
+                @source = regs.unstacked()
+
+                @regexps = natives.regexps
+                @made = regexps.regexp_literal(room, source.words, flags.words) rescue |err| {
+                    out declined(err, regexps.problem)
+                }
+                regs.stacked(kinds.handle_of(made))
+            }
+            (op == opcode.Op.WITH_ENTER) {
+                @inner = names.with_scope(room, regs.scope, regs.unstacked()) rescue |err| {
+                    out declined(err, names.problem)
+                }
+                regs.scope = inner
+            }
+            {
+                out no
+            }
+        }
+        out yes
+    }
+
+    skill declined(kind, reason) {
+        problem = reason
+        out kind
+    }
+}

@@ -1,0 +1,307 @@
+-- describing — описания свойств V12 (ES5.1 §8.10, §8.12.9): Object.defineProperty (данные и
+-- get / set, writable, enumerable, configurable; у неизменяемого — TypeError),
+-- defineProperties, create и getOwnPropertyDescriptor. Ребёнок object.
+--
+-- Wanted { getter, setter, value, has_get, has_set, has_value, has_writable } — прочитанное
+--     описание: что в нём есть; enumerable, writable и configurable читает flag
+-- Describing { kinds, weaving, js, problem }
+--     property_run(room, short, args, shape) -> итог Object.<short>; TypeError, Unsupported
+--         (shape — Object.prototype)
+--     same_kept(a, b) -> SameValue; key_of(v) -> ключ; Unsupported (ключ — объект)
+-- Внутри: object_defined(room, args) — defineProperty; wanted_read(room, d) -> Wanted;
+--     half_bad(room, v) -> yes, если не функция и не undefined; flag(room, h, name, now) ->
+--     поле-булево описания или now; change_checked(…) — неизменяемое не трогаем;
+--     properties_defined(room, o, properties) -> o; object_created(room, args);
+--     descriptor_made(room, args, shape)
+
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+
+Wanted = Box {
+    getter = datum.Value {},
+    setter = datum.Value {},
+    value = datum.Value {},
+    has_get = no,
+    has_set = no,
+    has_value = no,
+    has_writable = no
+}
+
+Describing = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    problem = ""
+
+    skill property_run(room, short, args, shape) {
+        pick {
+            (short == "defineProperty") {
+                out object_defined(room, args)
+            }
+            (short == "defineProperties") {
+                out properties_defined(room, kinds.argument_at(args, 0), kinds.argument_at(args, 1))
+            }
+            (short == "create") {
+                out object_created(room, args)
+            }
+        }
+        out descriptor_made(room, args, shape)
+    }
+
+    skill same_kept(a, b) {
+        (((a.kind == datum.Kind.NUMBER) ○ (b.kind == datum.Kind.NUMBER)) == yes) {
+            ((js.is_nan(a.figure) == yes) ○ (js.is_nan(b.figure) == yes)) {
+                out yes
+            }
+
+            @zero = js.small(0)
+            @one = js.small(1)
+            @zeros = ((js.same_value(a.figure, zero) == yes) ○ (js.same_value(b.figure, zero) == yes))
+            (zeros == yes) {
+                @left = js.lesser(js.divided(one, a.figure), zero)
+                @right = js.lesser(js.divided(one, b.figure), zero)
+                out (left == right)
+            }
+        }
+        out kinds.strictly_equal(a, b)
+    }
+
+    skill flag(room, h, name, now) {
+        @key = weaving.woven(name)
+        (room.reaches(h, key) == no) {
+            out now
+        }
+        out kinds.truthy(room.looked(h, key))
+    }
+
+    skill key_of(v) {
+        (v.kind == datum.Kind.OBJECT) {
+            problem = "ключ — объект: его ToString здесь ещё не сделан"
+            out error.Unsupported
+        }
+        out kinds.key_from(v)
+    }
+
+    skill object_defined(room, args) {
+        @o = kinds.argument_at(args, 0)
+        @desc = kinds.argument_at(args, 2)
+        (((o.kind == datum.Kind.OBJECT) ○ (desc.kind == datum.Kind.OBJECT)) == no) {
+            problem = "defineProperty: нужен объект и описание-объект"
+            out error.TypeError
+        }
+
+        @key = key_of(kinds.argument_at(args, 1))
+        @h = o.handle
+
+        @d = desc.handle
+        @want = wanted_read(room, d)
+        @existing = room.has_own(h, key)
+        (((existing == no) ○ (room.extensible(h) == no)) == yes) {
+            problem = "defineProperty: объект нерасширяем — нового свойства не добавить"
+            out error.TypeError
+        }
+
+        @was_accessor = no
+        @was_shown = no
+
+        @was_open = no
+        @was_loose = no
+        (existing == yes) {
+            was_accessor = room.is_accessor(h, key)
+            was_shown = room.enumerable(h, key)
+            was_open = ((was_accessor == no) ○ (room.writable(h, key) == yes))
+            was_loose = room.configurable(h, key)
+        }
+
+        @shown = flag(room, d, "enumerable", was_shown)
+        @open = flag(room, d, "writable", was_open)
+        @loose = flag(room, d, "configurable", was_loose)
+        (((existing == yes) ○ (was_loose == no)) == yes) {
+            change_checked(room, h, key, want, shown, open, loose)
+        }
+
+        @to_data = ((was_accessor == yes) ○ ((want.has_value ○○ want.has_writable) == yes))
+        ((existing == no) ○○ (to_data == yes)) {
+            room.put(h, key, kinds.undefined_of())
+        }
+        (want.has_get == yes) {
+            room.accessor_put(h, key, "get", want.getter.handle)
+            open = yes
+        }
+
+        (want.has_set == yes) {
+            room.accessor_put(h, key, "set", want.setter.handle)
+            open = yes
+        }
+        (want.has_value == yes) {
+            room.put(h, key, want.value)
+        }
+        room.marked(h, key, shown, open, loose)
+        out o
+    }
+
+    skill wanted_read(room, d) {
+        @made = Wanted {
+            has_get = room.reaches(d, weaving.woven("get")),
+            has_set = room.reaches(d, weaving.woven("set")),
+            has_value = room.reaches(d, weaving.woven("value")),
+            has_writable = room.reaches(d, weaving.woven("writable"))
+        }
+        @as_accessor = (made.has_get ○○ made.has_set)
+        @as_data = (made.has_value ○○ made.has_writable)
+        ((as_accessor == yes) ○ (as_data == yes)) {
+            problem = "описание и с get / set, и с value / writable"
+            out error.TypeError
+        }
+
+        made.getter = room.looked(d, weaving.woven("get"))
+        made.setter = room.looked(d, weaving.woven("set"))
+        made.value = room.looked(d, weaving.woven("value"))
+        ((half_bad(room, made.getter) ○○ half_bad(room, made.setter)) == yes) {
+            problem = "get и set — функции или undefined"
+            out error.TypeError
+        }
+
+        out made
+    }
+
+    skill half_bad(room, v) {
+        (v.kind == datum.Kind.OBJECT) {
+            out (room.callable_of(v.handle) == -1)
+        }
+        out ((v.kind == datum.Kind.UNDEFINED) == no)
+    }
+
+    skill change_checked(room, h, key, want, shown, open, loose) {
+        @was_accessor = room.is_accessor(h, key)
+        @to_accessor = ((was_accessor == no) ○ ((want.has_get ○○ want.has_set) == yes))
+
+        @to_data = ((was_accessor == yes) ○ ((want.has_value ○○ want.has_writable) == yes))
+        @moved_shown = ((shown == room.enumerable(h, key)) == no)
+        @refused = (((loose == yes) ○○ (moved_shown == yes)) ○○ ((to_accessor == yes) ○○ (to_data == yes)))
+
+        @locked = ((was_accessor == no) ○ (room.writable(h, key) == no))
+        (locked == yes) {
+            @new_value = ((want.has_value == yes) ○ (same_kept(room.own(h, key), want.value) == no))
+            refused = ((refused == yes) ○○ ((open == yes) ○○ (new_value == yes)))
+        }
+        (was_accessor == yes) {
+            @new_get = ((want.has_get == yes) ○ ((want.getter.handle == room.getter_of(h, key)) == no))
+            @new_set = ((want.has_set == yes) ○ ((want.setter.handle == room.setter_of(h, key)) == no))
+            refused = ((refused == yes) ○○ ((new_get ○○ new_set) == yes))
+        }
+
+        (refused == yes) {
+            problem = "свойство неизменяемо (configurable: false)"
+            out error.TypeError
+        }
+        out none
+    }
+
+    skill properties_defined(room, o, properties) {
+        ((o.kind == datum.Kind.OBJECT) == no) {
+            problem = "defineProperties: не объект"
+            out error.TypeError
+        }
+        @missing = ((properties.kind == datum.Kind.UNDEFINED) ○○ (properties.kind == datum.Kind.NULL))
+        (missing == yes) {
+            problem = "defineProperties: описания — undefined или null"
+            out error.TypeError
+        }
+
+        @plain = ((properties.kind == datum.Kind.NUMBER) ○○ (properties.kind == datum.Kind.BOOLEAN))
+        (plain == yes) {
+            out o
+        }
+        (properties.kind == datum.Kind.STRING) {
+            @size = group.count(properties.words.units)
+            (size == 0) {
+                out o
+            }
+            problem = "defineProperties: описание — не объект (знак строки)"
+            out error.TypeError
+        }
+
+        @keys = room.shown_keys(properties.handle)
+        @pairs = []
+        drum (keys) {
+            @key = group.get(keys, beat)
+            @desc = room.looked(properties.handle, key)
+            ((desc.kind == datum.Kind.OBJECT) == no) {
+                problem = "defineProperties: описание — не объект"
+                out error.TypeError
+            }
+            pairs = group.add(pairs, [kinds.words_of(key), desc])
+        }
+
+        drum (pairs) {
+            @pair = group.get(pairs, beat)
+            @key_value = group.get(pair, 0)
+            @desc_value = group.get(pair, 1)
+            object_defined(room, [o, key_value, desc_value])
+        }
+        out o
+    }
+
+    skill object_created(room, args) {
+        @parent = kinds.argument_at(args, 0)
+        @to_null = (parent.kind == datum.Kind.NULL)
+        (((parent.kind == datum.Kind.OBJECT) ○○ (to_null == yes)) == no) {
+            problem = "create: прототип — объект или null"
+            out error.TypeError
+        }
+
+        @shape = -1
+        (to_null == no) {
+            shape = parent.handle
+        }
+
+        @made = kinds.handle_of(room.created(shape))
+        @properties = kinds.argument_at(args, 1)
+        (properties.kind == datum.Kind.UNDEFINED) {
+            out made
+        }
+        out properties_defined(room, made, properties)
+    }
+
+    skill descriptor_made(room, args, shape) {
+        @o = kinds.argument_at(args, 0)
+        ((o.kind == datum.Kind.OBJECT) == no) {
+            problem = "getOwnPropertyDescriptor: не объект"
+            out error.TypeError
+        }
+
+        @key = key_of(kinds.argument_at(args, 1))
+        @h = o.handle
+        (room.has_own(h, key) == no) {
+            out kinds.undefined_of()
+        }
+
+        @made = room.created(shape)
+        pick {
+            (room.is_accessor(h, key) == yes) {
+                @getter = kinds.undefined_of()
+                @setter = kinds.undefined_of()
+                (room.getter_of(h, key) >= 0) {
+                    getter = kinds.handle_of(room.getter_of(h, key))
+                }
+                (room.setter_of(h, key) >= 0) {
+                    setter = kinds.handle_of(room.setter_of(h, key))
+                }
+
+                room.put(made, weaving.woven("get"), getter)
+                room.put(made, weaving.woven("set"), setter)
+            }
+            {
+                room.put(made, weaving.woven("value"), room.own(h, key))
+                room.put(made, weaving.woven("writable"), kinds.truth_of(room.writable(h, key)))
+            }
+        }
+
+        room.put(made, weaving.woven("enumerable"), kinds.truth_of(room.enumerable(h, key)))
+        room.put(made, weaving.woven("configurable"), kinds.truth_of(room.configurable(h, key)))
+        out kinds.handle_of(made)
+    }
+}
