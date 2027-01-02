@@ -1,0 +1,127 @@
+-- flattening — Array.prototype.flat и flatMap V12 (ECMA-262 §23.1.3.13–14, FlattenIntoArray; ребёнок
+-- array_walks): вложенные массивы разворачиваются в итог, дырки пропускаются. Вложенность — не рекурсия, а
+-- стопка Layer в play.parts: верхний слой — массив, который сейчас читаем. Идёт по журналу: один
+-- элемент — один виток.
+--
+-- Layer { source, size, at, depth } — массив, его длина, место в нём и сколько уровней ещё развернуть
+-- Flattening { kinds, js, calls, like, species }
+--     flat_run(room, log, doors, play, shape) -> новый массив; TypeError (shape — Array.prototype)
+-- Внутри: flat_opened — длина, глубина или колбэк, итог; flat_turn(room, log, doors, play, layer) — один элемент;
+--     flat_seen(room, log, play, layer, key) -> элемент, у flatMap — ответ колбэка
+-- FLATTENED — имена методов отсюда
+
+use core.group
+use matter.callability
+use matter.datum
+use matter.numeric
+use builtins.array.arraylike
+use builtins.control.asking.species
+
+FLATTENED = ["flat", "flatMap"]
+
+Layer = Box {
+    source = datum.Value {},
+    size = 0,
+    at = 0,
+    depth = 0
+}
+
+Flattening = Box {
+    kinds = datum.Values {},
+    js = numeric.Numbers {},
+    calls = Callability {},
+    like = ArrayLike {},
+    species = Species {}
+
+    skill flat_run(room, log, doors, play, shape) {
+        @pages = log.pages
+        (play.at < 0) {
+            flat_opened(room, log, play, shape)
+            pages.kept(0)
+        }
+
+        always {
+            @deep = group.count(play.parts)
+            (deep == 0) {
+                leave
+            }
+            @layer = group.get(play.parts, deep - 1)
+            pick {
+                (layer.at >= layer.size) {
+                    play.parts = group.slice(play.parts, 0, deep - 1)
+                }
+                {
+                    flat_turn(room, log, doors, play, layer)
+                }
+            }
+
+            pages.kept(play.at + 1)
+        }
+        out kinds.handle_of(play.made)
+    }
+
+    skill flat_opened(room, log, play, shape) {
+        @size = like.span_read(room, log, play.receiver)
+        @given = kinds.argument_at(play.args, 0)
+        @mapping = (like.method_of(play.name) == "flatMap")
+        @depth = 1
+
+        ((mapping == yes) ○ (calls.is_callable(room, given) == no)) {
+            log.problem = "flatMap: колбэк — не функция"
+            out error.TypeError
+        }
+        ((mapping == no) ○ ((given.kind == datum.Kind.UNDEFINED) == no)) {
+            depth = js.integral(log.numbered(given))
+        }
+
+        species.list_made(room, log, play, 0, shape)
+        play.parts = [Layer {
+            source = kinds.copied(play.receiver),
+            size = size,
+            depth = depth
+        }]
+        play.holding = mapping
+        out none
+    }
+
+    skill flat_seen(room, log, play, layer, key) {
+        @seen = log.gotten(room, layer.source, key)
+        @top = (group.count(play.parts) == 1)
+        ((play.holding == yes) ○ (top == yes)) {
+            @index = kinds.figure_of(js.small(layer.at))
+            seen = log.consulted(group.get(play.args, 0), kinds.argument_at(play.args, 1), [seen, index, kinds.copied(play.receiver)])
+        }
+        out seen
+    }
+
+    skill flat_turn(room, log, doors, play, layer) {
+        @key = like.slot_key(layer.at)
+        (log.present(room, layer.source, key) == no) {
+            layer.at = layer.at + 1
+            out none
+        }
+
+        @seen = flat_seen(room, log, play, layer, key)
+        @nested = (layer.depth > 0)
+        (nested == yes) {
+            nested = species.listed_told(room, log, seen)
+        }
+
+        pick {
+            (nested == yes) {
+                @inner = Layer {
+                    source = seen,
+                    size = like.span_read(room, log, seen),
+                    depth = layer.depth - 1
+                }
+                play.parts = group.add(play.parts, inner)
+            }
+            {
+                species.item_yielded(room, log, doors, play, play.count, seen)
+                play.count = play.count + 1
+            }
+        }
+        layer.at = layer.at + 1
+        out none
+    }
+}

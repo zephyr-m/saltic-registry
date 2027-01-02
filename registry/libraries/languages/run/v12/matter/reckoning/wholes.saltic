@@ -1,0 +1,183 @@
+-- wholes — длинные целые JavaScript (BigInt, ECMA-262 §6.1.6.2) на пакете bignum: перевод между Big, числом и
+-- записью. Действия — у самого Big (plus, times, …), побитовые — bitwise, значения JS — largeness.
+--
+-- Wholes { bigs, js, radices } — adapter.bignum, numeric.Numbers, radix.Radix
+--     big_built(digits, minus) -> Big; big_counted(n) -> Big из целого числа; дробное, NaN, ∞ — RangeError
+--     big_figured(big) -> ближайшее число; big_parsed(text) -> Big из записи без краевых пробелов: "" — 0,
+--         0x… 0o… 0b…, десятичная со знаком; SyntaxError
+--     big_literal(written) -> Big из записи в коде: 1_000n, 0xFFn
+--     big_written(big, base) -> запись с основанием 2–36
+--     big_ordered(big, n) -> -1, 0, 1 против числа n; NaN — UNORDERED
+-- Внутри: digits_read(text, from, base) -> цифры модуля; wide_ordered(big, f) — против float64
+-- LETTERS — цифры оснований до 36
+
+use core.group
+use core.str
+use adapter.bignum
+use matter.numeric
+use matter.reckoning.radix
+
+UNORDERED = 2
+LETTERS = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+Wholes = Box {
+    bigs = bignum.Bigs {},
+    js = numeric.Numbers {},
+    radices = Radix {}
+
+    skill big_built(digits, minus) {
+        @package = bigs.package
+        out package.made(digits, minus)
+    }
+
+    skill big_counted(n) {
+        @package = bigs.package
+        (n.exact == yes) {
+            out package.of(n.whole)
+        }
+
+        @f = n.wide
+        @floats = js.floats
+        @ieee = floats.package
+        @shape = ieee.kind_of(f)
+
+        pick {
+            (shape == "zero") {
+                out package.of(0)
+            }
+            ((shape == "finite") == no) {
+                out error.RangeError
+            }
+        }
+
+        @math = package.math
+        (f.exponent >= 0) {
+            out package.made(math.shifted_bits(f.significand, f.exponent), f.negative)
+        }
+        @parts = math.cut_bits(f.significand, 0 - f.exponent)
+        @below = math.trimmed(group.get(parts, 1))
+
+        (group.count(below) > 0) {
+            out error.RangeError
+        }
+        out package.made(group.get(parts, 0), f.negative)
+    }
+
+    skill big_figured(big) {
+        out js.decimal_value(big.decimal())
+    }
+
+    skill digits_read(text, from, base) {
+        @package = bigs.package
+        @math = package.math
+        @digits = []
+        drum (str.bytes(text) - from) {
+            @digit = radices.digit_of(str.byte(text, from + beat), base)
+            digits = math.sum(math.scaled(digits, base), math.of(digit))
+        }
+
+        out digits
+    }
+
+    skill big_parsed(text) {
+        (text == "") {
+            out big_built([], no)
+        }
+        @base = radices.base_of(text)
+        @from = 0
+        @sign = str.get(text, 0)
+
+        pick {
+            ((base == 10) == no) {
+                from = 2
+            }
+            ((sign == "-") ○○ (sign == "+")) {
+                from = 1
+            }
+        }
+
+        (radices.spelled_in(text, from, base) == no) {
+            out error.SyntaxError
+        }
+        out big_built(digits_read(text, from, base), (sign == "-"))
+    }
+
+    skill big_literal(written) {
+        @joined = str.join(str.split(written, "_"), "")
+        out big_parsed(str.slice(joined, 0, str.bytes(joined) - 1))
+    }
+
+    skill big_written(big, base) {
+        (base == 10) {
+            out big.decimal()
+        }
+        (big.zero() == yes) {
+            out "0"
+        }
+
+        @package = bigs.package
+        @math = package.math
+        @pieces = []
+        @rest = big.digits
+
+        drum (math.bits(big.digits)) {
+            (group.count(rest) == 0) {
+                leave
+            }
+            @parts = math.split_small(rest, base)
+            pieces = group.add(pieces, str.get(LETTERS, group.get(parts, 1)))
+            rest = group.get(parts, 0)
+        }
+
+        @turned = []
+        @count = group.count(pieces)
+        drum (count) {
+            turned = group.add(turned, group.get(pieces, count - 1 - beat))
+        }
+        @text = str.join(turned, "")
+
+        (big.negative == yes) {
+            out "-{text}"
+        }
+        out text
+    }
+
+    skill wide_ordered(big, f) {
+        @package = bigs.package
+        @math = package.math
+        (f.exponent >= 0) {
+            out big.compared(package.made(math.shifted_bits(f.significand, f.exponent), f.negative))
+        }
+        @raised = package.made(math.shifted_bits(big.digits, 0 - f.exponent), big.negative)
+
+        out raised.compared(package.made(f.significand, f.negative))
+    }
+
+    skill big_ordered(big, n) {
+        @package = bigs.package
+        (n.exact == yes) {
+            out big.compared(package.of(n.whole))
+        }
+
+        @f = n.wide
+        @floats = js.floats
+        @ieee = floats.package
+        @shape = ieee.kind_of(f)
+
+        pick {
+            (shape == "nan") {
+                out UNORDERED
+            }
+            (shape == "zero") {
+                out big.compared(package.of(0))
+            }
+            (shape == "finite") {
+                out wide_ordered(big, f)
+            }
+            (f.negative == yes) {
+                out 1
+            }
+        }
+        out -1
+    }
+}

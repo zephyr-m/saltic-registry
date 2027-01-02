@@ -1,12 +1,14 @@
 -- figuring — числа в тексте JavaScript (ребёнок lexer; ECMA-262 §11.8.3 NumericLiteral): десятичное с
--- точкой и степенью, 0x…, 0o…, 0b…. Сразу за числом не бывает буквы (3in — ошибка). Место в тексте —
+-- точкой и степенью, 0x…, 0o…, 0b…; между цифрами — «_» (ES2021); у целого в конце бывает n (BigInt, ES2020). Сразу за числом не бывает буквы (3in — ошибка). Место в тексте —
 -- scanning.Scanning, приходит параметром scan; значение считает compiling.expressing.literals.
 --
 -- Figuring { radices }
 --     number(scan) — от первой цифры (или точки) до конца числа; BadSource
--- Внутри: digits_taken(scan, base) -> yes, если цифры были; exponent_taken(scan) — степень
+-- Внутри: digits_taken(scan, base) -> yes, если цифры были; separator_taken(scan, from, base) — «_»
+--     между цифрами; exponent_taken(scan) — степень
 
-use matter.radix
+use core.str
+use matter.reckoning.radix
 
 Figuring = Box {
     radices = Radix {}
@@ -14,6 +16,7 @@ Figuring = Box {
     skill digits_taken(scan, base) {
         @from = scan.at
         always {
+            separator_taken(scan, from, base)
             (radices.digit_of(scan.octet(scan.at), base) < 0) {
                 leave
             }
@@ -21,6 +24,15 @@ Figuring = Box {
             scan.at = scan.at + 1
         }
         out (scan.at > from)
+    }
+
+    skill separator_taken(scan, from, base) {
+        @following = radices.digit_of(scan.octet(scan.at + 1), base)
+        @between = ((scan.at > from) ○ (following >= 0))
+        ((scan.octet(scan.at) == 95) ○ (between == yes)) {
+            scan.at = scan.at + 1
+        }
+        out none
     }
 
     skill exponent_taken(scan) {
@@ -52,12 +64,26 @@ Figuring = Box {
             }
             {
                 digits_taken(scan, 10)
+                @zero_first = ((scan.octet(from) == 48) ○ (str.contains(str.slice(scan.source, from, scan.at), "_") == yes))
+                (zero_first == yes) {
+                    out scan.failed("у числа с нулём впереди не бывает _")
+                }
                 (scan.octet(scan.at) == 46) {
                     scan.at = scan.at + 1
                     digits_taken(scan, 10)
                 }
+
                 exponent_taken(scan)
             }
+        }
+
+        @text = str.slice(scan.source, from, scan.at)
+        @whole = radices.spelled_in(str.join(str.split(text, "_"), ""), 0, 10)
+        @old = ((str.bytes(text) > 1) ○ (str.starts_with(text, "0") == yes))
+        @long = ((base == 10) == no) ○○ (whole ○ (old == no))
+
+        (long ○ (scan.octet(scan.at) == 110)) {
+            scan.at = scan.at + 1
         }
 
         @stuck = ((scan.start_at(scan.at) == yes) ○○ (scan.decimal_byte(scan.octet(scan.at)) == yes))

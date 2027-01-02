@@ -1,32 +1,47 @@
 -- elements — число в байтах и обратно для массивов байтов и DataView V12 (RawBytesToNumeric и
 -- NumericToRawBytes, ECMA-262 §25.1.3): целые — по кругу 2^8, 2^16, 2^32, Uint8Clamped — с упором в края и
--- округлением к чётному, дробные — биты IEEE 754 пакета ieee754.
+-- округлением к чётному, дробные — биты IEEE 754 пакета ieee754,
+-- BigInt64 и BigUint64 — длинные целые по кругу 2^64.
 --
--- Elements { kinds, js, floats }
+-- Elements { kinds, js, fractions, larges }
 --     size_of(kind) -> байтов в элементе; kind_named(name) -> номер вида или -1
 --     item_decoded(buffer, at, kind, little) -> datum.Value; little — младший байт первым
---     item_encoded(buffer, at, kind, little, figure) — записать число (numeric.Number)
--- Внутри: float_read / float_written — дробные; wrapped(kind, figure) -> целое без знака;
---     pinned(figure) -> 0…255; place_of(at, size, little, step) -> место байта, считая от младшего
--- KINDS — виды по порядку, SIZES — их байты; FLOATS — с какого вида дробные; SIGNED — со знаком
+--     item_encoded(buffer, at, kind, little, v) — записать значение, какое держит вид
+--     large(kind) -> yes у длинных; item_value(kind, v) -> простое v числом или длинным целым; TypeError, SyntaxError
+-- Внутри: wrapped(kind, figure) -> целое без знака;
+--     large_read / large_written — длинные; pinned(figure) -> 0…255;
+-- KINDS — виды по порядку, SIZES — их байты; FLOATS и LARGE — с какого вида дробные и длинные; SIGNED — со знаком
 
 use core.bytes
 use core.group
-use adapter.ieee754
 use matter.datum
+use matter.exotic.fractions
 use matter.numeric
+use matter.reckoning.largeness
 
-KINDS = ["Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32", "Float32", "Float64"]
-SIZES = [1, 1, 1, 2, 2, 4, 4, 4, 8]
+KINDS = ["Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32", "Float32", "Float64", "BigInt64", "BigUint64"]
+SIZES = [1, 1, 1, 2, 2, 4, 4, 4, 8, 8, 8]
 SIGNED = ["Int8", "Int16", "Int32"]
 CLAMPED = "Uint8Clamped"
 FLOATS = 7
-DOUBLE = 8
+LARGE = 9
 
 Elements = Box {
     kinds = datum.Values {},
     js = numeric.Numbers {},
-    floats = ieee754.Floats {}
+    fractions = Fractions {},
+    larges = Largeness {}
+
+    skill large(kind) {
+        out (kind >= LARGE)
+    }
+
+    skill item_value(kind, v) {
+        (large(kind) == yes) {
+            out larges.as_large(v)
+        }
+        out kinds.figure_of(kinds.as_number(v))
+    }
 
     skill size_of(kind) {
         out group.get(SIZES, kind)
@@ -41,23 +56,19 @@ Elements = Box {
         out -1
     }
 
-    skill place_of(at, size, little, step) {
-        (little == yes) {
-            out at + step
-        }
-        out at + size - 1 - step
-    }
-
     skill item_decoded(buffer, at, kind, little) {
         @size = size_of(kind)
+        (large(kind) == yes) {
+            out large_read(buffer, at, kind, little)
+        }
         (kind >= FLOATS) {
-            out kinds.figure_of(float_read(buffer, at, size, little))
+            out kinds.figure_of(fractions.float_read(buffer, at, size, little))
         }
 
         @value = 0
         @circle = 1
         drum (size) {
-            value = value + bytes.get(buffer, place_of(at, size, little, beat)) * circle
+            value = value + bytes.get(buffer, fractions.seat_of(at, size, little, beat)) * circle
             circle = circle * 256
         }
         @signed = group.contains(SIGNED, group.get(KINDS, kind))
@@ -68,63 +79,48 @@ Elements = Box {
         out kinds.figure_of(js.small(value))
     }
 
-    skill float_read(buffer, at, size, little) {
-        @piece = bytes.new(size)
-        drum (size) {
-            bytes.set(piece, beat, bytes.get(buffer, place_of(at, size, little, beat)))
-        }
-        @ieee = floats.package
-        @encoder = ieee.encoder
+    skill large_read(buffer, at, kind, little) {
+        @wholes = larges.wholes
+        @package = wholes.big_built([], no)
+        @math = package.math
+        @digits = math.bytes_number(buffer, at, size_of(kind), (little == no))
 
-        (size == group.get(SIZES, DOUBLE)) {
-            out js.floating(encoder.unbyted(ieee.double(), piece))
+        @big = wholes.big_built(digits, no)
+        (group.get(KINDS, kind) == "BigInt64") {
+            @bitwise = larges.bitwise
+            big = bitwise.big_clipped(big, size_of(kind) * 8, yes)
         }
-        out js.floating(converted(ieee, encoder.unbyted(ieee.single(), piece), ieee.double()))
+        out larges.large_of(big)
     }
 
-    skill converted(ieee, f, layout) {
-        @encoder = ieee.encoder
-        @shape = ieee.kind_of(f)
-        pick {
-            (shape == "nan") {
-                out encoder.nan_of(layout)
-            }
-            (shape == "infinite") {
-                out encoder.endless(layout, f.negative)
-            }
-            (shape == "zero") {
-                out encoder.zero_of(layout, f.negative)
-            }
-        }
-        out encoder.floated(layout, f.negative, f.significand, f.exponent)
-    }
+    skill large_written(buffer, at, size, little, v) {
+        @bitwise = larges.bitwise
+        @big = bitwise.big_clipped(larges.big_of(v), size * 8, no)
+        @math = big.math
+        @piece = math.number_bytes(big.digits, size, (little == no))
 
-    skill item_encoded(buffer, at, kind, little, figure) {
-        @size = size_of(kind)
-        (kind >= FLOATS) {
-            out float_written(buffer, at, size, little, figure)
-        }
-        @rest = wrapped(kind, figure)
         drum (size) {
-            bytes.set(buffer, place_of(at, size, little, beat), rest % 256)
-            rest = rest / 256
+            bytes.set(buffer, at + beat, bytes.get(piece, beat))
         }
-
         out none
     }
 
-    skill float_written(buffer, at, size, little, figure) {
-        @ieee = floats.package
-        @encoder = ieee.encoder
-        @wide = js.wide_of(figure)
-        ((size == group.get(SIZES, DOUBLE)) == no) {
-            wide = converted(ieee, wide, ieee.single())
+    skill item_encoded(buffer, at, kind, little, v) {
+        @size = size_of(kind)
+        (large(kind) == yes) {
+            out large_written(buffer, at, size, little, v)
+        }
+        @figure = v.figure
+        (kind >= FLOATS) {
+            out fractions.float_written(buffer, at, size, little, figure)
         }
 
-        @piece = encoder.bytes_of(wide)
+        @rest = wrapped(kind, figure)
         drum (size) {
-            bytes.set(buffer, place_of(at, size, little, beat), bytes.get(piece, beat))
+            bytes.set(buffer, fractions.seat_of(at, size, little, beat), rest % 256)
+            rest = rest / 256
         }
+
         out none
     }
 
@@ -142,7 +138,9 @@ Elements = Box {
         (js.lesser(figure, js.small(255)) == no) {
             out 255
         }
+        @floats = js.floats
         @ieee = floats.package
+
         @wholes = ieee.wholes_made()
 
         out js.integral(js.floating(wholes.rounded_even(js.wide_of(figure))))

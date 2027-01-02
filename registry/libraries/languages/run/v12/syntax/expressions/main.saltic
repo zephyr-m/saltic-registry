@@ -4,15 +4,16 @@
 -- В for (… in …) и в его начале «in» — не сравнение (no_in). Курсор
 -- (cursor.Cursor) приходит параметром flow.
 --
--- Expressions { ranking, literals, pauses } — ranking.Ranking, literals.Literals,
---     suspending.Suspending (yield, await, async)
+-- Expressions { ranking, literals, pauses, loads } — ranking.Ranking, literals.Literals,
+--     suspending.Suspending (yield, await, async), importing.Importing (import)
 --     phrase(flow, no_in) -> node.Node; assigned(flow, no_in) — без запятой (слева литерал
 --         массива или объекта — образец присваивания, ES2015 §12.14.5); property_name(flow) ->
 --         имя свойства: "bare", "quoted" (text, units), "reserved" (слово языка с \u) или
 --         "computed" [выражение]; chained(flow,
 --         calls) — LeftHandSideExpression: new, «.», «[ ]», вызовы (calls = no — для new),
 --         new.target — "newtarget" (§12.3.8), super(…) — "supercall" ["superconstructor",
---         аргументы…], super.x и super[…] — "member" / "index" над "super" (§12.3.5)
+--         аргументы…], super.x и super[…] — "member" / "index" над "super" (§12.3.5);
+--         цепочка с «?.» — "chain" [звенья], у звена flavor "?." (ES2020 §13.3)
 -- Внутри: chosen(flow, no_in) — ?:; tiered(flow, rank, no_in) — двоичные не
 --     ниже rank; prefixed(flow) — одноместные и ++ -- с обеих сторон;
 --     passed(flow) -> аргументы; spread_or_assigned(flow) — элемент или ...выражение (ES2015
@@ -30,8 +31,9 @@ use syntax.statements.functions
 use syntax.expressions.ranking
 use syntax.expressions.literals
 use syntax.expressions.suspending
+use syntax.expressions.importing
 
-ASSIGN = ["=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", ">>>=", "&=", "|=", "^="]
+ASSIGN = ["=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", ">>>=", "&=", "|=", "^=", "**=", "&&=", "||=", "??="]
 UNARY_SIGNS = ["!", "~", "+", "-"]
 UNARY_WORDS = ["delete", "void", "typeof"]
 TARGETS = ["name", "member", "index", "call"]
@@ -39,7 +41,8 @@ TARGETS = ["name", "member", "index", "call"]
 Expressions = Box {
     ranking = Ranking {},
     literals = Literals {},
-    pauses = Suspending {}
+    pauses = Suspending {},
+    loads = Importing {}
 
     skill phrase(flow, no_in) {
         @first = assigned(flow, no_in)
@@ -117,9 +120,14 @@ Expressions = Box {
             }
             flow.next()
 
-            @right = tiered(flow, level + 1, no_in)
+            @right = tiered(flow, ranking.right_rank(here.text, level), no_in)
+            @fault = ranking.mixed(here.text, left, right)
+            (str.bytes(fault) > 0) {
+                out flow.failed(fault)
+            }
             @kind = "binary"
-            ((here.text == "||") ○○ (here.text == "&&")) {
+
+            (group.contains(["||", "&&", "??"], here.text) == yes) {
                 kind = "logical"
             }
             left = flow.noded(kind, here.text, [left, right])
@@ -171,11 +179,7 @@ Expressions = Box {
                     @maker = flow.noded("superconstructor", "", [])
                     value = flow.noded("supercall", "", group.concat([maker], passed(flow)))
                 }
-
-                @reached = ((flow.is(token.Kind.PUNCT, ".") == yes) ○○ (flow.is(token.Kind.PUNCT, "[") == yes))
-                (((value.kind == "super") ○ (reached == no)) == yes) {
-                    out flow.failed("super — только super(…), super.имя и super[…]")
-                }
+                literals.super_checked(flow, value)
             }
             (flow.is(token.Kind.KEYWORD, "new") == yes) {
                 flow.next()
@@ -189,21 +193,19 @@ Expressions = Box {
             }
             {
                 value = basic(flow)
+                loads.maker_checked(flow, value, calls)
             }
         }
+        @linked = no
         drum (flow.limit) {
+            @maybe = literals.optional_taken(flow, calls)
             @ahead = flow.current()
             @opening = ((ahead.kind == token.Kind.TEMPLATE) ○ (str.starts_with(ahead.text, "`") == yes))
             pick {
                 (opening == yes) {
-                    value = literals.tagged(flow, value, basic(flow))
+                    literals.untagged(flow, ((linked == yes) ○○ (maybe == yes)))
+                    value = literals.tagged(flow, value, template_of(flow))
                 }
-                (flow.is(token.Kind.PUNCT, ".") == yes) {
-                    flow.next()
-                    @field = literals.field_name(flow)
-                    value = flow.noded("member", field.text, [value])
-                }
-
                 (flow.is(token.Kind.PUNCT, "[") == yes) {
                     flow.next()
                     @index = phrase(flow, no)
@@ -213,10 +215,24 @@ Expressions = Box {
                 ((calls == yes) ○ (flow.is(token.Kind.PUNCT, "(") == yes)) {
                     value = flow.noded("call", "", group.concat([value], passed(flow)))
                 }
+                ((maybe == yes) ○○ (flow.is(token.Kind.PUNCT, ".") == yes)) {
+                    @field = literals.linked_name(flow, maybe)
+                    value = flow.noded("member", field.text, [value])
+                }
+
                 {
                     leave
                 }
             }
+
+            (maybe == yes) {
+                value.flavor = "?."
+                linked = yes
+            }
+        }
+
+        (linked == yes) {
+            out flow.noded("chain", "", [value])
         }
         out value
     }
@@ -257,7 +273,11 @@ Expressions = Box {
         ((flow.is(token.Kind.PUNCT, "/") == yes) ○○ (flow.is(token.Kind.PUNCT, "/=") == yes)) {
             flow.regex_reread()
         }
+        (flow.is(token.Kind.KEYWORD, "import") == yes) {
+            out loads.import_of(flow)
+        }
         @plain = literals.plain_of(flow)
+
         ((plain.kind == "empty") == no) {
             out plain
         }
@@ -265,7 +285,9 @@ Expressions = Box {
         @here = flow.current()
         pick {
             (here.kind == token.Kind.TEMPLATE) {
-                out template_of(flow)
+                @bare = template_of(flow)
+                literals.template_checked(flow, bare)
+                out bare
             }
             (flow.is(token.Kind.KEYWORD, "function") == yes) {
                 flow.next()
@@ -300,6 +322,8 @@ Expressions = Box {
         @here = flow.next()
         @first = flow.noded("string", here.text, [])
         first.units = here.units
+        first.flavor = here.fault
+
         @parts = [first]
 
         @open = str.ends_with(here.text, "$\{")
@@ -317,7 +341,9 @@ Expressions = Box {
 
             @text_part = flow.noded("string", piece.text, [])
             text_part.units = piece.units
+            text_part.flavor = piece.fault
             parts = group.add(parts, text_part)
+
             open = str.ends_with(piece.text, "$\{")
         }
         out flow.noded("template", "", parts)

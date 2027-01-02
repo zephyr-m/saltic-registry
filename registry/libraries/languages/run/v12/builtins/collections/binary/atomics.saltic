@@ -1,0 +1,215 @@
+-- atomics — Atomics V12 (ES2017, ECMA-262 §25.4; ребёнок binary): действия над элементом целого массива байтов. Поток у
+-- движка один, поэтому каждое и так неделимо; ждать главный поток не вправе (wait — TypeError, как в браузере), а будить
+-- некого (notify — 0). Считает байтами от младшего: так числа и длинные целые — одно и то же.
+--
+-- Atomics { kinds, weaving, js, elements, buffers, settles, species }
+--     atomic_founded(room, global, base, functions, intrinsics)
+--     atomic_run(room, log, play) -> итог вызова журнала
+-- Внутри: cell_checked(room, log, play, waiting) -> окно целых (waiting — только Int32 и BigInt64);
+--     seat_read — ValidateAtomicAccess; value_read — значение элемента; stored_shown — что отдаёт store;
+--     element_bytes(kind, v) -> v байтами; bytes_merged(short, left, right) — новые байты; main_waited — wait и notify; common_checked — буфер у wait общий
+-- PREFIX — начало имён; METHODS — имена; WAITED — виды, на которых ждут
+
+use core.bytes
+use core.group
+use core.num
+use core.str
+use builtins.collections.binary.buffers
+use builtins.collections.binary.settling
+use builtins.control.asking.species
+use matter.datum
+use matter.exotic.elements
+use matter.numeric
+use matter.strand
+
+PREFIX = "Atomics."
+METHODS = ["add", "and", "compareExchange", "exchange", "isLockFree", "load", "notify", "or", "store", "sub", "wait", "xor"]
+WAITED = ["Int32", "BigInt64"]
+FRACTIONAL = ["Uint8Clamped", "Float32", "Float64"]
+
+Atomics = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    elements = Elements {},
+    buffers = Buffers {},
+    settles = Settling {},
+    species = Species {}
+
+    skill atomic_founded(room, global, base, functions, intrinsics) {
+        @shown = room.created(base)
+        functions.planted_each(room, shown, PREFIX, METHODS)
+        room.put_hidden(global, weaving.woven("Atomics"), kinds.handle_of(shown))
+
+        @tag_key = kinds.symbol_key(room.own(intrinsics, weaving.woven("toStringTag")))
+        room.put(shown, tag_key, kinds.words_of(weaving.woven("Atomics")))
+        room.marked(shown, tag_key, no, no, yes)
+        out none
+    }
+
+    skill atomic_run(room, log, play) {
+        @short = str.without_prefix(play.name, PREFIX)
+        (short == "isLockFree") {
+            @size = js.integral(log.numbered(kinds.argument_at(play.args, 0)))
+            out kinds.truth_of(group.contains([1, 2, 4, 8], size))
+        }
+        @waiting = ((short == "wait") ○○ (short == "notify"))
+        @pane = cell_checked(room, log, play, waiting)
+
+        (short == "wait") {
+            common_checked(room, log, play)
+        }
+        @seat = seat_read(room, log, play)
+        (waiting == yes) {
+            out main_waited(log, play, short, pane.kind)
+        }
+
+        @given = kinds.undefined_of()
+        ((short == "load") == no) {
+            given = value_read(log, play, pane.kind, 2)
+        }
+        @wanted = given
+        (short == "compareExchange") {
+            wanted = value_read(log, play, pane.kind, 3)
+        }
+
+        @cell = species.window_checked(room, log, kinds.argument_at(play.args, 0))
+        @windows = room.windows
+        @before = windows.item_read(cell, seat)
+        (short == "load") {
+            out before
+        }
+
+        @size = elements.size_of(pane.kind)
+        @block = group.get(windows.blocks, pane.block)
+        @start = pane.start + seat * size
+        @old = bytes.slice(block, start, start + size)
+
+        @fresh = bytes_merged(short, old, element_bytes(pane.kind, given))
+
+        (short == "compareExchange") {
+            (bytes.same(old, fresh) == no) {
+                out before
+            }
+            fresh = element_bytes(pane.kind, wanted)
+        }
+        buffers.bytes_moved(fresh, 0, block, start, size)
+        (short == "store") {
+            out stored_shown(given)
+        }
+        out before
+    }
+
+    skill cell_checked(room, log, play, waiting) {
+        @cell = species.window_checked(room, log, kinds.argument_at(play.args, 0))
+        @windows = room.windows
+        @pane = windows.pane_of(cell)
+        @name = group.get(elements.KINDS, pane.kind)
+
+        @fit = (group.contains(FRACTIONAL, name) == no)
+        (waiting == yes) {
+            fit = group.contains(WAITED, name)
+        }
+
+        (fit == no) {
+            log.problem = "{play.name}: массив {name}Array не подходит"
+            out error.TypeError
+        }
+        out pane
+    }
+
+    skill seat_read(room, log, play) {
+        @seat = buffers.offset_read(log, kinds.argument_at(play.args, 1))
+        @windows = room.windows
+        @list = kinds.argument_at(play.args, 0)
+        (seat >= windows.span_of(group.get(room.rooms, list.handle))) {
+            log.problem = "{play.name}: место мимо массива"
+            out error.RangeError
+        }
+
+        out seat
+    }
+
+    skill value_read(log, play, kind, place) {
+        out settles.item_settled(log, kind, kinds.argument_at(play.args, place))
+    }
+
+    skill element_bytes(kind, v) {
+        @written = bytes.new(elements.size_of(kind))
+        elements.item_encoded(written, 0, kind, yes, v)
+        out written
+    }
+
+    skill bytes_merged(short, left, right) {
+        @made = bytes.new(bytes.count(left))
+        @carry = 0
+        (short == "sub") {
+            carry = 1
+        }
+        drum (bytes.count(left)) {
+            @a = bytes.get(left, beat)
+            @b = bytes.get(right, beat)
+            @digit = b
+            pick {
+                (short == "and") {
+                    digit = num.and(a, b)
+                }
+                (short == "or") {
+                    digit = num.or(a, b)
+                }
+                (short == "xor") {
+                    digit = num.xor(a, b)
+                }
+                (short == "add") {
+                    digit = a + b + carry
+                    carry = digit / 256
+                }
+
+                (short == "sub") {
+                    digit = a + 255 - b + carry
+                    carry = digit / 256
+                }
+            }
+
+            bytes.set(made, beat, digit % 256)
+        }
+
+        out made
+    }
+
+    skill stored_shown(v) {
+        (v.kind == datum.Kind.BIGINT) {
+            out kinds.copied(v)
+        }
+        @whole = js.integral(v.figure)
+        ((whole >= numeric.SAFE) ○○ (whole <= 0 - numeric.SAFE)) {
+            out kinds.copied(v)
+        }
+        out kinds.figure_of(js.small(whole))
+    }
+
+    skill common_checked(room, log, play) {
+        @list = kinds.argument_at(play.args, 0)
+        (buffers.shared(room, group.get(room.slots_of(list.handle), 0)) == no) {
+            log.problem = "{play.name}: буфер не общий"
+            out error.TypeError
+        }
+        out none
+    }
+
+    skill main_waited(log, play, short, kind) {
+        (short == "notify") {
+            @asked = kinds.argument_at(play.args, 2)
+            ((asked.kind == datum.Kind.UNDEFINED) == no) {
+                log.numbered(asked)
+            }
+            out kinds.figure_of(js.small(0))
+        }
+
+        value_read(log, play, kind, 2)
+        log.numbered(kinds.argument_at(play.args, 3))
+        log.problem = "{play.name}: главный поток ждать не может"
+
+        out error.TypeError
+    }
+}

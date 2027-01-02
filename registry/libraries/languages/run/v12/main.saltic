@@ -21,7 +21,7 @@
 --     ieee754); память (шаг 8) — решено: комната на запуск (heap), объект —
 --     номер в комнате, сборщика мусора нет (идеальная память Saltic)
 --
--- V12 { reading, compiling, kinds, weaving, problem, machine, events, modules } — парсер, компилятор,
+-- V12 { reading, compiling, kinds, weaving, problem, machine, events, modules, dynamic } — парсер, компилятор,
 --     значения, строки, что не так, машина последнего запуска, цикл событий (event_loop)
 --     evaluated(source) -> datum.Value — исполнить программу и все работы Promise (итог —
 --         значение последней инструкции-выражения, как у eval); BadSource, BadSyntax,
@@ -31,6 +31,10 @@
 --     module_added(address, source) -> какие модули он просит, как названы в тексте (source — код модуля
 --         ES2015); хозяин приносит каждый — тем же module_added — и связывает: module_tied(address, request,
 --         target); когда все на месте — module_evaluated(address): связать, исполнить, доделать Promise
+--     module_known(address) -> yes, если module_added его уже приносили
+--     import() (ES2020): после каждого запуска, пока import_waiting() — yes, хозяин берёт import_wanted() ->
+--         importing.Asked { address, request } (кто просит — адрес, у скрипта пустой, — и что), приносит модуль с
+--         соседями и отвечает import_arrived(target) или import_refused(err, reason)
 --     told(source) -> итог текстом (String(v))
 -- STAGE — сделано шагов пути подряд (8 — шаги 1–8; из 9 — исключения, из 10 —
 --     Function, Array, String, Number, Boolean)
@@ -39,6 +43,7 @@ use syntax.parser
 use compiling.programming
 use machine.runner
 use machine.modules
+use machine.modules.importing
 use event_loop
 use matter.datum
 use matter.strand
@@ -53,7 +58,8 @@ V12 = Box {
     problem = "",
     machine = Runner {},
     events = event_loop.EventLoop {},
-    modules = Modules {}
+    modules = Modules {},
+    dynamic = Importing {}
 
     skill global_opened() {
         machine = Runner {}
@@ -112,6 +118,31 @@ V12 = Box {
             out err
         }
         out none
+    }
+
+    skill module_known(address) {
+        out modules.has_module(address)
+    }
+
+    skill import_waiting() {
+        out dynamic.waiting(machine)
+    }
+
+    skill import_wanted() {
+        out dynamic.first_asked(machine)
+    }
+
+    skill import_arrived(target) {
+        dynamic.arrived(machine, modules, target) rescue |err| {
+            problem = modules.problem
+            out err
+        }
+        out events.jobs_done(machine)
+    }
+
+    skill import_refused(err, reason) {
+        dynamic.import_broken(machine, err, reason)
+        out events.jobs_done(machine)
     }
 
     skill told(source) {

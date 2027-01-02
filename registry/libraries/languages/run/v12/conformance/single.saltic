@@ -13,6 +13,7 @@
 --
 -- program(root, path) — root — папка test262, path — файл теста
 -- Conformer — хозяин: module_run(js, path) — модуль и соседи из его папки (module_fetched); host_put(js) — $262 (INTERPRETING.md): detachArrayBuffer, global; async_verdict(js) -> строка итога async-теста; verdict(js, err, card) -> строка итога;
+--     imports_served(js, path) — просьбы import(): beside(address, request) — файл рядом с просящим;
 --     thrown_name(js) -> имя конструктора брошенного (как у test262);
 --     field_shown(js, value, key) -> поле объекта текстом или «»
 
@@ -28,7 +29,7 @@ PRINTING = "var $said = ''; function print(text) \{ $said += text; \}"
 FINISHED = "Test262:AsyncTestComplete"
 
 Conformer = Box {
-    known = []
+    problem = ""
 
     skill host_put(js) {
         @engine = js.machine
@@ -49,23 +50,51 @@ Conformer = Box {
     }
 
     skill module_run(js, path) {
-        known = []
         module_fetched(js, path)
-        out js.module_evaluated(path)
+        js.module_evaluated(path)
+        out imports_served(js, path)
+    }
+
+    skill imports_served(js, path) {
+        always {
+            (js.import_waiting() == no) {
+                leave
+            }
+            @wanted = js.import_wanted()
+            @home = wanted.address
+            (str.bytes(home) == 0) {
+                home = path
+            }
+
+            @target = beside(home, wanted.request)
+
+            @failed = no
+            module_fetched(js, target) rescue |err| {
+                failed = yes
+                js.import_refused(err, js.problem)
+            }
+            (failed == no) {
+                js.import_arrived(target)
+            }
+        }
+        out none
+    }
+
+    skill beside(address, request) {
+        @folder = str.slice(address, 0, str.last_find(address, "/"))
+        @name = str.without_prefix(request, "./")
+        out "{folder}/{name}"
     }
 
     skill module_fetched(js, address) {
-        (group.contains(known, address) == yes) {
+        (js.module_known(address) == yes) {
             out none
         }
-        known = group.add(known, address)
-        @folder = str.slice(address, 0, str.last_find(address, "/"))
 
         @wanted = js.module_added(address, file.read(address))
         drum (wanted) {
             @request = group.get(wanted, beat)
-            @name = str.without_prefix(request, "./")
-            @target = "{folder}/{name}"
+            @target = beside(address, request)
             js.module_tied(address, request, target)
 
             module_fetched(js, target)
@@ -196,6 +225,12 @@ program(root, path) {
     js.script_evaluated(source) rescue |err| {
         io.show(judge.verdict(js, err, card))
         out none
+    }
+    (modular == no) {
+        judge.imports_served(js, path) rescue |err| {
+            io.show(judge.verdict(js, err, card))
+            out none
+        }
     }
     (modular == yes) {
         judge.module_run(js, path) rescue |err| {

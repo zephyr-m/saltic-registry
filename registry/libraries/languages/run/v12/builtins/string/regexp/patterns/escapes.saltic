@@ -7,27 +7,34 @@
 -- цифры; прочее — сама буква (IdentityEscape). «\» в конце — SyntaxError.
 --
 -- EscapeSort — UNIT (знак unit), SET (класс ranges), REFERENCE (ссылка на
---     захват unit), BOUNDARY (unit 0 — \b, 1 — \B)
+--     захват unit), BOUNDARY (\b и \B — разбирает сам patterns)
 -- Escape { sort, unit, ranges, next } — прочитанный экран; next — место за ним
--- Escapes { sets, points, strict, problem } — charsets.Charsets; флаг u: без Annex B, лишний экран — SyntaxError;
---     причина ошибки словами
+-- Label { text, next } — имя группы и место за «>»
+-- Escapes { sets, points, letters, traits, names, strict, problem } — charsets.Charsets; naming.Naming — буквы имён;
+--     properties.Properties; имена групп образца [имя, номер]; флаг u: без Annex B, лишний экран — SyntaxError; причина ошибки
+--     label_read(units, at) -> Label (at — место за «<»); SyntaxError
 --     escape_read(units, at, in_class, total) -> Escape; SyntaxError
 --         (at — место за «\», total — число захватывающих групп образца)
 -- Внутри: escape_unit(units, i) -> код или -1; unit_escape(value, next) -> Escape;
 --     hex_read(units, at, count) -> число или -1; octal_read(units, at) -> Escape;
 --     control_escape(units, at, in_class) / decimal_escape(units, at, in_class,
 --     total) -> Escape; point_escape(units, at) — \uHHHH, пара таких и \u{…} с флагом u;
+--     label_escape(units, at) — \k<имя> (без имён в образце и без u — буква k); property_escape(units, at) — \p{…}, \P{…};
 --     refused(c) — SyntaxError у экрана, которого нет в грамматике с флагом u
--- CONTROLS — [буква, знак]: f n r t v; SYNTAX — знаки, которые с флагом u можно экранировать
+-- CONTROLS — [буква, знак]: f n r t v; SETS — d D s S w W; SYNTAX — знаки, которые с флагом u можно экранировать
 -- NUMBER_CAP — потолок числа ссылки (больше групп всё равно не бывает)
 
 use core.group
+use core.str
 use matter.strand.surrogates
+use matter.strand.unicode.properties
+use syntax.lexer.naming
 use builtins.string.regexp.charsets
 
 NUMBER_CAP = 1000000000
 TOP = 1114111
 CONTROLS = [[102, 12], [110, 10], [114, 13], [116, 9], [118, 11]]
+SETS = [100, 68, 115, 83, 119, 87]
 SYNTAX = [36, 40, 41, 42, 43, 46, 47, 63, 91, 92, 93, 94, 123, 124, 125]
 
 EscapeSort = enum {
@@ -44,9 +51,17 @@ Escape = Box {
     next = 0
 }
 
+Label = Box {
+    text = "",
+    next = 0
+}
+
 Escapes = Box {
     sets = Charsets {},
     points = Surrogates {},
+    letters = Naming {},
+    traits = Properties {},
+    names = [],
     strict = no,
     problem = ""
 
@@ -209,6 +224,115 @@ Escapes = Box {
         out octal_read(units, at)
     }
 
+    skill label_read(units, at) {
+        @made = Label {}
+        @place = at
+        drum (group.count(units) - at + 1) {
+            @point = escape_unit(units, place)
+            @wide = 1
+            (point == 62) {
+                leave
+            }
+
+            pick {
+                ((point == 92) ○ (escape_unit(units, place + 1) == 117)) {
+                    @escape = point_escape(units, place + 2)
+                    point = escape.unit
+                    wide = escape.next - place
+                }
+                (point >= 0) {
+                    point = points.point_at(units, place)
+                    wide = points.width_at(units, place)
+                }
+            }
+
+            @half = ((point >= 55296) ○ (point < 57344))
+            @fit = letters.fits(point, (place == at))
+            ((half ○○ (point < 0)) ○○ (fit == no)) {
+                problem = "в имени группы не буква или нет «>»"
+                out error.SyntaxError
+            }
+
+            @letter = str.from_code(point)
+            made.text = str.concat(made.text, letter)
+            place = place + wide
+        }
+
+        (place == at) {
+            problem = "пустое имя группы"
+            out error.SyntaxError
+        }
+        made.next = place + 1
+        out made
+    }
+
+    skill label_escape(units, at) {
+        ((strict == no) ○ (group.count(names) == 0)) {
+            out unit_escape(107, at)
+        }
+        ((escape_unit(units, at) == 60) == no) {
+            problem = "после \\k нет «<имя>»"
+            out error.SyntaxError
+        }
+
+        @label = label_read(units, at + 1)
+        drum (names) {
+            @row = group.get(names, beat)
+            (group.get(row, 0) == label.text) {
+                out Escape {
+                    sort = EscapeSort.REFERENCE,
+                    unit = group.get(row, 1),
+                    next = label.next
+                }
+            }
+        }
+        problem = "нет группы с именем {label.text}"
+        out error.SyntaxError
+    }
+
+    skill property_escape(units, at) {
+        @text = ""
+        @place = at + 2
+        drum (group.count(units)) {
+            @c = escape_unit(units, place)
+            ((c < 32) ○○ (c > 125)) {
+                leave
+            }
+            (c == 125) {
+                leave
+            }
+            text = str.concat(text, str.from_code(c))
+
+            place = place + 1
+        }
+
+        @sides = str.split(text, "=")
+        @value = ""
+        (group.count(sides) == 2) {
+            value = group.get(sides, 1)
+        }
+        @whole = ((escape_unit(units, at + 1) == 123) ○ (escape_unit(units, place) == 125))
+
+        @single = ((group.count(sides) == 1) ○○ ((group.count(sides) == 2) ○ ((value == "") == no)))
+
+        problem = "нет свойства знаков «{text}»"
+        ((whole ○ single) == no) {
+            out error.SyntaxError
+        }
+        @ranges = traits.property_ranges(group.get(sides, 0), value)
+        problem = ""
+
+        (escape_unit(units, at) == 80) {
+            @spans = sets.spans
+            ranges = spans.inverted(ranges)
+        }
+        out Escape {
+            sort = EscapeSort.SET,
+            ranges = ranges,
+            next = place + 1
+        }
+    }
+
     skill escape_read(units, at, in_class, total) {
         @c = escape_unit(units, at)
         (c < 0) {
@@ -224,29 +348,28 @@ Escapes = Box {
             }
         }
         pick {
-            (c == 98) {
-                (in_class == yes) {
-                    out unit_escape(8, after)
-                }
+            ((c == 98) ○ in_class) {
+                out unit_escape(8, after)
+            }
+            (((c == 98) ○○ (c == 66)) ○ (in_class == no)) {
                 out Escape {
                     sort = EscapeSort.BOUNDARY,
-                    unit = 0,
                     next = after
                 }
             }
-            (((c == 66) ○ (in_class == no)) == yes) {
-                out Escape {
-                    sort = EscapeSort.BOUNDARY,
-                    unit = 1,
-                    next = after
-                }
-            }
-            ((((c == 100) ○○ (c == 68)) ○○ (((c == 115) ○○ (c == 83)) ○○ ((c == 119) ○○ (c == 87)))) == yes) {
+            (group.contains(SETS, c) == yes) {
                 out Escape {
                     sort = EscapeSort.SET,
                     ranges = sets.escape_ranges(c),
                     next = after
                 }
+            }
+            (((c == 112) ○○ (c == 80)) ○ strict) {
+                out property_escape(units, at)
+            }
+
+            ((c == 107) ○ (in_class == no)) {
+                out label_escape(units, after)
             }
             (c == 99) {
                 out control_escape(units, at, in_class)

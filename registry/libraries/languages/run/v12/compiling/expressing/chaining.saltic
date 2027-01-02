@@ -1,0 +1,169 @@
+-- chaining — вызовы и необязательная цепочка a?.b?.[c]?.(d) в коде V12 (ребёнок expressing; ECMA-262
+-- §13.3.6, §13.3.9 OptionalChain): звенья идут от основы наружу; у звена «?.» стоит развилка — основа
+-- null или undefined, тогда со стека снимается всё, что цепочка успела положить, и ответ всей
+-- цепочки — undefined (короткое замыкание). Вызов: this, f, аргументы, CALL; у o.f() и (a?.b)() this — o.
+-- Выражения компилирует forms (expressing) — параметром, как у binding.
+--
+-- Chain { exits, answers } — одна цепочка: прыжки коротких замыканий и что они оставляют на стеке
+-- Chaining { weaving }
+--     call_compiled(forms, code, tree) — вызов; chain_compiled(forms, code, tree) — узел "chain";
+--     deleted_put(forms, code, tree) — delete a?.b: короткое замыкание — true
+-- Внутри: link_put / call_put / called_put(forms, code, chain, tree, below) — звено, вызов,
+--     вызываемое с его this; below — сколько значений цепочки уже лежит под звеном; base_put — основа
+--     поля и её развилка; shorted(code, chain, count) — развилка: снять count значений; closed(code, chain)
+-- OPTIONAL — flavor звена «?.»
+
+use core.str
+use core.group
+use compiling.opcode
+use matter.strand
+
+OPTIONAL = "?."
+
+Chain = Box {
+    exits = [],
+    answers = [opcode.Op.UNDEFINED]
+}
+
+Chaining = Box {
+    weaving = strand.Strands {}
+
+    skill call_compiled(forms, code, tree) {
+        @chain = Chain {}
+        out call_put(forms, code, chain, tree, 0)
+    }
+
+    skill chain_compiled(forms, code, tree) {
+        @chain = Chain {}
+        link_put(forms, code, chain, group.get(tree.items, 0), 0)
+        out closed(code, chain)
+    }
+
+    skill deleted_put(forms, code, tree) {
+        @chain = Chain {
+            answers = [opcode.Op.TRUE]
+        }
+        @last = group.get(tree.items, 0)
+        pick {
+            (last.slotted() == yes) {
+                base_put(forms, code, chain, last, 0)
+                forms.key_put(code, last)
+                forms.simple(code, opcode.Op.TO_KEY)
+                forms.simple(code, opcode.Op.DELETE)
+            }
+            {
+                link_put(forms, code, chain, last, 0)
+                forms.simple(code, opcode.Op.POP)
+                forms.simple(code, opcode.Op.TRUE)
+            }
+        }
+        out closed(code, chain)
+    }
+
+    skill link_put(forms, code, chain, tree, below) {
+        (tree.kind == "call") {
+            out call_put(forms, code, chain, tree, below)
+        }
+        ((tree.slotted() == no) ○○ (tree.over_super() == yes)) {
+            out forms.compiled(code, tree)
+        }
+
+        base_put(forms, code, chain, tree, below)
+        forms.key_put(code, tree)
+        out code.emitted(opcode.Op.GET, 0, 0)
+    }
+
+    skill base_put(forms, code, chain, tree, below) {
+        link_put(forms, code, chain, group.get(tree.items, 0), below)
+        (tree.flavor == OPTIONAL) {
+            shorted(code, chain, below + 1)
+        }
+        out none
+    }
+
+    skill called_put(forms, code, chain, callee, below) {
+        pick {
+            (callee.over_super() == yes) {
+                forms.simple(code, opcode.Op.THIS)
+                forms.reference_put(code, callee)
+                code.emitted(opcode.Op.GET, 0, 1)
+            }
+            (callee.slotted() == yes) {
+                base_put(forms, code, chain, callee, below)
+                forms.simple(code, opcode.Op.DUPLICATE)
+                forms.key_put(code, callee)
+                code.emitted(opcode.Op.GET, 0, 0)
+            }
+            (callee.kind == "name") {
+                code.emitted(opcode.Op.THIS_OF_NAME, forms.name_in(code, callee.text), 0)
+                forms.compiled(code, callee)
+            }
+
+            (callee.kind == "chain") {
+                @inner = Chain {
+                    answers = [opcode.Op.UNDEFINED, opcode.Op.UNDEFINED]
+                }
+                called_put(forms, code, inner, group.get(callee.items, 0), 0)
+                closed(code, inner)
+            }
+            {
+                forms.simple(code, opcode.Op.UNDEFINED)
+                link_put(forms, code, chain, callee, below + 1)
+            }
+        }
+        out none
+    }
+
+    skill call_put(forms, code, chain, tree, below) {
+        @callee = group.get(tree.items, 0)
+        called_put(forms, code, chain, callee, below)
+        (tree.flavor == OPTIONAL) {
+            shorted(code, chain, below + 2)
+        }
+        @count = group.count(tree.items) - 1
+
+        @spread = forms.arguments_put(code, group.slice(tree.items, 1, count + 1))
+
+        @direct = ((callee.kind == "name") ○ (callee.text == "eval"))
+        ((direct == yes) ○ (tree.flavor == "")) {
+            forms.simple(code, opcode.Op.EVAL_MARK)
+        }
+        @described = callee.described()
+        @label = 0
+
+        (str.bytes(described) > 0) {
+            label = code.named(weaving.woven(described)) + 1
+        }
+
+        @calling = opcode.Op.CALL
+        (spread == yes) {
+            calling = opcode.Op.CALL_SPREAD
+        }
+        out code.emitted(calling, count, label)
+    }
+
+    skill shorted(code, chain, count) {
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        code.emitted(opcode.Op.NULL, 0, 0)
+        code.emitted(opcode.Op.EQUAL, 0, 0)
+        @further = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
+
+        drum (count) {
+            code.emitted(opcode.Op.POP, 0, 0)
+        }
+        drum (chain.answers) {
+            code.emitted(group.get(chain.answers, beat), 0, 0)
+        }
+        chain.exits = group.add(chain.exits, code.emitted(opcode.Op.JUMP, 0, 0))
+        code.patched(further, code.here())
+
+        out none
+    }
+
+    skill closed(code, chain) {
+        drum (chain.exits) {
+            code.patched(group.get(chain.exits, beat), code.here())
+        }
+        out none
+    }
+}

@@ -1,19 +1,21 @@
--- buffers — ArrayBuffer V12 (ECMA-262 §25.1; ребёнок binary): байты держит комната объектов (windowing.Windows),
+-- buffers — ArrayBuffer и SharedArrayBuffer V12 (ECMA-262 §25.1, §25.2; ребёнок binary): семейства одинаковы, но
+-- общий буфер не отсоединить, и методы одного не берут другой. У обоих байты держит комната объектов (windowing.Windows),
 -- у объекта в слоте 0 — номер буфера. Отсоединить буфер скрипт не может, это дело хозяина движка
 -- (скрытая функция DETACH). Размер постоянный: изменяемый — ES2024.
 --
 -- Buffers { kinds, weaving, js, species }
 --     buffer_founded(room, global, base, functions, intrinsics)
 --     buffer_run(room, log, play) -> итог вызова журнала: конструктор, isView, slice, byteLength, species
---     block_of(room, v) -> номер буфера или -1, если v — не ArrayBuffer
+--     block_of(room, v) -> номер буфера или -1, если v — не буфер; shared(room, v) -> yes у общего
 --     buffer_filled(room, log, h, size) -> номер нового буфера у объекта h
 --     offset_read(log, v) -> ToIndex (§7.1.22): целое от 0 до 2^53 − 1, иначе RangeError
 --     bytes_moved(source, at, goal, place, size) — байты (core.bytes) по одному, от младшего
--- Внутри: self_block — this обязан быть ArrayBuffer; part_made — slice
+-- Внутри: family_planted — одно семейство; family_of(play) -> чья функция; self_block — this обязан быть из него; part_made — slice
 -- LIMIT — больше байтов не даём: RangeError
 
 use core.bytes
 use core.group
+use core.str
 use builtins.array.arraylike
 use builtins.control.asking.species
 use matter.datum
@@ -21,6 +23,7 @@ use matter.numeric
 use matter.strand
 
 CLASS = "ArrayBuffer"
+SHARED = "SharedArrayBuffer"
 DETACH = "ArrayBuffer%detach"
 LIMIT = 2147483647
 
@@ -32,23 +35,30 @@ Buffers = Box {
     species = Species {}
 
     skill buffer_founded(room, global, base, functions, intrinsics) {
-        @shape = room.created(base)
-        @maker = functions.native_planted(room, global, CLASS, CLASS)
-        functions.maker_linked(room, maker, shape)
+        family_planted(room, global, base, functions, intrinsics, SHARED)
+        @maker = family_planted(room, global, base, functions, intrinsics, CLASS)
         functions.native_planted(room, maker, "isView", "ArrayBuffer.isView")
+        functions.native_planted(room, intrinsics, DETACH, DETACH)
+
+        out none
+    }
+
+    skill family_planted(room, global, base, functions, intrinsics, family) {
+        @shape = room.created(base)
+        @maker = functions.native_planted(room, global, family, family)
+        functions.maker_linked(room, maker, shape)
 
         @species_key = kinds.symbol_key(room.own(intrinsics, weaving.woven("species")))
-        functions.half_planted(room, maker, species_key, "get", "ArrayBuffer[Symbol.species]")
-        functions.native_planted(room, shape, "slice", "ArrayBuffer.prototype.slice")
-        functions.half_planted(room, shape, weaving.woven("byteLength"), "get", "ArrayBuffer.prototype.byteLength")
+        functions.half_planted(room, maker, species_key, "get", "{family}[Symbol.species]")
+        functions.native_planted(room, shape, "slice", "{family}.prototype.slice")
+        functions.half_planted(room, shape, weaving.woven("byteLength"), "get", "{family}.prototype.byteLength")
 
         @tag_key = kinds.symbol_key(room.own(intrinsics, weaving.woven("toStringTag")))
-        room.put(shape, tag_key, kinds.words_of(weaving.woven(CLASS)))
+        room.put(shape, tag_key, kinds.words_of(weaving.woven(family)))
         room.marked(shape, tag_key, no, no, yes)
-        room.put(intrinsics, weaving.woven(CLASS), kinds.handle_of(maker))
+        room.put(intrinsics, weaving.woven(family), kinds.handle_of(maker))
 
-        functions.native_planted(room, intrinsics, DETACH, DETACH)
-        out none
+        out maker
     }
 
     skill offset_read(log, v) {
@@ -64,7 +74,7 @@ Buffers = Box {
         ((v.kind == datum.Kind.OBJECT) == no) {
             out -1
         }
-        ((room.class_of(v.handle) == CLASS) == no) {
+        (group.contains([CLASS, SHARED], room.class_of(v.handle)) == no) {
             out -1
         }
         @held = group.get(room.slots_of(v.handle), 0)
@@ -93,10 +103,21 @@ Buffers = Box {
         out none
     }
 
+    skill shared(room, v) {
+        out ((block_of(room, v) >= 0) ○ (room.class_of(v.handle) == SHARED))
+    }
+
+    skill family_of(play) {
+        (str.starts_with(play.name, SHARED) == yes) {
+            out SHARED
+        }
+        out CLASS
+    }
+
     skill self_block(room, log, play, v) {
         @block = block_of(room, v)
-        (block < 0) {
-            log.problem = "{play.name}: не ArrayBuffer"
+        ((block < 0) ○○ (shared(room, v) == (family_of(play) == CLASS))) {
+            log.problem = "{play.name}: буфер не того вида"
             out error.TypeError
         }
         out block
@@ -105,10 +126,12 @@ Buffers = Box {
     skill buffer_run(room, log, play) {
         @first = kinds.argument_at(play.args, 0)
         @windows = room.windows
+        @family = family_of(play)
         pick {
-            (play.name == CLASS) {
+            (play.name == family) {
                 @self = play.raw
                 buffer_filled(room, log, self.handle, offset_read(log, first))
+                room.class_set(self.handle, family)
                 out kinds.copied(self)
             }
             (play.name == "ArrayBuffer.isView") {
@@ -118,7 +141,7 @@ Buffers = Box {
                 }
                 out kinds.truth_of(seen)
             }
-            (play.name == "ArrayBuffer[Symbol.species]") {
+            (play.name == "{family}[Symbol.species]") {
                 out kinds.copied(play.raw)
             }
             (play.name == DETACH) {
@@ -128,7 +151,7 @@ Buffers = Box {
         }
 
         @block = self_block(room, log, play, play.raw)
-        (play.name == "ArrayBuffer.prototype.byteLength") {
+        (play.name == "{family}.prototype.byteLength") {
             out kinds.figure_of(js.small(windows.block_size(block)))
         }
         out part_made(room, log, play, block)
@@ -158,13 +181,13 @@ Buffers = Box {
         (count < 0) {
             count = 0
         }
-        @maker = species.species_of(room, log, play.raw, species.intrinsic(room, log, CLASS))
+        @maker = species.species_of(room, log, play.raw, species.intrinsic(room, log, family_of(play)))
 
         @made = log.newly_made(maker, [kinds.figure_of(js.small(count))], maker)
         @goal = self_block(room, log, play, made)
         attached(room, log, goal)
         ((goal == block) ○○ (windows.block_size(goal) < count)) {
-            log.problem = "ArrayBuffer.prototype.slice: конструктор отдал тот же или короткий буфер"
+            log.problem = "{play.name}: конструктор отдал тот же или короткий буфер"
             out error.TypeError
         }
 

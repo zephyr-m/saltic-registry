@@ -14,10 +14,10 @@
 -- yield и await (ES2015 §14.4, ES2017 §14.6) — iterating.awaiting, yield* — iterating.delegating.
 --
 -- Expressing { kinds, js, weaving, strict, reserved, problem, literal_ops, class_maker, operator_ops,
---     iterators, binds, delegates } — строгий ли код сейчас; слова, которые здесь не имена
+--     iterators, binds, chains, delegates } — строгий ли код сейчас; слова, которые здесь не имена
 --     (yield, await); причина BadSyntax; дети literals,
 --     classes, operators, binding (присваивание, объявления и образцы
---     — его берёт и stating: forms.binds; ++, -- и delete — его refs, referencing)
+--     — его берёт и stating: forms.binds; ++, -- и delete — его refs, referencing), chaining — вызовы и ?.
 --     compiled(code, tree) — команды выражения: на стеке остаётся его значение;
 --     named_compiled(code, tree, name) — и имя безымянной функции;
 --     name_in(code, text), syntax_fault(reason), strict_name(name), simple(code, op) — команда
@@ -28,8 +28,7 @@
 -- Внутри: child(tree, i) -> ребёнок i; members_put(code, members, hidden) — поля литерала объекта и члены класса
 --     (hidden 1 — неперечисляемые): __proto__: v — прототип (Annex B.3.1)
 --     operated — операции, moulded — шаблоны и класс; constructed — new и super(…); unary_of /
---     branch_of (&&, || и ?:) / listing / called_of(code,
---     tree) (вызываемое текстом — node.described, в CALL); arguments_put(code, items) -> yes, если
+--     branch_of (&&, ||, ?? и ?:) / listing(code, tree); key_put(code, target) — ключ a.b и a[b]; arguments_put(code, items) -> yes, если
 --     со spread (тогда — массивом);
 --     spread_listed(code, items) — элементы в массив на стеке (APPEND, …spread — iterating)
 
@@ -38,6 +37,7 @@ use core.group
 use compiling.opcode
 use compiling.bytecode
 use compiling.expressing.binding
+use compiling.expressing.chaining
 use compiling.expressing.classes
 use compiling.expressing.literals
 use compiling.expressing.operators
@@ -60,6 +60,7 @@ Expressing = Box {
     operator_ops = Operators {},
     iterators = Iterating {},
     binds = Binding {},
+    chains = Chaining {},
     delegates = Delegating {}
 
     skill twinned() {
@@ -129,8 +130,22 @@ Expressing = Box {
                 out none
             }
             (kind == "call") {
-                out called_of(code, tree)
+                @calling = twinned()
+                chains.call_compiled(calling, code, tree) rescue |err| {
+                    problem = calling.problem
+                    out err
+                }
+                out none
             }
+            (kind == "chain") {
+                @linking = twinned()
+                chains.chain_compiled(linking, code, tree) rescue |err| {
+                    problem = linking.problem
+                    out err
+                }
+                out none
+            }
+
             (kind == "this") {
                 out simple(code, opcode.Op.THIS)
             }
@@ -259,6 +274,9 @@ Expressing = Box {
                 code.patched(ready, code.here())
                 out none
             }
+            (kind == "import") {
+                out compiled(code, child(tree, 0))
+            }
             (kind == "class") {
                 class_maker.scope_opened(code, tree)
                 (group.count(tree.items) > 3) {
@@ -302,63 +320,12 @@ Expressing = Box {
         out none
     }
 
-    skill called_of(code, tree) {
-        @callee = child(tree, 0)
-        pick {
-            (((callee.kind == "member") ○○ (callee.kind == "index")) == yes) {
-                @base = child(callee, 0)
-                @reading = class_maker.reading(base)
-                (reading == 1) {
-                    simple(code, opcode.Op.THIS)
-                }
-                compiled(code, base)
-
-                (reading == 0) {
-                    simple(code, opcode.Op.DUPLICATE)
-                }
-                pick {
-                    (callee.kind == "member") {
-                        literal_ops.text_constant(code, weaving.woven(callee.text))
-                    }
-                    {
-                        compiled(code, child(callee, 1))
-                    }
-                }
-                code.emitted(opcode.Op.GET, 0, reading)
-            }
-            (callee.kind == "name") {
-                code.emitted(opcode.Op.THIS_OF_NAME, name_in(code, callee.text), 0)
-                compiled(code, callee)
-            }
-            {
-                simple(code, opcode.Op.UNDEFINED)
-                compiled(code, callee)
-            }
-        }
-        @count = group.count(tree.items) - 1
-        @spread = arguments_put(code, group.slice(tree.items, 1, count + 1))
-
-        (((callee.kind == "name") ○ (callee.text == "eval")) == yes) {
-            simple(code, opcode.Op.EVAL_MARK)
-        }
-        @described = callee.described()
-        @label = 0
-        (str.bytes(described) > 0) {
-            label = code.named(weaving.woven(described)) + 1
-        }
-
-        @calling = opcode.Op.CALL
-        (spread == yes) {
-            calling = opcode.Op.CALL_SPREAD
-        }
-        code.emitted(calling, count, label)
-        out none
+    skill reference_put(code, target) {
+        compiled(code, child(target, 0))
+        out key_put(code, target)
     }
 
-    skill reference_put(code, target) {
-        @base = child(target, 0)
-        compiled(code, base)
-
+    skill key_put(code, target) {
         pick {
             (target.kind == "member") {
                 literal_ops.text_constant(code, weaving.woven(target.text))
@@ -383,20 +350,11 @@ Expressing = Box {
             out none
         }
 
-        @jump = opcode.Op.JUMP_FALSE
-        (tree.text == "||") {
-            jump = opcode.Op.JUMP_TRUE
-        }
-
-        simple(code, opcode.Op.DUPLICATE)
-        @skip = code.emitted(jump, 0, 0)
-        simple(code, opcode.Op.POP)
-
+        @skip = operator_ops.settled_left(code, tree.text)
         compiled(code, child(tree, 1))
         code.patched(skip, code.here())
         out none
     }
-
 
     skill unary_of(code, tree) {
         @sign = tree.text

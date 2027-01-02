@@ -2,37 +2,49 @@
 -- (ES5.1 §15.10.1 с Annex B ES2015 B.1.4, с флагом u — без Annex B, по кодовым точкам), как libregexp QuickJS:
 -- рекурсивный спуск по грамматике сразу пишет команды instructions; переходы
 -- относительные, куски склеиваются как есть. Annex B: ] { } — буквы, «{» без
--- правильного квантификатора — буква, просмотр вперёд можно повторять. Ошибки —
+-- правильного квантификатора — буква, просмотр вперёд можно повторять. Тело (?<= и (?<! пишется справа налево и читает знаки влево (step.back). Ошибки —
 -- SyntaxError, причина словами — в problem: незакрытые ( [, лишняя ), повтор
--- без атома (*a, a**, ^*, {1}), {n,m} с n > m, «\» в конце, [z-a], (?x.
+-- без атома (*a, a**, ^*, {1}), {n,m} с n > m, «\» в конце, [z-a], (?x, имя группы дважды.
 -- Число групп считается до разбора (для \N — ссылка или восьмеричная).
 --
--- Patterns { units, at, ignore_case, unicode, total, seen, loops, classes, problem, sets, points,
---     escaping, bracketing, repeats } — образец и место в нём, флаги, групп всего и уже
+-- GroupKind — виды скобок: захват, (?:, (?=, (?!, (?<=, (?<!
+-- Patterns { units, at, ignore_case, unicode, backward, total, seen, loops, classes, problem, sets, points,
+--     escaping, bracketing, labels, repeats } — образец и место в нём, флаги, групп всего и уже
 --     открыто, повторы и классы программы, причина ошибки; charsets, surrogates, escapes, brackets,
---     quantifying
+--     labels, quantifying; backward — идём внутри просмотра назад
 --     pattern_compiled(units, flags) -> instructions.RegexProgram;
 --         SyntaxError
--- Внутри: captures_counted() -> число «(» без «?» вне классов и экранов;
---     pattern_unit(i) -> код или -1; step_of(op, a, b) -> RegexStep; char_code(u)
+-- Внутри: pattern_unit(i) -> код или -1; step_of(op, a, b) -> RegexStep; char_code(u)
 --     -> [CHAR] (при ignoreCase — Canonicalize); disjunction_code /
 --     alternative_code / term_code / atom_code() -> команды (разбор с at);
---     class_code(ranges, inverted) — класс, group_code() — скобки; quantified_code(code, first,
+--     class_code(ranges, inverted) — класс, group_kind() -> GroupKind, at — на теле; group_code() — скобки; quantified_code(code, first,
 --     count, q) -> команды повтора
 
 use core.group
 use matter.strand.surrogates
+use matter.strand.unicode.spans
 use builtins.string.regexp.instructions
 use builtins.string.regexp.charsets
 use builtins.string.regexp.patterns.escapes
 use builtins.string.regexp.patterns.brackets
+use builtins.string.regexp.patterns.labels
 use builtins.string.regexp.patterns.quantifying
+
+GroupKind = enum {
+    CAPTURE,
+    PLAIN,
+    AHEAD,
+    AHEAD_NOT,
+    BEHIND,
+    BEHIND_NOT
+}
 
 Patterns = Box {
     units = [],
     at = 0,
     ignore_case = no,
     unicode = no,
+    backward = no,
     total = 0,
     seen = 0,
     loops = [],
@@ -40,8 +52,10 @@ Patterns = Box {
     problem = "",
     sets = Charsets {},
     points = Surrogates {},
+    spans = Spans {},
     escaping = Escapes {},
     bracketing = Brackets {},
+    labels = Labels {},
     repeats = Quantifying {}
 
     skill pattern_unit(i) {
@@ -55,7 +69,8 @@ Patterns = Box {
         out instructions.RegexStep {
             op = op,
             a = a,
-            b = b
+            b = b,
+            back = backward
         }
     }
 
@@ -65,35 +80,6 @@ Patterns = Box {
             unit = sets.canonical(u, unicode)
         }
         out [step_of(instructions.RegexOp.CHAR, unit, 0)]
-    }
-
-    skill captures_counted() {
-        @count = 0
-        @inside = no
-        @skip = no
-        drum (units) {
-            @c = group.get(units, beat)
-            pick {
-                (skip == yes) {
-                    skip = no
-                }
-                (c == 92) {
-                    skip = yes
-                }
-
-                (inside == yes) {
-                    inside = ((c == 93) == no)
-                }
-                (c == 91) {
-                    inside = yes
-                }
-                (((c == 40) ○ ((pattern_unit(beat + 1) == 63) == no)) == yes) {
-                    count = count + 1
-                }
-            }
-        }
-
-        out count
     }
 
     skill quantified_code(code, first, count, q) {
@@ -168,7 +154,7 @@ Patterns = Box {
 
     skill class_code(ranges, inverted) {
         @index = group.count(classes)
-        classes = group.add(classes, ranges)
+        classes = group.add(classes, spans.ordered(ranges))
 
         @negated = 0
         (inverted == yes) {
@@ -177,49 +163,92 @@ Patterns = Box {
         out [step_of(instructions.RegexOp.CLASS, index, negated)]
     }
 
-    skill group_code() {
-        @kind = 0
-        (pattern_unit(at + 1) == 63) {
-            kind = pattern_unit(at + 2)
-            @known = (((kind == 58) ○○ (kind == 61)) ○○ (kind == 33))
-            (known == no) {
+    skill group_kind() {
+        ((pattern_unit(at + 1) == 63) == no) {
+            at = at + 1
+            out GroupKind.CAPTURE
+        }
+        @sign = pattern_unit(at + 2)
+        @after = pattern_unit(at + 3)
+
+        at = at + 3
+        pick {
+            (sign == 58) {
+                out GroupKind.PLAIN
+            }
+            (sign == 61) {
+                out GroupKind.AHEAD
+            }
+            (sign == 33) {
+                out GroupKind.AHEAD_NOT
+            }
+            ((sign == 60) == no) {
                 problem = "неизвестная группа «(?»"
                 out error.SyntaxError
             }
-            at = at + 2
+
+            (after == 61) {
+                at = at + 1
+                out GroupKind.BEHIND
+            }
+            (after == 33) {
+                at = at + 1
+                out GroupKind.BEHIND_NOT
+            }
         }
 
-        at = at + 1
-        @index = 0
-        (kind == 0) {
+        @label = escaping.label_read(units, at)
+        at = label.next
+        out GroupKind.CAPTURE
+    }
+
+    skill group_code() {
+        @kind = group_kind()
+        @outer = backward
+        @behind = ((kind == GroupKind.BEHIND) ○○ (kind == GroupKind.BEHIND_NOT))
+        @looking = (behind ○○ ((kind == GroupKind.AHEAD) ○○ (kind == GroupKind.AHEAD_NOT)))
+
+        (looking == yes) {
+            backward = behind
+        }
+        @capture = (kind == GroupKind.CAPTURE)
+        (capture == yes) {
             seen = seen + 1
-            index = seen
         }
 
+        @index = seen
         @body = disjunction_code()
+        backward = outer
+
         ((pattern_unit(at) == 41) == no) {
             problem = "незакрытая «(»"
             out error.SyntaxError
         }
         at = at + 1
-        (kind == 58) {
+        (kind == GroupKind.PLAIN) {
             out body
         }
 
-        (kind == 0) {
-            @opened = [step_of(instructions.RegexOp.SAVE, index * 2, 0)]
-            @inner = group.concat(opened, body)
-            out group.add(inner, step_of(instructions.RegexOp.SAVE, index * 2 + 1, 0))
-        }
-        @negative = 0
-        (kind == 33) {
-            negative = 1
+        (capture == yes) {
+            @open = index * 2
+            @close = index * 2 + 1
+            (backward == yes) {
+                open = close
+                close = index * 2
+            }
+            @inner = group.concat([step_of(instructions.RegexOp.SAVE, open, 0)], body)
+
+            out group.add(inner, step_of(instructions.RegexOp.SAVE, close, 0))
         }
 
+        @negative = 0
+        ((kind == GroupKind.AHEAD_NOT) ○○ (kind == GroupKind.BEHIND_NOT)) {
+            negative = 1
+        }
         @size = group.count(body)
         @looked = [step_of(instructions.RegexOp.LOOK, size + 1, negative)]
-        @ahead = group.concat(looked, body)
-        out group.add(ahead, step_of(instructions.RegexOp.LOOK_END, 0, 0))
+
+        out group.add(group.concat(looked, body), step_of(instructions.RegexOp.LOOK_END, 0, 0))
     }
 
     skill term_code() {
@@ -256,7 +285,7 @@ Patterns = Box {
         }
 
         @first = seen + 1
-        @look = ((c == 40) ○ ((next == 63) ○ ((pattern_unit(at + 2) == 58) == no)))
+        @looked = labels.looks_at(units, at, escaping)
         @code = atom_code()
 
         @q = repeats.quantifier_read(units, at)
@@ -265,8 +294,8 @@ Patterns = Box {
             out code
         }
 
-        ((look == yes) ○ (unicode == yes)) {
-            problem = "с флагом u повтор просмотра вперёд"
+        (looked == yes) {
+            problem = "повтор просмотра"
             out error.SyntaxError
         }
         out quantified_code(code, first, seen + 1 - first, q)
@@ -280,7 +309,14 @@ Patterns = Box {
                 leave
             }
             @term = term_code()
-            code = group.concat(code, term)
+            pick {
+                (backward == yes) {
+                    code = group.concat(term, code)
+                }
+                {
+                    code = group.concat(code, term)
+                }
+            }
         }
         out code
     }
@@ -336,7 +372,14 @@ Patterns = Box {
 
         bracketing.problem = ""
         repeats.problem = ""
-        total = captures_counted()
+        backward = no
+        total = labels.captures_counted(units, escaping) rescue |err| {
+            problem = escaping.problem
+            out err
+        }
+
+        escaping.names = labels.names
+        bracket_escapes.names = labels.names
 
         @body = disjunction_code() rescue |err| {
             @reasons = [problem, escaping.problem, bracketing.problem, repeats.problem]
@@ -365,6 +408,7 @@ Patterns = Box {
             classes = classes,
             loops = loops,
             groups = total,
+            names = labels.names,
             flags = letters
         }
     }

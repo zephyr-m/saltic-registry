@@ -3,22 +3,20 @@
 -- имя. Чтение без состояния: текст и место приходят параметрами.
 --
 -- Word { text, end, escaped } — имя готовыми буквами, место за ним, был ли в нём экран
--- Naming { digits, gaps, problem } — Parse, spacing.Spacing, причина BadSource
+-- Naming { digits, gaps, traits, opening, inside, problem } — Parse, spacing.Spacing, properties.Properties; наборы ID_Start и
+--     ID_Continue — берутся из таблиц Юникода на первой букве от U+0080; причина BadSource
 --     word_at(source, from) -> Word; экран не буквы — BadSource
 --     escape_at(source, at) -> [кодовая точка, байтов] экрана с места за «\u»; BadSource
 --     starts(point) / continues(point) -> yes, если с точки начинается имя (ID_Start, $, _) или она
---         внутри (ID_Continue, ZWNJ, ZWJ); от U+0080 — всё, кроме пробелов, концов строк и
---         OUTSIDE (точная таблица ID_Start — позже)
+--         внутри (ID_Continue, ZWNJ, ZWJ)
 --     hexed(source, from, count) -> число из count шестнадцатеричных цифр; BadSource
--- OUTSIDE — не буквы имени от U+0080: U+180E (Cf), U+2E2F (Pattern_Syntax)
 
 use core.str
 use core.group
 use craft.text.parse
-use matter.strand
+use matter.strand.unicode.properties
 use syntax.lexer.spacing
 
-OUTSIDE = [6158, 11823]
 JOINERS = [8204, 8205]
 LAST_POINT = 1114111
 
@@ -31,6 +29,9 @@ Word = Box {
 Naming = Box {
     digits = Parse {},
     gaps = Spacing {},
+    traits = Properties {},
+    opening = [],
+    inside = [],
     problem = ""
 
     skill starts(point) {
@@ -40,17 +41,30 @@ Naming = Box {
         (point < 128) {
             out ((point == 36) ○○ (point == 95))
         }
-        @blank = group.contains(strand.BLANKS, point)
-        @foreign = ((group.contains(OUTSIDE, point) == yes) ○○ (group.contains(JOINERS, point) == yes))
+        (group.count(opening) == 0) {
+            opening = traits.property_ranges("ID_Start", "")
+        }
+        @spans = traits.spans
 
-        out ((blank == no) ○ (foreign == no))
+        out spans.ranges_have(opening, point)
     }
 
     skill continues(point) {
         (starts(point) == yes) {
             out yes
         }
-        out ((str.is_digit_code(point) == yes) ○○ (group.contains(JOINERS, point) == yes))
+        ((str.is_digit_code(point) == yes) ○○ (group.contains(JOINERS, point) == yes)) {
+            out yes
+        }
+        (point < 128) {
+            out no
+        }
+
+        (group.count(inside) == 0) {
+            inside = traits.property_ranges("ID_Continue", "")
+        }
+        @spans = traits.spans
+        out spans.ranges_have(inside, point)
     }
 
     skill fits(point, first) {
