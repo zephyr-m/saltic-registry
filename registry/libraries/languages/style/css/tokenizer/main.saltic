@@ -15,6 +15,9 @@
 --         ошибка «eof-in-comment»
 --     consumed_token(unicode_ranges_allowed) -> токен по ветвям §4.3.1 (ошибки ещё в
 --         потоке)
+--     lone(c) -> токен из одного знака («(», «,», «;» …) или none;
+--     hash_token / hyphened / lessened / at_worded(next, second) -> токен после «#», «-»,
+--         «<», «@» (next и second — следующие точки)
 --     plain(kind) -> Token вида kind без значения; delim() -> DELIM с текущей точкой
 -- Нет match-токенов редакции 2014 («~=», «|=»…): с 2019 года их в спецификации нет
 
@@ -101,10 +104,115 @@ Tokenizer = Box {
         out made
     }
 
+    skill hash_token(next, second) {
+        @named = ((classes.ident(next) == yes) ○○ (classes.valid_escape(next, second) == yes))
+        (named == no) {
+            out delim()
+        }
+
+        @flag = "unrestricted"
+        @third = input.ahead(2)
+        (classes.starts_ident(next, second, third) == yes) {
+            flag = "id"
+        }
+
+        @name = idents.consume_ident_sequence(input)
+        out Token {
+            kind = token.Kind.HASH,
+            value = name,
+            type_flag = flag
+        }
+    }
+
+    skill hyphened(next, second) {
+        (classes.starts_number(points.HYPHEN, next, second) == yes) {
+            input.reconsumed()
+            out numerics.consume_numeric_token(input)
+        }
+        ((next == points.HYPHEN) ○ (second == points.GREATER_THAN)) {
+            input.consumed()
+            input.consumed()
+            out plain(token.Kind.CDC)
+        }
+        (classes.starts_ident(points.HYPHEN, next, second) == yes) {
+            input.reconsumed()
+            out idents.consume_ident_like_token(input)
+        }
+        out delim()
+    }
+
+    skill lessened(next, second) {
+        @third = input.ahead(2)
+        @dashes = ((second == points.HYPHEN) ○ (third == points.HYPHEN))
+        ((next == points.EXCLAMATION) ○ (dashes == yes)) {
+            input.consumed()
+            input.consumed()
+            input.consumed()
+            out plain(token.Kind.CDO)
+        }
+        out delim()
+    }
+
+    skill at_worded(next, second) {
+        @third = input.ahead(2)
+        (classes.starts_ident(next, second, third) == yes) {
+            @name = idents.consume_ident_sequence(input)
+            out Token {
+                kind = token.Kind.AT_KEYWORD,
+                value = name
+            }
+        }
+        out delim()
+    }
+
+    skill lone(c) {
+        pick {
+            (c == points.LEFT_PAREN) {
+                out plain(token.Kind.LEFT_PAREN)
+            }
+            (c == points.RIGHT_PAREN) {
+                out plain(token.Kind.RIGHT_PAREN)
+            }
+            (c == points.COMMA) {
+                out plain(token.Kind.COMMA)
+            }
+            (c == points.COLON) {
+                out plain(token.Kind.COLON)
+            }
+
+            (c == points.SEMICOLON) {
+                out plain(token.Kind.SEMICOLON)
+            }
+            (c == points.LEFT_SQUARE) {
+                out plain(token.Kind.LEFT_SQUARE)
+            }
+            (c == points.RIGHT_SQUARE) {
+                out plain(token.Kind.RIGHT_SQUARE)
+            }
+
+            (c == points.LEFT_CURLY) {
+                out plain(token.Kind.LEFT_CURLY)
+            }
+            (c == points.RIGHT_CURLY) {
+                out plain(token.Kind.RIGHT_CURLY)
+            }
+            (c == points.EOF) {
+                out plain(token.Kind.END_OF_FILE)
+            }
+        }
+        out none
+    }
+
     skill consumed_token(unicode_ranges_allowed) {
         @c = input.consumed()
         @next = input.ahead(0)
         @second = input.ahead(1)
+
+        @alone = lone(c)
+        ((alone == none) == no) {
+            out alone
+        }
+
         pick {
             (classes.whitespace(c) == yes) {
                 idents.whitespace_run(input)
@@ -114,30 +222,9 @@ Tokenizer = Box {
                 out quotes.consume_string_token(input, c)
             }
             (c == points.NUMBER_SIGN) {
-                @hashed = ((classes.ident(next) == yes) ○○ (classes.valid_escape(next, second) == yes))
-                (hashed == no) {
-                    out delim()
-                }
+                out hash_token(next, second)
+            }
 
-                @flag = "unrestricted"
-                @third = input.ahead(2)
-                (classes.starts_ident(next, second, third) == yes) {
-                    flag = "id"
-                }
-
-                @name = idents.consume_ident_sequence(input)
-                out Token {
-                    kind = token.Kind.HASH,
-                    value = name,
-                    type_flag = flag
-                }
-            }
-            (c == points.LEFT_PAREN) {
-                out plain(token.Kind.LEFT_PAREN)
-            }
-            (c == points.RIGHT_PAREN) {
-                out plain(token.Kind.RIGHT_PAREN)
-            }
             ((c == points.PLUS) ○○ (c == points.FULL_STOP)) {
                 (classes.starts_number(c, next, second) == yes) {
                     input.reconsumed()
@@ -145,56 +232,17 @@ Tokenizer = Box {
                 }
                 out delim()
             }
-            (c == points.COMMA) {
-                out plain(token.Kind.COMMA)
-            }
             (c == points.HYPHEN) {
-                (classes.starts_number(c, next, second) == yes) {
-                    input.reconsumed()
-                    out numerics.consume_numeric_token(input)
-                }
-                ((next == points.HYPHEN) ○ (second == points.GREATER_THAN)) {
-                    input.consumed()
-                    input.consumed()
-                    out plain(token.Kind.CDC)
-                }
-                (classes.starts_ident(c, next, second) == yes) {
-                    input.reconsumed()
-                    out idents.consume_ident_like_token(input)
-                }
-                out delim()
+                out hyphened(next, second)
             }
-            (c == points.COLON) {
-                out plain(token.Kind.COLON)
-            }
-            (c == points.SEMICOLON) {
-                out plain(token.Kind.SEMICOLON)
-            }
+
             (c == points.LESS_THAN) {
-                @third = input.ahead(2)
-                @dashes = ((second == points.HYPHEN) ○ (third == points.HYPHEN))
-                ((next == points.EXCLAMATION) ○ (dashes == yes)) {
-                    input.consumed()
-                    input.consumed()
-                    input.consumed()
-                    out plain(token.Kind.CDO)
-                }
-                out delim()
+                out lessened(next, second)
             }
             (c == points.AT) {
-                @third = input.ahead(2)
-                (classes.starts_ident(next, second, third) == yes) {
-                    @name = idents.consume_ident_sequence(input)
-                    out Token {
-                        kind = token.Kind.AT_KEYWORD,
-                        value = name
-                    }
-                }
-                out delim()
+                out at_worded(next, second)
             }
-            (c == points.LEFT_SQUARE) {
-                out plain(token.Kind.LEFT_SQUARE)
-            }
+
             (c == points.REVERSE_SOLIDUS) {
                 (classes.valid_escape(c, next) == yes) {
                     input.reconsumed()
@@ -203,19 +251,12 @@ Tokenizer = Box {
                 input.erred("invalid-escape")
                 out delim()
             }
-            (c == points.RIGHT_SQUARE) {
-                out plain(token.Kind.RIGHT_SQUARE)
-            }
-            (c == points.LEFT_CURLY) {
-                out plain(token.Kind.LEFT_CURLY)
-            }
-            (c == points.RIGHT_CURLY) {
-                out plain(token.Kind.RIGHT_CURLY)
-            }
+
             (str.is_digit_code(c) == yes) {
                 input.reconsumed()
                 out numerics.consume_numeric_token(input)
             }
+
             ((c == points.UPPER_U) ○○ (c == points.LOWER_U)) {
                 input.reconsumed()
                 @ranged = ranges.starts_unicode_range(c, next, second)
@@ -227,9 +268,6 @@ Tokenizer = Box {
             (classes.ident_start(c) == yes) {
                 input.reconsumed()
                 out idents.consume_ident_like_token(input)
-            }
-            (c == points.EOF) {
-                out plain(token.Kind.END_OF_FILE)
             }
         }
 

@@ -1,0 +1,126 @@
+-- nesting — стек направлений UAX #9 (X1–X8): вложения и изоляты одного абзаца, по
+-- точке за раз. Глубже MAX_DEPTH стек не растёт — лишние считаются отдельно, чтобы
+-- их PDF и PDI закрыли только себя.
+--
+-- Nesting { frames, overflow_isolates, overflow_embeddings, valid_isolates } — frames —
+--     [уровень, переопределение, изолят ли], верхний — последний; первый — уровень
+--     абзаца, его кладёт тот, кто создаёт
+--     nesting_top() -> верхний кадр
+--     embed_kind(kind) — X2–X5: RLE, LRE, RLO, LRO
+--     isolate(odd) — X5a–X5c: изолят с нечётным (odd) или чётным уровнем
+--     isolate_closed() — X6a: PDI; embedding_closed() — X7: PDF
+--     Внутри: overflowed() -> yes, если есть лишние; popped() — снять верхний кадр;
+--     raised(level, odd) -> меньший нечётный (odd) или чётный уровень выше level
+-- MAX_DEPTH — 125 (BD2)
+
+use core.group
+use class
+
+MAX_DEPTH = 125
+
+Nesting = Box {
+    frames = [],
+    overflow_isolates = 0,
+    overflow_embeddings = 0,
+    valid_isolates = 0
+
+    skill nesting_top() {
+        out group.get(frames, group.count(frames) - 1)
+    }
+
+    skill popped() {
+        frames = group.slice(frames, 0, group.count(frames) - 1)
+        out none
+    }
+
+    skill overflowed() {
+        out (overflow_isolates > 0) ○○ (overflow_embeddings > 0)
+    }
+
+    skill raised(level, odd) {
+        @even_now = ((level % 2) == 0)
+        (odd == even_now) {
+            out level + 1
+        }
+        out level + 2
+    }
+
+    skill embed_kind(kind) {
+        @last = nesting_top()
+        @odd = (kind == Class.RLE) ○○ (kind == Class.RLO)
+
+        @next = raised(group.get(last, 0), odd)
+        @valid = (next <= MAX_DEPTH) ○ (overflowed() == no)
+        (valid == yes) {
+            @status = Class.ON
+            (kind == Class.RLO) {
+                status = Class.R
+            }
+            (kind == Class.LRO) {
+                status = Class.L
+            }
+            frames = group.add(frames, [next, status, no])
+        }
+
+        ((valid == no) ○ (overflow_isolates == 0)) {
+            overflow_embeddings = overflow_embeddings + 1
+        }
+        out none
+    }
+
+    skill isolate(odd) {
+        @last = nesting_top()
+        @next = raised(group.get(last, 0), odd)
+
+        @valid = (next <= MAX_DEPTH) ○ (overflowed() == no)
+        (valid == yes) {
+            valid_isolates = valid_isolates + 1
+            frames = group.add(frames, [next, Class.ON, yes])
+        }
+        (valid == no) {
+            overflow_isolates = overflow_isolates + 1
+        }
+        out none
+    }
+
+    skill isolate_closed() {
+        (overflow_isolates > 0) {
+            overflow_isolates = overflow_isolates - 1
+            out none
+        }
+        (valid_isolates == 0) {
+            out none
+        }
+
+        overflow_embeddings = 0
+        always {
+            @last = nesting_top()
+            (group.get(last, 2) == yes) {
+                leave
+            }
+
+            popped()
+        }
+        popped()
+
+        valid_isolates = valid_isolates - 1
+        out none
+    }
+
+    skill embedding_closed() {
+        (overflow_isolates > 0) {
+            out none
+        }
+        (overflow_embeddings > 0) {
+            overflow_embeddings = overflow_embeddings - 1
+            out none
+        }
+
+        @last = nesting_top()
+        @isolated = group.get(last, 2)
+        ((isolated == no) ○ (group.count(frames) >= 2)) {
+            popped()
+        }
+        out none
+    }
+}

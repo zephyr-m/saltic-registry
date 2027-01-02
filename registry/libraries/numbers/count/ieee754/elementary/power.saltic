@@ -14,6 +14,9 @@
 --     parity(b) -> 0 — не целое (и ±∞), 1 — нечётное, 2 — чётное целое
 --     unit(a) -> yes, если |a| = 1
 --     saturated(layout, a, b, negative) -> ±∞ или ±0, когда |y · ln|x|| огромно
+--     Внутри: special_power(a, b) -> особый случай IEEE или none; power_edge(layout,
+--     negative, endless) -> ±∞ или ±0; converged(a, b, negative, reach) — цикл Зива;
+--     digits_shifted(digits, count) — сдвиг влево, при count < 0 — вправо
 
 use core.group
 use registry.libraries.numbers.count.bignum.magnitude
@@ -114,53 +117,19 @@ Power = Box {
     }
 
     skill powered(a, b) {
+        @special = special_power(a, b)
+        ((special == none) == no) {
+            out special
+        }
+
         @layout = a.layout
-        @one = numbers.integer(layout, 1)
-        pick {
-            (b.kind == ieee754.Kind.ZERO) {
-                out one
-            }
-            ((unit(a) == yes) ○ (a.negative == no)) {
-                out one
-            }
-            (numbers.either_nan(a, b) == yes) {
-                out encoder.nan_of(layout)
-            }
-        }
-
         @odd = (parity(b) == 1)
-        (a.kind == ieee754.Kind.ZERO) {
-            @sign = ((a.negative == yes) ○ (odd == yes))
-            (b.negative == yes) {
-                out encoder.endless(layout, sign)
-            }
-            out encoder.zero_of(layout, sign)
-        }
-        (b.kind == ieee754.Kind.INFINITE) {
-            (unit(a) == yes) {
-                out one
-            }
-            ((wide.lead_of(a) < 0) == (b.negative == yes)) {
-                out encoder.endless(layout, no)
-            }
-            out encoder.zero_of(layout, no)
-        }
-
         @negative = ((a.negative == yes) ○ (odd == yes))
-        (a.kind == ieee754.Kind.INFINITE) {
-            (b.negative == yes) {
-                out encoder.zero_of(layout, negative)
-            }
-            out encoder.endless(layout, negative)
-        }
-        ((a.negative == yes) ○ (parity(b) == 0)) {
-            out encoder.nan_of(layout)
-        }
         (unit(a) == yes) {
             (negative == yes) {
                 out numbers.integer(layout, -1)
             }
-            out one
+            out numbers.integer(layout, 1)
         }
 
         @exact = exact_power(a, b)
@@ -175,24 +144,59 @@ Power = Box {
         (reach < 0) {
             reach = 0
         }
+        out converged(a, b, negative, reach)
+    }
 
+    skill special_power(a, b) {
+        @layout = a.layout
+        @one = numbers.integer(layout, 1)
+        pick {
+            (b.kind == ieee754.Kind.ZERO) {
+                out one
+            }
+            ((unit(a) == yes) ○ (a.negative == no)) {
+                out one
+            }
+            (numbers.either_nan(a, b) == yes) {
+                out encoder.nan_of(layout)
+            }
+        }
+
+        @sign = ((a.negative == yes) ○ (parity(b) == 1))
+        (a.kind == ieee754.Kind.ZERO) {
+            out power_edge(layout, sign, (b.negative == yes))
+        }
+        (b.kind == ieee754.Kind.INFINITE) {
+            (unit(a) == yes) {
+                out one
+            }
+            out power_edge(layout, no, ((wide.lead_of(a) < 0) == (b.negative == yes)))
+        }
+
+        (a.kind == ieee754.Kind.INFINITE) {
+            out power_edge(layout, sign, (b.negative == no))
+        }
+        ((a.negative == yes) ○ (parity(b) == 0)) {
+            out encoder.nan_of(layout)
+        }
+        out none
+    }
+
+    skill power_edge(layout, negative, endless) {
+        (endless == yes) {
+            out encoder.endless(layout, negative)
+        }
+        out encoder.zero_of(layout, negative)
+    }
+
+    skill converged(a, b, negative, reach) {
+        @layout = a.layout
         @precision = wide.start_bits(layout)
         always {
             @deep = precision + reach + 4
             @pair = logs.logarithm_of(a.significand, a.exponent, deep)
             @product = math.product(group.get(pair, 0), b.significand)
-
-            @shift = b.exponent - deep + precision
-            @t = math.shifted_bits(product, 0)
-            pick {
-                (shift >= 0) {
-                    t = math.shifted_bits(product, shift)
-                }
-                {
-                    @cut = math.cut_bits(product, 0 - shift)
-                    t = group.get(cut, 0)
-                }
-            }
+            @t = digits_shifted(product, b.exponent - deep + precision)
 
             @falling = ((group.get(pair, 1) == b.negative) == no)
             ((math.bits(t) - precision) > elementary.SATURATION) {
@@ -208,5 +212,13 @@ Power = Box {
 
             precision = precision * 2
         }
+    }
+
+    skill digits_shifted(digits, count) {
+        (count >= 0) {
+            out math.shifted_bits(digits, count)
+        }
+        @cut = math.cut_bits(digits, 0 - count)
+        out group.get(cut, 0)
     }
 }

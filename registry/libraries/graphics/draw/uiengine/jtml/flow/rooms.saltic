@@ -1,0 +1,203 @@
+-- flow/rooms — счёт мест по оси row/column (ребёнок flow, 02.01.2027: children_placed
+-- перерос 64 строки).
+--
+-- Room { x, y, width, height } — место внутри padding; окно прокрутки — во всю величину
+--     содержимого и сдвинуто на offset
+-- Plan { remaining, total_grow, cursor, spread } — что осталось растущим и долям, сумма
+--     grow, начало первого ребёнка по оси и добавка к промежутку (justify)
+-- Rooms — flow_room(node, x, y, width, height) -> Room;
+--     flow_plan(node, children, room) -> Plan;
+--     flow_length(node, child, plan) -> длина ребёнка по оси;
+--     flow_seat(node, child, room, start, length) -> Placement ребёнка;
+--     flow_free(node, room) -> места детей с at [x, y] — мимо оси
+-- Внутри: flow_rest(node, children, plan, available) — остаток и сумма grow; flow_start —
+--     начало и добавка по justify; shared(node, child) -> yes, если ребёнок — доля
+--     (share / whole в ряду); portion(room, child) -> её длина
+
+use core.str
+use core.group
+use registry.libraries.graphics.draw.uiengine.jtml
+use registry.libraries.graphics.draw.uiengine.jtml.atom
+use registry.libraries.graphics.draw.uiengine.jtml.measure
+use registry.libraries.graphics.draw.uiengine.jtml.flow.slots
+
+Room = Box {
+    x = 0,
+    y = 0,
+    width = 0,
+    height = 0
+}
+
+Plan = Box {
+    remaining = 0,
+    total_grow = 0,
+    cursor = 0,
+    spread = 0
+}
+
+Rooms = Box {
+    measure_ops = Measure {},
+    slots_ops = Slots {}
+
+    skill shared(node, child) {
+        out ((child.whole > 0) ○ (node.flow == atom.Flow.ROW))
+    }
+
+    skill portion(room, child) {
+        (child.share >= child.whole) {
+            out room
+        }
+        out room * child.share / child.whole
+    }
+
+    skill flow_room(node, x, y, width, height) {
+        @beside = measure_ops.measure_side(node, 1) + measure_ops.measure_side(node, 3)
+        @above = measure_ops.measure_side(node, 0) + measure_ops.measure_side(node, 2)
+        @room = Room {
+            x = x + measure_ops.measure_side(node, 3),
+            y = y + measure_ops.measure_side(node, 0),
+            width = width - beside,
+            height = height - above
+        }
+
+        (str.contains(node.scroll, "x") == yes) {
+            @seen = room.width
+            @wide = measure_ops.natural_width(node) - beside
+            (wide > seen) {
+                room.width = wide
+            }
+            room.x = room.x - slots_ops.reined(node.offset_x, room.width - seen)
+        }
+        (str.contains(node.scroll, "y") == yes) {
+            @seen = room.height
+            @tall = measure_ops.natural_height(node) - above
+            (tall > seen) {
+                room.height = tall
+            }
+            room.y = room.y - slots_ops.reined(node.offset_y, room.height - seen)
+        }
+        out room
+    }
+
+    skill flow_plan(node, children, room) {
+        @plan = Plan {
+            cursor = room.y
+        }
+        @available = room.height
+        (node.flow == atom.Flow.ROW) {
+            plan.cursor = room.x
+            available = room.width
+        }
+
+        (group.count(children) > 1) {
+            available = available - (group.count(children) - 1) * node.gap
+        }
+        (available < 0) {
+            available = 0
+        }
+
+        flow_rest(node, children, plan, available)
+        (plan.total_grow == 0) {
+            flow_start(node, children, plan)
+        }
+        out plan
+    }
+
+    skill flow_rest(node, children, plan, available) {
+        @fixed = 0
+        drum (children) {
+            @child = group.get(children, beat)
+            (child.grow > 0) {
+                plan.total_grow = plan.total_grow + child.grow
+            }
+            ((child.grow == 0) ○ (shared(node, child) == no)) {
+                fixed = fixed + measure_ops.child_main_size(child, node.flow)
+            }
+        }
+
+        (available > fixed) {
+            plan.remaining = available - fixed
+        }
+        out none
+    }
+
+    skill flow_start(node, children, plan) {
+        @free = plan.remaining
+        drum (children) {
+            @piece = group.get(children, beat)
+            (shared(node, piece) == yes) {
+                free = free - portion(plan.remaining, piece)
+            }
+        }
+
+        (node.justify == "center") {
+            plan.cursor = plan.cursor + free / 2
+        }
+        (node.justify == "end") {
+            plan.cursor = plan.cursor + free
+        }
+        ((node.justify == "between") ○ (group.count(children) > 1)) {
+            plan.spread = free / (group.count(children) - 1)
+        }
+        out none
+    }
+
+    skill flow_length(node, child, plan) {
+        (shared(node, child) == yes) {
+            out portion(plan.remaining, child)
+        }
+        (child.grow > 0) {
+            out plan.remaining * child.grow / plan.total_grow
+        }
+        out measure_ops.child_main_size(child, node.flow)
+    }
+
+    skill flow_seat(node, child, room, start, length) {
+        (node.flow == atom.Flow.ROW) {
+            @across = measure_ops.cross_place(node, child, room.y, room.height)
+            out jtml.Placement {
+                node = child,
+                x = start,
+                y = group.get(across, 0),
+                width = length,
+                height = group.get(across, 1)
+            }
+        }
+
+        @along = measure_ops.cross_place(node, child, room.x, room.width)
+        out jtml.Placement {
+            node = child,
+            x = group.get(along, 0),
+            y = start,
+            width = group.get(along, 1),
+            height = length
+        }
+    }
+
+    skill flow_free(node, room) {
+        @items = []
+        drum (node.children) {
+            @child = group.get(node.children, beat)
+            (group.count(child.at) == 2) {
+                @width = child.width
+                (width == 0) {
+                    width = measure_ops.node_intrinsic_width(child)
+                }
+
+                @height = child.height
+                (height == 0) {
+                    height = measure_ops.node_intrinsic_height(child)
+                }
+
+                items = group.add(items, jtml.Placement {
+                    node = child,
+                    x = room.x + group.get(child.at, 0),
+                    y = room.y + group.get(child.at, 1),
+                    width = width,
+                    height = height
+                })
+            }
+        }
+        out items
+    }
+}

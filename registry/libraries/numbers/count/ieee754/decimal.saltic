@@ -26,8 +26,13 @@
 --         поправкой в shortest_digits)
 --     ten_power(k) -> цифры 10^k, k ≥ 0
 --     exponent_of(text, from) -> целое порядка из text с from; NotDecimal
+--     Внутри, для shortest_digits: number_span(number) -> Span; scaled_to(span, point) — к
+--         масштабу 10^point; span_lifted(span) — на цифру вниз (× 10); span_holds(order, even) ->
+--         yes, если верхний край меньше единицы масштаба (order — сравнение с ней);
+--         digits_of(span, even, limit) -> строка цифр, не больше limit
 -- Digits { digits, point } — цифры без ведущих нулей и место точки: число —
 --     0.digits · 10^point (n у ECMA-262)
+-- Span { top, bottom, upper, lower } — число и его зазоры, дробями на одном bottom
 -- EXPONENT_CAP — предел порядка записи: дальше уже только ±∞ или ±0
 -- ZEROS — нули для записи: до 20 в хвост целого или до 5 после «0.»
 -- LOG_TWO / LOG_SCALE ≈ log10(2) — для point_guess
@@ -47,6 +52,13 @@ LOG_SCALE = 262144
 Digits = Box {
     digits = "0",
     point = 1
+}
+
+Span = Box {
+    top = [],
+    bottom = [],
+    upper = [],
+    lower = []
 }
 
 Decimal = Box {
@@ -176,10 +188,38 @@ Decimal = Box {
             out error.NotFinite
         }
 
+        @even = (math.bit(number.significand, 0) == 0)
+        @span = number_span(number)
+        @point = point_guess(number.exponent + math.bits(number.significand) - 1)
+        scaled_to(span, point)
+
+        drum (4) {
+            @reach = math.order(math.sum(span.top, span.upper), span.bottom)
+            (span_holds(reach, even) == yes) {
+                leave
+            }
+            span.bottom = math.scaled(span.bottom, 10)
+            point = point + 1
+        }
+        drum (4) {
+            @reach = math.order(math.scaled(math.sum(span.top, span.upper), 10), span.bottom)
+            (span_holds(reach, even) == no) {
+                leave
+            }
+            span_lifted(span)
+            point = point - 1
+        }
+
+        out Digits {
+            digits = digits_of(span, even, number.layout.fraction_bits),
+            point = point
+        }
+    }
+
+    skill number_span(number) {
         @layout = number.layout
         @width = layout.fraction_bits
         @power = number.exponent
-        @even = (math.bit(number.significand, 0) == 0)
 
         @lean = 1
         ((math.order(number.significand, math.two_to(width)) == 0) ○ (power > (layout.lowest() - width))) {
@@ -199,57 +239,52 @@ Decimal = Box {
             bottom = math.shifted_bits(bottom, 0 - power)
         }
 
-        @point = point_guess(power + math.bits(number.significand) - 1)
+        out Span {
+            top = top,
+            bottom = bottom,
+            upper = upper,
+            lower = lower
+        }
+    }
+
+    skill scaled_to(span, point) {
         (point >= 0) {
-            bottom = math.product(bottom, ten_power(point))
-        }
-        (point < 0) {
-            @lift = ten_power(0 - point)
-            top = math.product(top, lift)
-            upper = math.product(upper, lift)
-            lower = math.product(lower, lift)
-        }
-        drum (4) {
-            @reach = math.order(math.sum(top, upper), bottom)
-            @inside = (reach < 0)
-            (even == no) {
-                inside = (reach <= 0)
-            }
-            (inside == yes) {
-                leave
-            }
-
-            bottom = math.scaled(bottom, 10)
-            point = point + 1
+            span.bottom = math.product(span.bottom, ten_power(point))
+            out none
         }
 
-        drum (4) {
-            @reach = math.order(math.scaled(math.sum(top, upper), 10), bottom)
-            @inside = (reach < 0)
-            (even == no) {
-                inside = (reach <= 0)
-            }
-            (inside == no) {
-                leave
-            }
+        @lift = ten_power(0 - point)
+        span.top = math.product(span.top, lift)
 
-            top = math.scaled(top, 10)
-            upper = math.scaled(upper, 10)
-            lower = math.scaled(lower, 10)
-            point = point - 1
+        span.upper = math.product(span.upper, lift)
+        span.lower = math.product(span.lower, lift)
+        out none
+    }
+
+    skill span_lifted(span) {
+        span.top = math.scaled(span.top, 10)
+        span.upper = math.scaled(span.upper, 10)
+        span.lower = math.scaled(span.lower, 10)
+        out none
+    }
+
+    skill span_holds(order, even) {
+        (even == yes) {
+            out (order < 0)
         }
+        out (order <= 0)
+    }
+
+    skill digits_of(span, even, limit) {
         @digits = ""
-        drum (width) {
-            top = math.scaled(top, 10)
-            upper = math.scaled(upper, 10)
-            lower = math.scaled(lower, 10)
-
-            @parts = math.split(top, bottom)
+        drum (limit) {
+            span_lifted(span)
+            @parts = math.split(span.top, span.bottom)
             @digit = math.digit(group.get(parts, 0), 0)
+            span.top = group.get(parts, 1)
 
-            top = group.get(parts, 1)
-            @low = math.order(top, lower)
-            @high = math.order(math.sum(top, upper), bottom)
+            @low = math.order(span.top, span.lower)
+            @high = math.order(math.sum(span.top, span.upper), span.bottom)
 
             @low_end = (low < 0)
             @high_end = (high > 0)
@@ -257,31 +292,22 @@ Decimal = Box {
                 low_end = (low <= 0)
                 high_end = (high >= 0)
             }
-            pick {
-                (low_end == yes) {
-                    (high_end == yes) {
-                        @middle = math.order(math.scaled(top, 2), bottom)
-                        ((middle > 0) ○○ ((middle == 0) ○ (digit % 2 == 1))) {
-                            digit = digit + 1
-                        }
-                    }
-                    digits = str.concat(digits, "{digit}")
-                    leave
-                }
-                (high_end == yes) {
-                    digit = digit + 1
-                    digits = str.concat(digits, "{digit}")
-                    leave
-                }
-                {
-                    digits = str.concat(digits, "{digit}")
-                }
+
+            @raised = high_end
+            ((low_end ○ high_end) == yes) {
+                @middle = math.order(math.scaled(span.top, 2), span.bottom)
+                raised = ((middle > 0) ○○ ((middle == 0) ○ (digit % 2 == 1)))
+            }
+            (raised == yes) {
+                digit = digit + 1
+            }
+
+            digits = str.concat(digits, "{digit}")
+            ((low_end ○○ high_end) == yes) {
+                leave
             }
         }
-        out Digits {
-            digits = digits,
-            point = point
-        }
+        out digits
     }
 
     skill number_text(number) {

@@ -3,7 +3,8 @@
 -- палитры экрана (atoms/tones). Как рисуется каждый атом (тона, кегли, вид box, окно
 -- прокрутки, язык вида с lit) — README пакета, раздел «Рисовальщик».
 -- Текст: основной — TTF (typed = yes, решение автора 08.12.2026); ветка без TTF — ТОЛЬКО АВАРИЙНАЯ (шрифт без файла).
--- Дети: tones — цвет тона; controls — поле, ползунок; bitmap — мерка Spleen; lines — атом LINE.
+-- Дети: tones — цвет тона; controls — поле, ползунок; bitmap — мерка Spleen; lines — атом LINE;
+-- lettering — атом TEXT; dressing — вид атома BOX и центр света сетки (glow).
 -- Общие с соседями: fit — мерка TTF; рисует всё Pen (draw/pen, palette.pen).
 -- Palette { ground, line, ink, quiet, accent, up, down, info, panel, select,
 --     keyword, string, number, comment, name, imports, value, gutter, raise,
@@ -19,15 +20,15 @@
 -- fitted(node, in_row, palette) -> копия всего дерева (листья LINE, FIELD, SLIDER — тоже: общий
 --     узел у двух деревьев — два хозяина, OwnerTaken, uiengine 50), у TEXT — ширина (в ряду) и высота
 --     по шрифтам палитры (без TTF — bitmap.measured)
--- glow(palette) -> центр света сетки (shapes/grid): [] или [x, y]; glow_area(palette) -> [x, y, ширина,
---     высота] пятна света (радиус grid.TORCH и шаг сетки) или [] — для draw/regions при движении мыши
+-- glow_area(palette) -> [x, y, ширина, высота] пятна света (радиус grid.TORCH и шаг сетки) или [] — для draw/regions при движении мыши
 -- ui_cached(screen, runtime, palette, node, place) -> yes, если box с cache лёг из растра
 --     (draw/rasters, кэш — palette.rasters); no — рисовать как обычно
 -- ui_draw(screen, runtime, palette) -> yes — всё дерево по фону ground; ui_paint — без фона (поверх);
 --     ui_viewed(screen, palette) -> yes — тот же кадр с видом мира palette.view, no — перерисуй
 -- ui_draw_node(screen, runtime, palette, node, place) — узел и его дети; узел целиком
 --     за краем холста — пропуск; LINE — atoms/lines (сама обрезает по краю), без tone — line
--- Внутри: windowed — дети окна прокрутки на холсте-окне
+-- Внутри: windowed — дети окна прокрутки на холсте-окне; children_painted(…, corner) — дети
+--     по местам placements со сдвигом на угол corner [x, y]
 
 use core.str
 use core.group
@@ -47,6 +48,8 @@ use registry.libraries.graphics.draw.uiengine.jtml.slider
 use registry.libraries.graphics.draw.uiengine.draw.atoms.controls
 use registry.libraries.graphics.draw.uiengine.draw.fit
 use registry.libraries.graphics.draw.uiengine.draw.atoms.tones
+use registry.libraries.graphics.draw.uiengine.draw.atoms.dressing
+use registry.libraries.graphics.draw.uiengine.draw.atoms.lettering
 use registry.libraries.graphics.draw.uiengine.draw.atoms.lines
 use registry.libraries.graphics.draw.uiengine.draw.atoms.bitmap
 use registry.libraries.graphics.draw.uiengine.draw.rasters
@@ -110,6 +113,8 @@ Atoms = Box {
     controls_ops = Controls {},
     fit_ops = Fit {},
     tones_ops = Tones {},
+    dressing_ops = Dressing {},
+    lettering_ops = Lettering {},
     lines_ops = Lines {},
     clipping_ops = Clipping {},
     bitmap_ops = Bitmap {}
@@ -181,13 +186,6 @@ Atoms = Box {
         out fit_ops.copy_node(node, node.width, node.height, node.children)
     }
 
-    skill glow(palette) {
-        (palette.glow_x < 0) {
-            out []
-        }
-        out [palette.glow_x, palette.glow_y]
-    }
-
     skill glow_area(palette) {
         (palette.glow_x < 0) {
             out []
@@ -243,7 +241,7 @@ Atoms = Box {
         @whole = [0, 0, screen.width, screen.height]
         drawer.paved(screen, whole, palette.ground)
         (palette.lit == yes) {
-            drawer.speckled(screen, whole, palette.rim, glow(palette), whole)
+            drawer.speckled(screen, whole, palette.rim, dressing_ops.glow(palette), whole)
         }
 
         ui_draw_node(screen, runtime, palette, runtime.root, [0, 0, runtime.width, runtime.height])
@@ -267,22 +265,7 @@ Atoms = Box {
         (node.kind == atom.Kind.LINE) {
             out lines_ops.line_paint(screen, drawer, lines_ops.line_ends(node, place), node.border, node.head, tones_ops.tone_color(palette, node.tone, palette.line))
         }
-
-        @x = group.get(place, 0)
-        @y = group.get(place, 1)
-        @width = group.get(place, 2)
-        @height = group.get(place, 3)
-
-        (x + width + node.shadow < 0) {
-            out none
-        }
-        (y + height + node.shadow < 0) {
-            out none
-        }
-        (x - node.shadow > screen.width) {
-            out none
-        }
-        (y - node.shadow > screen.height) {
+        (dressing_ops.off_screen(screen, node, place) == yes) {
             out none
         }
 
@@ -293,175 +276,52 @@ Atoms = Box {
         }
         pick {
             (node.kind == atom.Kind.TEXT) {
-                @ink = palette.ink
-                (str.bytes(node.id) > 0) {
-                    ink = palette.accent
-                }
-
-                ink = tones_ops.tone_color(palette, node.tone, ink)
-                (palette.typed == yes) {
-                    @typed = fit_ops.typed_face(palette, node)
-                    @size = fit_ops.pixels(node)
-                    @gap = fit_ops.spacing(node)
-
-                    @shown_line = fit_ops.typed_text(node)
-                    (node.cut == yes) {
-                        shown_line = fit_ops.typed_trim(typed, shown_line, size, width, gap)
-                    }
-                    @measured_width = fit_ops.line_width(node, typed, shown_line, size, gap)
-
-                    @start = x
-                    (node.align == atom.Align.CENTER) {
-                        start = x + (width - measured_width) / 2
-                    }
-                    (node.align == atom.Align.END) {
-                        start = x + width - measured_width
-                    }
-
-                    @fade = ink
-                    (str.bytes(node.fade) > 0) {
-                        fade = tones_ops.tone_color(palette, node.fade, ink)
-                    }
-
-                    drawer.lettered(screen, typed, start, y + (height - typeface_ops.line_height(typed, size)) / 2, shown_line, typeface.Brush {
-                        size = size,
-                        ink = ink,
-                        fade = fade,
-                        spacing = gap
-                    })
-                    out none
-                }
-
-                @face = bitmap_ops.face_for(node)
-                @line = fit_ops.ui_shown(node.value)
-                (node.cut == yes) {
-                    line = bitmap_ops.ui_trimmed(line, face, width)
-                }
-
-                @wide = bitmap_ops.letters(line) * face.width
-                (node.weight == "bold") {
-                    wide = wide + 1
-                }
-
-                @left = x
-                pick {
-                    (node.align == atom.Align.CENTER) {
-                        left = x + (width - wide) / 2
-                    }
-                    (node.align == atom.Align.END) {
-                        left = x + width - wide
-                    }
-                }
-
-                drawer.bitmapped(screen, face, left, y + (height - face.height) / 2, line, ink)
-                (node.weight == "bold") {
-                    drawer.bitmapped(screen, face, left + 1, y + (height - face.height) / 2, line, ink)
-                }
-                out none
+                out lettering_ops.text_painted(screen, palette, node, place)
             }
             (node.kind == atom.Kind.FIELD) {
                 out controls_ops.draw_field(screen, runtime, palette, node.id)
             }
+
             (node.kind == atom.Kind.SLIDER) {
                 out controls_ops.ui_draw_slider(screen, runtime, palette, node.id)
             }
             (node.kind == atom.Kind.CIRCLE) {
-                drawer.orb(screen, [x, y, width, height], [node.border, node.start, node.sweep], tones_ops.tone_color(palette, node.fill, -1), tones_ops.tone_color(palette, node.edge, -1))
-                @placements = jtml_ops.children_layout(node, x, y, width, height)
-                drum (placements) {
-                    @placed = group.get(placements, beat)
-                    (placed.node.world == yes) {
-                        drawer.world_set(yes)
-                    }
-                    ui_draw_node(screen, runtime, palette, placed.node, [placed.x, placed.y, placed.width, placed.height])
-                    (placed.node.world == yes) {
-                        drawer.world_set(no)
-                    }
-                }
-                out none
+                drawer.orb(screen, place, [node.border, node.start, node.sweep], tones_ops.tone_color(palette, node.fill, -1), tones_ops.tone_color(palette, node.edge, -1))
             }
             (node.kind == atom.Kind.BOX) {
-                @lit = no
-                ((palette.lit == yes) ○ (node.fill == "panel") ○ (node.radius > 0)) {
-                    lit = yes
-                }
-
-                @finish = pen.Finish {
-                    radius = node.radius,
-                    corners = node.corners,
-                    shadow = node.shadow,
-                    shadow_color = palette.shadow,
-                    inset = node.inset,
-                    inset_color = palette.shadow,
-                    border = node.border
-                }
-
-                (str.bytes(node.fill) > 0) {
-                    finish.fill = tones_ops.tone_color(palette, node.fill, palette.panel)
-                    ((palette.lit == yes) ○ (node.fill == "ground")) {
-                        (group.count(palette.shift) == 4) {
-                            finish.dots = [palette.rim, glow(palette), palette.shift]
-                        }
-                        (group.count(palette.shift) == 0) {
-                            finish.dots = [palette.rim, glow(palette), [0, 0, screen.width, screen.height]]
-                        }
-                    }
-                }
-                (lit == yes) {
-                    finish.sheen = palette.ink
-                }
-
-                (str.bytes(node.edge) > 0) {
-                    (node.border > 0) {
-                        finish.thick = node.border
-                    }
-                    finish.edge = tones_ops.tone_color(palette, node.edge, palette.line)
-                    ((lit == yes) ○ (node.edge == "line")) {
-                        finish.edge = palette.rim
-                    }
-                }
-                ((lit == yes) ○ (str.bytes(node.edge) == 0)) {
-                    finish.rim = palette.rim
-                }
-                (str.bytes(node.fill) + str.bytes(node.edge) == 0) {
-                    ((node.border == 0) ○ (str.bytes(node.tone) > 0)) {
-                        finish.tone = tones_ops.tone_color(palette, node.tone, palette.line)
-                    }
-                    (node.border == 1) {
-                        finish.tone = tones_ops.tone_color(palette, node.tone, palette.line)
-                    }
-                    (node.border > 1) {
-                        finish.tone = tones_ops.tone_color(palette, node.tone, palette.ink)
-                    }
-                }
-
-                drawer.plaque(screen, [x, y, width, height], finish)
+                drawer.plaque(screen, place, dressing_ops.box_finish(screen, palette, node))
                 ((str.bytes(node.icon) > 0) ○ (palette.iconed == yes)) {
                     drawer.emblem(screen, palette, node, place)
                 }
-
-                @placements = jtml_ops.children_layout(node, x, y, width, height)
-                ((node.scroll == "") == no) {
-                    out windowed(screen, runtime, palette, placements, place)
-                }
-                drum (placements) {
-                    @placed = group.get(placements, beat)
-                    (placed.node.world == yes) {
-                        drawer.world_set(yes)
-                    }
-                    ui_draw_node(screen, runtime, palette, placed.node, [placed.x, placed.y, placed.width, placed.height])
-                    (placed.node.world == yes) {
-                        drawer.world_set(no)
-                    }
-                }
             }
         }
+
+        @placements = jtml_ops.children_layout(node, group.get(place, 0), group.get(place, 1), group.get(place, 2), group.get(place, 3))
+        ((node.kind == atom.Kind.BOX) ○ ((node.scroll == "") == no)) {
+            out windowed(screen, runtime, palette, placements, place)
+        }
+        out children_painted(screen, runtime, palette, placements, [0, 0])
+    }
+
+    skill children_painted(screen, runtime, palette, placements, corner) {
+        @drawer = palette.pen
+        @left = group.get(corner, 0)
+        @top = group.get(corner, 1)
+        drum (placements) {
+            @placed = group.get(placements, beat)
+            (placed.node.world == yes) {
+                drawer.world_set(yes)
+            }
+            ui_draw_node(screen, runtime, palette, placed.node, [placed.x - left, placed.y - top, placed.width, placed.height])
+            (placed.node.world == yes) {
+                drawer.world_set(no)
+            }
+        }
+
         out none
     }
 
     skill windowed(screen, runtime, palette, placements, place) {
-        @drawer = palette.pen
-
         @left = group.get(place, 0)
         @top = group.get(place, 1)
         @right = left + group.get(place, 2)
@@ -491,16 +351,7 @@ Atoms = Box {
             palette.shift = [group.get(was, 0) + left, group.get(was, 1) + top, group.get(was, 2), group.get(was, 3)]
         }
 
-        drum (placements) {
-            @placed = group.get(placements, beat)
-            (placed.node.world == yes) {
-                drawer.world_set(yes)
-            }
-            ui_draw_node(view, runtime, palette, placed.node, [placed.x - left, placed.y - top, placed.width, placed.height])
-            (placed.node.world == yes) {
-                drawer.world_set(no)
-            }
-        }
+        children_painted(view, runtime, palette, placements, [left, top])
         palette.shift = was
         out none
     }

@@ -24,7 +24,9 @@
 -- Внутри: line_barb(border) -> [длина, полуширина] наконечника; обрезка отрезка по краю —
 --     graphics/clipping.segment_clip (общая с intel_gpu Sketch); line_convex(screen, points, color) —
 --     выпуклый многоугольник в 1/SUB точки процессором (его зовёт pen/processor.hull); line_spread(points, top) -> [левый, правый]
---     край многоугольника в полосе строки; line_below(value) -> целые точки вниз
+--     край многоугольника в полосе строки; line_area(points) -> удвоенная площадь со знаком
+--     обхода; line_edges(points, sign) -> края; line_band(low, high, most) -> [первая, сколько]
+--     точек холста на отрезке; line_cover(edges, cx, cy) -> доля точки в 1/SUB; line_below(value) -> целые точки вниз
 
 use core.group
 use core.num
@@ -144,7 +146,7 @@ Lines = Box {
         out [left, right]
     }
 
-    skill line_convex(screen, points, color) {
+    skill line_area(points) {
         @count = group.count(points)
         @area = 0
         drum (count) {
@@ -152,18 +154,12 @@ Lines = Box {
             @q = group.get(points, (beat + 1) % count)
             area = area + group.get(p, 0) * group.get(q, 1) - group.get(p, 1) * group.get(q, 0)
         }
-        (area == 0) {
-            out none
-        }
+        out area
+    }
 
-        @sign = 1
-        (area < 0) {
-            sign = -1
-        }
-
+    skill line_edges(points, sign) {
         @edges = []
-        @top = group.get(group.get(points, 0), 1)
-        @bottom = top
+        @count = group.count(points)
         drum (count) {
             @p = group.get(points, beat)
             @q = group.get(points, (beat + 1) % count)
@@ -174,69 +170,83 @@ Lines = Box {
             (length > 0) {
                 edges = group.add(edges, [group.get(p, 0), group.get(p, 1), ex, ey, length, length * SUB / 2])
             }
-
-            (group.get(p, 1) < top) {
-                top = group.get(p, 1)
-            }
-            (group.get(p, 1) > bottom) {
-                bottom = group.get(p, 1)
-            }
         }
+        out edges
+    }
 
-        @first = line_below(top)
-        @last = line_below(bottom + SUB - 1) - 1
+    skill line_band(low, high, most) {
+        @first = line_below(low)
+        @last = line_below(high + SUB - 1) - 1
 
         (first < 0) {
             first = 0
         }
-        (last >= screen.height) {
-            last = screen.height - 1
+        (last >= most) {
+            last = most - 1
         }
         (last < first) {
+            last = first - 1
+        }
+        out [first, last - first + 1]
+    }
+
+    skill line_cover(edges, cx, cy) {
+        @cover = SUB
+        drum (edges) {
+            (cover > 0) {
+                @edge = group.get(edges, beat)
+                @inside = group.get(edge, 2) * (cy - group.get(edge, 1)) - group.get(edge, 3) * (cx - group.get(edge, 0))
+                @half = group.get(edge, 5)
+                pick {
+                    (inside <= 0 - half) {
+                        cover = 0
+                    }
+                    (inside < half) {
+                        @part = (inside + half) / group.get(edge, 4)
+                        (part < cover) {
+                            cover = part
+                        }
+                    }
+                }
+            }
+        }
+        out cover
+    }
+
+    skill line_convex(screen, points, color) {
+        @area = line_area(points)
+        (area == 0) {
             out none
         }
 
-        drum (last - first + 1) {
-            @row = first + beat
+        @sign = 1
+        (area < 0) {
+            sign = -1
+        }
+        @edges = line_edges(points, sign)
+
+        @top = group.get(group.get(points, 0), 1)
+        @bottom = top
+        drum (points) {
+            @level = group.get(group.get(points, beat), 1)
+            (level < top) {
+                top = level
+            }
+            (level > bottom) {
+                bottom = level
+            }
+        }
+
+        @rows = line_band(top, bottom, screen.height)
+        drum (group.get(rows, 1)) {
+            @row = group.get(rows, 0) + beat
             @span = line_spread(points, row * SUB)
             (group.count(span) == 2) {
-                @left = line_below(group.get(span, 0))
-                @right = line_below(group.get(span, 1) + SUB - 1) - 1
-
-                (left < 0) {
-                    left = 0
-                }
-                (right >= screen.width) {
-                    right = screen.width - 1
-                }
-                (right < left) {
-                    right = left - 1
-                }
-
+                @columns = line_band(group.get(span, 0), group.get(span, 1), screen.width)
                 @cy = row * SUB + SUB / 2
-                drum (right - left + 1) {
-                    @column = left + beat
-                    @cx = column * SUB + SUB / 2
-
-                    @cover = SUB
-                    drum (edges) {
-                        (cover > 0) {
-                            @edge = group.get(edges, beat)
-                            @inside = group.get(edge, 2) * (cy - group.get(edge, 1)) - group.get(edge, 3) * (cx - group.get(edge, 0))
-                            @half = group.get(edge, 5)
-                            pick {
-                                (inside <= 0 - half) {
-                                    cover = 0
-                                }
-                                (inside < half) {
-                                    @part = (inside + half) / group.get(edge, 4)
-                                    (part < cover) {
-                                        cover = part
-                                    }
-                                }
-                            }
-                        }
-                    }
+                drum (group.get(columns, 1)) {
+                    @column = group.get(columns, 0) + beat
+                    @cover = line_cover(edges, column * SUB + SUB / 2, cy)
                     (cover > 0) {
                         graphics_ops.canvas_dot(screen, column, row, color, OPAQUE * cover / SUB)
                     }
