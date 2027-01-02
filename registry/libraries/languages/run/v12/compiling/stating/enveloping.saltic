@@ -1,0 +1,118 @@
+-- enveloping — начало и конец тела генератора и async-функции в коде V12 (ребёнок stating): обычное
+-- тело не меняется. Генератор (ES2015 §25.3.3.1) отдаёт объект после параметров и ждёт первого next.
+-- Async-функция (ES2017 §25.5.5) заводит Promise до параметров; непойманное исключение — его отказ.
+-- Async-генератор (ES2018 §25.5.3) после конца не умирает: в петле drain отвечает на просьбы,
+-- которые ещё придут: next — { undefined, да }, throw — отказ, return — дождаться значения.
+--
+-- Enveloping { kinds, js, awaits, watch }
+--     opening_put(code) — до значений параметров; start_put(code) — после них, до тела;
+--     end_put(code) — после тела: что делать с непойманным исключением
+-- Внутри: mode_put(code, mode) — (номер → да / нет); trapped_put(code) — общая ловушка тела;
+--     drain_put(code) — петля ответов; replied_put(code, broken) — (v →) ответить и снова в петлю
+
+use compiling.opcode
+use compiling.iterating.awaiting
+use compiling.stating.warding
+use matter.datum
+use matter.numeric
+
+Enveloping = Box {
+    kinds = datum.Values {},
+    js = numeric.Numbers {},
+    awaits = Awaiting {},
+    watch = Warding {}
+
+    skill mode_put(code, mode) {
+        code.emitted(opcode.Op.CONSTANT, code.constant(kinds.figure_of(js.small(mode))), 0)
+        code.emitted(opcode.Op.STRICT_EQUAL, 0, 0)
+        out none
+    }
+
+    skill trapped_put(code) {
+        code.trap = code.emitted(opcode.Op.TRY_ENTER, 0, 0)
+        watch.guard_pushed(code, "try")
+        out none
+    }
+
+    skill replied_put(code, broken) {
+        (broken == no) {
+            awaits.result_put(code, yes)
+        }
+        awaits.settled_put(code, broken)
+        code.emitted(opcode.Op.UNDEFINED, 0, 0)
+        code.emitted(opcode.Op.JUMP, code.drain, 0)
+
+        out none
+    }
+
+    skill drain_put(code) {
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        mode_put(code, opcode.NEXT)
+        @started = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+        @early = code.emitted(opcode.Op.JUMP, 0, 0)
+
+        code.drain = code.emitted(opcode.Op.YIELD, 0, 0)
+        code.emitted(opcode.Op.LAND, 0, 1)
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        mode_put(code, opcode.NEXT)
+
+        @ended = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
+        code.emitted(opcode.Op.UNDEFINED, 0, 0)
+        replied_put(code, no)
+        code.patched(ended, code.here())
+
+        code.patched(early, code.here())
+        mode_put(code, opcode.THROWN)
+        @refused = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+        @handler = code.emitted(opcode.Op.TRY_ENTER, 0, 0)
+
+        awaits.awaited_put(code)
+        code.emitted(opcode.Op.TRY_EXIT, 0, 0)
+        replied_put(code, no)
+        code.patched(handler, code.here())
+
+        code.patched(refused, code.here())
+        replied_put(code, yes)
+        code.patched(started, code.here())
+        out none
+    }
+
+    skill opening_put(code) {
+        (code.flavor == "async") {
+            code.emitted(opcode.Op.GENERATOR, 0, 0)
+            trapped_put(code)
+        }
+        out none
+    }
+
+    skill start_put(code) {
+        (code.flavor == "generator") {
+            code.emitted(opcode.Op.GENERATOR, 0, 0)
+            code.emitted(opcode.Op.LAND, 0, 0)
+            code.emitted(opcode.Op.POP, 0, 0)
+        }
+        (code.flavor == "async_generator") {
+            code.emitted(opcode.Op.GENERATOR, 0, 0)
+            code.emitted(opcode.Op.LAND, 0, 1)
+            drain_put(code)
+            trapped_put(code)
+        }
+        out none
+    }
+
+    skill end_put(code) {
+        (code.trap < 0) {
+            out none
+        }
+        watch.guard_dropped(code)
+        code.patched(code.trap, code.here())
+        (code.flavor == "async_generator") {
+            out replied_put(code, yes)
+        }
+
+        awaits.settled_put(code, yes)
+        code.emitted(opcode.Op.UNDEFINED, 0, 0)
+        code.emitted(opcode.Op.YIELD, 0, opcode.WAITING)
+        out none
+    }
+}

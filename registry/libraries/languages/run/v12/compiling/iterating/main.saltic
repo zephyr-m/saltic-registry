@@ -3,11 +3,13 @@
 -- [Symbol.iterator] — GET по WELL_KNOWN 0, вызовы next и return — CALL, итог шага не объект —
 -- REQUIRE_OBJECT. Запись итератора (iterator, next, done; §7.4.1) — скрытые имена
 -- «%it…», «%next…», «%done…» с адресом открытия (в JS таких имён не бывает, у каждого места
--- свои). Берут for-of (stating), spread (expressing) и образцы-массивы (expressing.binding).
+-- свои). Берут for-of (stating), spread (expressing), образцы-массивы (expressing.binding) и yield*
+-- (ребёнок delegating). Async-итератор (ES2018 §7.4.1, for await и yield* async-генератора): метод
+-- [Symbol.asyncIterator], нет — обычный итератор под FROM_SYNC; ответы next и return — через await.
 --
--- Iterating { weaving, kinds }
---     iterator_opened(code) -> место p: значение со стека → запись итератора; next
---         берётся один раз (§7.4.1)
+-- Iterating { weaving, kinds, awaits } — awaits — awaiting.Awaiting
+--     iterator_opened(code, waiting) -> место p: значение со стека → запись итератора; next
+--         берётся один раз (§7.4.1); waiting — async-итератор
 --     iterator_stepped(code, p) -> адрес прыжка «кончился» (на стеке там — итог шага, его
 --         снимает тот, кто вписывает адрес); иначе → значение шага
 --     iterator_taken(code, p) — → значение шага или undefined, если кончился (done
@@ -24,12 +26,14 @@
 
 use core.group
 use compiling.opcode
+use compiling.iterating.awaiting
 use matter.datum
 use matter.strand
 
 Iterating = Box {
     weaving = strand.Strands {},
-    kinds = datum.Values {}
+    kinds = datum.Values {},
+    awaits = Awaiting {}
 
     skill spread_in(items) {
         drum (items) {
@@ -42,7 +46,7 @@ Iterating = Box {
     }
 
     skill iterator_spread(code) {
-        @p = iterator_opened(code)
+        @p = iterator_opened(code, no)
         @start = code.here()
         @exit = iterator_stepped(code, p)
 
@@ -76,16 +80,22 @@ Iterating = Box {
         out none
     }
 
-    skill iterator_opened(code) {
+    skill iterator_opened(code, waiting) {
         @p = code.here()
         code.emitted(opcode.Op.DECLARE, hidden(code, "it", p), 0)
         code.emitted(opcode.Op.DECLARE, hidden(code, "next", p), 0)
         code.emitted(opcode.Op.DECLARE, hidden(code, "done", p), 0)
 
-        code.emitted(opcode.Op.DUPLICATE, 0, 0)
-        code.emitted(opcode.Op.WELL_KNOWN, 0, 0)
-        code.emitted(opcode.Op.GET, 0, 0)
-        code.emitted(opcode.Op.CALL, 0, 0)
+        (waiting == yes) {
+            code.awaited = group.add(code.awaited, p)
+            awaits.async_found(code)
+        }
+        (waiting == no) {
+            code.emitted(opcode.Op.DUPLICATE, 0, 0)
+            code.emitted(opcode.Op.WELL_KNOWN, 0, 0)
+            code.emitted(opcode.Op.GET, 0, 0)
+            code.emitted(opcode.Op.CALL, 0, 0)
+        }
 
         code.emitted(opcode.Op.REQUIRE_OBJECT, 0, 0)
         code.emitted(opcode.Op.STORE, hidden(code, "it", p), 0)
@@ -103,7 +113,7 @@ Iterating = Box {
 
     skill iterator_stepped(code, p) {
         called_back(code, p, "next")
-        code.emitted(opcode.Op.CALL, 0, 0)
+        awaits.answer_called(code, p)
         code.emitted(opcode.Op.REQUIRE_OBJECT, 0, 0)
         code.emitted(opcode.Op.DUPLICATE, 0, 0)
 
@@ -175,7 +185,7 @@ Iterating = Box {
         code.emitted(opcode.Op.EQUAL, 0, 0)
 
         @absent = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
-        code.emitted(opcode.Op.CALL, 0, 0)
+        awaits.answer_called(code, p)
         code.emitted(opcode.Op.REQUIRE_OBJECT, 0, 0)
         code.emitted(opcode.Op.POP, 0, 0)
 
@@ -200,7 +210,7 @@ Iterating = Box {
         code.emitted(opcode.Op.EQUAL, 0, 0)
 
         @absent = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
-        code.emitted(opcode.Op.CALL, 0, 0)
+        awaits.answer_called(code, p)
         code.emitted(opcode.Op.POP, 0, 0)
         @called = code.emitted(opcode.Op.JUMP, 0, 0)
 

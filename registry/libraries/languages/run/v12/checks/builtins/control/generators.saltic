@@ -1,0 +1,58 @@
+-- generators — проверка генераторов, async-функций и async-генераторов V12 (ES2015 §14.4, ES2017
+-- §14.6, ES2018 §14.5) на программах: остановки и продолжения, throw и return сквозь try и finally,
+-- yield*, порядок работ у await, очередь просьб async-генератора, for await, ранние ошибки. Журнал —
+-- массив: его текст берётся, когда очередь работ уже пуста.
+--
+-- program() -> none; TestsFailed
+
+use craft.mantis
+use v12
+
+program() {
+    @exam = Mantis {}
+    @js = V12 {}
+
+    exam.equal("yield по шагам", js.told("function* g(a) \{ var b = yield a; yield a + b \} var i = g(1); [i.next().value, i.next(5).value, i.next().done]"), "1,6,true")
+    exam.equal("тело ждёт первого next", js.told("var l = []; function* g() \{ l.push('тело') \} var i = g(); l.push('создан'); i.next(); l"), "создан,тело")
+    exam.equal("for-of и spread", js.told("function* g() \{ for (var k = 0; k < 3; k++) yield k \} var s = 0; for (var v of g()) s += v; s + ':' + [...g()]"), "3:0,1,2")
+    exam.equal("yield посреди выражения", js.told("function* g() \{ return [1, yield 2, 3 + (yield 4)] \} var i = g(); i.next(); i.next('а'); i.next(7).value"), "1,а,10")
+
+    exam.equal("return через finally", js.told("var l = []; function* g() \{ try \{ yield 1 \} finally \{ l.push('ф') \} \} var i = g(); i.next(); var r = i.return(9); l.push(r.value, r.done, i.next().done); l"), "ф,9,true,true")
+    exam.equal("return: yield в finally", js.told("function* g() \{ try \{ yield 1 \} finally \{ yield 2 \} \} var i = g(); i.next(); var a = i.return(9); var b = i.next(); [a.value, a.done, b.value, b.done]"), "2,false,9,true")
+    exam.equal("return: вложенные try", js.told("var l = []; function* g() \{ try \{ try \{ yield 1 \} finally \{ l.push('а') \} \} finally \{ l.push('б') \} \} var i = g(); i.next(); i.return(); l"), "а,б")
+    exam.equal("return: break в finally", js.told("function* g() \{ while (true) \{ try \{ yield 1 \} finally \{ break \} \} yield 'дальше' \} var i = g(); i.next(); i.return(9).value"), "дальше")
+
+    exam.equal("return закрывает чужой итератор", js.told("var l = []; function* a() \{ try \{ yield 1 \} finally \{ l.push('закрыт') \} \} function* b() \{ for (var v of a()) yield v \} var i = b(); i.next(); i.return(); l"), "закрыт")
+    exam.equal("throw ловит catch", js.told("function* g() \{ try \{ yield 1 \} catch (e) \{ yield e \} \} var i = g(); i.next(); i.throw('беда').value"), "беда")
+    exam.equal("throw до начала — конец", js.told("function* g() \{ yield 1 \} var i = g(), r; try \{ i.throw(7) \} catch (e) \{ r = e \} [r, i.next().done]"), "7,true")
+    exam.equal("сам себя не зовёт", js.told("var i, r; function* g() \{ try \{ i.next() \} catch (e) \{ r = e.name \} \} i = g(); i.next(); r"), "TypeError")
+
+    exam.equal("yield* отдаёт итог", js.told("function* a() \{ yield 1; return 2 \} function* b() \{ yield yield* a() \} [...b()]"), "1,2")
+    exam.equal("yield* передаёт throw", js.told("function* a() \{ try \{ yield 1 \} catch (e) \{ yield e + '!' \} \} function* b() \{ yield* a() \} var i = b(); i.next(); i.throw('беда').value"), "беда!")
+    exam.equal("метод и прототип", js.told("var o = \{ *g() \{ yield 1 \} \}; var f = function* () \{\}; [o.g().next().value, f() instanceof f, Object.prototype.toString.call(f())]"), "1,true,[object Generator]")
+    exam.equal("генератор — не конструктор", js.told("function* g() \{\} var r; try \{ new g() \} catch (e) \{ r = e.name \} r"), "TypeError")
+
+    exam.equal("yield вне генератора — имя", js.told("var yield = 3; yield * 2"), "6")
+    exam.equal("yield в параметрах — ошибка", js.told("var r; try \{ eval('function* g(a = yield) \{\}') \} catch (e) \{ r = e.name \} r"), "SyntaxError")
+    exam.equal("GeneratorFunction", js.told("var G = Object.getPrototypeOf(function* () \{\}).constructor; [...G('a', 'yield a; yield 2')(1)]"), "1,2")
+
+    exam.equal("async: порядок работ", js.told("var l = []; async function f() \{ l.push('тело'); await 0; l.push('после') \} f().then(function () \{ l.push('итог') \}); l.push('скрипт'); l"), "тело,скрипт,после,итог")
+    exam.equal("await ловит отказ", js.told("var l = []; (async function () \{ try \{ await Promise.reject('беда') \} catch (e) \{ l.push(e) \} finally \{ l.push('ф') \} return 5 \})().then(function (v) \{ l.push(v) \}); l"), "беда,ф,5")
+    exam.equal("throw — отказ", js.told("var l = []; (async () => \{ null.x \})().catch(e => l.push(e.name)); l"), "TypeError")
+    exam.equal("ошибка в параметрах — отказ", js.told("var l = []; (async (a = null.x) => a)().catch(e => l.push(e.name)); l"), "TypeError")
+
+    exam.equal("стрелка и метод", js.told("var l = []; var o = \{ k: 4, async m(x) \{ var f = async y => this.k + await y; return await f(x) \} \}; o.m(3).then(v => l.push(v)); l"), "7")
+    exam.equal("async и await — имена", js.told("var async = 1, await = 2; async + await"), "3")
+
+    exam.equal("async-генератор", js.told("var l = []; async function* g() \{ yield 1; yield Promise.resolve(2) \} (async () => \{ for await (var v of g()) l.push(v) \})(); l"), "1,2")
+    exam.equal("очередь просьб", js.told("var l = []; async function* g() \{ yield 1; yield 2 \} var i = g(); [i.next(), i.next(), i.next()].forEach(p => p.then(r => l.push(r.value, r.done))); l"), "1,false,2,false,,true")
+    exam.equal("return ждёт значение", js.told("var l = []; async function* g() \{ try \{ yield 1 \} finally \{ l.push('ф') \} \} var i = g(); i.next(); i.return(Promise.resolve(8)).then(r => l.push(r.value, r.done)); l"), "ф,8,true")
+    exam.equal("for await по обычному", js.told("var l = []; (async () => \{ for await (var v of [Promise.resolve(1), 2]) l.push(v) \})(); l"), "1,2")
+
+    exam.equal("for await закрывает", js.told("var l = []; async function* g() \{ try \{ yield 1; yield 2 \} finally \{ l.push('закрыт') \} \} (async () => \{ for await (var v of g()) break; l.push('дальше') \})(); l"), "закрыт,дальше")
+    exam.equal("yield* в async по обычному", js.told("var l = []; async function* g() \{ var r = yield* (function* () \{ yield 1; return 2 \})(); l.push('итог' + r) \} (async () => \{ for await (var v of g()) l.push(v) \})(); l"), "1,итог2")
+    exam.equal("функции рядом с let — в globalThis", js.told("let a = 1; function f() \{ return a \} Object.prototype.hasOwnProperty.call(globalThis, 'f') + ' ' + f()"), "true 1")
+
+    exam.done()
+    out none
+}

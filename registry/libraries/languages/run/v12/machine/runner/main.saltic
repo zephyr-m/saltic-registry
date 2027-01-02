@@ -12,8 +12,8 @@
 --     evals, quiet, makers, guards, calling_name } — комната, регистры, значения, команды, строки,
 --     числа, глобальное окружение, итог, что не так, вызовы, имена, родные функции,
 --     Object.prototype, брошенное, «CALL — прямой eval», компиляция eval, тихие команды
---     (stepping), классы (classing), команды с отказом (guarding), что вызывает CALL (из второго
---     операнда — для причины)
+--     (stepping), классы (classing), команды с отказом, генераторы и async-функции (guarding,
+--     suspending), что вызывает CALL (из второго операнда — для причины)
 --     advanced(code, step) -> yes / no (HALT); thrown(v) — к ближайшей ловушке; caught_value(err) ->
 --         брошенное значение: объект ошибки движка или само (не ошибка JS — наружу); serviced() —
 --         ответ родной функции, ждущей JS. Крутит машину event_loop
@@ -170,14 +170,19 @@ Runner = Box {
             (((constructing == yes) ○ (makes == no)) == yes) {
                 out fault(error.TypeError, "родная функция — не конструктор")
             }
-            (name == "eval") {
-                regs.stacked(eval_run(args, direct))
+            @composer = natives_ops.composer
+
+            (composer.composed(name) == yes) {
+                @inside = ((direct == yes) ○ (name == "eval"))
+                regs.stacked(eval_run(composer.source_args(args, name), inside))
                 out none
             }
 
-            (name == "Function") {
-                @functions = natives_ops.functions
-                regs.stacked(eval_run([kinds.words_of(functions.function_source(args))], no))
+            @pauses = guards.pauses
+            (pauses.resuming(name) == yes) {
+                pauses.resumed_by(regs, room, natives_ops, callee, receiver, args) rescue |err| {
+                    out fault(err, pauses.problem)
+                }
                 out none
             }
             @answer = natives_ops.native_called(room, callee, receiver, args, constructing) rescue |err| {
@@ -187,21 +192,14 @@ Runner = Box {
                 }
                 out fault(err, natives_ops.asks.problem)
             }
+
             regs.stacked(answer)
             out none
         }
 
+        calls.callee_name = named_call
         @entry = calls.entered(room, regs.plan, callee, receiver, args, global, object_shape, target) rescue |err| {
-            @reason = calls.problem
-            (str.bytes(named_call) > 0) {
-                reason = "{named_call} — не функция"
-            }
-            out fault(err, reason)
-        }
-        @plan = regs.plan
-        @target_code = group.get(plan.bodies, entry.body)
-        (((target_code.classy == yes) ○ (constructing == no)) == yes) {
-            out fault(error.TypeError, "конструктор класса без new")
+            out fault(err, calls.problem)
         }
 
         regs.framed(constructing, made)
