@@ -1,0 +1,84 @@
+-- event_loop — цикл событий V12 (HTML §8.1.7, ECMA-262 §9.5): скрипт — первая задача, за ней — вся
+-- очередь работ Promise (микрозадачи), пока не опустеет; работы, которые ставят новые, — в той же
+-- очереди. Стоит над машиной: сам команд не исполняет, машину получает параметром. Непойманная
+-- ошибка скрипта — наружу, работы после неё не идут. Таймеров (setTimeout) пока нет.
+--
+-- EventLoop — script_run(engine, code) -> datum.Value: исполнить программу и все работы, итог —
+--     значение последней инструкции-выражения скрипта; engine — machine.runner.Runner
+-- Внутри: script_done(engine) — команды скрипта до конца; jobs_done(engine) — работы до пустой
+--     очереди; job_begun(natives, room) — начать одну (NeedsCall — доделает машина)
+
+use core.group
+
+EventLoop = Box {
+    skill script_run(engine, code) {
+        @natives = engine.natives_ops
+        @room = engine.room
+        @global = room.created(-1)
+        engine.global = global
+
+        engine.object_shape = natives.founded(room, global)
+
+        @names = engine.names
+        names.shapes_taken(natives)
+        @calls = engine.calls
+        calls.wired(natives)
+
+        @kinds = engine.kinds
+        @regs = engine.regs
+        engine.result = kinds.undefined_of()
+        regs.booted(code, global, kinds.handle_of(global))
+
+        script_done(engine)
+        @answer = kinds.copied(engine.result)
+        jobs_done(engine)
+        out answer
+    }
+
+    skill script_done(engine) {
+        @regs = engine.regs
+        always {
+            @code_now = regs.current_code()
+            @step = regs.step_taken(code_now)
+            @going = engine.advanced(code_now, step) rescue |err| {
+                (group.count(regs.handlers) == 0) {
+                    out err
+                }
+                engine.thrown(engine.caught_value(err))
+                yes
+            }
+            (going == no) {
+                leave
+            }
+        }
+        out none
+    }
+
+    skill job_begun(natives, room) {
+        @promises = natives.promises
+        @asks = natives.asks
+        promises.job_called(room, natives.failures) rescue |err| {
+            out asks.catcher_deferred(err, promises.desk)
+        }
+        out none
+    }
+
+    skill jobs_done(engine) {
+        @natives = engine.natives_ops
+        @promises = natives.promises
+        @pledges = promises.pledges
+        always {
+            (pledges.job_waiting() == no) {
+                leave
+            }
+            job_begun(natives, engine.room) rescue |err| {
+                ((err == error.NeedsCall) == no) {
+                    out err
+                }
+                engine.serviced()
+            }
+        }
+
+        out none
+    }
+}

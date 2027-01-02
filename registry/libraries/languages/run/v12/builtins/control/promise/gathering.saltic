@@ -1,0 +1,276 @@
+-- gathering — Promise.all, allSettled, any и race V12 (ECMA-262 §27.2.4.1–§27.2.4.5): обход
+-- итерируемого (iteration), каждый элемент — через resolve конструктора, его then — с функциями
+-- элемента. all ждёт всех или первый отказ, allSettled — всех, any — первый успех (никого —
+-- AggregateError), race — первого. Отказ внутри — отказ общего Promise; если обход не кончился,
+-- итератор закрывается (return), его ошибка не видна.
+--
+-- Gathering { style, chosen, capability, resolver, passage, values, remaining } — метод, конструктор,
+--     общая возможность, его resolve, обход, итоги по местам, сколько ждём (и 1 на сам обход)
+-- Gatherings { kinds, weaving, js, calls, aggregates, walking, kept, base, iterator_key } — массивы и
+--     AggregateError (aggregating), записи сборов, Object.prototype
+--     gathering_done(room, desk, pledges, makers, step, got) -> итог шага из DEEDS; у функций JS
+--         held — [функция, this, ToObject первого аргумента]
+-- Внутри: of_step(step) -> запись (номер — held[0]); walked(room, desk, number, got) — ответ обходу;
+--     item_taken — новый элемент; ending — обход кончен; gather_finished — все итоги есть; closing — закрыть
+--     итератор; element_done — функция элемента; outcome_made — { status, value } у allSettled
+-- DEEDS — действия модуля
+
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+use matter.callability
+use builtins.control.asking.iteration
+use builtins.control.promise.capabilities
+use builtins.control.promise.aggregating
+
+DEEDS = [
+    "Promise.all",
+    "Promise.allSettled",
+    "Promise.any",
+    "Promise.race",
+    "gather_capable",
+    "gather_ended",
+    "gather_refused",
+    "gather_resolver",
+    "gather_walked",
+    "gather_entered",
+    "gather_next",
+    "gather_closing",
+    "gather_closed",
+    "close_walked",
+    "Promise%element",
+    "Promise%broken_element"
+]
+
+Gathering = Box {
+    style = "",
+    chosen = datum.Value {},
+    capability = datum.Value {},
+    resolver = datum.Value {},
+    passage = iteration.Passage {},
+    values = [],
+    remaining = 1
+}
+
+Gatherings = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    calls = Callability {},
+    aggregates = Aggregating {},
+    walking = Iteration {},
+    kept = [],
+    base = -1,
+    iterator_key = Strand {}
+
+    skill of_step(step) {
+        @number = group.get(step.held, 0)
+        @figure = number.figure
+        out group.get(kept, figure.whole)
+    }
+
+    skill gather_begun(room, desk, pledges, makers, step) {
+        @self = kinds.argument_at(step.held, 1)
+        @number = kinds.figure_of(js.small(group.count(kept)))
+        kept = group.add(kept, Gathering {
+            style = step.deed,
+            chosen = self,
+            passage = iteration.Passage {
+                lookup = kinds.argument_at(step.held, 2),
+                receiver = kinds.argument_at(step.args, 0)
+            }
+        })
+        desk.followed("gather_capable", "", [number], [])
+
+        out makers.capability_begun(room, desk, pledges, self)
+    }
+
+    skill gathering_done(room, desk, pledges, makers, step, got) {
+        @deed = step.deed
+        pick {
+            (group.contains(["Promise.all", "Promise.allSettled", "Promise.any", "Promise.race"], deed) == yes) {
+                out gather_begun(room, desk, pledges, makers, step)
+            }
+            (((deed == "Promise%element") ○○ (deed == "Promise%broken_element")) == yes) {
+                out element_done(room, desk, makers, step)
+            }
+            (deed == "gather_ended") {
+                out kinds.copied(got)
+            }
+            (deed == "gather_closed") {
+                out desk.thrown_with(group.get(step.held, 1))
+            }
+        }
+
+        @gathering = of_step(step)
+        pick {
+            (deed == "gather_capable") {
+                gathering.capability = kinds.copied(got)
+                desk.followed("gather_ended", "gather_refused", step.held, [])
+                desk.followed("gather_resolver", "", step.held, [])
+                out desk.named_asked(gathering.chosen, "resolve")
+            }
+            (deed == "gather_refused") {
+                out makers.called_through(room, desk, gathering.capability, capabilities.REJECT, got)
+            }
+            (deed == "gather_resolver") {
+                out resolver_taken(room, desk, gathering, step, got)
+            }
+            (deed == "gather_walked") {
+                out walked(room, desk, makers, step, got)
+            }
+
+            (deed == "gather_entered") {
+                out entered_item(room, desk, makers, gathering, step, got)
+            }
+            (deed == "gather_next") {
+                desk.followed("gather_walked", "", step.held, [])
+                walking.next_called(gathering.passage) rescue |err| {
+                    out desk.borrowed(err, walking)
+                }
+            }
+            (deed == "gather_closing") {
+                desk.followed("gather_closed", "gather_closed", [kinds.copied(group.get(step.held, 0)), kinds.copied(got)], [])
+                out closing(room, desk, gathering, step, kinds.undefined_of(), yes)
+            }
+        }
+        out closing(room, desk, gathering, step, got, no)
+    }
+
+    skill resolver_taken(room, desk, gathering, step, got) {
+        (calls.is_callable(room, got) == no) {
+            out desk.refused("{gathering.style}: resolve конструктора — не функция")
+        }
+        gathering.resolver = kinds.copied(got)
+        walking.iterable_opened(room, gathering.passage, iterator_key) rescue |err| {
+            (err == error.NeedsCall) {
+                desk.followed("gather_walked", "", step.held, [])
+            }
+            out desk.borrowed(err, walking)
+        }
+        out desk.refused("{gathering.style}: аргумент — не итерируемое")
+    }
+
+    skill walked(room, desk, makers, step, got) {
+        @gathering = of_step(step)
+        @ready = walking.passage_advanced(room, gathering.passage, got) rescue |err| {
+            (err == error.NeedsCall) {
+                desk.followed("gather_walked", "", step.held, [])
+            }
+            out desk.borrowed(err, walking)
+        }
+        (ready == no) {
+            gathering.remaining = gathering.remaining - 1
+            out gather_finished(room, desk, makers, gathering)
+        }
+
+        @passage = gathering.passage
+        @place = kinds.figure_of(js.small(group.count(gathering.values)))
+        gathering.values = group.add(gathering.values, kinds.undefined_of())
+        desk.followed("gather_next", "gather_closing", step.held, [])
+
+        desk.followed("gather_entered", "", [kinds.copied(group.get(step.held, 0)), place], [])
+        out desk.call_asked(gathering.resolver, gathering.chosen, [kinds.copied(passage.value)])
+    }
+
+    skill entered_item(room, desk, makers, gathering, step, promise) {
+        gathering.remaining = gathering.remaining + 1
+        @on_kept = makers.slot_of(room, gathering.capability, capabilities.RESOLVE)
+        @on_refused = makers.slot_of(room, gathering.capability, capabilities.REJECT)
+
+        @latch = kinds.handle_of(room.created(-1))
+        room.slots_put(latch.handle, [kinds.truth_of(no)])
+        @held = [kinds.copied(group.get(step.held, 0)), kinds.copied(group.get(step.held, 1)), latch]
+        (((gathering.style == "Promise.all") ○○ (gathering.style == "Promise.allSettled")) == yes) {
+            on_kept = makers.native_holding(room, "Promise%element", held)
+        }
+
+        (((gathering.style == "Promise.any") ○○ (gathering.style == "Promise.allSettled")) == yes) {
+            on_refused = makers.native_holding(room, "Promise%broken_element", held)
+        }
+        out makers.invoked_begun(desk, promise, "then", [on_kept, on_refused])
+    }
+
+    skill closing(room, desk, gathering, step, got, starting) {
+        @passage = gathering.passage
+        @done = no
+        pick {
+            (starting == yes) {
+                done = walking.iterator_closing(room, passage) rescue |err| {
+                    (err == error.NeedsCall) {
+                        desk.followed("close_walked", "", step.held, [])
+                    }
+                    out desk.borrowed(err, walking)
+                }
+            }
+            {
+                done = walking.passage_advanced(room, passage, got) rescue |err| {
+                    (err == error.NeedsCall) {
+                        desk.followed("close_walked", "", step.held, [])
+                    }
+                    out desk.borrowed(err, walking)
+                }
+            }
+        }
+        out kinds.undefined_of()
+    }
+
+    skill gather_finished(room, desk, makers, gathering) {
+        ((gathering.remaining > 0) ○○ (gathering.style == "Promise.race")) {
+            out makers.slot_of(room, gathering.capability, 0)
+        }
+        @listed = aggregates.listed_made(room, gathering.values)
+        (gathering.style == "Promise.any") {
+            out desk.thrown_with(aggregates.aggregate_made(room, kinds.undefined_of(), listed))
+        }
+        out makers.called_through(room, desk, gathering.capability, capabilities.RESOLVE, listed)
+    }
+
+    skill element_done(room, desk, makers, step) {
+        @callee = group.get(step.held, 0)
+        @latch = makers.slot_of(room, callee, 2)
+        @used = makers.slot_of(room, latch, 0)
+        (used.truth == yes) {
+            out kinds.undefined_of()
+        }
+
+        room.slots_put(latch.handle, [kinds.truth_of(yes)])
+
+        @number = makers.slot_of(room, callee, 0)
+        @figure = number.figure
+        @gathering = group.get(kept, figure.whole)
+        @place = makers.slot_of(room, callee, 1)
+
+        @index = place.figure
+
+        @v = kinds.argument_at(step.args, 0)
+        (gathering.style == "Promise.allSettled") {
+            v = outcome_made(room, v, (step.deed == "Promise%broken_element"))
+        }
+        gathering.values = group.replaced(gathering.values, index.whole, v)
+        gathering.remaining = gathering.remaining - 1
+
+        (gathering.remaining > 0) {
+            out kinds.undefined_of()
+        }
+        (gathering.style == "Promise.any") {
+            desk.followed("gather_ended", "gather_refused", [number], [])
+        }
+        out gather_finished(room, desk, makers, gathering)
+    }
+
+    skill outcome_made(room, v, broken) {
+        @made = room.created(base)
+        @status = "fulfilled"
+        @name = "value"
+        (broken == yes) {
+            status = "rejected"
+            name = "reason"
+        }
+
+        room.put(made, weaving.woven("status"), kinds.words_of(weaving.woven(status)))
+        room.put(made, weaving.woven(name), v)
+        out kinds.handle_of(made)
+    }
+}

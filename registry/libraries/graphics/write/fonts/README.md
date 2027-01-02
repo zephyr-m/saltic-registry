@@ -28,7 +28,7 @@ TTF читается и рисуется:
   заливка с гладкими краями;
 - шрифты в репозитории: Inter (обычный и жирный) и JetBrains Mono
   (`inter/`, `jetbrains-mono/` в библиотеке fonts; пути — `fonts.REGULAR`, `fonts.BOLD`, `fonts.MONO`); ими рисует UIEngine на
-  Linux, Acer и Android; проверка — `tests/ttf.saltic`.
+  Linux, Acer и Android; проверка — `checks/ttf.saltic`.
 
 Вышло около 570 строк (оценка была 800–1500). Кернинг и лигатуры читаются (ttf/layout),
 старая таблица kern форматов 0 и 2 — тоже (ttf/kern); применяет их шейпинг (ZEP-320).
