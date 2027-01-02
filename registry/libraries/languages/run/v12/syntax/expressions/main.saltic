@@ -4,7 +4,8 @@
 -- В for (… in …) и в его начале «in» — не сравнение (no_in). Курсор
 -- (cursor.Cursor) приходит параметром flow.
 --
--- Expressions { ranking, literals } — ranking.Ranking, literals.Literals
+-- Expressions { ranking, literals, pauses } — ranking.Ranking, literals.Literals,
+--     suspending.Suspending (yield, await, async)
 --     phrase(flow, no_in) -> node.Node; assigned(flow, no_in) — без запятой (слева литерал
 --         массива или объекта — образец присваивания, ES2015 §12.14.5); property_name(flow) ->
 --         имя свойства: "bare", "quoted" (text, units) или "computed" [выражение]; chained(flow,
@@ -27,6 +28,7 @@ use syntax.token
 use syntax.statements.functions
 use syntax.expressions.ranking
 use syntax.expressions.literals
+use syntax.expressions.suspending
 
 ASSIGN = ["=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", ">>>=", "&=", "|=", "^="]
 UNARY_SIGNS = ["!", "~", "+", "-"]
@@ -35,7 +37,8 @@ TARGETS = ["name", "member", "index"]
 
 Expressions = Box {
     ranking = Ranking {},
-    literals = Literals {}
+    literals = Literals {},
+    pauses = Suspending {}
 
     skill phrase(flow, no_in) {
         @first = assigned(flow, no_in)
@@ -55,9 +58,17 @@ Expressions = Box {
     }
 
     skill assigned(flow, no_in) {
+        (pauses.yield_ahead(flow) == yes) {
+            out pauses.yield_of(flow, no_in)
+        }
+        (pauses.async_arrow_ahead(flow) == yes) {
+            flow.next()
+            @waiting_arrows = Functions {}
+            out waiting_arrows.arrow_of(flow, "async")
+        }
         (flow.arrow_ahead() == yes) {
             @arrows = Functions {}
-            out arrows.arrow_of(flow)
+            out arrows.arrow_of(flow, "")
         }
 
         @left = chosen(flow, no_in)
@@ -116,9 +127,13 @@ Expressions = Box {
     }
 
     skill prefixed(flow) {
+        (pauses.await_ahead(flow) == yes) {
+            out pauses.await_of(flow)
+        }
         @here = flow.current()
         @sign = ((here.kind == token.Kind.PUNCT) ○ (group.contains(UNARY_SIGNS, here.text) == yes))
         @word = ((here.kind == token.Kind.KEYWORD) ○ (group.contains(UNARY_WORDS, here.text) == yes))
+
         ((sign == yes) ○○ (word == yes)) {
             flow.next()
             @operand = prefixed(flow)
@@ -234,6 +249,12 @@ Expressions = Box {
     }
 
     skill basic(flow) {
+        (pauses.async_function_ahead(flow) == yes) {
+            flow.next()
+            flow.next()
+            @shapes = Functions {}
+            out shapes.function_of(flow, "lambda", "async")
+        }
         @plain = literals.plain_of(flow)
         ((plain.kind == "empty") == no) {
             out plain
@@ -247,7 +268,7 @@ Expressions = Box {
             (flow.is(token.Kind.KEYWORD, "function") == yes) {
                 flow.next()
                 @rules = Functions {}
-                out rules.function_of(flow, "lambda")
+                out rules.function_of(flow, "lambda", "")
             }
             (flow.is(token.Kind.KEYWORD, "class") == yes) {
                 flow.next()
@@ -361,22 +382,27 @@ Expressions = Box {
         }
 
         @kind = "init"
-        @accessor = literals.accessor_ahead(flow)
+        @accessor = literals.modifier_ahead(flow, ["get", "set"])
         (accessor == yes) {
             @word = flow.next()
             kind = word.text
         }
 
+        @flavor = ""
+        (accessor == no) {
+            flavor = pauses.method_flavor(flow)
+        }
         @name = property_name(flow)
         @rules = Functions {}
+
         @value = flow.noded("empty", "", [])
         pick {
             (accessor == yes) {
-                value = rules.function_of(flow, "method")
+                value = rules.function_of(flow, "method", "")
                 rules.accessor_checked(flow, kind, value)
             }
-            (flow.is(token.Kind.PUNCT, "(") == yes) {
-                value = rules.function_of(flow, "method")
+            ((flow.is(token.Kind.PUNCT, "(") == yes) ○○ (str.bytes(flavor) > 0)) {
+                value = rules.function_of(flow, "method", flavor)
             }
 
             (flow.is(token.Kind.PUNCT, ":") == yes) {

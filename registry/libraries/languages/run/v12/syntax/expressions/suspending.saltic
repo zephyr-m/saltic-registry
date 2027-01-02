@@ -1,0 +1,132 @@
+-- suspending — yield, await и async в разборе V12 (ребёнок expressions): YieldExpression (ES2015
+-- §14.4), AwaitExpression (ES2017 §14.6), начало async-функции и стрелки, вид метода. Что значат
+-- yield и await, решает контекст курсора (cursor.Context): вне генератора и async-функции это имена.
+--
+-- Suspending — без полей
+--     yield_ahead(flow) / await_ahead(flow) -> yes, если впереди yield или await, а не имя;
+--         pause_ahead(flow) -> yes, если что-то из них
+--     yield_of(flow, no_in) -> "yield" [значение?]; text «*» — yield*; await_of(flow) -> "await" [значение]
+--     async_ahead(flow) -> yes, если async и следующий токен — в одной строке
+--     async_function_ahead(flow) / async_arrow_ahead(flow) -> yes, если с него — функция или стрелка
+--     flavored(flow, flavor) -> вид функции (node.Node.flavor) с учётом «*», если она впереди
+--     method_flavor(flow) -> вид метода по «*», async и async * перед именем
+-- Внутри: noted(flow) — встретился yield или await (в параметрах — ранняя ошибка, functions);
+--     valueless(flow) -> yes, если у yield нет значения
+-- CLOSERS — знаки, перед которыми yield — без значения
+
+use core.str
+use core.group
+use syntax.token
+use syntax.expressions
+
+CLOSERS = [")", "]", "\}", ",", ";", ":"]
+
+Suspending = Box {
+    skill yield_ahead(flow) {
+        @context = flow.context
+        out ((context.yielding == yes) ○ (flow.is(token.Kind.NAME, "yield") == yes))
+    }
+
+    skill await_ahead(flow) {
+        @context = flow.context
+        out ((context.awaiting == yes) ○ (flow.is(token.Kind.NAME, "await") == yes))
+    }
+
+    skill pause_ahead(flow) {
+        out ((yield_ahead(flow) == yes) ○○ (await_ahead(flow) == yes))
+    }
+
+    skill async_ahead(flow) {
+        (flow.is(token.Kind.NAME, "async") == no) {
+            out no
+        }
+        @following = group.get(flow.tokens, flow.at + 1)
+        out (following.fresh_line == no)
+    }
+
+    skill async_function_ahead(flow) {
+        (async_ahead(flow) == no) {
+            out no
+        }
+        out ((flow.ahead_kind(1) == token.Kind.KEYWORD) ○ (flow.ahead_text(1) == "function"))
+    }
+
+    skill async_arrow_ahead(flow) {
+        (async_ahead(flow) == no) {
+            out no
+        }
+        flow.at = flow.at + 1
+        @found = flow.arrow_ahead()
+        flow.at = flow.at - 1
+
+        out found
+    }
+
+    skill noted(flow) {
+        @context = flow.context
+        context.suspensions = context.suspensions + 1
+        flow.next()
+        out none
+    }
+
+    skill valueless(flow) {
+        @here = flow.current()
+        ((here.fresh_line == yes) ○○ (here.kind == token.Kind.END)) {
+            out yes
+        }
+        (here.kind == token.Kind.PUNCT) {
+            out group.contains(CLOSERS, here.text)
+        }
+        (here.kind == token.Kind.TEMPLATE) {
+            out str.starts_with(here.text, "\}")
+        }
+
+        out ((here.kind == token.Kind.KEYWORD) ○ (here.text == "in"))
+    }
+
+    skill yield_of(flow, no_in) {
+        noted(flow)
+        (valueless(flow) == yes) {
+            out flow.noded("yield", "", [])
+        }
+        @mark = ""
+        (flow.is(token.Kind.PUNCT, "*") == yes) {
+            flow.next()
+            mark = "*"
+        }
+
+        @forms = Expressions {}
+        @value = forms.assigned(flow, no_in)
+        out flow.noded("yield", mark, [value])
+    }
+
+    skill await_of(flow) {
+        noted(flow)
+        @forms = Expressions {}
+        @value = forms.prefixed(flow)
+        out flow.noded("await", "", [value])
+    }
+
+    skill flavored(flow, flavor) {
+        (flow.is(token.Kind.PUNCT, "*") == no) {
+            out flavor
+        }
+        flow.next()
+        (flavor == "async") {
+            out "async_generator"
+        }
+        out "generator"
+    }
+
+    skill method_flavor(flow) {
+        @forms = Expressions {}
+        @literals = forms.literals
+        @flavor = ""
+        ((literals.modifier_ahead(flow, ["async"]) == yes) ○ (async_ahead(flow) == yes)) {
+            flow.next()
+            flavor = "async"
+        }
+
+        out flavored(flow, flavor)
+    }
+}

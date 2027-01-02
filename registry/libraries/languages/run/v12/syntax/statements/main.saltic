@@ -12,7 +12,8 @@
 --     for-of; образец — "destructure" [образец, значение]); no_in —
 --     в начале for; body_of(flow) — тело if, while, do, for, with, метки: let / const там —
 --     ранняя ошибка (Statement, не StatementListItem, ES2015 §13); looped(flow) —
---     for, for-in и for-of (ES2015 §13.7.5: "forof" — левая часть, итерируемое, тело);
+--     for, for-in и for-of (ES2015 §13.7.5: "forof" — левая часть, итерируемое, тело; text «await» —
+--     for await, ES2018);
 --     tried(flow) — try ("catch" — имя в text, дети [блок] или [блок, образец]; без «(…)» —
 --     ES2019 optional catch binding, имя пусто); switched(flow) — switch; jumped(flow,
 --     word) — continue / break; returned(flow) — return; worded(flow, word) — инструкция по первому
@@ -25,6 +26,7 @@ use core.group
 use syntax.token
 use syntax.expressions
 use syntax.statements.functions
+use syntax.statements.looping
 use syntax.statements.binding_patterns
 
 OPENERS = ["var", "let", "const", "function", "class", "if", "while", "do", "for", "continue", "break", "return", "throw", "try", "switch", "with", "debugger"]
@@ -48,13 +50,21 @@ Statements = Box {
             out worded(flow, word)
         }
 
-        ((here.kind == token.Kind.NAME) ○ ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (flow.ahead_text(1) == ":"))) {
+        @pauses = forms.pauses
+        (pauses.async_function_ahead(flow) == yes) {
+            flow.next()
+            flow.next()
+            @shapes = Functions {}
+            out shapes.function_of(flow, "function", "async")
+        }
+        (((here.kind == token.Kind.NAME) ○ (pauses.pause_ahead(flow) == no)) ○ ((flow.ahead_kind(1) == token.Kind.PUNCT) ○ (flow.ahead_text(1) == ":"))) {
             flow.next()
             flow.next()
             @body = body_of(flow)
             out flow.noded("label", word, [body])
         }
         @value = forms.phrase(flow, no)
+
         flow.finished()
         out flow.noded("expression", "", [value])
     }
@@ -62,7 +72,8 @@ Statements = Box {
     skill worded(flow, word) {
         pick {
             (word == "for") {
-                out looped(flow)
+                @loops = Looping {}
+                out loops.looped(flow)
             }
             ((word == "continue") ○○ (word == "break")) {
                 out jumped(flow, word)
@@ -86,7 +97,7 @@ Statements = Box {
         @shapes = Functions {}
         pick {
             (word == "function") {
-                out shapes.function_of(flow, "function")
+                out shapes.function_of(flow, "function", "")
             }
             (word == "class") {
                 @made = shapes.class_parsed(flow, yes)
@@ -197,9 +208,13 @@ Statements = Box {
         (made.kind == "lexical") {
             out flow.failed("{made.text} нельзя телом инструкции — только в блоке")
         }
+        (str.bytes(made.flavor) > 0) {
+            out flow.failed("генератор и async-функцию нельзя телом инструкции — только в блоке")
+        }
         (made.kind == "function") {
             out flow.noded("block", "", [made])
         }
+
         out made
     }
 
@@ -252,78 +267,6 @@ Statements = Box {
             out flow.noded("var", "", items)
         }
         out flow.noded("lexical", word, items)
-    }
-
-    skill looped(flow) {
-        flow.next()
-        flow.required("(")
-        @start = flow.noded("empty", "", [])
-        (flow.is(token.Kind.PUNCT, ";") == no) {
-            @opening = flow.current()
-            @word = opening.text
-            @declaring = (opening.kind == token.Kind.KEYWORD)
-            (declaring == yes) {
-                declaring = (((word == "var") ○○ (word == "let")) ○○ (word == "const"))
-            }
-
-            (declaring == yes) {
-                flow.next()
-                start = declarations_of(flow, yes, word)
-            }
-            (start.kind == "empty") {
-                start = forms.phrase(flow, yes)
-            }
-        }
-
-        (flow.is(token.Kind.KEYWORD, "in") == yes) {
-            flow.next()
-            @source = forms.phrase(flow, no)
-            flow.required(")")
-
-            @body = body_of(flow)
-            out flow.noded("forin", "", [start, source, body])
-        }
-        (flow.is(token.Kind.NAME, "of") == yes) {
-            flow.next()
-            @declaring = ((start.kind == "var") ○○ (start.kind == "lexical"))
-            (declaring == yes) {
-                @first = group.get(start.items, 0)
-                @settled = (first.kind == "destructure")
-                @valued = (group.count(first.items) > 0)
-                (settled == yes) {
-                    valued = (group.count(first.items) > 1)
-                }
-
-                (((valued == yes) ○○ (group.count(start.items) > 1)) == yes) {
-                    out flow.failed("в for-of слева — одно объявление без значения")
-                }
-            }
-
-            @iterated = forms.assigned(flow, no)
-            flow.required(")")
-            (flow.is(token.Kind.KEYWORD, "function") == yes) {
-                out flow.failed("объявление function нельзя телом for-of")
-            }
-
-            @loop_body = body_of(flow)
-            out flow.noded("forof", "", [start, iterated, loop_body])
-        }
-        flow.required(";")
-
-        @test = flow.noded("empty", "", [])
-        (flow.is(token.Kind.PUNCT, ";") == no) {
-            test = forms.phrase(flow, no)
-        }
-        flow.required(";")
-
-        @step = flow.noded("empty", "", [])
-        (flow.is(token.Kind.PUNCT, ")") == no) {
-            step = forms.phrase(flow, no)
-        }
-
-        flow.required(")")
-        @body = body_of(flow)
-        out flow.noded("for", "", [start, test, step, body])
     }
 
     skill tried(flow) {
