@@ -7,6 +7,9 @@
 --     in_foreign(item, parser) — the rules for parsing tokens in foreign content
 --     text_point(parser, id) / html_point(parser, id) -> yes для MathML text integration
 --         point / HTML integration point
+-- Внутри: written(item, parser) — знаки; breaks_out(item, parser) -> yes, если тег
+--     выводит из чужого содержимого; left(parser) — выйти из него; end_ruled(item, parser) —
+--     «any other end tag»
 -- BREAKOUT — теги, которыми HTML выходит из чужого содержимого
 
 use core.str
@@ -60,89 +63,100 @@ Foreign = Box {
     }
 
     skill in_foreign(item, parser) {
-        @dom_now = parser.dom
-        @start = (item.kind == token.Kind.START_TAG)
-        @ending = (item.kind == token.Kind.END_TAG)
-        @name = item.name
-
-        pick {
-            (item.kind == token.Kind.CHARACTER) {
-                (parser.nul(item) == yes) {
-                    parser.erred("NULL в чужом содержимом")
-                    places.character_inserted(parser, letters.REPLACEMENT)
-                    out none
-                }
-                places.character_inserted(parser, item.data)
-                (parser.blank(item) == no) {
-                    parser.frameset_ok = no
-                }
-                out none
-            }
-            (item.kind == token.Kind.COMMENT) {
-                places.comment_inserted(parser, item, insertion.Place {})
-                out none
-            }
-            (item.kind == token.Kind.PROCESSING_INSTRUCTION) {
-                places.instruction_inserted(parser, item, insertion.Place {})
-                out none
-            }
-            (item.kind == token.Kind.DOCTYPE) {
-                parser.erred("DOCTYPE в чужом содержимом")
-                out none
-            }
+        (item.kind == token.Kind.CHARACTER) {
+            written(item, parser)
+            out none
         }
-        @font = ((name == "font") ○ ((((parser.has_attribute(item, "color") == yes) ○○ (parser.has_attribute(item, "face") == yes)) ○○ (parser.has_attribute(item, "size") == yes))))
-        @broken = (((start == yes) ○ ((group.contains(BREAKOUT, name) == yes) ○○ (font == yes))) ○○ ((ending == yes) ○ ((name == "br") ○○ (name == "p"))))
-        (broken == yes) {
-            parser.erred("HTML внутри чужого содержимого")
-            drum (group.count(parser.open)) {
-                @top = parser.current()
-                @top_node = dom_now.at(top)
-                @html = (top_node.namespace == node.HTML)
-                ((((text_point(parser, top) == yes) ○○ (html_point(parser, top) == yes)) ○○ (html == yes)) == yes) {
-                    leave
-                }
-
-                parser.popped()
-            }
-
-            parser.again = yes
-            parser.html_rules = yes
+        (places.aside(parser, item, "в чужом содержимом") == yes) {
             out none
         }
 
-        (start == yes) {
+        (breaks_out(item, parser) == yes) {
+            parser.erred("HTML внутри чужого содержимого")
+            left(parser)
+            out none
+        }
+        (item.kind == token.Kind.START_TAG) {
+            @dom_now = parser.dom
             @adjusted_node = dom_now.at(parser.adjusted())
-            @space = adjusted_node.namespace
-            places.foreign_inserted(parser, item, space)
+            places.foreign_inserted(parser, item, adjusted_node.namespace)
 
             (item.self_closing == yes) {
                 parser.popped()
             }
             out none
         }
+
+        end_ruled(item, parser)
+        out none
+    }
+
+    skill written(item, parser) {
+        (parser.nul(item) == yes) {
+            parser.erred("NULL в чужом содержимом")
+            places.character_inserted(parser, letters.REPLACEMENT)
+            out none
+        }
+
+        places.character_inserted(parser, item.data)
+        (parser.blank(item) == no) {
+            parser.frameset_ok = no
+        }
+        out none
+    }
+
+    skill breaks_out(item, parser) {
+        @name = item.name
+        (item.kind == token.Kind.END_TAG) {
+            out ((name == "br") ○○ (name == "p"))
+        }
+
+        @font = ((name == "font") ○ ((((parser.has_attribute(item, "color") == yes) ○○ (parser.has_attribute(item, "face") == yes)) ○○ (parser.has_attribute(item, "size") == yes))))
+        out ((item.kind == token.Kind.START_TAG) ○ ((group.contains(BREAKOUT, name) == yes) ○○ (font == yes)))
+    }
+
+    skill left(parser) {
+        @dom_now = parser.dom
+        drum (group.count(parser.open)) {
+            @top = parser.current()
+            @top_node = dom_now.at(top)
+            @html = (top_node.namespace == node.HTML)
+            ((((text_point(parser, top) == yes) ○○ (html_point(parser, top) == yes)) ○○ (html == yes)) == yes) {
+                leave
+            }
+
+            parser.popped()
+        }
+
+        parser.again = yes
+        parser.html_rules = yes
+        out none
+    }
+
+    skill end_ruled(item, parser) {
+        @name = item.name
+        @dom_now = parser.dom
         @current_node = dom_now.at(parser.current())
+
         @svg_script = ((current_node.namespace == node.SVG) ○ (current_node.name == "script"))
         (((name == "script") ○ (svg_script == yes)) == yes) {
             parser.popped()
             out none
         }
-
-        @open_now = parser.open
-        @count = group.count(open_now)
-        @first = current_node
-        ((str.lower_latin(first.name) == name) == no) {
+        ((str.lower_latin(current_node.name) == name) == no) {
             parser.erred("закрывающий тег чужого содержимого не тот")
         }
 
+        @open_now = parser.open
+        @count = group.count(open_now)
         drum (count) {
             @at = count - 1 - beat
-            @id = group.get(open_now, at)
-            @seen = dom_now.at(id)
-
             (at == 0) {
                 out none
             }
+
+            @id = group.get(open_now, at)
+            @seen = dom_now.at(id)
             (str.lower_latin(seen.name) == name) {
                 drum (count) {
                     @top = parser.popped()
@@ -152,6 +166,7 @@ Foreign = Box {
                 }
                 out none
             }
+
             @above = dom_now.at(group.get(open_now, at - 1))
             (above.namespace == node.HTML) {
                 (stack.is(parser, group.get(open_now, at - 1), "template") == yes) {

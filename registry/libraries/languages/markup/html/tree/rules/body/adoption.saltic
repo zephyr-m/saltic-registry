@@ -6,6 +6,15 @@
 -- Adoption — у обоих (item, parser): токен и State
 --     adopted — adoption agency algorithm для токена item (его имя — subject)
 --     other_ended — «any other end tag» в in body
+-- Внутри, шаги adopted по порядку спецификации:
+--     reachable(parser, element) -> yes, если форматирующий элемент на стеке и в области
+--     furthest_block(parser, element) -> ближайший особый элемент под ним или -1
+--     rebuilt(parser, element, furthest, found_at) -> [последний узел, закладка] —
+--         внутренний цикл; recreated(parser, listed, at) -> новая копия элемента
+--     hung(parser, last, common) — последний узел — под общего предка
+--     replaced(parser, element, furthest, bookmark) — новый элемент вместо старого
+--     popped_through(parser, element) — снимать, пока не снят element; place_of(parser,
+--         element) -> место на стеке или -1; placed_in(list, at, one) -> группа со вставкой
 
 use core.group
 use registry.libraries.languages.markup.html.dom.node
@@ -29,12 +38,7 @@ Adoption = Box {
                 ((id == parser.current()) == no) {
                     parser.erred("закрыт не текущий элемент")
                 }
-                drum (count) {
-                    @top = parser.popped()
-                    (top == id) {
-                        out none
-                    }
-                }
+                popped_through(parser, id)
                 out none
             }
             (stack.special(parser, id) == yes) {
@@ -47,7 +51,6 @@ Adoption = Box {
 
     skill adopted(item, parser) {
         @subject = item.name
-        @dom_now = parser.dom
         @current = parser.current()
         (((stack.is(parser, current, subject) == yes) ○ (marks.position(parser, current) < 0)) == yes) {
             parser.popped()
@@ -63,140 +66,171 @@ Adoption = Box {
 
             @found_entry = group.get(parser.formatting, found_at)
             @formatting_element = found_entry.element
-            (group.contains(parser.open, formatting_element) == no) {
-                parser.erred("форматирующий не на стеке")
-                marks.unlisted(parser, formatting_element)
-                out none
-            }
-            (stack.node_in_scope(parser, formatting_element, "") == no) {
-                parser.erred("форматирующий вне области")
+            (reachable(parser, formatting_element) == no) {
                 out none
             }
 
-            ((formatting_element == parser.current()) == no) {
-                parser.erred("форматирующий не текущий")
-            }
-            @open_now = parser.open
-            @count = group.count(open_now)
-
-            @formatting_index = -1
-            @furthest = -1
-            @furthest_index = -1
-            drum (count) {
-                @id = group.get(open_now, beat)
-                (id == formatting_element) {
-                    formatting_index = beat
-                }
-                @lower = ((formatting_index >= 0) ○ (beat > formatting_index))
-                (((lower == yes) ○ (furthest < 0)) == yes) {
-                    (stack.special(parser, id) == yes) {
-                        furthest = id
-                        furthest_index = beat
-                    }
-                }
-            }
-
+            @furthest = furthest_block(parser, formatting_element)
             (furthest < 0) {
-                drum (count) {
-                    @top = parser.popped()
-                    (top == formatting_element) {
-                        leave
-                    }
-                }
+                popped_through(parser, formatting_element)
                 marks.unlisted(parser, formatting_element)
                 out none
             }
 
-            @common = group.get(open_now, formatting_index - 1)
-            @bookmark = found_at
-            @last = furthest
-            @at = furthest_index
+            @formatting_index = place_of(parser, formatting_element)
+            @common = group.get(parser.open, formatting_index - 1)
 
-            @inner = 0
-            @moved = no
-            drum (count) {
-                inner = inner + 1
-                at = at - 1
-                @now = group.get(parser.open, at)
-                (now == formatting_element) {
-                    leave
-                }
-
-                @listed = marks.position(parser, now)
-                (((inner > 3) ○ (listed >= 0)) == yes) {
-                    (listed < bookmark) {
-                        bookmark = bookmark - 1
-                    }
-                    marks.unlisted(parser, now)
-                    listed = -1
-                }
-                (listed >= 0) {
-                    @entry = group.get(parser.formatting, listed)
-                    @remade = parser.copied(entry.token)
-
-                    @fresh = places.element_created(parser, entry.token, node.HTML)
-                    parser.formatting = group.replaced(parser.formatting, listed, state.Entry {
-                        element = fresh,
-                        token = remade
-                    })
-                    parser.open = group.replaced(parser.open, at, fresh)
-                    (moved == no) {
-                        bookmark = listed + 1
-                        moved = yes
-                    }
-
-                    dom_now.inserted(fresh, last, -1)
-                    last = fresh
-                }
-                (listed < 0) {
-                    stack.dropped(parser, now)
-                }
-            }
-            @location = places.adjusted_location(parser, places.appropriate_place(parser, common))
-
-            dom_now.removed(last)
-            @target = dom_now.at(location.parent)
-            @blocked = ((target.kind == node.Kind.DOCUMENT) ○ (dom_now.element_child(location.parent) == yes))
-            (((dom_now.ancestor_of(last, location.parent) == no) ○ (blocked == no)) == yes) {
-                dom_now.inserted(location.parent, last, location.before)
-            }
-
-            @formatting_entry = group.get(parser.formatting, marks.position(parser, formatting_element))
-            @kept_token = parser.copied(formatting_entry.token)
-
-            @made = places.element_created(parser, formatting_entry.token, node.HTML)
-            dom_now.moved_children(furthest, made)
-            dom_now.inserted(furthest, made, -1)
-
-            @old_place = marks.position(parser, formatting_element)
-            (old_place < bookmark) {
-                bookmark = bookmark - 1
-            }
-
-            marks.unlisted(parser, formatting_element)
-            @list = parser.formatting
-            @head_part = group.slice(list, 0, bookmark)
-            @tail_part = group.slice(list, bookmark, group.count(list))
-
-            @middle = [state.Entry {
-                element = made,
-                token = kept_token
-            }]
-            parser.formatting = group.concat(group.concat(head_part, middle), tail_part)
-            stack.dropped(parser, formatting_element)
-
-            @stack_now = parser.open
-            @below = -1
-            drum (stack_now) {
-                (group.get(stack_now, beat) == furthest) {
-                    below = beat + 1
-                }
-            }
-
-            @upper = group.slice(stack_now, 0, below)
-            @lower_part = group.slice(stack_now, below, group.count(stack_now))
-            parser.open = group.concat(group.concat(upper, [made]), lower_part)
+            @chain = rebuilt(parser, formatting_element, furthest, found_at)
+            hung(parser, group.get(chain, 0), common)
+            replaced(parser, formatting_element, furthest, group.get(chain, 1))
         }
         out none
+    }
+
+    skill popped_through(parser, element) {
+        drum (group.count(parser.open)) {
+            @top = parser.popped()
+            (top == element) {
+                out none
+            }
+        }
+        out none
+    }
+
+    skill place_of(parser, element) {
+        @open_now = parser.open
+        drum (open_now) {
+            (group.get(open_now, beat) == element) {
+                out beat
+            }
+        }
+        out -1
+    }
+
+    skill reachable(parser, element) {
+        (group.contains(parser.open, element) == no) {
+            parser.erred("форматирующий не на стеке")
+            marks.unlisted(parser, element)
+            out no
+        }
+        (stack.node_in_scope(parser, element, "") == no) {
+            parser.erred("форматирующий вне области")
+            out no
+        }
+        ((element == parser.current()) == no) {
+            parser.erred("форматирующий не текущий")
+        }
+        out yes
+    }
+
+    skill furthest_block(parser, element) {
+        @open_now = parser.open
+        @from = place_of(parser, element) + 1
+        drum (group.count(open_now) - from) {
+            @id = group.get(open_now, from + beat)
+            (stack.special(parser, id) == yes) {
+                out id
+            }
+        }
+        out -1
+    }
+
+    skill rebuilt(parser, element, furthest, found_at) {
+        @bookmark = found_at
+        @last = furthest
+        @at = place_of(parser, furthest)
+
+        @inner = 0
+        @moved = no
+        drum (group.count(parser.open)) {
+            inner = inner + 1
+            at = at - 1
+            @now = group.get(parser.open, at)
+            (now == element) {
+                leave
+            }
+
+            @listed = marks.position(parser, now)
+            (((inner > 3) ○ (listed >= 0)) == yes) {
+                (listed < bookmark) {
+                    bookmark = bookmark - 1
+                }
+                marks.unlisted(parser, now)
+                listed = -1
+            }
+            (listed >= 0) {
+                @fresh = recreated(parser, listed, at)
+                (moved == no) {
+                    bookmark = listed + 1
+                    moved = yes
+                }
+
+                @dom_now = parser.dom
+                dom_now.inserted(fresh, last, -1)
+                last = fresh
+            }
+            (listed < 0) {
+                stack.dropped(parser, now)
+            }
+        }
+        out [last, bookmark]
+    }
+
+    skill recreated(parser, listed, at) {
+        @entry = group.get(parser.formatting, listed)
+        @remade = parser.copied(entry.token)
+        @fresh = places.element_created(parser, entry.token, node.HTML)
+
+        parser.formatting = group.replaced(parser.formatting, listed, state.Entry {
+            element = fresh,
+            token = remade
+        })
+        parser.open = group.replaced(parser.open, at, fresh)
+        out fresh
+    }
+
+    skill hung(parser, last, common) {
+        @dom_now = parser.dom
+        @location = places.adjusted_location(parser, places.appropriate_place(parser, common))
+        dom_now.removed(last)
+
+        @target = dom_now.at(location.parent)
+        @blocked = ((target.kind == node.Kind.DOCUMENT) ○ (dom_now.element_child(location.parent) == yes))
+        (((dom_now.ancestor_of(last, location.parent) == no) ○ (blocked == no)) == yes) {
+            dom_now.inserted(location.parent, last, location.before)
+        }
+        out none
+    }
+
+    skill replaced(parser, element, furthest, bookmark) {
+        @dom_now = parser.dom
+        @old_place = marks.position(parser, element)
+        @old_entry = group.get(parser.formatting, old_place)
+        @kept_token = parser.copied(old_entry.token)
+
+        @made = places.element_created(parser, old_entry.token, node.HTML)
+        dom_now.moved_children(furthest, made)
+        dom_now.inserted(furthest, made, -1)
+
+        @spot = bookmark
+        (old_place < bookmark) {
+            spot = bookmark - 1
+        }
+        marks.unlisted(parser, element)
+        parser.formatting = placed_in(parser.formatting, spot, state.Entry {
+            element = made,
+            token = kept_token
+        })
+
+        stack.dropped(parser, element)
+        @below = place_of(parser, furthest) + 1
+        parser.open = placed_in(parser.open, below, made)
+        out none
+    }
+
+    skill placed_in(list, at, one) {
+        @before = group.slice(list, 0, at)
+        @after = group.slice(list, at, group.count(list))
+        out group.concat(group.add(before, one), after)
     }
 }

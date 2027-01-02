@@ -1,0 +1,160 @@
+-- jacobi — SVD односторонним вращением Якоби: пары столбцов поворачиваются, пока все
+-- не станут ортогональными; их длины — σ. U и V правятся на месте.
+--
+-- Jacobi { cells } — хозяин:
+--     svd(a) -> [U, σ, V]: A = U·diag(σ)·Vᵀ, σ по убыванию, m ≥ n; MatrixShape — m < n
+--     swept(u, v) -> yes, если за проход по всем парам столбцов что-то повернулось
+--     turned(u, v, p, q) -> yes, если столбцы p и q пришлось повернуть
+--     angle(alpha, beta, gamma) -> [cos, sin] поворота, который их ортогонализует
+--     normed(u) -> длины столбцов; сами столбцы — к длине 1
+--     ordered(u, v, values) -> values по убыванию; столбцы u и v — в том же порядке
+--     column_norm(m, c) -> длина столбца; rotate(m, p, q, c, s) — поворот столбцов
+-- SWEEPS — предел проходов; QUIET — когда столбцы считаются ортогональными; TINY —
+-- столбец нулевой
+
+use core.group
+use core.matrix
+use core.fraction
+use registry.libraries.numbers.study.linear.cells
+
+TINY = 0.000000000001
+SWEEPS = 60
+QUIET = 0.000000000000001
+
+Jacobi = Box {
+    cells = Cells {}
+
+    skill column_norm(m, c) {
+        @sum = 0.0
+        drum (matrix.rows(m)) {
+            sum = sum + cells.cell(m, beat, c) * cells.cell(m, beat, c)
+        }
+        out fraction.sqrt(sum)
+    }
+
+    skill rotate(m, p, q, c, s) {
+        drum (matrix.rows(m)) {
+            @left = cells.cell(m, beat, p)
+            @right = cells.cell(m, beat, q)
+            matrix.set(m, beat, p, c * left - s * right)
+            matrix.set(m, beat, q, s * left + c * right)
+        }
+        out none
+    }
+
+    skill angle(alpha, beta, gamma) {
+        @zeta = (beta - alpha) / (2.0 * gamma)
+        @width = zeta
+        (width < 0.0) {
+            width = 0.0 - width
+        }
+
+        @t = 1.0 / (width + fraction.sqrt(1.0 + zeta * zeta))
+        (zeta < 0.0) {
+            t = 0.0 - t
+        }
+        @c = 1.0 / fraction.sqrt(1.0 + t * t)
+        out [c, c * t]
+    }
+
+    skill turned(u, v, p, q) {
+        @alpha = 0.0
+        @beta = 0.0
+
+        @gamma = 0.0
+        drum (matrix.rows(u)) {
+            @x = cells.cell(u, beat, p)
+            @y = cells.cell(u, beat, q)
+            alpha = alpha + x * x
+
+            beta = beta + y * y
+            gamma = gamma + x * y
+        }
+
+        @limit = QUIET * fraction.sqrt(alpha * beta)
+        @crossed = (gamma > limit) ○○ (gamma < (0.0 - limit))
+        (crossed == no) {
+            out no
+        }
+
+        @pair = angle(alpha, beta, gamma)
+        @c = cells.item(pair, 0)
+        @s = cells.item(pair, 1)
+
+        rotate(u, p, q, c, s)
+        rotate(v, p, q, c, s)
+        out yes
+    }
+
+    skill swept(u, v) {
+        @n = matrix.columns(u)
+        @moved = no
+        drum (n) {
+            @p = beat
+            drum (n - p - 1) {
+                (turned(u, v, p, p + 1 + beat) == yes) {
+                    moved = yes
+                }
+            }
+        }
+        out moved
+    }
+
+    skill normed(u) {
+        @values = []
+        drum (matrix.columns(u)) {
+            @c = beat
+            @size = column_norm(u, c)
+            values = group.add(values, size)
+            (size > TINY) {
+                drum (matrix.rows(u)) {
+                    matrix.set(u, beat, c, cells.cell(u, beat, c) / size)
+                }
+            }
+        }
+        out values
+    }
+
+    skill ordered(u, v, values) {
+        @n = group.count(values)
+        @made = values
+        drum (n) {
+            @i = beat
+            @best = i
+            drum (n - i - 1) {
+                @j = i + 1 + beat
+                (cells.item(made, j) > cells.item(made, best)) {
+                    best = j
+                }
+            }
+            ((best == i) == no) {
+                @kept = cells.item(made, i)
+                made = group.replaced(made, i, cells.item(made, best))
+                made = group.replaced(made, best, kept)
+
+                cells.swap_columns(u, i, best)
+                cells.swap_columns(v, i, best)
+            }
+        }
+        out made
+    }
+
+    skill svd(a) {
+        @n = matrix.columns(a)
+        (matrix.rows(a) < n) {
+            out error.MatrixShape
+        }
+
+        @u = cells.copy(a)
+        @v = cells.identity(n)
+        drum (SWEEPS) {
+            (swept(u, v) == no) {
+                leave
+            }
+        }
+
+        @lengths = normed(u)
+        @values = ordered(u, v, lengths)
+        out [u, values, v]
+    }
+}
