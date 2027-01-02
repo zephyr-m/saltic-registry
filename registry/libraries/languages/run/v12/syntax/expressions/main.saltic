@@ -12,7 +12,8 @@
 --         "computed" [выражение]; chained(flow,
 --         calls) — LeftHandSideExpression: new, «.», «[ ]», вызовы (calls = no — для new),
 --         new.target — "newtarget" (§12.3.8), super(…) — "supercall" ["superconstructor",
---         аргументы…], super.x и super[…] — "member" / "index" над "super" (§12.3.5)
+--         аргументы…], super.x и super[…] — "member" / "index" над "super" (§12.3.5);
+--         цепочка с «?.» — "chain" [звенья], у звена flavor "?." (ES2020 §13.3)
 -- Внутри: chosen(flow, no_in) — ?:; tiered(flow, rank, no_in) — двоичные не
 --     ниже rank; prefixed(flow) — одноместные и ++ -- с обеих сторон;
 --     passed(flow) -> аргументы; spread_or_assigned(flow) — элемент или ...выражение (ES2015
@@ -31,7 +32,7 @@ use syntax.expressions.ranking
 use syntax.expressions.literals
 use syntax.expressions.suspending
 
-ASSIGN = ["=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", ">>>=", "&=", "|=", "^="]
+ASSIGN = ["=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", ">>>=", "&=", "|=", "^=", "**=", "&&=", "||=", "??="]
 UNARY_SIGNS = ["!", "~", "+", "-"]
 UNARY_WORDS = ["delete", "void", "typeof"]
 TARGETS = ["name", "member", "index", "call"]
@@ -117,9 +118,14 @@ Expressions = Box {
             }
             flow.next()
 
-            @right = tiered(flow, level + 1, no_in)
+            @right = tiered(flow, ranking.right_rank(here.text, level), no_in)
+            @fault = ranking.mixed(here.text, left, right)
+            (str.bytes(fault) > 0) {
+                out flow.failed(fault)
+            }
             @kind = "binary"
-            ((here.text == "||") ○○ (here.text == "&&")) {
+
+            (group.contains(["||", "&&", "??"], here.text) == yes) {
                 kind = "logical"
             }
             left = flow.noded(kind, here.text, [left, right])
@@ -171,11 +177,7 @@ Expressions = Box {
                     @maker = flow.noded("superconstructor", "", [])
                     value = flow.noded("supercall", "", group.concat([maker], passed(flow)))
                 }
-
-                @reached = ((flow.is(token.Kind.PUNCT, ".") == yes) ○○ (flow.is(token.Kind.PUNCT, "[") == yes))
-                (((value.kind == "super") ○ (reached == no)) == yes) {
-                    out flow.failed("super — только super(…), super.имя и super[…]")
-                }
+                literals.super_checked(flow, value)
             }
             (flow.is(token.Kind.KEYWORD, "new") == yes) {
                 flow.next()
@@ -191,19 +193,16 @@ Expressions = Box {
                 value = basic(flow)
             }
         }
+        @linked = no
         drum (flow.limit) {
+            @maybe = literals.optional_taken(flow, calls)
             @ahead = flow.current()
             @opening = ((ahead.kind == token.Kind.TEMPLATE) ○ (str.starts_with(ahead.text, "`") == yes))
             pick {
                 (opening == yes) {
+                    literals.untagged(flow, ((linked == yes) ○○ (maybe == yes)))
                     value = literals.tagged(flow, value, basic(flow))
                 }
-                (flow.is(token.Kind.PUNCT, ".") == yes) {
-                    flow.next()
-                    @field = literals.field_name(flow)
-                    value = flow.noded("member", field.text, [value])
-                }
-
                 (flow.is(token.Kind.PUNCT, "[") == yes) {
                     flow.next()
                     @index = phrase(flow, no)
@@ -213,10 +212,24 @@ Expressions = Box {
                 ((calls == yes) ○ (flow.is(token.Kind.PUNCT, "(") == yes)) {
                     value = flow.noded("call", "", group.concat([value], passed(flow)))
                 }
+                ((maybe == yes) ○○ (flow.is(token.Kind.PUNCT, ".") == yes)) {
+                    @field = literals.linked_name(flow, maybe)
+                    value = flow.noded("member", field.text, [value])
+                }
+
                 {
                     leave
                 }
             }
+
+            (maybe == yes) {
+                value.flavor = "?."
+                linked = yes
+            }
+        }
+
+        (linked == yes) {
+            out flow.noded("chain", "", [value])
         }
         out value
     }
