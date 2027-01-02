@@ -1,0 +1,134 @@
+-- weakness — WeakRef и FinalizationRegistry V12 (ES2021, ECMA-262 §26.1, §26.2; ребёнок collections). Сборщика мусора у
+-- движка нет, поэтому цель ссылки жива всегда, а уборщика не зовут ни разу — спецификация это разрешает (§9.9.3).
+--
+-- Weakness { kinds, weaving, calls, sames } — экземпляр — объект с [[Class]] по семейству; слоты: у WeakRef — цель,
+--     у реестра — ключи отмены всех записей (без ключа — undefined)
+--     weak_founded(room, global, base, functions, tag_key)
+--     weak_named(name) -> yes у функций отсюда
+--     weak_run(room, name, receiver, args, constructing, steps) -> итог; TypeError (причина — в steps)
+-- Внутри: weak_built — конструктор; held_checked — this нужного семейства; token_put — register; tokens_gone — unregister
+
+use core.group
+use core.str
+use matter.callability
+use matter.datum
+use matter.sameness
+use matter.strand
+
+LINK = "WeakRef"
+REGISTRY = "FinalizationRegistry"
+
+Weakness = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    calls = Callability {},
+    sames = Sameness {}
+
+    skill weak_founded(room, global, base, functions, tag_key) {
+        @families = [[LINK, "deref"], [REGISTRY, "register", "unregister"]]
+        drum (families) {
+            @family = group.get(families, beat)
+            @name = group.get(family, 0)
+            @shape = room.created(base)
+            @maker = functions.native_planted(room, global, name, name)
+
+            functions.maker_linked(room, maker, shape)
+            functions.planted_each(room, shape, "{name}.prototype.", group.slice(family, 1, group.count(family)))
+            functions.tag_planted(room, shape, tag_key, name)
+        }
+        out none
+    }
+
+    skill weak_named(name) {
+        out ((str.starts_with(name, LINK) == yes) ○○ (str.starts_with(name, REGISTRY) == yes))
+    }
+
+    skill weak_run(room, name, receiver, args, constructing, steps) {
+        ((name == LINK) ○○ (name == REGISTRY)) {
+            out weak_built(room, name, receiver, args, constructing, steps)
+        }
+        @family = REGISTRY
+        (str.starts_with(name, LINK) == yes) {
+            family = LINK
+        }
+
+        held_checked(room, name, receiver, family, steps)
+        pick {
+            (family == LINK) {
+                out kinds.copied(group.get(room.slots_of(receiver.handle), 0))
+            }
+            (str.ends_with(name, ".register") == yes) {
+                out token_put(room, name, receiver, args, steps)
+            }
+        }
+        out tokens_gone(room, name, receiver, kinds.argument_at(args, 0), steps)
+    }
+
+    skill weak_built(room, name, receiver, args, constructing, steps) {
+        @first = kinds.argument_at(args, 0)
+        (constructing == no) {
+            out steps.type_refused("{name}: конструктор зовут только с new")
+        }
+        ((name == REGISTRY) ○ (calls.is_callable(room, first) == no)) {
+            out steps.type_refused("{name}: уборщик — не функция")
+        }
+
+        ((first.kind == datum.Kind.OBJECT) == no) {
+            out steps.type_refused("{name}: цель — не объект")
+        }
+        @inner = []
+        (name == LINK) {
+            inner = [first]
+        }
+        room.class_set(receiver.handle, name)
+
+        room.slots_put(receiver.handle, inner)
+        out kinds.copied(receiver)
+    }
+
+    skill held_checked(room, name, receiver, family, steps) {
+        @own = (receiver.kind == datum.Kind.OBJECT)
+        (own == yes) {
+            own = (room.class_of(receiver.handle) == family)
+        }
+        (own == no) {
+            out steps.type_refused("{name}: this — не {family}")
+        }
+        out none
+    }
+
+    skill token_put(room, name, receiver, args, steps) {
+        @target = kinds.argument_at(args, 0)
+        @token = kinds.argument_at(args, 2)
+        ((target.kind == datum.Kind.OBJECT) == no) {
+            out steps.type_refused("{name}: цель — не объект")
+        }
+        (sames.same_kept(target, kinds.argument_at(args, 1)) == yes) {
+            out steps.type_refused("{name}: цель и памятка — одно и то же")
+        }
+
+        @fit = ((token.kind == datum.Kind.OBJECT) ○○ (token.kind == datum.Kind.UNDEFINED))
+        (fit == no) {
+            out steps.type_refused("{name}: ключ отмены — не объект")
+        }
+        room.slots_put(receiver.handle, group.add(room.slots_of(receiver.handle), token))
+        out kinds.undefined_of()
+    }
+
+    skill tokens_gone(room, name, receiver, token, steps) {
+        ((token.kind == datum.Kind.OBJECT) == no) {
+            out steps.type_refused("{name}: ключ отмены — не объект")
+        }
+        @tokens = room.slots_of(receiver.handle)
+        @rest = []
+        drum (tokens) {
+            @other = group.get(tokens, beat)
+            (kinds.strictly_equal(other, token) == no) {
+                rest = group.add(rest, kinds.copied(other))
+            }
+        }
+
+        room.slots_put(receiver.handle, rest)
+        out kinds.truth_of((group.count(rest) < group.count(tokens)))
+    }
+}

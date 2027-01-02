@@ -1,0 +1,78 @@
+-- importing — import() V12 (ECMA-262 §13.3.10, §16.2.1.9 HostLoadImportedModule): просьбы копит promise.pledges, текст
+-- приносит хозяин. Обещание исполняется пространством имён модуля, ошибка разбора, связывания или тела — отказ.
+--
+-- Asked { address, request } — кто просит (у скрипта — пусто) и как назвал модуль
+-- Importing { kinds, weaving } — engine — runner.Runner, modules — modules.Modules
+--     waiting(engine) -> yes, если есть просьба; first_asked(engine) -> Asked — первая, она остаётся до ответа
+--     arrived(engine, modules, target) — модуль target принесён с соседями: связать, исполнить, ответить
+--     import_broken(engine, err, reason) — не принесён: нет файла — TypeError, не разобран — SyntaxError
+-- Внутри: import_answered(engine, v, broken) — ответ первой просьбе работой import_over; queue(engine) -> Pledges
+
+use core.group
+use matter.datum
+use matter.strand
+use machine.modules.graph
+
+Asked = Box {
+    address = "",
+    request = ""
+}
+
+Importing = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {}
+
+    skill queue(engine) {
+        @natives = engine.natives_ops
+        @promises = natives.promises
+        out promises.pledges
+    }
+
+    skill waiting(engine) {
+        @pledges = queue(engine)
+        out (group.count(pledges.imports) > 0)
+    }
+
+    skill first_asked(engine) {
+        @pledges = queue(engine)
+        @wanted = group.get(pledges.imports, 0)
+        out Asked {
+            address = weaving.unwoven(wanted.home),
+            request = weaving.unwoven(wanted.request)
+        }
+    }
+
+    skill arrived(engine, modules, target) {
+        @broken = no
+        modules.graph_evaluated(engine, target) rescue |err| {
+            ((err == error.Thrown) == no) {
+                out err
+            }
+            broken = yes
+        }
+
+        (broken == yes) {
+            out import_answered(engine, engine.last_thrown, yes)
+        }
+        @links = modules.links
+        out import_answered(engine, modules.whole_made(engine, links.at(target)), no)
+    }
+
+    skill import_broken(engine, err, reason) {
+        @natives = engine.natives_ops
+        @failures = natives.failures
+        @kind = error.TypeError
+        (((err == error.SyntaxError) ○○ ((err == error.BadSyntax) ○○ (err == error.BadSource))) == yes) {
+            kind = error.SyntaxError
+        }
+
+        out import_answered(engine, failures.error_object(engine.room, kind, reason), yes)
+    }
+
+    skill import_answered(engine, v, broken) {
+        @pledges = queue(engine)
+        @wanted = pledges.import_taken()
+        pledges.job_put("import_over", [kinds.copied(wanted.capability), kinds.copied(v), kinds.truth_of(broken)])
+        out none
+    }
+}

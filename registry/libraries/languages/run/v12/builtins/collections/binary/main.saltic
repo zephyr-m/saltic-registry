@@ -1,19 +1,20 @@
 -- binary — двоичные данные V12 (ECMA-262 §23.2, §25.1, §25.3): ArrayBuffer, DataView и массивы байтов
 -- (Int8Array … Float64Array, общий предок — %TypedArray%). Здесь — посадка и раздача имён; дети:
 -- buffers — ArrayBuffer, views — DataView, typing — конструкторы, from и of, spans — свои методы массивов
--- (set, subarray, slice, copyWithin) и геттеры. Остальные методы массивов байтов — те же, что у Array
+-- (set, subarray, slice, copyWithin) и геттеры, atomics — Atomics. Остальные методы массивов байтов — те же, что у Array
 -- (builtins.array.*): им нужна только проверка this (self_checked). Всё идёт по журналу.
 --
--- Binaries { kinds, weaving, js, species, buffers, views, types, spans }
+-- Binaries { kinds, weaving, js, species, buffers, views, types, spans, atoms }
 --     binary_founded(room, global, base, listed, functions, intrinsics) — завести всё; listed — Array.prototype
 --     binary_named(name) -> yes у имён модуля; built_only(name) -> yes у конструкторов (без new — TypeError)
 --     self_checked(room, log, play) — ValidateTypedArray, один раз за вызов: play.binary = yes
 --     binary_run(room, log, play) -> итог верхнего вызова журнала
--- Внутри: types_founded, kind_founded — конструкторы видов; constant_put — BYTES_PER_ELEMENT
+-- Внутри: types_founded, kind_founded — конструкторы видов; constant_put — BYTES_PER_ELEMENT; buffered(name) — имя из buffers
 -- SHARED — методы, которые исполняют модули Array
 
 use core.group
 use core.str
+use builtins.collections.binary.atomics
 use builtins.collections.binary.buffers
 use builtins.collections.binary.spans
 use builtins.collections.binary.typing
@@ -35,10 +36,12 @@ Binaries = Box {
     buffers = Buffers {},
     views = Views {},
     types = Typing {},
-    spans = Spans {}
+    spans = Spans {},
+    atoms = Atomics {}
 
     skill binary_founded(room, global, base, listed, functions, intrinsics) {
         buffers.buffer_founded(room, global, base, functions, intrinsics)
+        atoms.atomic_founded(room, global, base, functions, intrinsics)
         views.view_founded(room, global, base, functions, intrinsics)
 
         @shape = room.created(base)
@@ -90,14 +93,18 @@ Binaries = Box {
     }
 
     skill built_only(name) {
-        out (((name == "ArrayBuffer") ○○ (name == "DataView")) ○○ (types.kind_of(name) >= 0))
+        out ((group.contains([buffers.CLASS, buffers.SHARED, views.CLASS], name) == yes) ○○ (types.kind_of(name) >= 0))
+    }
+
+    skill buffered(name) {
+        out ((str.starts_with(name, buffers.CLASS) == yes) ○○ (str.starts_with(name, buffers.SHARED) == yes))
     }
 
     skill binary_named(name) {
         (built_only(name) == yes) {
             out yes
         }
-        @own = ((str.starts_with(name, "ArrayBuffer") == yes) ○○ (str.starts_with(name, "DataView.") == yes))
+        @own = ((buffered(name) == yes) ○○ ((str.starts_with(name, atomics.PREFIX) == yes) ○○ (str.starts_with(name, "DataView.") == yes)))
         out ((own == yes) ○○ (str.starts_with(name, "TypedArray") == yes))
     }
 
@@ -111,8 +118,11 @@ Binaries = Box {
     skill binary_run(room, log, play) {
         @name = play.name
         pick {
-            (str.starts_with(name, "ArrayBuffer") == yes) {
+            (buffered(name) == yes) {
                 out buffers.buffer_run(room, log, play)
+            }
+            (str.starts_with(name, atomics.PREFIX) == yes) {
+                out atoms.atomic_run(room, log, play)
             }
             (str.starts_with(name, "DataView") == yes) {
                 out views.view_run(room, log, play)
