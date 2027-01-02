@@ -1,19 +1,22 @@
--- filling — конструктор коллекции V12 с итерируемым аргументом (AddEntriesFromIterable, ECMA-262 §24.1.1.2;
--- Map, Set, WeakMap, WeakSet): adder = Get(коллекция, "set" или "add") — не функция — TypeError; на каждое
+-- filling — наполнить из итерируемого V12 (AddEntriesFromIterable, ECMA-262 §24.1.1.2): Object.fromEntries —
+-- новый объект с парами [ключ, значение] — и конструкторы Map, Set, WeakMap, WeakSet: adder = Get(коллекция, "set" или "add") — не функция — TypeError; на каждое
 -- значение — Call(adder, коллекция, …), у Map и WeakMap значение — объект [ключ, значение]. Идёт по
 -- журналу: виток — одно значение, срыв посреди витка закрывает итератор (asking.iterating).
 --
 -- Filling { kinds, weaving, calls, walks }
---     fill_run(room, log, play) -> коллекция; TypeError
--- FILL — имя этого дела в журнале: коллекцию уже завёл collections
+--     fill_run(room, log, play, base) -> коллекция или объект; TypeError (base — Object.prototype)
+-- Внутри: fill_opened — итерируемое; adder_read — чем класть в коллекцию; pair_read(room, log, item) -> [ключ, значение]
+-- FILL — имя этого дела в журнале: коллекцию уже завёл collections; PAIRED — Object.fromEntries
 
 use core.str
+use core.group
 use matter.callability
 use matter.datum
 use matter.strand
 use builtins.control.asking.iterating
 
 FILL = "Collection%fill"
+PAIRED = "Object.fromEntries"
 
 Filling = Box {
     kinds = datum.Values {},
@@ -21,15 +24,19 @@ Filling = Box {
     calls = Callability {},
     walks = Iterating {}
 
-    skill fill_run(room, log, play) {
+    skill fill_run(room, log, play, base) {
         @pages = log.pages
-        @target = play.raw
-        @pairs = str.ends_with(room.class_of(target.handle), "Map")
+        @building = (play.name == PAIRED)
         (play.at < 0) {
-            fill_opened(room, log, play, pairs)
+            fill_opened(room, log, play, building)
+            (building == yes) {
+                play.raw = kinds.handle_of(room.created(base))
+            }
             pages.kept(0)
         }
 
+        @target = play.raw
+        @pairs = ((building == yes) ○○ (str.ends_with(room.class_of(target.handle), "Map") == yes))
         always {
             (walks.value_stepped(room, log, play) == no) {
                 leave
@@ -37,38 +44,58 @@ Filling = Box {
             @item = kinds.copied(walks.value)
             @given = [item]
             (pairs == yes) {
-                ((item.kind == datum.Kind.OBJECT) == no) {
-                    log.problem = "элемент итерируемого — не объект [ключ, значение]"
-                    out error.TypeError
-                }
-                given = [log.gotten(room, item, weaving.woven("0")), log.gotten(room, item, weaving.woven("1"))]
+                given = pair_read(room, log, item)
             }
 
-            log.consulted(play.held, target, given)
+            pick {
+                (building == yes) {
+                    room.put(target.handle, log.key_text(group.get(given, 0)), group.get(given, 1))
+                }
+                {
+                    log.consulted(play.held, target, given)
+                }
+            }
             pages.kept(play.at + 1)
         }
         out kinds.copied(target)
     }
 
-    skill fill_opened(room, log, play, pairs) {
-        @name = "add"
-        (pairs == yes) {
-            name = "set"
-        }
-        play.held = log.gotten(room, play.raw, weaving.woven(name))
-        (calls.is_callable(room, play.held) == no) {
-            log.problem = "конструктор коллекции: {name} — не функция"
+    skill pair_read(room, log, item) {
+        ((item.kind == datum.Kind.OBJECT) == no) {
+            log.problem = "элемент итерируемого — не объект [ключ, значение]"
             out error.TypeError
+        }
+        out [log.gotten(room, item, weaving.woven("0")), log.gotten(room, item, weaving.woven("1"))]
+    }
+
+    skill fill_opened(room, log, play, building) {
+        (building == no) {
+            adder_read(room, log, play)
         }
 
         @source = kinds.argument_at(play.args, 0)
         @maker = walks.walk_maker(room, log, source)
         (maker.kind == datum.Kind.UNDEFINED) {
-            log.problem = "конструктор коллекции: аргумент — не итерируемое"
+            log.problem = "{play.name}: аргумент — не итерируемое"
             out error.TypeError
         }
         walks.source_opened(room, log, play, source, maker)
 
+        out none
+    }
+
+    skill adder_read(room, log, play) {
+        @target = play.raw
+        @name = "add"
+        (str.ends_with(room.class_of(target.handle), "Map") == yes) {
+            name = "set"
+        }
+        play.held = log.gotten(room, target, weaving.woven(name))
+
+        (calls.is_callable(room, play.held) == no) {
+            log.problem = "конструктор коллекции: {name} — не функция"
+            out error.TypeError
+        }
         out none
     }
 }

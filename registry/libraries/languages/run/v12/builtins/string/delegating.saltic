@@ -1,12 +1,12 @@
--- delegating — методы String.prototype V12, которые спрашивают образец (ECMA-262 §22.1.3): match, search,
--- replace, split отдают работу крючку образца-объекта ([Symbol.match]… — у RegExp это regexp.searching),
+-- delegating — методы String.prototype V12, которые спрашивают образец (ECMA-262 §22.1.3): match, matchAll, search,
+-- replace, replaceAll, split отдают работу крючку образца-объекта ([Symbol.match]… — у RegExp это regexp.searching; matchAll и replaceAll регулярки без флага g — TypeError),
 -- без крючка ищут строкой; includes, startsWith, endsWith образца-регулярки не берут. Идут по журналу.
 --
 -- Delegating { kinds, weaving, js, hooked, calls, swaps, finds, cuts }
 --     delegate_run(room, log, regexps, array_shape) -> итог верхнего вызова журнала (regexps — лицо regexp)
--- Внутри: words_sought(room, log, regexps, short, play) — includes, startsWith, endsWith; words_replaced(room, log,
---     play, s) — замена строки; words_split(room, log, play, s, array_shape)
--- DELEGATED — имена функций отсюда; HOOKED — у кого есть крючок
+-- Внутри: words_sought(room, log, regexps, short, play) — includes, startsWith, endsWith; words_replaced(log,
+--     play) — замена строки: одно место — один виток, swap_told — чем заменить; global_checked — есть ли флаг g; words_split(room, log, play, s, array_shape)
+-- DELEGATED — имена функций отсюда; HOOKED — у кого есть крючок; SWAPPING — заменяют; WHOLE — берут все совпадения
 
 use core.str
 use core.group
@@ -20,8 +20,10 @@ use builtins.string.regexp.searching.substitution
 use builtins.string.string_methods.slicing
 
 PREFIX = "String.prototype."
-DELEGATED = ["String.prototype.match", "String.prototype.search", "String.prototype.replace", "String.prototype.split", "String.prototype.includes", "String.prototype.startsWith", "String.prototype.endsWith"]
-HOOKED = ["match", "search", "replace", "split"]
+DELEGATED = ["String.prototype.match", "String.prototype.matchAll", "String.prototype.replaceAll", "String.prototype.search", "String.prototype.replace", "String.prototype.split", "String.prototype.includes", "String.prototype.startsWith", "String.prototype.endsWith"]
+HOOKED = ["match", "matchAll", "replaceAll", "search", "replace", "split"]
+SWAPPING = ["replace", "replaceAll"]
+WHOLE = ["matchAll", "replaceAll"]
 
 Delegating = Box {
     kinds = datum.Values {},
@@ -43,15 +45,28 @@ Delegating = Box {
         }
 
         @short = str.without_prefix(play.name, PREFIX)
+        @swapping = (group.contains(SWAPPING, short) == yes)
+        (play.at >= 0) {
+            out words_replaced(log, play)
+        }
+
         @first = kinds.argument_at(play.args, 0)
         (group.contains(HOOKED, short) == no) {
             out words_sought(room, log, regexps, short, play)
         }
         (first.kind == datum.Kind.OBJECT) {
-            @hook = hooked.hook_of(room, log, first, short)
+            (group.contains(WHOLE, short) == yes) {
+                global_checked(room, log, regexps, play, first)
+            }
+            @wanted = short
+            (swapping == yes) {
+                wanted = "replace"
+            }
+            @hook = hooked.hook_of(room, log, first, wanted)
+
             ((hook.kind == datum.Kind.UNDEFINED) == no) {
                 @given = [kinds.copied(o)]
-                (group.contains(["replace", "split"], short) == yes) {
+                (group.contains(["replace", "replaceAll", "split"], short) == yes) {
                     given = group.add(given, kinds.argument_at(play.args, 1))
                 }
                 out log.consulted(hook, first, given)
@@ -59,15 +74,19 @@ Delegating = Box {
         }
 
         @s = log.lettered(o)
-        pick {
-            (short == "replace") {
-                out words_replaced(room, log, play, s)
-            }
-            (short == "split") {
-                out words_split(room, log, play, s, array_shape)
-            }
+        (swapping == yes) {
+            swap_opened(room, log, play, s)
+            out words_replaced(log, play)
         }
-        @pattern = regexps.pattern_made(room, log, first)
+        (short == "split") {
+            out words_split(room, log, play, s, array_shape)
+        }
+
+        @flags = ""
+        (short == "matchAll") {
+            flags = "g"
+        }
+        @pattern = regexps.pattern_made(room, log, first, flags)
         out log.consulted(hooked.hook_of(room, log, pattern, short), pattern, [kinds.words_of(s)])
     }
 
@@ -87,36 +106,84 @@ Delegating = Box {
         out finds.finding_run(short, s, [kinds.words_of(needle), place])
     }
 
-    skill words_replaced(room, log, play, s) {
+    skill global_checked(room, log, regexps, play, pattern) {
+        (regexps.pattern_told(room, log, pattern) == no) {
+            out none
+        }
+        @flags = log.gotten(room, pattern, weaving.woven("flags"))
+        @missing = ((flags.kind == datum.Kind.UNDEFINED) ○○ (flags.kind == datum.Kind.NULL))
+        (missing == no) {
+            missing = (weaving.sought(log.lettered(flags), weaving.woven("g"), 0) < 0)
+        }
+
+        (missing == yes) {
+            log.problem = "{play.name}: у регулярки нет флага g"
+            out error.TypeError
+        }
+        out none
+    }
+
+    skill swap_opened(room, log, play, s) {
+        @pages = log.pages
         @needle = log.lettered(kinds.argument_at(play.args, 0))
         @swap = kinds.argument_at(play.args, 1)
-        @asking = calls.is_callable(room, swap)
-        (asking == no) {
+        (calls.is_callable(room, swap) == no) {
             swap = kinds.words_of(log.lettered(swap))
         }
 
-        @at = weaving.sought(s, needle, 0)
-        (at < 0) {
-            out kinds.words_of(s)
-        }
+        play.parts = [kinds.words_of(s), kinds.words_of(needle), swap]
+        play.held = kinds.words_of(weaving.woven(""))
+        play.marks = [0, weaving.sought(s, needle, 0)]
+        pages.kept(0)
 
-        @text = Strand {}
-        pick {
-            (asking == yes) {
-                text = log.lettered(log.consulted(swap, kinds.undefined_of(), [kinds.words_of(needle), kinds.figure_of(js.small(at)), kinds.words_of(s)]))
-            }
-            {
-                text = swaps.substituted(substitution.Swapped {
-                    matched = needle,
-                    s = s,
-                    position = at
-                }, swap.words)
-            }
-        }
+        out none
+    }
 
-        @front = weaving.sliced(s, 0, at)
-        @back = weaving.sliced(s, at + weaving.extent(needle), weaving.extent(s))
-        out kinds.words_of(weaving.concatenated(weaving.concatenated(front, text), back))
+    skill words_replaced(log, play) {
+        @pages = log.pages
+        @given = group.get(play.parts, 0)
+        @s = given.words
+        @sought = group.get(play.parts, 1)
+
+        @width = weaving.extent(sought.words)
+        always {
+            @done = group.get(play.marks, 0)
+            @at = group.get(play.marks, 1)
+            (at < 0) {
+                @held = play.held
+                @tail = weaving.sliced(s, done, weaving.extent(s))
+                out kinds.words_of(weaving.concatenated(held.words, tail))
+            }
+
+            @text = swap_told(log, play, s, sought.words, at)
+            @held = play.held
+            @front = weaving.concatenated(held.words, weaving.sliced(s, done, at))
+            play.held = kinds.words_of(weaving.concatenated(front, text))
+
+            @next = -1
+            (str.ends_with(play.name, "All") == yes) {
+                @step = width
+                (width == 0) {
+                    step = 1
+                }
+                next = weaving.sought(s, sought.words, at + step)
+            }
+            play.marks = [at + width, next]
+            pages.kept(play.at + 1)
+        }
+    }
+
+    skill swap_told(log, play, s, needle, at) {
+        @swap = group.get(play.parts, 2)
+        (swap.kind == datum.Kind.STRING) {
+            out swaps.substituted(substitution.Swapped {
+                matched = needle,
+                s = s,
+                position = at
+            }, swap.words)
+        }
+        @asked = [kinds.words_of(needle), kinds.figure_of(js.small(at)), kinds.words_of(s)]
+        out log.lettered(log.consulted(swap, kinds.undefined_of(), asked))
     }
 
     skill words_split(room, log, play, s, array_shape) {
