@@ -1,11 +1,11 @@
 -- fitting — подходит ли место строки команде регулярного выражения V12 (ребёнок matchers,
 -- ES5.1 §15.10.2): знак, класс, «.», утверждения ^ $ \b \B и обратная ссылка. Ничего не
--- меняет: место pos и захваты получает параметрами.
+-- меняет: место pos и захваты получает параметрами. У команды с back знак — слева от pos.
 --
 -- Fitting { sets, points } — charsets.Charsets и surrogates.Surrogates (с флагом u знак — кодовая точка)
---     fit_end(compiled, step, units, pos) -> место за знаком для CHAR ANY CLASS или -1
+--     fit_end(compiled, step, units, pos) -> место за знаком (с back — перед ним) для CHAR ANY CLASS или -1
 --     assertion_holds(compiled, step, units, pos) -> yes для ^ $ \b \B
---     reference_end(compiled, n, units, caps, pos) -> позиция за ссылкой или -1
+--     reference_end(compiled, step, units, caps, pos) -> позиция за ссылкой (с back — перед ней) или -1
 -- Внутри: sign_at(compiled, units, pos) -> знак с места pos, при i — после Canonicalize;
 --     sign_fits(compiled, step, u) -> подходит ли знак u
 
@@ -32,20 +32,30 @@ Fitting = Box {
     }
 
     skill fit_end(compiled, step, units, pos) {
-        (pos >= group.count(units)) {
+        @flags = compiled.flags
+        @place = pos
+        (step.back == yes) {
+            place = pos - 1
+            (((flags.unicode == yes) ○ (place > 0)) ○ (points.inside_pair(units, place) == yes)) {
+                place = place - 1
+            }
+        }
+        ((place < 0) ○○ (place >= group.count(units))) {
             out -1
         }
-        @flags = compiled.flags
-        @u = group.get(units, pos)
-        @width = 1
 
+        @u = group.get(units, place)
+        @width = 1
         (flags.unicode == yes) {
-            u = points.point_at(units, pos)
-            width = points.width_at(units, pos)
+            u = points.point_at(units, place)
+            width = points.width_at(units, place)
         }
 
         (sign_fits(compiled, step, u) == no) {
             out -1
+        }
+        (step.back == yes) {
+            out place
         }
         out pos + width
     }
@@ -60,7 +70,7 @@ Fitting = Box {
             out (u == step.a)
         }
         (op == instructions.RegexOp.ANY) {
-            out (sets.line_end(u) == no)
+            out (flags.dotted ○○ (sets.line_end(u) == no))
         }
 
         @ranges = group.get(compiled.classes, step.a)
@@ -99,7 +109,8 @@ Fitting = Box {
         out (boundary == (step.b == 0))
     }
 
-    skill reference_end(compiled, n, units, caps, pos) {
+    skill reference_end(compiled, step, units, caps, pos) {
+        @n = step.a
         @start = group.get(caps, n * 2)
         @end = group.get(caps, n * 2 + 1)
         (((start < 0) ○○ (end < 0)) == yes) {
@@ -107,14 +118,21 @@ Fitting = Box {
         }
 
         @length = end - start
-        (pos + length > group.count(units)) {
+        @from = pos
+        @following = pos + length
+        (step.back == yes) {
+            from = pos - length
+            following = from
+        }
+
+        ((from < 0) ○○ (from + length > group.count(units))) {
             out -1
         }
         drum (length) {
-            ((sign_at(compiled, units, start + beat) == sign_at(compiled, units, pos + beat)) == no) {
+            ((sign_at(compiled, units, start + beat) == sign_at(compiled, units, from + beat)) == no) {
                 out -1
             }
         }
-        out pos + length
+        out following
     }
 }

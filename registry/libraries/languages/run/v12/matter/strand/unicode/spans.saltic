@@ -1,0 +1,178 @@
+-- spans — наборы кодовых точек отрезками: группа чисел, пары «от, до» включительно, по возрастанию,
+-- без пересечений и соседей. Берут классы регулярок (builtins.string.regexp), свойства (properties),
+-- имена (syntax.lexer.naming) и сборщик таблиц (build).
+--
+-- Spans {}
+--     ordered(ranges) -> те же точки по порядку: пары — в любом порядке и внахлёст (сортировка слиянием)
+--     ranges_have(ranges, u) -> yes, если u в наборе (поиск пополам)
+--     inverted(ranges) -> дополнение до 0…10FFFF; parted(ranges, other) -> ranges без точек other
+--     widened_by(ranges, low, high) -> набор с отрезком не левее последнего
+--     spans_written(ranges) -> текст «41-5A AA»; spans_read(text) -> обратно
+-- Внутри: halves_merged(left, right) -> слить два упорядоченных; sorted_pairs(ranges) — сортировка; hex_shown(code) — код без нулей впереди; rising(ranges) -> yes, если уже по порядку
+-- TOP — последняя кодовая точка
+
+use core.group
+use core.num
+use core.str
+
+TOP = 1114111
+
+Spans = Box {
+    skill rising(ranges) {
+        drum (group.count(ranges) / 2 - 1) {
+            (group.get(ranges, beat * 2 + 2) < group.get(ranges, beat * 2)) {
+                out no
+            }
+        }
+        out yes
+    }
+
+    skill halves_merged(left, right) {
+        @made = []
+        @i = 0
+        @j = 0
+        drum ((group.count(left) + group.count(right)) / 2) {
+            @from_left = (j >= group.count(right))
+            ((from_left == no) ○ (i < group.count(left))) {
+                from_left = (group.get(left, i) <= group.get(right, j))
+            }
+
+            pick {
+                (from_left == yes) {
+                    made = group.add(group.add(made, group.get(left, i)), group.get(left, i + 1))
+                    i = i + 2
+                }
+                {
+                    made = group.add(group.add(made, group.get(right, j)), group.get(right, j + 1))
+                    j = j + 2
+                }
+            }
+        }
+
+        out made
+    }
+
+    skill sorted_pairs(ranges) {
+        (((group.count(ranges) < 4) ○○ (rising(ranges) == yes)) == yes) {
+            out ranges
+        }
+        @size = group.count(ranges)
+        @middle = size / 4 * 2
+        @left = sorted_pairs(group.slice(ranges, 0, middle))
+
+        @right = sorted_pairs(group.slice(ranges, middle, size))
+        out halves_merged(left, right)
+    }
+
+    skill widened_by(ranges, low, high) {
+        @count = group.count(ranges)
+        (count > 0) {
+            @last = group.get(ranges, count - 1)
+            (low <= last + 1) {
+                (high > last) {
+                    out group.replaced(ranges, count - 1, high)
+                }
+                out ranges
+            }
+        }
+        out group.add(group.add(ranges, low), high)
+    }
+
+    skill ordered(ranges) {
+        @pairs = sorted_pairs(ranges)
+        @made = []
+        drum (group.count(pairs) / 2) {
+            made = widened_by(made, group.get(pairs, beat * 2), group.get(pairs, beat * 2 + 1))
+        }
+        out made
+    }
+
+    skill ranges_have(ranges, u) {
+        @low = 0
+        @high = group.count(ranges) / 2 - 1
+        always {
+            (low > high) {
+                out no
+            }
+            @middle = (low + high) / 2
+            @first = group.get(ranges, middle * 2)
+            @last = group.get(ranges, middle * 2 + 1)
+
+            pick {
+                (u < first) {
+                    high = middle - 1
+                }
+                (u > last) {
+                    low = middle + 1
+                }
+                {
+                    out yes
+                }
+            }
+        }
+    }
+
+    skill inverted(ranges) {
+        @made = []
+        @next = 0
+        drum (group.count(ranges) / 2) {
+            @low = group.get(ranges, beat * 2)
+            (low > next) {
+                made = group.add(group.add(made, next), low - 1)
+            }
+            next = group.get(ranges, beat * 2 + 1) + 1
+        }
+
+        (next <= TOP) {
+            made = group.add(group.add(made, next), TOP)
+        }
+        out made
+    }
+
+    skill parted(ranges, other) {
+        out inverted(ordered(group.concat(inverted(ranges), other)))
+    }
+
+    skill hex_shown(code) {
+        @digits = 1
+        @rest = code / 16
+        drum (6) {
+            (rest > 0) {
+                digits = digits + 1
+                rest = rest / 16
+            }
+        }
+        out num.hex_wide(code, digits)
+    }
+
+    skill spans_written(ranges) {
+        @made = []
+        drum (group.count(ranges) / 2) {
+            @low = group.get(ranges, beat * 2)
+            @high = group.get(ranges, beat * 2 + 1)
+            @first = hex_shown(low)
+            pick {
+                (low == high) {
+                    made = group.add(made, first)
+                }
+                {
+                    @last = hex_shown(high)
+                    made = group.add(made, "{first}-{last}")
+                }
+            }
+        }
+        out str.join(made, " ")
+    }
+
+    skill spans_read(text) {
+        @words = str.spaced(text)
+        @made = []
+        drum (words) {
+            @ends = str.split(group.get(words, beat), "-")
+            @low = num.from_hex(group.get(ends, 0))
+            @high = num.from_hex(group.get(ends, group.count(ends) - 1))
+            made = group.add(group.add(made, low), high)
+        }
+        out made
+    }
+}

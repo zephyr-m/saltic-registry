@@ -1,0 +1,281 @@
+-- marking — таблицы свойств знаков из базы символов Юникода (ребёнок build): категории, письменности и
+-- да-нет свойства из списка ECMA-262 (таблица 68).
+--
+-- Marking { sets, spans, writer, past, absent } — наборы по именам, докуда дошли, чего нет в прочитанных файлах
+--     letters_noted(entries) — все строки UnicodeData; folder_noted(database, folder, aliases) — остальные файлы
+--     category_noted(first, last, category, mirrored) — знак или отрезок по возрастанию; пропуск перед ним — Cn;
+--     grouped_up() — после всех: хвост Cn и категории из нескольких
+--     entries_noted(entries, prefix) — отрезки файла свойства: значение — имя набора (с prefix)
+--     extended(entries, aliases) — Script_Extensions: наборы «scx …»
+--     named_rows(aliases, property, prefix, column) -> строки [имена, отрезки] по PropertyValueAliases (column — какое
+--         имя стоит в файле базы)
+--     binary_rows() -> строки да-нет свойств; которых в прочитанных файлах нет — в absent
+-- Внутри: held(name) -> набор или []; joined(name, low, high) — отрезок в набор name; merged(name, ranges) — много отрезков в любом порядке;
+--     aliases_of(aliases, property) -> [[короткое, длинное, …]]
+-- FILES — файлы да-нет свойств (которого нет — пропускается, build скажет); BINARY — имя и короткое имя; GROUPS — категории из нескольких
+
+use io.file
+use core.dict
+use core.group
+use core.str
+use matter.strand.unicode.build.rows
+use matter.strand.unicode.spans
+
+FILES = ["DerivedCoreProperties.txt", "DerivedNormalizationProps.txt", "PropList.txt"]
+GROUPS = [["LC", ["Lu", "Ll", "Lt"]], ["L", ["Lu", "Ll", "Lt", "Lm", "Lo"]], ["M", ["Mn", "Mc", "Me"]], ["N", ["Nd", "Nl", "No"]], ["P", ["Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po"]], ["S", ["Sm", "Sc", "Sk", "So"]], ["Z", ["Zs", "Zl", "Zp"]], ["C", ["Cc", "Cf", "Cs", "Co", "Cn"]]]
+BINARY = [
+    "ASCII_Hex_Digit|AHex",
+    "Alphabetic|Alpha",
+    "Bidi_Control|Bidi_C",
+    "Bidi_Mirrored|Bidi_M",
+    "Case_Ignorable|CI",
+    "Cased",
+    "Changes_When_Casefolded|CWCF",
+    "Changes_When_Casemapped|CWCM",
+    "Changes_When_Lowercased|CWL",
+    "Changes_When_NFKC_Casefolded|CWKCF",
+    "Changes_When_Titlecased|CWT",
+    "Changes_When_Uppercased|CWU",
+    "Dash",
+    "Default_Ignorable_Code_Point|DI",
+    "Deprecated|Dep",
+    "Diacritic|Dia",
+    "Emoji",
+    "Emoji_Component|EComp",
+    "Emoji_Modifier|EMod",
+    "Emoji_Modifier_Base|EBase",
+    "Emoji_Presentation|EPres",
+    "Extended_Pictographic|ExtPict",
+    "Extender|Ext",
+    "Grapheme_Base|Gr_Base",
+    "Grapheme_Extend|Gr_Ext",
+    "Hex_Digit|Hex",
+    "IDS_Binary_Operator|IDSB",
+    "IDS_Trinary_Operator|IDST",
+    "ID_Continue|IDC",
+    "ID_Start|IDS",
+    "Ideographic|Ideo",
+    "Join_Control|Join_C",
+    "Logical_Order_Exception|LOE",
+    "Lowercase|Lower",
+    "Math",
+    "Noncharacter_Code_Point|NChar",
+    "Pattern_Syntax|Pat_Syn",
+    "Pattern_White_Space|Pat_WS",
+    "Quotation_Mark|QMark",
+    "Radical",
+    "Regional_Indicator|RI",
+    "Sentence_Terminal|STerm",
+    "Soft_Dotted|SD",
+    "Terminal_Punctuation|Term",
+    "Unified_Ideograph|UIdeo",
+    "Uppercase|Upper",
+    "Variation_Selector|VS",
+    "White_Space|space",
+    "XID_Continue|XIDC",
+    "XID_Start|XIDS"
+]
+
+Marking = Box {
+    sets = dict.new(),
+    spans = Spans {},
+    writer = Rows {},
+    past = 0,
+    absent = []
+
+    skill held(name) {
+        (dict.has(sets, name) == no) {
+            out []
+        }
+        out dict.get(sets, name)
+    }
+
+    skill joined(name, low, high) {
+        dict.set(sets, name, spans.widened_by(held(name), low, high))
+        out none
+    }
+
+    skill merged(name, ranges) {
+        dict.set(sets, name, spans.ordered(group.concat(held(name), ranges)))
+        out none
+    }
+
+    skill letters_noted(entries) {
+        @opened = 0
+        drum (entries) {
+            @entry = group.get(entries, beat)
+            @code = group.get(entry, 0)
+            @fields = str.split(group.get(entry, 2), ";")
+            @title = group.get(fields, 0)
+
+            pick {
+                (str.ends_with(title, "First>") == yes) {
+                    opened = code
+                }
+                {
+                    @first = code
+                    (str.ends_with(title, "Last>") == yes) {
+                        first = opened
+                    }
+                    category_noted(first, code, group.get(fields, 1), (group.get(fields, 8) == "Y"))
+                }
+            }
+        }
+        grouped_up()
+        out none
+    }
+
+    skill folder_noted(database, folder, aliases) {
+        @here = file.list(folder)
+        drum (FILES) {
+            @name = group.get(FILES, beat)
+            (group.contains(here, name) == yes) {
+                entries_noted(database.entries(file.read("{folder}/{name}"), no), "")
+            }
+        }
+
+        entries_noted(database.entries(file.read("{folder}/emoji/emoji-data.txt"), no), "")
+        entries_noted(database.entries(file.read("{folder}/Scripts.txt"), no), "sc ")
+        extended(database.entries(file.read("{folder}/ScriptExtensions.txt"), no), aliases)
+        out none
+    }
+
+    skill category_noted(first, last, category, mirrored) {
+        (first > past) {
+            joined("gc Cn", past, first - 1)
+        }
+        joined("gc {category}", first, last)
+        (mirrored == yes) {
+            joined("Bidi_Mirrored", first, last)
+        }
+
+        past = last + 1
+        out none
+    }
+
+    skill grouped_up() {
+        (past <= spans.TOP) {
+            joined("gc Cn", past, spans.TOP)
+        }
+        drum (GROUPS) {
+            @row = group.get(GROUPS, beat)
+            @whole = group.get(row, 0)
+            drum (group.get(row, 1)) {
+                @part = group.get(group.get(row, 1), beat)
+                merged("gc {whole}", held("gc {part}"))
+            }
+        }
+        out none
+    }
+
+    skill entries_noted(entries, prefix) {
+        @name = ""
+        @ranges = []
+        drum (group.count(entries) + 1) {
+            @value = ""
+            @entry = []
+            (beat < group.count(entries)) {
+                entry = group.get(entries, beat)
+                value = group.get(entry, 2)
+            }
+            (((value == name) == no) ○ (group.count(ranges) > 0)) {
+                merged("{prefix}{name}", ranges)
+                ranges = []
+            }
+
+            name = value
+            (group.count(entry) > 0) {
+                ranges = group.add(group.add(ranges, group.get(entry, 0)), group.get(entry, 1))
+            }
+        }
+        out none
+    }
+
+    skill aliases_of(aliases, property) {
+        @made = []
+        @lines = str.lines(aliases)
+        drum (lines) {
+            @line = group.get(lines, beat)
+            @cut = str.find(line, "#", 0)
+            (cut >= 0) {
+                line = str.slice(line, 0, cut)
+            }
+            (str.starts_with(line, "{property} ;") == yes) {
+                @names = []
+                @fields = str.split(line, ";")
+                drum (group.count(fields) - 1) {
+                    names = group.add(names, str.trimmed(group.get(fields, beat + 1)))
+                }
+                made = group.add(made, names)
+            }
+        }
+        out made
+    }
+
+    skill extended(entries, aliases) {
+        @all = []
+        @extra = dict.new()
+        drum (entries) {
+            @entry = group.get(entries, beat)
+            @ends = [group.get(entry, 0), group.get(entry, 1)]
+            all = group.concat(all, ends)
+            @shorts = str.spaced(group.get(entry, 2))
+
+            drum (shorts) {
+                @short = group.get(shorts, beat)
+                @before = []
+                (dict.has(extra, short) == yes) {
+                    before = dict.get(extra, short)
+                }
+                dict.set(extra, short, group.concat(before, ends))
+            }
+        }
+
+        @outside = spans.ordered(all)
+        @titles = aliases_of(aliases, "sc")
+        drum (titles) {
+            @names = group.get(titles, beat)
+            @short = group.get(names, 0)
+            @long = group.get(names, 1)
+            @own = spans.parted(held("sc {long}"), outside)
+
+            (dict.has(extra, short) == yes) {
+                own = spans.ordered(group.concat(own, dict.get(extra, short)))
+            }
+            dict.set(sets, "scx {long}", own)
+        }
+        out none
+    }
+
+    skill named_rows(aliases, property, prefix, column) {
+        @made = []
+        @titles = aliases_of(aliases, property)
+        drum (titles) {
+            @names = group.get(titles, beat)
+            @shown = group.get(names, column)
+            @ranges = held("{prefix} {shown}")
+            (group.count(ranges) > 0) {
+                made = group.add(made, writer.labelled(names, spans.spans_written(ranges)))
+            }
+        }
+        out made
+    }
+
+    skill binary_rows() {
+        @made = []
+        drum (BINARY) {
+            @names = str.split(group.get(BINARY, beat), "|")
+            @name = group.get(names, 0)
+            @ranges = held(name)
+            pick {
+                (group.count(ranges) > 0) {
+                    made = group.add(made, writer.labelled(names, spans.spans_written(ranges)))
+                }
+                {
+                    absent = group.add(absent, name)
+                }
+            }
+        }
+        out made
+    }
+}

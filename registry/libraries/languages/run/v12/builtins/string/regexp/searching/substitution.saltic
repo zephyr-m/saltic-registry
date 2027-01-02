@@ -1,11 +1,14 @@
 -- substitution — замена по шаблону (GetSubstitution, ECMA-262 §22.1.3.19.1): $$, $&, $`, $', $n и $nn
--- (двузначный — если группа есть, иначе однозначный); прочее — как написано. Берут searching и delegating.
+-- (двузначный — если группа есть, иначе однозначный), $<имя> — если у находки есть groups; прочее — как написано. Берут searching и delegating.
 --
--- Swapped { matched, s, position, captures } — что нашли, в какой строке и где; захваты — значения JS
+-- Swapped { matched, s, position, captures, named, names } — что нашли, в какой строке и где; захваты — значения JS;
+--     named — есть ли groups, names — [имя ключом, Strand] из шаблона
 -- Substitution {}
 --     substituted(found, template) -> Strand (found — Swapped)
+--     template_names(template) -> Strand каждого $<имя> — прочитать их из groups до замены
 -- Внутри: swap_piece(found, template, i) -> Piece с места i; cut_piece(s, from, to) -> Piece на два знака;
---     group_piece(found, template, i) — $n и $nn; digit_at(template, i) -> цифра или -1
+--     group_piece(found, template, i) — $n и $nn; digit_at(template, i) -> цифра или -1;
+--     name_end(template, i) -> место «>» у $<имя> с места i или -1; name_piece(found, template, i)
 -- Piece { units, used } — кусок замены и сколько знаков шаблона он занял
 
 use core.group
@@ -21,7 +24,9 @@ Swapped = Box {
     matched = Strand {},
     s = Strand {},
     position = 0,
-    captures = []
+    captures = [],
+    named = no,
+    names = []
 }
 
 Substitution = Box {
@@ -74,8 +79,49 @@ Substitution = Box {
             (after == 39) {
                 out cut_piece(found.s, end, size)
             }
+            ((found.named == yes) ○ (name_end(template, i) > 0)) {
+                out name_piece(found, template, i)
+            }
         }
         out group_piece(found, template, i)
+    }
+
+    skill name_end(template, i) {
+        @opened = ((weaving.unit_at(template, i) == 36) ○ (weaving.unit_at(template, i + 1) == 60))
+        (opened == no) {
+            out -1
+        }
+        out weaving.sought(template, weaving.woven(">"), i + 2)
+    }
+
+    skill template_names(template) {
+        @made = []
+        @place = 0
+        drum (weaving.extent(template)) {
+            @end = name_end(template, beat)
+            ((end > 0) ○ (beat >= place)) {
+                made = group.add(made, weaving.sliced(template, beat + 2, end))
+                place = end + 1
+            }
+        }
+        out made
+    }
+
+    skill name_piece(found, template, i) {
+        @end = name_end(template, i)
+        @key = weaving.key_text(weaving.sliced(template, i + 2, end))
+        @made = Piece {
+            used = end + 1 - i
+        }
+
+        drum (found.names) {
+            @row = group.get(found.names, beat)
+            (group.get(row, 0) == key) {
+                @words = group.get(row, 1)
+                made.units = words.units
+            }
+        }
+        out made
     }
 
     skill cut_piece(s, from, to) {
