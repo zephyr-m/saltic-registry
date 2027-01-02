@@ -1,5 +1,5 @@
 -- escapes — экраны регулярных выражений V12 после «\» (ES5.1 §15.10.2.10–.12 с
--- Annex B ES2015 B.1.4, режим без /u): \f \n \r \t \v, \cX, \xHH, \uHHHH, \0,
+-- Annex B ES2015 B.1.4, с флагом u — без Annex B): \f \n \r \t \v, \cX, \xHH, \uHHHH, \0,
 -- \d \D \s \S \w \W, \b \B (вне класса — граница, в классе \b — 8), обратная
 -- ссылка \N. Annex B: \c без буквы — «\» (c читается дальше как знак), в классе
 -- \c с цифрой или _ — тоже управляющий; неполные \x \u — буквы x u; \N больше
@@ -9,19 +9,26 @@
 -- EscapeSort — UNIT (знак unit), SET (класс ranges), REFERENCE (ссылка на
 --     захват unit), BOUNDARY (unit 0 — \b, 1 — \B)
 -- Escape { sort, unit, ranges, next } — прочитанный экран; next — место за ним
--- Escapes { sets, problem } — charsets.Charsets; причина ошибки словами
+-- Escapes { sets, points, strict, problem } — charsets.Charsets; флаг u: без Annex B, лишний экран — SyntaxError;
+--     причина ошибки словами
 --     escape_read(units, at, in_class, total) -> Escape; SyntaxError
 --         (at — место за «\», total — число захватывающих групп образца)
 -- Внутри: escape_unit(units, i) -> код или -1; unit_escape(value, next) -> Escape;
 --     hex_read(units, at, count) -> число или -1; octal_read(units, at) -> Escape;
 --     control_escape(units, at, in_class) / decimal_escape(units, at, in_class,
---     total) -> Escape
+--     total) -> Escape; point_escape(units, at) — \uHHHH, пара таких и \u{…} с флагом u;
+--     refused(c) — SyntaxError у экрана, которого нет в грамматике с флагом u
+-- CONTROLS — [буква, знак]: f n r t v; SYNTAX — знаки, которые с флагом u можно экранировать
 -- NUMBER_CAP — потолок числа ссылки (больше групп всё равно не бывает)
 
 use core.group
+use matter.strand.surrogates
 use builtins.string.regexp.charsets
 
 NUMBER_CAP = 1000000000
+TOP = 1114111
+CONTROLS = [[102, 12], [110, 10], [114, 13], [116, 9], [118, 11]]
+SYNTAX = [36, 40, 41, 42, 43, 46, 47, 63, 91, 92, 93, 94, 123, 124, 125]
 
 EscapeSort = enum {
     UNIT,
@@ -39,6 +46,8 @@ Escape = Box {
 
 Escapes = Box {
     sets = Charsets {},
+    points = Surrogates {},
+    strict = no,
     problem = ""
 
     skill escape_unit(units, i) {
@@ -106,11 +115,58 @@ Escapes = Box {
         @lower = ((letter >= 97) ○ (letter <= 122))
 
         @digit = ((letter >= 48) ○ (letter <= 57))
-        @classed = ((in_class == yes) ○ ((digit == yes) ○○ (letter == 95)))
+        @classed = (((in_class == yes) ○ (strict == no)) ○ ((digit == yes) ○○ (letter == 95)))
         (((upper ○○ lower) ○○ classed) == yes) {
             out unit_escape(letter % 32, at + 2)
         }
+        (strict == yes) {
+            out refused(99)
+        }
+
         out unit_escape(92, at)
+    }
+
+    skill refused(c) {
+        problem = "с флагом u нет такого экрана (код знака {c})"
+        out error.SyntaxError
+    }
+
+    skill point_escape(units, at) {
+        @lead = hex_read(units, at, 4)
+        (lead >= 0) {
+            @paired = (((lead >= 55296) ○ (lead < 56320)) ○ ((escape_unit(units, at + 4) == 92) ○ (escape_unit(units, at + 5) == 117)))
+            (paired == yes) {
+                @trail = hex_read(units, at + 6, 4)
+                @halves = [lead, trail]
+                (points.width_at(halves, 0) == 2) {
+                    out unit_escape(points.point_at(halves, 0), at + 10)
+                }
+            }
+            out unit_escape(lead, at + 4)
+        }
+        ((escape_unit(units, at) == 123) == no) {
+            out refused(117)
+        }
+
+        @value = 0
+        @place = at + 1
+        always {
+            @digit = hex_read(units, place, 1)
+            (digit < 0) {
+                leave
+            }
+            value = value * 16 + digit
+            (value > TOP) {
+                out refused(117)
+            }
+
+            place = place + 1
+        }
+        ((place == at + 1) ○○ ((escape_unit(units, place) == 125) == no)) {
+            out refused(117)
+        }
+
+        out unit_escape(value, place + 1)
     }
 
     skill decimal_escape(units, at, in_class, total) {
@@ -140,6 +196,13 @@ Escapes = Box {
             }
         }
 
+        @next_digit = escape_unit(units, at + 1)
+        (strict == yes) {
+            ((first == 48) ○ ((next_digit < 48) ○○ (next_digit > 57))) {
+                out unit_escape(0, at + 1)
+            }
+            out refused(first)
+        }
         (first >= 56) {
             out unit_escape(first, at + 1)
         }
@@ -154,6 +217,12 @@ Escapes = Box {
         }
 
         @after = at + 1
+        drum (CONTROLS) {
+            @row = group.get(CONTROLS, beat)
+            (group.get(row, 0) == c) {
+                out unit_escape(group.get(row, 1), after)
+            }
+        }
         pick {
             (c == 98) {
                 (in_class == yes) {
@@ -179,32 +248,20 @@ Escapes = Box {
                     next = after
                 }
             }
-            (c == 102) {
-                out unit_escape(12, after)
-            }
-
-            (c == 110) {
-                out unit_escape(10, after)
-            }
-            (c == 114) {
-                out unit_escape(13, after)
-            }
-            (c == 116) {
-                out unit_escape(9, after)
-            }
-            (c == 118) {
-                out unit_escape(11, after)
-            }
-
             (c == 99) {
                 out control_escape(units, at, in_class)
             }
+
             (((c == 120) ○○ (c == 117)) == yes) {
+                ((strict ○ (c == 117)) == yes) {
+                    out point_escape(units, after)
+                }
                 @count = 2
                 (c == 117) {
                     count = 4
                 }
                 @value = hex_read(units, after, count)
+
                 (value >= 0) {
                     out unit_escape(value, after + count)
                 }
@@ -213,6 +270,12 @@ Escapes = Box {
                 out decimal_escape(units, at, in_class, total)
             }
         }
+        @allowed = ((group.contains(SYNTAX, c) == yes) ○○ ((c == 45) ○ (in_class == yes)))
+
+        ((strict == yes) ○ (allowed == no)) {
+            out refused(c)
+        }
+
         out unit_escape(c, after)
     }
 }

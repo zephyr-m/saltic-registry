@@ -10,10 +10,16 @@
 --     lexical_names(items) -> группа [имя, const?] объявлений списка; BadSyntax
 --     block_opened(code, items, nested) -> yes, если у списка свои let / const (команды
 --         выпущены); BadSyntax
+--     module_opened(code, items, imported) -> имена модуля, кроме var: то же без своего окружения — его заводит
+--         machine.modules; функции верхнего уровня — лексические (§16.2.1.6.4); imported — имена import
 --     clashed(lexical, names) — BadSyntax, если имя let / const есть среди var-имён
 --     catch_checked(catcher) — BadSyntax, если let / const или функция блока catch — имя его параметра
+--         (а у образца — и var, Annex B.3.5)
+-- Внутри: vars_apart(items, lexical, functions) — var не повторяет имён блока; scope_filled — привязки в
+--     мёртвой зоне, функции сразу
 --     hoisted(items, found) -> имена var списка (вглубь, кроме функций и классов)
 
+use core.str
 use core.group
 use compiling.opcode
 use matter.strand
@@ -60,12 +66,16 @@ Blocks = Box {
         out none
     }
 
-    skill catch_checked(catcher) {
-        @caught = [catcher.text]
+    skill caught_names(catcher) {
         (group.count(catcher.items) > 1) {
             @pattern = group.get(catcher.items, 1)
-            caught = pattern.bound_names()
+            out pattern.bound_names()
         }
+        out [catcher.text]
+    }
+
+    skill catch_checked(catcher) {
+        @caught = caught_names(catcher)
         @block = group.get(catcher.items, 0)
 
         @declared = lexical_names(block.items)
@@ -75,7 +85,16 @@ Blocks = Box {
                 declared = group.add(declared, [item.text, no])
             }
         }
-        out clashed(declared, caught)
+        clashed(declared, caught)
+        (group.count(catcher.items) == 1) {
+            out none
+        }
+
+        @pairs = []
+        drum (caught) {
+            pairs = group.add(pairs, [group.get(caught, beat), no])
+        }
+        out clashed(pairs, hoisted(block.items, []))
     }
 
     skill hoisted(items, found) {
@@ -117,6 +136,7 @@ Blocks = Box {
 
     skill block_functions(items, lexical, strict) {
         @found = []
+        @special = []
         drum (items) {
             @item = group.get(items, beat)
             (item.kind == "function") {
@@ -133,9 +153,15 @@ Blocks = Box {
                 }
 
                 @again = group.contains(found, item.text)
-                (((again == yes) ○ (strict == yes)) == yes) {
-                    problem = "строгий режим: функция {item.text} объявлена в блоке дважды"
+                @twofold = ((strict == yes) ○○ (str.bytes(item.flavor) > 0))
+                twofold = ((twofold == yes) ○○ (group.contains(special, item.text) == yes))
+                ((again == yes) ○ (twofold == yes)) {
+                    problem = "функция {item.text} объявлена в блоке дважды: можно только простые и в нестрогом коде"
                     out error.BadSyntax
+                }
+
+                (str.bytes(item.flavor) > 0) {
+                    special = group.add(special, item.text)
                 }
                 (again == no) {
                     found = group.add(found, item.text)
@@ -147,6 +173,16 @@ Blocks = Box {
 
     skill annexed(items, found, inside, shadowed) {
         @names = found
+        @beside = []
+        (inside == yes) {
+            drum (items) {
+                @near = group.get(items, beat)
+                (near.kind == "function") {
+                    beside = group.add(beside, near.text)
+                }
+            }
+        }
+
         drum (items) {
             @item = group.get(items, beat)
             pick {
@@ -154,12 +190,17 @@ Blocks = Box {
                     @fresh = (group.contains(names, item.text) == no)
                     @hidden = group.contains(shadowed, item.text)
                     @plain = (item.flavor == "")
-                    ((((inside == yes) ○ (fresh == yes)) ○ ((hidden == no) ○ (plain == yes))) == yes) {
+                    @raised = ((inside == yes) ○ ((hidden == no) ○ (plain == yes)))
+
+                    (raised == yes) {
+                        item.annexed = yes
+                    }
+                    ((raised == yes) ○ (fresh == yes)) {
                         names = group.add(names, item.text)
                     }
                 }
                 ((((item.kind == "lambda") ○○ (item.kind == "arrow")) ○○ ((item.kind == "method") ○○ (item.kind == "class"))) == no) {
-                    @covering = shadowed
+                    @covering = group.concat(shadowed, beside)
                     @lists = [item.items]
                     (item.kind == "switch") {
                         lists = []
@@ -175,6 +216,9 @@ Blocks = Box {
                             @pair = group.get(declared, beat)
                             covering = group.add(covering, group.get(pair, 0))
                         }
+                    }
+                    ((item.kind == "catch") ○ (str.bytes(item.text) == 0)) {
+                        covering = group.concat(covering, caught_names(item))
                     }
                     names = annexed(item.items, names, yes, covering)
                 }
@@ -194,6 +238,34 @@ Blocks = Box {
         (declared_count == 0) {
             out no
         }
+        vars_apart(items, lexical, functions)
+        code.emitted(opcode.Op.BLOCK_ENTER, 0, 0)
+
+        scope_filled(code, items, lexical, functions)
+        out yes
+    }
+
+    skill module_opened(code, items, imported) {
+        @lexical = lexical_names(items)
+        clashed(lexical, imported)
+        @taken = lexical
+        drum (imported) {
+            taken = group.add(taken, [group.get(imported, beat), yes])
+        }
+
+        @functions = block_functions(items, taken, yes)
+        vars_apart(items, taken, functions)
+        scope_filled(code, items, lexical, functions)
+
+        @names = functions
+        drum (taken) {
+            @pair = group.get(taken, beat)
+            names = group.add(names, group.get(pair, 0))
+        }
+        out names
+    }
+
+    skill vars_apart(items, lexical, functions) {
         @names = hoisted(items, [])
         clashed(lexical, names)
 
@@ -204,7 +276,10 @@ Blocks = Box {
                 out error.BadSyntax
             }
         }
-        code.emitted(opcode.Op.BLOCK_ENTER, 0, 0)
+        out none
+    }
+
+    skill scope_filled(code, items, lexical, functions) {
         drum (lexical) {
             @pair = group.get(lexical, beat)
             @name = weaving.woven(group.get(pair, 0))
@@ -222,9 +297,12 @@ Blocks = Box {
             code.emitted(opcode.Op.LEXICAL, function_slot, 0)
         }
 
+        (group.count(functions) == 0) {
+            out none
+        }
         drum (items) {
             @item = group.get(items, beat)
-            (((nested == yes) ○ (item.kind == "function")) == yes) {
+            (item.kind == "function") {
                 @body = code.closure_index(item.place)
                 @item_text = weaving.woven(item.text)
                 @item_slot = code.named(item_text)
@@ -233,6 +311,6 @@ Blocks = Box {
                 code.emitted(opcode.Op.LEXICAL_INIT, item_slot, 0)
             }
         }
-        out yes
+        out none
     }
 }

@@ -1,15 +1,13 @@
 -- furnishing — тихие команды над объектами машины V12 (ребёнок stepping): OBJECT (литерал:
 -- объект или массив — shapes), DEFINE и ACCESSOR (его свойства: ключ уже превращён — TO_KEY), APPEND (элемент в конец массива-литерала: spread, ES2015
--- §12.2.5), OWN_KEYS и ENUMERABLE (CopyDataProperties, ES2018 §7.3.25: свои ключи — строки,
--- потом символы), VISIBLE (виден ли ещё ключ for-in), NAME_SET (имя безымянной функции).
+-- §12.2.5), VISIBLE (виден ли ещё ключ for-in). Доводка — сосед finishing.
 --
 -- Furnishing { kinds, weaving, js }
---     object_step(regs, room, names, code_now, step, shapes) -> yes, если команда — отсюда и
+--     object_step(regs, room, names, step, shapes) -> yes, если команда — отсюда и
 --         сделана; shapes — [Object.prototype, Function.prototype, Array.prototype]
 -- Внутри: literal_made(room, listed, shapes) -> объект или массив; appended(room, target, v,
---     hole) — APPEND; excluded_keys(regs, room, step) -> ключи, что не брать (strand.keyed);
---     own_listed(room, source, excluded, shape) -> массив своих ключей (у строки — индексы);
---     shown_key(regs, room) -> yes, если ключ свой и перечислимый; named_once(room, v, name)
+--     hole) — APPEND;
+--     fixed(room, h, key) -> yes, если своё свойство не переопределить
 
 use core.group
 use compiling.opcode
@@ -17,12 +15,14 @@ use matter.datum
 use matter.strand
 use matter.numeric
 
+FIXED = "класс: static-член с именем prototype"
+
 Furnishing = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
     js = numeric.Numbers {}
 
-    skill object_step(regs, room, names, code_now, step, shapes) {
+    skill object_step(regs, room, names, step, shapes) {
         @op = step.op
         pick {
             (op == opcode.Op.OBJECT) {
@@ -40,9 +40,14 @@ Furnishing = Box {
                 @v = regs.unstacked()
                 @key = kinds.key_from(regs.unstacked())
                 @o = regs.peeked(0)
+                ((step.b == 1) ○ (fixed(room, o.handle, key) == yes)) {
+                    names.problem = FIXED
+                    out error.TypeError
+                }
+
                 room.put(o.handle, key, v)
 
-                (room.is_array(o.handle) == no) {
+                ((room.is_array(o.handle) == no) ○○ (step.b == 1)) {
                     room.marked(o.handle, key, (step.b == 0), yes, yes)
                 }
             }
@@ -50,33 +55,36 @@ Furnishing = Box {
                 @f = regs.unstacked()
                 @key = kinds.key_from(regs.unstacked())
                 @o = regs.peeked(0)
+                ((step.a == 1) ○ (fixed(room, o.handle, key) == yes)) {
+                    names.problem = FIXED
+                    out error.TypeError
+                }
+
                 room.accessor_put(o.handle, key, group.get(["get", "set"], step.b), f.handle)
 
                 room.marked(o.handle, key, (step.a == 0), yes, yes)
             }
 
-            (op == opcode.Op.NAME_SET) {
-                named_once(room, regs.peeked(0), code_now.constant_at(step.a))
-            }
-
             (op == opcode.Op.VISIBLE) {
-                @members = names.members
+                @walks = names.walks
                 @shown = regs.unstacked()
                 @subject = regs.unstacked()
-                regs.stacked(kinds.truth_of(members.visible(room, subject, shown.words)))
-            }
-            (op == opcode.Op.OWN_KEYS) {
-                @excluded = excluded_keys(regs, room, step)
-                regs.stacked(own_listed(room, regs.peeked(0), excluded, group.get(shapes, 2)))
-            }
-            (op == opcode.Op.ENUMERABLE) {
-                regs.stacked(kinds.truth_of(shown_key(regs, room)))
+                @standing = walks.visible(room, subject, shown.words) rescue |err| {
+                    names.problem = "имя модуля ещё не объявлено"
+                    out err
+                }
+
+                regs.stacked(kinds.truth_of(standing))
             }
             {
                 out no
             }
         }
         out yes
+    }
+
+    skill fixed(room, h, key) {
+        out ((room.has_own(h, key) == yes) ○ (room.configurable(h, key) == no))
     }
 
     skill literal_made(room, listed, shapes) {
@@ -86,51 +94,6 @@ Furnishing = Box {
             out kinds.handle_of(list)
         }
         out kinds.handle_of(room.created(group.get(shapes, 0)))
-    }
-
-    skill excluded_keys(regs, room, step) {
-        @excluded = []
-        (step.b == 1) {
-            @given = regs.unstacked()
-            @size = room.own(given.handle, weaving.woven("length"))
-            @figure = size.figure
-            drum (figure.whole) {
-                @named = room.own(given.handle, weaving.phrased(js.small(beat)))
-                excluded = group.add(excluded, weaving.keyed(named.words))
-            }
-        }
-        out excluded
-    }
-
-    skill shown_key(regs, room) {
-        @k = regs.unstacked()
-        @o = regs.unstacked()
-        ((o.kind == datum.Kind.OBJECT) == no) {
-            out yes
-        }
-
-        @key = kinds.key_from(k)
-        (room.has_own(o.handle, key) == no) {
-            out no
-        }
-        out room.enumerable(o.handle, key)
-    }
-
-    skill named_once(room, v, name) {
-        ((v.kind == datum.Kind.OBJECT) == no) {
-            out none
-        }
-
-        @name_key = weaving.woven("name")
-        @current = room.own(v.handle, name_key)
-        @blank = ((current.kind == datum.Kind.STRING) ○ (weaving.extent(current.words) == 0))
-        (blank == yes) {
-            room.marked(v.handle, name_key, no, yes, yes)
-            room.put(v.handle, name_key, name)
-            room.marked(v.handle, name_key, no, no, yes)
-        }
-
-        out none
     }
 
     skill appended(room, target, v, hole) {
@@ -148,45 +111,5 @@ Furnishing = Box {
             }
         }
         out none
-    }
-
-    skill own_listed(room, source, excluded, shape) {
-        @made = room.created(shape)
-        room.arrayed(made)
-        @keys = []
-        pick {
-            (source.kind == datum.Kind.OBJECT) {
-                @own = room.own_keys(source.handle)
-                @symbols = []
-                drum (own) {
-                    @key = group.get(own, beat)
-                    pick {
-                        (kinds.keyed_symbol(key) == yes) {
-                            symbols = group.add(symbols, key)
-                        }
-                        {
-                            keys = group.add(keys, key)
-                        }
-                    }
-                }
-                keys = group.concat(keys, symbols)
-            }
-            (source.kind == datum.Kind.STRING) {
-                drum (weaving.extent(source.words)) {
-                    keys = group.add(keys, weaving.phrased(js.small(beat)))
-                }
-            }
-        }
-
-        @count = 0
-        drum (keys) {
-            @key = group.get(keys, beat)
-            (group.contains(excluded, weaving.keyed(key)) == no) {
-                room.put(made, weaving.phrased(js.small(count)), kinds.words_of(key))
-                count = count + 1
-            }
-        }
-        room.put(made, weaving.woven("length"), kinds.figure_of(js.small(count)))
-        out kinds.handle_of(made)
     }
 }

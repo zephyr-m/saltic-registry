@@ -21,11 +21,16 @@
 --     ieee754); память (шаг 8) — решено: комната на запуск (heap), объект —
 --     номер в комнате, сборщика мусора нет (идеальная память Saltic)
 --
--- V12 { reading, compiling, kinds, weaving, problem, machine, events } — парсер, компилятор,
+-- V12 { reading, compiling, kinds, weaving, problem, machine, events, modules } — парсер, компилятор,
 --     значения, строки, что не так, машина последнего запуска, цикл событий (event_loop)
 --     evaluated(source) -> datum.Value — исполнить программу и все работы Promise (итог —
 --         значение последней инструкции-выражения, как у eval); BadSource, BadSyntax,
 --         Unsupported, ReferenceError, TypeError, Thrown — причина в problem
+--     global_opened() — новый глобальный объект; script_evaluated(source) — то же, что evaluated, но в уже
+--         открытом: хозяин успевает положить туда своё; скриптов может быть много, имена у них общие
+--     module_added(address, source) -> какие модули он просит, как названы в тексте (source — код модуля
+--         ES2015); хозяин приносит каждый — тем же module_added — и связывает: module_tied(address, request,
+--         target); когда все на месте — module_evaluated(address): связать, исполнить, доделать Promise
 --     told(source) -> итог текстом (String(v))
 -- STAGE — сделано шагов пути подряд (8 — шаги 1–8; из 9 — исключения, из 10 —
 --     Function, Array, String, Number, Boolean)
@@ -33,6 +38,7 @@
 use syntax.parser
 use compiling.programming
 use machine.runner
+use machine.modules
 use event_loop
 use matter.datum
 use matter.strand
@@ -46,25 +52,66 @@ V12 = Box {
     weaving = strand.Strands {},
     problem = "",
     machine = Runner {},
-    events = event_loop.EventLoop {}
+    events = event_loop.EventLoop {},
+    modules = Modules {}
+
+    skill global_opened() {
+        machine = Runner {}
+        modules = Modules {}
+        events.realm_opened(machine)
+        out none
+    }
 
     skill evaluated(source) {
+        global_opened()
+        out script_evaluated(source)
+    }
+
+    skill script_evaluated(source) {
         problem = ""
         @tree = reading.script(source) rescue |err| {
             problem = reading.problem
             out err
         }
-        @code = compiling.programmed(tree) rescue |err| {
+        @regs = machine.regs
+        @loaded = regs.bodies_count()
+
+        @code = compiling.programmed(tree, loaded) rescue |err| {
             problem = compiling.reason()
             out err
         }
 
-        machine = Runner {}
         @result = events.script_run(machine, code) rescue |err| {
             problem = machine.problem
             out err
         }
         out result
+    }
+
+    skill module_added(address, source) {
+        problem = ""
+        @wanted = modules.source_added(machine, address, source) rescue |err| {
+            problem = modules.problem
+            out err
+        }
+        out wanted
+    }
+
+    skill module_tied(address, request, target) {
+        out modules.target_tied(address, request, target)
+    }
+
+    skill module_evaluated(address) {
+        problem = ""
+        modules.graph_evaluated(machine, address) rescue |err| {
+            problem = modules.problem
+            out err
+        }
+        events.jobs_done(machine) rescue |err| {
+            problem = machine.problem
+            out err
+        }
+        out none
     }
 
     skill told(source) {

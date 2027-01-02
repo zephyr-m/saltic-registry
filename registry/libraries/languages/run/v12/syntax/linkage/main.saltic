@@ -1,0 +1,106 @@
+-- linkage — модуль в разборе V12 (ECMA-262 §16.2): import и export стоят только на верхнем уровне. Связи
+-- уходят в записи entries — их связывает machine.modules, остальное — обычные инструкции.
+--
+-- Linkage { rules, clauses, exports, tree } — statements.Statements, дети clauses и exporting, разбираемый
+--     модуль (entries.ModuleTree)
+--     tree_begun() — новый модуль; part_read(flow) -> инструкции тела, которые даёт этот пункт (у import — ни
+--         одной); tree_done(items) -> ModuleTree: export имени, пришедшего через import, — связь с тем
+--         модулем (§16.2.1.7.1)
+-- Внутри: imported(flow) — import; дважды одно имя — ранняя ошибка
+
+use core.group
+use syntax.token
+use syntax.statements
+use syntax.linkage.clauses
+use syntax.linkage.entries
+use syntax.linkage.exporting
+
+Linkage = Box {
+    rules = Statements {},
+    clauses = Clauses {},
+    exports = Exporting {},
+    tree = entries.ModuleTree {}
+
+    skill tree_begun() {
+        tree = entries.ModuleTree {}
+        out none
+    }
+
+    skill part_read(flow) {
+        (flow.is(token.Kind.KEYWORD, "import") == yes) {
+            imported(flow)
+            out []
+        }
+        (flow.is(token.Kind.KEYWORD, "export") == yes) {
+            out exports.exported(flow, tree, rules)
+        }
+        out [rules.sentence(flow)]
+    }
+
+    skill tree_done(items) {
+        tree.items = items
+        drum (tree.exports) {
+            @shown = group.get(tree.exports, beat)
+            drum (tree.imports) {
+                @taken = group.get(tree.imports, beat)
+                ((shown.request == "") ○ (shown.local_name == taken.local_name)) {
+                    shown.request = taken.request
+                    shown.import_name = taken.import_name
+                }
+            }
+        }
+        out tree
+    }
+
+    skill imported(flow) {
+        flow.next()
+        @here = flow.current()
+        (here.kind == token.Kind.STRING) {
+            clauses.module_named(flow, tree)
+            out none
+        }
+
+        @pairs = []
+        @more = yes
+        (here.kind == token.Kind.NAME) {
+            flow.next()
+            pairs = [["default", here.text, yes]]
+            more = flow.is(token.Kind.PUNCT, ",")
+            (more == yes) {
+                flow.next()
+            }
+        }
+
+        pick {
+            (more == no) {
+                more = no
+            }
+            (flow.is(token.Kind.PUNCT, entries.ALL) == yes) {
+                flow.next()
+                clauses.word_taken(flow, "as")
+                @whole = flow.next()
+                pairs = group.add(pairs, [entries.ALL, whole.text, (whole.kind == token.Kind.NAME)])
+            }
+            {
+                pairs = group.concat(pairs, clauses.pairs_listed(flow))
+            }
+        }
+
+        @request = clauses.origin(flow, tree)
+        drum (pairs) {
+            @pair = group.get(pairs, beat)
+            @local = group.get(pair, 1)
+            ((group.get(pair, 2) == no) ○○ (group.contains(tree.imported, local) == yes)) {
+                out flow.failed("import: {local} не имя или уже занято")
+            }
+            tree.imported = group.add(tree.imported, local)
+
+            tree.imports = group.add(tree.imports, entries.Entry {
+                request = request,
+                import_name = group.get(pair, 0),
+                local_name = local
+            })
+        }
+        out none
+    }
+}

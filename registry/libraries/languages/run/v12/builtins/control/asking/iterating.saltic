@@ -1,0 +1,62 @@
+-- iterating — обход итерируемого из родной функции по журналу V12 (ECMA-262 §7.4): GetIterator,
+-- IteratorStepValue и IteratorClose, если функция сорвалась посреди витка. Итератор и его next — в
+-- play.walker. Пока виток обрабатывает значение, play.closing — yes: тогда отказ (и брошенное в JS)
+-- сначала закрывает итератор — это делает journaled, — и только потом уходит наружу.
+--
+-- Iterating { kinds, weaving, hooked, value } — value — значение последнего шага
+--     walk_maker(room, log, source) -> [Symbol.iterator] у source или undefined; TypeError
+--     source_opened(room, log, play, source, maker) — взять итератор у maker
+--     value_stepped(room, log, play) -> yes, если есть ещё значение
+--     walker_ended(room, log, play) — позвать return итератора: его отказ не слышен, итог не нужен
+-- Внутри: object_checked(log, play, v) — итератор обязан отвечать объектами
+
+use core.group
+use matter.datum
+use matter.strand
+use builtins.control.asking.hooks
+
+Iterating = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    hooked = Hooks {},
+    value = datum.Value {}
+
+    skill walk_maker(room, log, source) {
+        out hooked.hook_of(room, log, source, "iterator")
+    }
+
+    skill source_opened(room, log, play, source, maker) {
+        @walker = log.consulted(maker, source, [])
+        object_checked(log, play, walker)
+        play.walker = [walker, log.gotten(room, walker, weaving.woven("next"))]
+        out none
+    }
+
+    skill object_checked(log, play, v) {
+        ((v.kind == datum.Kind.OBJECT) == no) {
+            log.problem = "{play.name}: итератор отдал не объект"
+            out error.TypeError
+        }
+        out none
+    }
+
+    skill value_stepped(room, log, play) {
+        play.closing = no
+        @step = log.consulted(group.get(play.walker, 1), group.get(play.walker, 0), [])
+        object_checked(log, play, step)
+        (kinds.truthy(log.gotten(room, step, weaving.woven("done"))) == yes) {
+            out no
+        }
+
+        value = log.gotten(room, step, weaving.woven("value"))
+        play.closing = yes
+        out yes
+    }
+
+    skill walker_ended(room, log, play) {
+        @walker = group.get(play.walker, 0)
+        @method = log.gotten(room, walker, weaving.woven("return"))
+        log.consulted(method, walker, [])
+        out none
+    }
+}

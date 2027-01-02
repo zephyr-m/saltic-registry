@@ -1,0 +1,109 @@
+-- modules — проверка модулей V12 (ECMA-262 §16.2): хозяин кладёт тексты и связывает адреса, движок
+-- связывает и исполняет. Живая привязка, имя по умолчанию, пространство имён, export *, модули по кругу,
+-- порядок исполнения (соседи раньше, каждый один раз), ранние ошибки, неоднозначное и чужое имя,
+-- ошибка соседа — и при повторном запуске та же, скрипт и модуль в одном глобальном объекте.
+--
+-- program() -> none; TestsFailed
+-- Shelf { js } — движок с готовым глобальным объектом
+--     emptied() — новый глобальный объект без модулей
+--     shelved(address, source) — модуль, его соседи названы адресами (target_tied не нужен)
+--     outcome(address) -> String(globalThis.r) после исполнения или «! ошибка»
+
+use craft.mantis
+use matter.datum
+use v12
+
+Shelf = Box {
+    js = V12 {}
+
+    skill emptied() {
+        js.global_opened()
+        out none
+    }
+
+    skill shelved(address, source) {
+        js.module_added(address, source) rescue |err| {
+            out "! {err}"
+        }
+        out "ок"
+    }
+
+    skill outcome(address) {
+        @engine = js.machine
+        @words = engine.weaving
+        @room = engine.room
+        js.module_evaluated(address) rescue |err| {
+            @thrown = engine.last_thrown
+            @text = thrown.words
+            (thrown.kind == datum.Kind.OBJECT) {
+                @name = room.looked(thrown.handle, words.woven("name"))
+                text = name.words
+            }
+            @said = words.unwoven(text)
+
+            out "! {said}"
+        }
+
+        @kinds = engine.kinds
+        out words.unwoven(kinds.as_words(room.looked(engine.global, words.woven("r"))))
+    }
+}
+
+program() {
+    @exam = Mantis {}
+    @shelf = Shelf {}
+    shelf.emptied()
+    shelf.shelved("count", "export let n = 1; export function up() \{ n++ \} export default class \{\}; export const late = 'л'")
+
+    shelf.shelved("live", "import C, \{ n, up as more \} from 'count'; more(); more(); globalThis.r = n + ' ' + C.name")
+    exam.equal("живая привязка и имя default", shelf.outcome("live"), "3 default")
+
+    shelf.shelved("fixed", "import \{ n \} from 'count'; n = 5")
+    exam.equal("import не меняют", shelf.outcome("fixed"), "! TypeError")
+    shelf.shelved("space", "import * as c from 'count'; globalThis.r = Object.keys(c) + ' ' + Object.prototype.toString.call(c) + ' ' + c.n")
+    exam.equal("пространство имён: по алфавиту, живое", shelf.outcome("space"), "default,late,n,up [object Module] 3")
+
+    shelf.shelved("frozen", "import * as c from 'count'; var d = Object.getOwnPropertyDescriptor(c, 'n'); globalThis.r = '' + [d.writable, d.configurable, Reflect.set(c, 'n', 1), Reflect.deleteProperty(c, 'n'), Reflect.defineProperty(c, 'n', \{ value: 3 \}), Reflect.defineProperty(c, 'n', \{ value: 4 \}), 'zz' in c]")
+    exam.equal("пространство имён не меняют", shelf.outcome("frozen"), "true,false,false,false,true,false,false")
+
+    shelf.shelved("all", "export * from 'count'; export * as whole from 'count'; export \{ n as number \} from 'count'")
+    shelf.shelved("passed", "import * as a from 'all'; import \{ number, whole \} from 'all'; globalThis.r = Object.keys(a) + ' ' + number + ' ' + (whole === a.whole)")
+    exam.equal("export * без default, переименование", shelf.outcome("passed"), "late,n,number,up,whole 3 true")
+    shelf.shelved("rival", "export let n = 2")
+
+    shelf.shelved("both", "export * from 'count'; export * from 'rival'")
+    shelf.shelved("torn", "import \{ n \} from 'both'")
+    exam.equal("неоднозначное имя", shelf.outcome("torn"), "! SyntaxError")
+    shelf.shelved("foreign", "import \{ nope \} from 'count'")
+
+    exam.equal("чужое имя", shelf.outcome("foreign"), "! SyntaxError")
+
+    shelf.shelved("odd", "import \{ even \} from 'even'; export function odd(n) \{ return n == 0 ? false : even(n - 1) \} globalThis.log = (globalThis.log || '') + 'o'")
+    shelf.shelved("even", "import \{ odd \} from 'odd'; export function even(n) \{ return n == 0 ? true : odd(n - 1) \} globalThis.log = (globalThis.log || '') + 'e'")
+    shelf.shelved("circle", "import \{ odd \} from 'odd'; import 'even'; globalThis.r = odd(7) + ' ' + log + ' ' + this")
+    exam.equal("круг: соседи раньше, каждый раз по одному", shelf.outcome("circle"), "true eo undefined")
+
+    shelf.shelved("early", "import * as me from 'early'; try \{ me.x \} catch (e) \{ globalThis.r = e.name \} export let x = 1")
+    exam.equal("имя до объявления", shelf.outcome("early"), "ReferenceError")
+
+    shelf.shelved("broken", "globalThis.tries = (globalThis.tries || 0) + 1; throw 'сбой ' + tries")
+    shelf.shelved("leaning", "import 'broken'; globalThis.r = 'не дойдёт'")
+    exam.equal("ошибка соседа", shelf.outcome("leaning"), "! сбой 1")
+    exam.equal("второй раз — та же", shelf.outcome("broken"), "! сбой 1")
+
+    shelf.shelved("promised", "globalThis.r = 'до'; Promise.resolve('после').then(v => \{ globalThis.r = v \})")
+    exam.equal("Promise доделаны", shelf.outcome("promised"), "после")
+
+    exam.equal("дважды одно имя наружу", shelf.shelved("e1", "var a; export \{ a \}; export \{ a \}"), "! BadSyntax")
+    exam.equal("export необъявленного", shelf.shelved("e2", "export \{ a \}"), "! BadSyntax")
+    exam.equal("import внутри блока", shelf.shelved("e3", "\{ import 'count' \}"), "! BadSyntax")
+    exam.equal("await — не имя, код строгий", shelf.shelved("e4", "var await"), "! BadSyntax")
+
+    exam.equal("import и var", shelf.shelved("e5", "import \{ n \} from 'count'; var n"), "! BadSyntax")
+    exam.equal("комментариев HTML нет", shelf.shelved("e6", "<!-- нет"), "! BadSyntax")
+    exam.equal("соседа не дали", shelf.shelved("e7", "import 'нет такого'"), "ок")
+    exam.equal("соседа не дали — ошибка при связывании", shelf.outcome("e7"), "! TypeError")
+
+    exam.done()
+    out none
+}

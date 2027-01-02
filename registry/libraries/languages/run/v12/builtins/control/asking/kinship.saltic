@@ -1,0 +1,95 @@
+-- kinship — прототип и расширяемость объекта для родных функций V12 ([[GetPrototypeOf]], [[SetPrototypeOf]],
+-- [[IsExtensible]], [[PreventExtensions]], ECMA-262 §10.1.1–4; ребёнок doors): обычный объект отвечает
+-- сам, у Proxy — ловушка (machine.scoping.warding). Ответы — в журнале.
+--
+-- Kinship { kinds, wards }
+--     parent_of(room, log, o) -> объект или null; parent_moved(room, log, o, parent), extensible_at(room,
+--         log, o), closed_at(room, log, o) -> yes или no (причина — log.problem);
+--     listed_in(room, log, o) -> IsArray: массив ли, сквозь Proxy; отозванный — TypeError
+-- Внутри: ringed(room, h, start) -> yes, если прототип замкнёт круг
+
+use matter.datum
+use machine.scoping.warding
+
+Kinship = Box {
+    kinds = datum.Values {},
+    wards = Warding {}
+
+    skill parent_of(room, log, o) {
+        (wards.warded(room, o.handle) == yes) {
+            out wards.asked(room, log, o, "getPrototypeOf", [])
+        }
+        @pages = log.pages
+        @parent = room.prototype_of(o.handle)
+        (parent < 0) {
+            out pages.once_read(kinds.null_of())
+        }
+
+        out pages.once_read(kinds.handle_of(parent))
+    }
+
+    skill parent_moved(room, log, o, parent) {
+        (wards.warded(room, o.handle) == yes) {
+            log.problem = "ловушка setPrototypeOf отказала"
+            out kinds.truthy(wards.asked(room, log, o, "setPrototypeOf", [kinds.copied(parent)]))
+        }
+        @pages = log.pages
+        (pages.replaying() == yes) {
+            @answer = pages.replayed()
+            out answer.truth
+        }
+
+        @wanted = -1
+        (parent.kind == datum.Kind.OBJECT) {
+            wanted = parent.handle
+        }
+        @done = (room.prototype_of(o.handle) == wanted)
+        (done == no) {
+            done = ((room.extensible(o.handle) == yes) ○ (ringed(room, o.handle, wanted) == no))
+        }
+
+        (done == yes) {
+            room.prototype_set(o.handle, wanted)
+        }
+        log.problem = "объект нерасширяем или прототип даёт круг"
+        pages.written(kinds.truth_of(done))
+        out done
+    }
+
+    skill ringed(room, h, start) {
+        @at = start
+        always {
+            (((at < 0) ○○ (at == h)) ○○ (wards.warded(room, at) == yes)) {
+                leave
+            }
+            at = room.prototype_of(at)
+        }
+        out (at == h)
+    }
+
+    skill extensible_at(room, log, o) {
+        (wards.warded(room, o.handle) == yes) {
+            out kinds.truthy(wards.asked(room, log, o, "isExtensible", []))
+        }
+        @pages = log.pages
+        @answer = pages.once_read(kinds.truth_of(room.extensible(o.handle)))
+        out answer.truth
+    }
+
+    skill closed_at(room, log, o) {
+        (wards.warded(room, o.handle) == yes) {
+            log.problem = "ловушка preventExtensions отказала"
+            out kinds.truthy(wards.asked(room, log, o, "preventExtensions", []))
+        }
+        room.closed_off(o.handle)
+        out yes
+    }
+
+    skill listed_in(room, log, o) {
+        @listed = wards.is_listed(room, o) rescue |err| {
+            log.problem = "Proxy отозван"
+            out err
+        }
+        out listed
+    }
+}

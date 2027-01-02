@@ -17,24 +17,30 @@
 -- Classing { kinds, weaving, problem }
 --     classed(regs, room, step, shapes) -> yes, если команда — отсюда и сделана; shapes —
 --         [Object.prototype, Function.prototype, Array.prototype]; ReferenceError, TypeError
+--     late_made(room, plan, callee, target) -> yes, если prototype у new.target читать рано: производный
+--         класс (this даст super()) или не конструктор
 -- Внутри: declined(kind, reason) -> ошибка с причиной; descends(room, subject, maker) -> yes / no;
 --     constructor(room, v) -> yes у функции, которую можно new (не стрелка и не метод);
 --     above_of(room, h) -> прототип объекта h или null; this_bound — THIS_BIND; super_base ->
 --     SUPER_BASE; class_extended — CLASS_EXTEND
--- HOME — служебный слот [[HomeObject]]
+--     self_known(regs, room) -> this; у производного конструктора его мог дать super() в стрелке или eval: он
+--     в ячейке окружения конструктора (self_cell)
+-- HOME — служебный слот [[HomeObject]]; SELF — ячейка this производного конструктора (заводит calling)
 
 use core.str
 use core.group
 use compiling.opcode
 use matter.datum
 use matter.strand
-use machine.calling
+use matter.callability
 
 HOME = "%home"
+SELF = "%self"
 
 Classing = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
+    fits = Callability {},
     problem = ""
 
     skill declined(kind, reason) {
@@ -42,60 +48,54 @@ Classing = Box {
         out kind
     }
 
-    skill constructor(room, v) {
-        ((v.kind == datum.Kind.OBJECT) == no) {
-            out no
-        }
-        (room.callable_of(v.handle) == -1) {
-            out no
-        }
-        @refused_key = weaving.woven(calling.NOT_CONSTRUCTOR)
-        out (room.engine_has(v.handle, refused_key) == no)
-    }
-
-    skill descends(room, subject, maker) {
-        @index = -1
-        (maker.kind == datum.Kind.OBJECT) {
-            index = room.callable_of(maker.handle)
-        }
-        (index == -1) {
-            problem = "справа от instanceof — не функция"
-            out error.TypeError
-        }
-
-        @shape = room.looked(maker.handle, weaving.woven("prototype"))
-        ((shape.kind == datum.Kind.OBJECT) == no) {
-            problem = "у функции нет prototype"
-            out error.TypeError
-        }
-        ((subject.kind == datum.Kind.OBJECT) == no) {
-            out no
-        }
-
-        @at = room.prototype_of(subject.handle)
-        drum (group.count(room.rooms) + 1) {
-            (at < 0) {
+    skill self_cell(regs, room) {
+        @cell_key = weaving.woven(SELF)
+        @at = regs.scope
+        always {
+            ((at < 0) ○○ (room.engine_has(at, cell_key) == yes)) {
                 leave
-            }
-            (at == shape.handle) {
-                out yes
             }
             at = room.prototype_of(at)
         }
-        out no
+        out at
+    }
+
+    skill self_known(regs, room) {
+        @self = regs.this_now
+        @cell = -1
+        (self.kind == datum.Kind.HOLE) {
+            cell = self_cell(regs, room)
+        }
+        (cell >= 0) {
+            regs.this_now = room.engine_get(cell, weaving.woven(SELF))
+        }
+
+        out regs.this_now
+    }
+
+    skill late_made(room, plan, callee, target) {
+        ((target.kind == datum.Kind.OBJECT) == no) {
+            out yes
+        }
+        (fits.is_constructor(room, callee) == no) {
+            out yes
+        }
+        @index = room.callable_of(callee.handle)
+        (index < 0) {
+            out no
+        }
+
+        @shape = group.get(plan.bodies, index)
+
+        out shape.derived
     }
 
     skill classed(regs, room, step, shapes) {
         @op = step.op
         @active = regs.function_now
         pick {
-            (op == opcode.Op.INSTANCEOF) {
-                @maker = kinds.copied(regs.unstacked())
-                @subject = kinds.copied(regs.unstacked())
-                regs.stacked(kinds.truth_of(descends(room, subject, maker)))
-            }
             (op == opcode.Op.THIS) {
-                @self = regs.this_now
+                @self = self_known(regs, room)
                 (self.kind == datum.Kind.HOLE) {
                     out declined(error.ReferenceError, "this до super() в конструкторе производного класса")
                 }
@@ -121,7 +121,7 @@ Classing = Box {
 
             (op == opcode.Op.HERITAGE) {
                 @parent = regs.peeked(0)
-                @fit = ((parent.kind == datum.Kind.NULL) ○○ (constructor(room, parent) == yes))
+                @fit = ((parent.kind == datum.Kind.NULL) ○○ (fits.is_constructor(room, parent) == yes))
                 (fit == no) {
                     out declined(error.TypeError, "class extends: наследуемое — не конструктор и не null")
                 }
@@ -146,11 +146,13 @@ Classing = Box {
 
     skill this_bound(regs, room) {
         @made = regs.peeked(0)
-        @self = regs.this_now
+        @self = self_known(regs, room)
         ((self.kind == datum.Kind.HOLE) == no) {
             out declined(error.ReferenceError, "super() второй раз: this уже связан")
         }
         regs.this_now = kinds.copied(made)
+
+        room.engine_put(self_cell(regs, room), weaving.woven(SELF), kinds.copied(made))
 
         @active = regs.function_now
         @target = regs.target_now
@@ -172,7 +174,7 @@ Classing = Box {
 
     skill super_base(regs, room) {
         @active = regs.function_now
-        @self = regs.this_now
+        @self = self_known(regs, room)
         (self.kind == datum.Kind.HOLE) {
             out declined(error.ReferenceError, "super.x до super() в конструкторе производного класса")
         }

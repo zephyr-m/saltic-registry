@@ -1,200 +1,119 @@
--- array_from — Array.from и Array.of V12 (ES2015 §22.1.2.1, §22.1.2.3). from(items, mapFn,
--- thisArg): mapFn — не undefined и не функция — TypeError; items undefined или null —
--- TypeError; есть [Symbol.iterator] — обход итерируемого (builtins.control.asking.iteration), иначе —
--- похожий на массив: length (геттер; объект превращает машина, steps.number_asked; ToLength)
--- и Get по индексам (геттер). Каждое значение — через mapFn(значение, индекс) с this =
--- thisArg, если он дан. of(...items) — массив из аргументов. Итог — всегда Array: this-
--- конструктор не зовётся (родная функция не умеет new — протокол «позови и верни» без
--- вида "construct"). Вызовы JS — протокол «позови и верни»: кадр FromFrame в стеке frames.
+-- array_from — Array.from и Array.of V12 (ECMA-262 §23.1.2.1, §23.1.2.3): массив из итерируемого, из похожего
+-- на массив или из аргументов. Заводит его this, если это конструктор, иначе — Array. Идёт по журналу:
+-- один элемент — один виток; срыв посреди витка закрывает итератор (asking.iterating).
 --
--- FromFrame { made, mapper, self, passage, index, total, phase, like } — итог-массив, mapFn и
---     его this, обход, следующий индекс, длина похожего, фаза ("iterate", "map", "length",
---     "length_number", "item"), похожий ли на массив
--- ArrayFrom { kinds, weaving, js, frames, steps, iterator_key, like } — что позвать и текст
---     ошибки — в steps (его builtins и спрашивает)
---     from_named(name) -> yes у Array.from и Array.of
---     from_called(room, name, args, boxed, shape) -> массив или NeedsCall; TypeError (boxed —
---         ToObject первого аргумента, shape — Array.prototype)
---     from_resumed(room, got) -> дальше с ответом машины; frame_dropped()
--- Внутри: from_went(room, frame, got) — шаг по фазе; item_kept(room, frame, v) — значение
---     в массив и дальше; like_next(room, frame) — похожий дальше
+-- ArrayFrom { kinds, js, calls, like, walks, species }
+--     from_run(room, log, doors, play, shape) -> новый массив; TypeError (shape — Array.prototype)
+-- Внутри: from_opened — источник и итог; walked_turns — обход итерируемого; mapped(log, play, v) -> v или
+--     ответ mapFn; list_begun(room, log, play, given, count, shape) — завести итог
+-- FROM — имена отсюда
 
 use core.group
+use matter.callability
 use matter.datum
-use matter.strand
 use matter.numeric
-use builtins.control.asking.iteration
 use builtins.array.arraylike
+use builtins.control.asking.iterating
+use builtins.control.asking.species
 
-FromFrame = Box {
-    made = -1,
-    mapper = datum.Value {},
-    self = datum.Value {},
-    passage = iteration.Passage {},
-    index = 0,
-    total = 0,
-    phase = "iterate",
-    like = no
-}
+FROM = ["Array.from", "Array.of"]
 
 ArrayFrom = Box {
     kinds = datum.Values {},
-    weaving = strand.Strands {},
     js = numeric.Numbers {},
-    frames = [],
-    steps = Iteration {},
-    iterator_key = Strand {},
-    like = ArrayLike {}
+    calls = Callability {},
+    like = ArrayLike {},
+    walks = Iterating {},
+    species = Species {}
 
-    skill from_named(name) {
-        out ((name == "Array.from") ○○ (name == "Array.of"))
+    skill from_run(room, log, doors, play, shape) {
+        @pages = log.pages
+        (play.at < 0) {
+            from_opened(room, log, play, shape)
+            pages.kept(0)
+        }
+
+        (group.count(play.walker) > 0) {
+            walked_turns(room, log, doors, play)
+            out kinds.handle_of(play.made)
+        }
+        @source = kinds.argument_at(play.args, 0)
+        drum (play.total - play.at) {
+            @v = kinds.undefined_of()
+            pick {
+                (play.name == "Array.of") {
+                    v = kinds.copied(group.get(play.args, play.at))
+                }
+                {
+                    v = mapped(log, play, log.gotten(room, source, like.slot_key(play.at)))
+                }
+            }
+            species.item_yielded(room, log, doors, play, play.at, v)
+            pages.kept(play.at + 1)
+        }
+
+        species.span_yielded(room, log, play, play.total)
+        out kinds.handle_of(play.made)
     }
 
-    skill from_called(room, name, args, boxed, shape) {
-        @made = like.array_made(room, shape)
-        (name == "Array.of") {
-            drum (args) {
-                room.put(made, like.slot_key(beat), group.get(args, beat))
-            }
-            like.span_put(room, made, group.count(args))
-            out kinds.handle_of(made)
+    skill from_opened(room, log, play, shape) {
+        (play.name == "Array.of") {
+            play.total = group.count(play.args)
+            out list_begun(room, log, play, [kinds.figure_of(js.small(play.total))], play.total, shape)
+        }
+        @mapper = kinds.argument_at(play.args, 1)
+        @fit = ((mapper.kind == datum.Kind.UNDEFINED) ○○ (calls.is_callable(room, mapper) == yes))
+        (fit == no) {
+            log.problem = "Array.from: mapFn — не функция"
+            out error.TypeError
         }
 
-        @items = kinds.argument_at(args, 0)
-        @mapper = kinds.argument_at(args, 1)
-        @mapping = ((mapper.kind == datum.Kind.UNDEFINED) == no)
+        @source = kinds.argument_at(play.args, 0)
+        @walk_maker = walks.walk_maker(room, log, source)
+        ((walk_maker.kind == datum.Kind.UNDEFINED) == no) {
+            list_begun(room, log, play, [], 0, shape)
+            walks.source_opened(room, log, play, source, walk_maker)
+            out none
+        }
+        play.total = like.span_read(room, log, source)
 
-        @callable = ((mapper.kind == datum.Kind.OBJECT) ○ ((room.callable_of(mapper.handle) == -1) == no))
-        (((mapping == yes) ○ (callable == no)) == yes) {
-            out steps.type_refused("Array.from: mapFn — не функция")
-        }
-        (((items.kind == datum.Kind.UNDEFINED) ○○ (items.kind == datum.Kind.NULL)) == yes) {
-            out steps.type_refused("Array.from: items — undefined или null")
-        }
-
-        @frame = FromFrame {
-            made = made,
-            mapper = mapper,
-            self = kinds.argument_at(args, 2),
-            passage = iteration.Passage {
-                lookup = kinds.copied(boxed),
-                receiver = kinds.copied(items)
-            }
-        }
-        frames = group.add(frames, frame)
-        steps.iterable_opened(room, frame.passage, iterator_key) rescue |err| {
-            ((err == error.NeedsCall) == no) {
-                frame_dropped()
-            }
-            out err
-        }
-        out from_resumed(room, kinds.undefined_of())
+        out list_begun(room, log, play, [kinds.figure_of(js.small(play.total))], play.total, shape)
     }
 
-    skill from_resumed(room, got) {
-        @frame = group.get(frames, group.count(frames) - 1)
-        @made = from_went(room, frame, got) rescue |err| {
-            ((err == error.NeedsCall) == no) {
-                frame_dropped()
-            }
-            out err
-        }
-        frame_dropped()
-        out made
-    }
-
-    skill item_kept(room, frame, v) {
-        room.put(frame.made, like.slot_key(frame.index), v)
-        frame.index = frame.index + 1
-        (frame.like == yes) {
-            out like_next(room, frame)
+    skill list_begun(room, log, play, given, count, shape) {
+        @own = species.intrinsic(room, log, "Array")
+        @maker = play.raw
+        play.foreign = ((calls.is_constructor(room, maker) == yes) ○ ((maker.handle == own.handle) == no))
+        (play.foreign == yes) {
+            @made = log.newly_made(maker, given, maker)
+            play.made = made.handle
+            out none
         }
 
-        frame.phase = "iterate"
-        out steps.next_called(frame.passage)
-    }
-
-    skill like_next(room, frame) {
-        @source = frame.passage
-        @lookup = source.lookup
-
-        @mapper = frame.mapper
-        @mapping = ((mapper.kind == datum.Kind.UNDEFINED) == no)
-        drum (frame.total - frame.index) {
-            frame.phase = "item"
-            @v = steps.property_got(room, lookup, lookup, like.slot_key(frame.index)) rescue |err| {
-                out err
-            }
-            (mapping == yes) {
-                frame.phase = "map"
-                out steps.called_out(frame.mapper, frame.self, [v, kinds.figure_of(js.small(frame.index))])
-            }
-
-            room.put(frame.made, like.slot_key(frame.index), v)
-            frame.index = frame.index + 1
-        }
-
-        like.span_put(room, frame.made, frame.total)
-        out kinds.handle_of(frame.made)
-    }
-
-    skill from_went(room, frame, got) {
-        @mapper = frame.mapper
-        @mapping = ((mapper.kind == datum.Kind.UNDEFINED) == no)
-
-        (frame.phase == "map") {
-            out item_kept(room, frame, got)
-        }
-        (((frame.phase == "item") ○ (mapping == yes)) == yes) {
-            frame.phase = "map"
-            out steps.called_out(frame.mapper, frame.self, [kinds.copied(got), kinds.figure_of(js.small(frame.index))])
-        }
-        (frame.phase == "item") {
-            out item_kept(room, frame, got)
-        }
-        (((frame.phase == "length") ○ (got.kind == datum.Kind.OBJECT)) == yes) {
-            frame.phase = "length_number"
-            out steps.number_asked(got)
-        }
-
-        @length_asked = ((frame.phase == "length") ○○ (frame.phase == "length_number"))
-        (length_asked == yes) {
-            @n = js.integral(kinds.as_number(got))
-            (n < 0) {
-                n = 0
-            }
-            frame.total = n
-            out like_next(room, frame)
-        }
-
-        @passage = frame.passage
-        @ready = steps.passage_advanced(room, passage, got) rescue |err| {
-            out err
-        }
-        (ready == yes) {
-            (mapping == yes) {
-                frame.phase = "map"
-                out steps.called_out(frame.mapper, frame.self, [kinds.copied(passage.value), kinds.figure_of(js.small(frame.index))])
-            }
-            out item_kept(room, frame, passage.value)
-        }
-        (passage.absent == yes) {
-            frame.like = yes
-            frame.phase = "length"
-
-            @lookup = passage.lookup
-            @length = steps.property_got(room, lookup, lookup, weaving.woven("length")) rescue |err| {
-                out err
-            }
-            out from_went(room, frame, length)
-        }
-
-        like.span_put(room, frame.made, frame.index)
-        out kinds.handle_of(frame.made)
-    }
-
-    skill frame_dropped() {
-        frames = group.slice(frames, 0, group.count(frames) - 1)
+        play.made = like.array_made(room, shape)
+        like.span_sized(room, log, play.made, count)
         out none
+    }
+
+    skill walked_turns(room, log, doors, play) {
+        @pages = log.pages
+        always {
+            (walks.value_stepped(room, log, play) == no) {
+                leave
+            }
+            @v = mapped(log, play, kinds.copied(walks.value))
+            species.item_yielded(room, log, doors, play, play.at, v)
+            pages.kept(play.at + 1)
+        }
+        species.span_yielded(room, log, play, play.at)
+        out none
+    }
+
+    skill mapped(log, play, v) {
+        @mapper = kinds.argument_at(play.args, 1)
+        (mapper.kind == datum.Kind.UNDEFINED) {
+            out kinds.copied(v)
+        }
+        out log.consulted(mapper, kinds.argument_at(play.args, 2), [kinds.copied(v), kinds.figure_of(js.small(play.at))])
     }
 }

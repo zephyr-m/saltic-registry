@@ -1,31 +1,34 @@
 -- telling — методы RegExp.prototype V12 (ES5.1 §15.10.6, геттеры — ES2015 §21.2.5, ребёнок regexp): exec и
--- test, геттеры source, global, ignoreCase, multiline, flags и toString. У самого RegExp.prototype геттеры
+-- test, геттеры source, global, ignoreCase, multiline, unicode, sticky, flags и toString. У самого RegExp.prototype геттеры
 -- дают «(?:)» и undefined, у чужого объекта — TypeError; flags и toString читают свойства любого
--- объекта, lastIndex — ToNumber: всё через журнал (builtins.control.asking.journal).
+-- объекта: всё через журнал (builtins.control.asking.journal).
 --
--- Telling { kinds, weaving, js, objects, home } — home — номер RegExp.prototype
+-- Telling { kinds, weaving, home } — home — номер RegExp.prototype
 --     telling_founded(room, shape, functions) — посадить геттеры
---     tell_run(room, log, array_shape) -> итог верхнего вызова журнала
--- Внутри: sought_told(room, log, play, array_shape) — exec и test; own_told(room, log, o, short) — source и буквы флагов из слотов; flags_told(room, log, o)
--- TOLD — имена функций отсюда; LETTERS — [буква, свойство] в порядке flags; METHODS — не геттеры
+--     tell_run(room, log, objects, array_shape) -> итог верхнего вызова журнала
+-- Внутри: objects — instance; own_told(room, log, objects, o, short) — source и буквы флагов из слотов;
+--     source_text(source) -> Strand для показа: пусто — «(?:)», «/» вне класса и концы строк — экраном; flags_told(room, log, o)
+-- TOLD — имена функций отсюда; LETTERS — [буква, свойство] в порядке flags; METHODS — не геттеры; LINE_ESCAPES — конец строки → его экран
 
 use core.str
 use core.group
 use matter.datum
 use matter.strand
-use matter.numeric
-use builtins.string.regexp.instance
 
 PROTOTYPE = "RegExp.prototype."
-TOLD = ["RegExp.prototype.source", "RegExp.prototype.global", "RegExp.prototype.ignoreCase", "RegExp.prototype.multiline", "RegExp.prototype.flags", "RegExp.prototype.toString", "RegExp.prototype.exec", "RegExp.prototype.test"]
+TOLD = ["RegExp.prototype.source", "RegExp.prototype.global", "RegExp.prototype.ignoreCase", "RegExp.prototype.multiline", "RegExp.prototype.unicode", "RegExp.prototype.sticky", "RegExp.prototype.flags", "RegExp.prototype.toString", "RegExp.prototype.exec", "RegExp.prototype.test"]
 METHODS = ["exec", "test", "toString"]
-LETTERS = [["g", "global"], ["i", "ignoreCase"], ["m", "multiline"]]
+LETTERS = [["g", "global"], ["i", "ignoreCase"], ["m", "multiline"], ["u", "unicode"], ["y", "sticky"]]
+LINE_ESCAPES = [
+    [10, "n"],
+    [13, "r"],
+    [8232, "u2028"],
+    [8233, "u2029"]
+]
 
 Telling = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
-    js = numeric.Numbers {},
-    objects = Instance {},
     home = -1
 
     skill telling_founded(room, shape, functions) {
@@ -34,13 +37,13 @@ Telling = Box {
             @name = group.get(TOLD, beat)
             @short = str.without_prefix(name, PROTOTYPE)
             (group.contains(METHODS, short) == no) {
-                functions.getter_planted(room, shape, weaving.woven(short), name)
+                functions.half_planted(room, shape, weaving.woven(short), "get", name)
             }
         }
         out none
     }
 
-    skill tell_run(room, log, array_shape) {
+    skill tell_run(room, log, objects, array_shape) {
         @pages = log.pages
         @play = pages.current()
         @o = play.raw
@@ -62,42 +65,18 @@ Telling = Box {
             out kinds.words_of(weaving.concatenated(closed, flags))
         }
         (group.contains(METHODS, short) == yes) {
-            out sought_told(room, log, play, array_shape)
-        }
-
-        out own_told(room, log, o, short)
-    }
-
-    skill sought_told(room, log, play, array_shape) {
-        @o = play.raw
-        (objects.regexp_of(room, o) == no) {
-            log.problem = "{play.name}: this — не RegExp"
-            out error.TypeError
-        }
-        @s = log.lettered(kinds.argument_at(play.args, 0))
-        @last = log.gotten(room, o, weaving.woven("lastIndex"))
-
-        @place = log.numbered(last)
-        (objects.global_of(room, o.handle) == yes) {
-            (js.lesser(place, js.small(0)) == yes) {
-                place = js.small(0)
+            @s = log.lettered(kinds.argument_at(play.args, 0))
+            (short == "exec") {
+                out objects.built_exec(room, log, o, s, array_shape)
             }
-            room.put(o.handle, weaving.woven("lastIndex"), kinds.figure_of(place))
+            @found = objects.executed(room, log, o, s, array_shape)
+            out kinds.truth_of((found.kind == datum.Kind.OBJECT))
         }
 
-        @caps = objects.regexp_executed(room, o.handle, s)
-        @matched = (group.count(caps) > 0)
-        (play.name == "RegExp.prototype.test") {
-            out kinds.truth_of(matched)
-        }
-        (matched == no) {
-            out kinds.null_of()
-        }
-
-        out kinds.handle_of(objects.captured(room, caps, s, array_shape))
+        out own_told(room, log, objects, o, short)
     }
 
-    skill own_told(room, log, o, short) {
+    skill own_told(room, log, objects, o, short) {
         @ready = objects.regexp_of(room, o)
         @plain = (o.handle == home)
         (((ready == no) ○ (plain == no)) == yes) {
@@ -109,7 +88,7 @@ Telling = Box {
             (ready == yes) {
                 source = objects.slot_words(room, o.handle, 0)
             }
-            out kinds.words_of(objects.source_text(source))
+            out kinds.words_of(source_text(source))
         }
 
         (ready == no) {
@@ -126,6 +105,65 @@ Telling = Box {
             }
         }
         out kinds.truth_of(found)
+    }
+
+    skill source_text(source) {
+        @size = weaving.extent(source)
+        (size == 0) {
+            out weaving.woven("(?:)")
+        }
+
+        @units = []
+        @inside_class = no
+        @escaped = no
+        drum (size) {
+            @unit = weaving.unit_at(source, beat)
+            @line = ""
+            drum (LINE_ESCAPES) {
+                @row = group.get(LINE_ESCAPES, beat)
+                (group.get(row, 0) == unit) {
+                    line = group.get(row, 1)
+                }
+            }
+            pick {
+                ((line == "") == no) {
+                    @escape_text = "\\{line}"
+                    (escaped == yes) {
+                        escape_text = line
+                    }
+
+                    @escape_strand = weaving.woven(escape_text)
+                    @escape_units = escape_strand.units
+                    units = group.concat(units, escape_units)
+                    escaped = no
+                }
+                (escaped == yes) {
+                    units = group.add(units, unit)
+                    escaped = no
+                }
+                {
+                    @slash = ((unit == 47) ○ (inside_class == no))
+                    (slash == yes) {
+                        units = group.add(units, 92)
+                    }
+
+                    units = group.add(units, unit)
+                    (unit == 92) {
+                        escaped = yes
+                    }
+                    (unit == 91) {
+                        inside_class = yes
+                    }
+                    (unit == 93) {
+                        inside_class = no
+                    }
+                }
+            }
+        }
+
+        out Strand {
+            units = units
+        }
     }
 
     skill flags_told(room, log, o) {

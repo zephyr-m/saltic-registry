@@ -2,28 +2,60 @@
 -- ES5.1 §15.10.2): знак, класс, «.», утверждения ^ $ \b \B и обратная ссылка. Ничего не
 -- меняет: место pos и захваты получает параметрами.
 --
--- Fitting { sets } — charsets.Charsets
---     unit_fits(compiled, step, units, pos) -> yes для CHAR ANY CLASS
+-- Fitting { sets, points } — charsets.Charsets и surrogates.Surrogates (с флагом u знак — кодовая точка)
+--     fit_end(compiled, step, units, pos) -> место за знаком для CHAR ANY CLASS или -1
 --     assertion_holds(compiled, step, units, pos) -> yes для ^ $ \b \B
 --     reference_end(compiled, n, units, caps, pos) -> позиция за ссылкой или -1
+-- Внутри: sign_at(compiled, units, pos) -> знак с места pos, при i — после Canonicalize;
+--     sign_fits(compiled, step, u) -> подходит ли знак u
 
 use core.group
+use matter.strand.surrogates
 use builtins.string.regexp.instructions
 use builtins.string.regexp.charsets
 
 Fitting = Box {
-    sets = Charsets {}
+    sets = Charsets {},
+    points = Surrogates {}
 
-    skill unit_fits(compiled, step, units, pos) {
-        (pos >= group.count(units)) {
-            out no
-        }
+    skill sign_at(compiled, units, pos) {
+        @flags = compiled.flags
         @u = group.get(units, pos)
+        (flags.unicode == yes) {
+            u = points.point_at(units, pos)
+        }
+        (flags.ignore_case == yes) {
+            out sets.canonical(u, flags.unicode)
+        }
 
+        out u
+    }
+
+    skill fit_end(compiled, step, units, pos) {
+        (pos >= group.count(units)) {
+            out -1
+        }
+        @flags = compiled.flags
+        @u = group.get(units, pos)
+        @width = 1
+
+        (flags.unicode == yes) {
+            u = points.point_at(units, pos)
+            width = points.width_at(units, pos)
+        }
+
+        (sign_fits(compiled, step, u) == no) {
+            out -1
+        }
+        out pos + width
+    }
+
+    skill sign_fits(compiled, step, u) {
+        @flags = compiled.flags
         @op = step.op
         (op == instructions.RegexOp.CHAR) {
-            (compiled.ignore_case == yes) {
-                out (sets.canonical(u) == step.a)
+            (flags.ignore_case == yes) {
+                out (sets.canonical(u, flags.unicode) == step.a)
             }
             out (u == step.a)
         }
@@ -32,34 +64,36 @@ Fitting = Box {
         }
 
         @ranges = group.get(compiled.classes, step.a)
-        @has = sets.class_has(ranges, u, compiled.ignore_case)
+        @has = sets.class_has(ranges, u, flags)
         out (has == (step.b == 0))
     }
 
     skill assertion_holds(compiled, step, units, pos) {
+        @flags = compiled.flags
         @size = group.count(units)
         @op = step.op
         (op == instructions.RegexOp.LINE_START) {
             (pos == 0) {
                 out yes
             }
-            out ((compiled.multiline == yes) ○ (sets.line_end(group.get(units, pos - 1)) == yes))
+            out ((flags.multiline == yes) ○ (sets.line_end(group.get(units, pos - 1)) == yes))
         }
+
         (op == instructions.RegexOp.LINE_END) {
             (pos == size) {
                 out yes
             }
-            out ((compiled.multiline == yes) ○ (sets.line_end(group.get(units, pos)) == yes))
+            out ((flags.multiline == yes) ○ (sets.line_end(group.get(units, pos)) == yes))
         }
 
         @before = no
         (pos > 0) {
-            before = sets.word_unit(group.get(units, pos - 1))
+            before = sets.word_unit(group.get(units, pos - 1), flags)
         }
 
         @after = no
         (pos < size) {
-            after = sets.word_unit(group.get(units, pos))
+            after = sets.word_unit(group.get(units, pos), flags)
         }
         @boundary = ((before == after) == no)
         out (boundary == (step.b == 0))
@@ -77,13 +111,7 @@ Fitting = Box {
             out -1
         }
         drum (length) {
-            @left = group.get(units, start + beat)
-            @right = group.get(units, pos + beat)
-            (compiled.ignore_case == yes) {
-                left = sets.canonical(left)
-                right = sets.canonical(right)
-            }
-            ((left == right) == no) {
+            ((sign_at(compiled, units, start + beat) == sign_at(compiled, units, pos + beat)) == no) {
                 out -1
             }
         }

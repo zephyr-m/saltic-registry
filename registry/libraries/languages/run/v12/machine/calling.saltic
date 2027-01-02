@@ -28,8 +28,8 @@
 --         arguments (прототип base, [[Class]] ARGUMENTS; [Symbol.iterator] — values_maker, §9.4.4.7), ...остаток —
 --         массив, имя функции-выражения, this (undefined и null → глобальный, у строгой — как
 --         есть; у производного конструктора — HOLE до super(), §9.2.2); не функция — TypeError
---     instance_made(room, callee, target, base) -> объект для new (прототип — prototype target,
---         new.target, иначе base); не конструктор — TypeError
+--     instance_made(room, callee, shape, base) -> объект для new (прототип — shape, prototype у
+--         new.target, не объект — base); не конструктор — TypeError
 -- Внутри: flavor_put(room, made, flavor) — прототип и prototype по виду; части entered: listing_made(room, args, base) -> объект arguments; params_put(room,
 --     scope, shape, args) — параметры и ...остаток; callee_put(room, listing, strict, callee) — arguments.callee (у
 --     строгой — thrower, %ThrowTypeError%); linked_names(params, given) -> имена параметров,
@@ -41,13 +41,13 @@ use core.group
 use matter.datum
 use matter.strand
 use matter.numeric
-use machine.scoping
+use matter.callability
+use machine.classing
 
 ARGUMENTS = "Arguments"
 LEXICAL_THIS = "%this"
 LEXICAL_FUNCTION = "%function"
 LEXICAL_TARGET = "%new_target"
-NOT_CONSTRUCTOR = "%not_constructor"
 
 Frame = Box {
     body = -1,
@@ -82,6 +82,7 @@ Calling = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
     js = numeric.Numbers {},
+    fits = Callability {},
     problem = "",
     array_shape = -1,
     iterator_key = Strand {},
@@ -128,9 +129,17 @@ Calling = Box {
             room.engine_put(made, weaving.woven(LEXICAL_TARGET), kinds.copied(outer.target_value))
         }
         (shape.constructible == no) {
-            @refused_key = weaving.woven(NOT_CONSTRUCTOR)
-            room.engine_put(made, refused_key, kinds.truth_of(yes))
+            fits.maker_refused(room, made)
         }
+
+        @length_key = weaving.woven("length")
+        room.put(made, length_key, kinds.figure_of(js.small(shape.arity)))
+        room.marked(made, length_key, no, no, yes)
+
+        @name_key = weaving.woven("name")
+        @own_name = weaving.woven(shape.shown_name)
+        room.put(made, name_key, kinds.words_of(own_name))
+        room.marked(made, name_key, no, no, yes)
 
         (shape.constructible == yes) {
             @prototype = room.created(base)
@@ -140,14 +149,6 @@ Calling = Box {
 
             room.marked(made, prototype_key, no, (shape.classy == no), no)
         }
-        @length_key = weaving.woven("length")
-        room.put(made, length_key, kinds.figure_of(js.small(shape.arity)))
-        room.marked(made, length_key, no, no, yes)
-
-        @name_key = weaving.woven("name")
-        @own_name = weaving.woven(shape.shown_name)
-        room.put(made, name_key, kinds.words_of(own_name))
-        room.marked(made, name_key, no, no, yes)
 
         flavor_put(room, made, shape.flavor)
         out kinds.handle_of(made)
@@ -209,6 +210,11 @@ Calling = Box {
             }
         }
 
+        (shape.derived == yes) {
+            room.engine_put(scope, weaving.woven(classing.SELF), datum.Value {
+                kind = datum.Kind.HOLE
+            })
+        }
         params_put(room, scope, shape, args)
 
         (shape.arrow == yes) {
@@ -260,7 +266,7 @@ Calling = Box {
         @texts = []
         @names = []
         drum (params) {
-            texts = group.add(texts, weaving.keyed(group.get(params, beat)))
+            texts = group.add(texts, weaving.key_text(group.get(params, beat)))
         }
         drum (params) {
             (beat >= given) {
@@ -285,7 +291,7 @@ Calling = Box {
             @value = kinds.argument_at(args, beat)
             @param_name = group.get(shape.params, beat)
             pick {
-                (weaving.unit_at(param_name, 0) == scoping.ENGINE_MARK) {
+                (shape.simple == no) {
                     room.engine_put(scope, param_name, value)
                 }
                 {
@@ -302,13 +308,15 @@ Calling = Box {
 
         @fixed = group.count(shape.params) - 1
         @kept = 0
-        drum (group.count(args) - fixed) {
+        (group.count(args) > fixed) {
+            kept = group.count(args) - fixed
+        }
+        drum (kept) {
             room.put(leftover, weaving.phrased(js.small(beat)), group.get(args, fixed + beat))
-            kept = beat + 1
         }
 
         room.put(leftover, weaving.woven("length"), kinds.figure_of(js.small(kept)))
-        room.put(scope, group.get(shape.params, fixed), kinds.handle_of(leftover))
+        room.engine_put(scope, group.get(shape.params, fixed), kinds.handle_of(leftover))
         out none
     }
 
@@ -326,24 +334,19 @@ Calling = Box {
     }
 
 
-    skill instance_made(room, callee, target, base) {
-        ((callee.kind == datum.Kind.OBJECT) == no) {
-            problem = "new — не у функции"
+    skill instance_made(room, callee, shape, base) {
+        (fits.is_constructor(room, callee) == no) {
+            problem = "new — не у конструктора"
             out error.TypeError
         }
-        @refused_key = weaving.woven(NOT_CONSTRUCTOR)
-        (room.engine_has(callee.handle, refused_key) == yes) {
-            problem = "new — не у конструктора (стрелка или метод)"
-            out error.TypeError
+        (shape.kind == datum.Kind.OBJECT) {
+            out room.created(shape.handle)
+        }
+        @own_shape = room.own(callee.handle, weaving.woven("prototype"))
+        ((str.bytes(room.native_of(callee.handle)) > 0) ○ (own_shape.kind == datum.Kind.OBJECT)) {
+            out room.created(own_shape.handle)
         }
 
-        @parent = base
-        (target.kind == datum.Kind.OBJECT) {
-            @shape = room.looked(target.handle, weaving.woven("prototype"))
-            (shape.kind == datum.Kind.OBJECT) {
-                parent = shape.handle
-            }
-        }
-        out room.created(parent)
+        out room.created(base)
     }
 }

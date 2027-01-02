@@ -1,0 +1,225 @@
+-- spans — свои методы массивов байтов V12 (ECMA-262 §23.2.3; ребёнок binary): те, что переносят байты
+-- куском, — set, subarray, slice, copyWithin — и геттеры buffer, byteLength, byteOffset, length,
+-- [Symbol.toStringTag]. Остальные методы — у Array.
+--
+-- Spans { kinds, js, like, elements, species }
+--     span_run(room, log, play, short) -> итог вызова журнала; short — имя метода или геттера
+-- Внутри: pane_told(room, log, play, short) — геттеры; placed_from — set: из массива байтов — window_placed,
+--     из похожего на массив — по одному; viewed — subarray; span_cut — slice; cells_moved — copyWithin
+-- METHODS, GETTERS — имена; TAG — геттер [Symbol.toStringTag]
+
+use core.bytes
+use core.group
+use builtins.array.arraylike
+use builtins.control.asking.species
+use matter.datum
+use matter.exotic.elements
+use matter.numeric
+use matter.strand
+
+METHODS = ["set", "subarray", "slice", "copyWithin"]
+GETTERS = ["buffer", "byteLength", "byteOffset", "length"]
+TAG = "TypedArray.prototype[Symbol.toStringTag]"
+
+Spans = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    like = ArrayLike {},
+    elements = Elements {},
+    species = Species {}
+
+    skill span_run(room, log, play, short) {
+        @self = play.raw
+        (species.windowed(room, self) == no) {
+            (play.name == TAG) {
+                out kinds.undefined_of()
+            }
+            log.problem = "{play.name}: this — не массив байтов"
+            out error.TypeError
+        }
+        pick {
+            (short == "set") {
+                out placed_from(room, log, play)
+            }
+            (short == "subarray") {
+                out viewed(room, log, play)
+            }
+            (short == "slice") {
+                out span_cut(room, log, play)
+            }
+            (short == "copyWithin") {
+                out cells_moved(room, log, play)
+            }
+        }
+        out pane_told(room, play, short)
+    }
+
+    skill pane_told(room, play, short) {
+        @self = play.raw
+        @cell = group.get(room.rooms, self.handle)
+        @windows = room.windows
+        @pane = windows.pane_of(cell)
+
+        pick {
+            (play.name == TAG) {
+                @name = group.get(elements.KINDS, pane.kind)
+                out kinds.words_of(weaving.woven("{name}Array"))
+            }
+            (short == "buffer") {
+                out kinds.copied(group.get(cell.slots, 0))
+            }
+            (short == "length") {
+                out kinds.figure_of(js.small(windows.span_of(cell)))
+            }
+            (short == "byteLength") {
+                out kinds.figure_of(js.small(windows.span_of(cell) * elements.size_of(pane.kind)))
+            }
+        }
+        (windows.blind(cell) == yes) {
+            out kinds.figure_of(js.small(0))
+        }
+        out kinds.figure_of(js.small(pane.start))
+    }
+
+    skill span_settled(room, log, play) {
+        @pages = log.pages
+        @self = play.raw
+        @windows = room.windows
+        @settled = pages.once_read(kinds.figure_of(js.small(windows.span_of(group.get(room.rooms, self.handle)))))
+
+        out js.integral(settled.figure)
+    }
+
+    skill room_checked(log, offset, count, span) {
+        (offset + count > span) {
+            log.problem = "TypedArray.prototype.set: не помещается"
+            out error.RangeError
+        }
+        out none
+    }
+
+    skill placed_from(room, log, play) {
+        @pages = log.pages
+        @source = kinds.argument_at(play.args, 0)
+        (play.at < 0) {
+            @offset = js.integral(log.numbered(kinds.argument_at(play.args, 1)))
+            (offset < 0) {
+                log.problem = "TypedArray.prototype.set: отрицательное место"
+                out error.RangeError
+            }
+            @cell = species.window_checked(room, log, play.raw)
+            @windows = room.windows
+
+            @span = windows.span_of(cell)
+            (species.windowed(room, source) == yes) {
+                out window_placed(room, log, source, cell, offset)
+            }
+            play.marks = [offset]
+            play.total = like.span_read(room, log, source)
+
+            room_checked(log, offset, play.total, span)
+            pages.kept(0)
+        }
+
+        drum (play.total - play.at) {
+            @v = log.gotten(room, source, like.slot_key(play.at))
+            log.altered_to(room, play.raw, like.slot_key(group.get(play.marks, 0) + play.at), v)
+            pages.kept(play.at + 1)
+        }
+        out kinds.undefined_of()
+    }
+
+    skill window_placed(room, log, source, goal, offset) {
+        @from = species.window_checked(room, log, source)
+        @windows = room.windows
+        @count = windows.span_of(from)
+        room_checked(log, offset, count, windows.span_of(goal))
+
+        @pane = windows.pane_of(from)
+        @size = count * elements.size_of(pane.kind)
+        @copy = bytes.slice(group.get(windows.blocks, pane.block), pane.start, pane.start + size)
+        windows.items_moved(copy, 0, pane.kind, goal, offset, count)
+
+        out kinds.undefined_of()
+    }
+
+    skill viewed(room, log, play) {
+        @self = play.raw
+        @size = span_settled(room, log, play)
+        @from = like.clamped(log, kinds.argument_at(play.args, 0), size, 0)
+        @count = like.clamped(log, kinds.argument_at(play.args, 1), size, size) - from
+
+        (count < 0) {
+            count = 0
+        }
+
+        @cell = group.get(room.rooms, self.handle)
+        @windows = room.windows
+        @pane = windows.pane_of(cell)
+        @start = pane.start + from * elements.size_of(pane.kind)
+
+        @buffer = kinds.copied(group.get(cell.slots, 0))
+        out species.binary_like(room, log, self, [buffer, kinds.figure_of(js.small(start)), kinds.figure_of(js.small(count))])
+    }
+
+    skill span_cut(room, log, play) {
+        @pages = log.pages
+        @self = play.raw
+        (pages.replaying() == no) {
+            species.window_checked(room, log, self)
+        }
+        @size = span_settled(room, log, play)
+
+        @from = like.clamped(log, kinds.argument_at(play.args, 0), size, 0)
+        @count = like.clamped(log, kinds.argument_at(play.args, 1), size, size) - from
+        (count < 0) {
+            count = 0
+        }
+
+        @made = species.binary_like(room, log, self, [kinds.figure_of(js.small(count))])
+        (count == 0) {
+            out made
+        }
+        @cell = species.window_checked(room, log, self)
+        @windows = room.windows
+
+        @pane = windows.pane_of(cell)
+        @source = group.get(windows.blocks, pane.block)
+        @start = pane.start + from * elements.size_of(pane.kind)
+        windows.items_moved(source, start, pane.kind, group.get(room.rooms, made.handle), 0, count)
+
+        out made
+    }
+
+    skill cells_moved(room, log, play) {
+        @pages = log.pages
+        @self = play.raw
+        (pages.replaying() == no) {
+            species.window_checked(room, log, self)
+        }
+        @size = span_settled(room, log, play)
+
+        @to = like.clamped(log, kinds.argument_at(play.args, 0), size, 0)
+        @from = like.clamped(log, kinds.argument_at(play.args, 1), size, 0)
+        @count = like.clamped(log, kinds.argument_at(play.args, 2), size, size) - from
+        (count > size - to) {
+            count = size - to
+        }
+
+        (count <= 0) {
+            out kinds.copied(self)
+        }
+
+        @cell = species.window_checked(room, log, self)
+        @windows = room.windows
+        @pane = windows.pane_of(cell)
+        @wide = elements.size_of(pane.kind)
+
+        @start = pane.start + from * wide
+        @copy = bytes.slice(group.get(windows.blocks, pane.block), start, start + count * wide)
+        windows.items_moved(copy, 0, pane.kind, cell, to, count)
+
+        out kinds.copied(self)
+    }
+}

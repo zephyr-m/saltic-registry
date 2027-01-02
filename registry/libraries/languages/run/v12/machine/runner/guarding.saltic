@@ -1,21 +1,27 @@
--- guarding — команды машины V12, которые могут отказать, но JS не зовут (ребёнок runner):
+-- guarding — команды машины V12, которые могут отказать (ребёнок runner); JS сами не зовут — просят NeedsCall:
+-- COPY_PROPERTIES (родная assign.COPIED),
 -- REQUIRE_OBJECT (итераторы: ждали объект; a 1 — образец объекта: лишь бы не undefined и не
 -- null), FREEZE (заморозить объект шаблона), REGEXP (литерал регулярки), WITH_ENTER (окружение
 -- with: ToObject), DELETE (ключ уже превращён — TO_KEY), REFUSE (вызов вместо цели присваивания). Регистры, комнату и соседей получает параметрами; причина отказа — в problem.
 --
--- Guarding { kinds, pauses, problem } — pauses — suspending.Suspending: генераторы и async-функции
+-- Guarding { kinds, weaving, pauses, problem, pending, given } — pending, given — кого и с чем позвать (NeedsCall); pauses — suspending.Suspending: генераторы и async-функции
 --     guarded(regs, room, names, natives, step) -> yes, если команда — отсюда и сделана;
 --         TypeError, SyntaxError
--- Внутри: declined(kind, reason) -> ошибка с причиной
+-- Внутри: property_deleted(regs, room, names, natives) — DELETE; copier_asked(regs, room, names, natives, step) — просьба скопировать свойства; declined(kind, reason) -> ошибка с причиной
 
 use compiling.opcode
 use matter.datum
+use matter.strand
 use machine.runner.suspending
+use builtins.fundamental.object.assign
 
 Guarding = Box {
     kinds = datum.Values {},
+    weaving = strand.Strands {},
     pauses = Suspending {},
-    problem = ""
+    problem = "",
+    pending = -1,
+    given = []
 
     skill guarded(regs, room, names, natives, step) {
         @op = step.op
@@ -33,19 +39,19 @@ Guarding = Box {
                 }
             }
             (op == opcode.Op.FREEZE) {
-                @objects = natives.objects
-                @guard = objects.guard
-                @frozen = guard.integrity_called(room, "Object.freeze", [regs.unstacked()]) rescue |err| {
-                    out declined(err, guard.problem)
-                }
-                regs.stacked(frozen)
+                @played = natives.played
+                @guard = played.guard
+                @listed = regs.peeked(0)
+                guard.locked_down(room, listed.handle, yes)
             }
 
             (op == opcode.Op.REGEXP) {
                 @flags = regs.unstacked()
                 @source = regs.unstacked()
 
-                @regexps = natives.regexps
+                @played = natives.played
+
+                @regexps = played.regexps
                 @made = regexps.regexp_literal(room, source.words, flags.words) rescue |err| {
                     out declined(err, regexps.problem)
                 }
@@ -53,27 +59,21 @@ Guarding = Box {
             }
             (op == opcode.Op.WITH_ENTER) {
                 @target = natives.object_boxed(room, regs.unstacked())
-                @inner = names.with_scope(room, regs.scope, target) rescue |err| {
-                    out declined(err, names.problem)
+                ((target.kind == datum.Kind.OBJECT) == no) {
+                    out declined(error.TypeError, "with: undefined и null — не объекты")
                 }
-                regs.scope = inner
+                @lexicon = names.lexicals
+                regs.scope = lexicon.with_scope(room, regs.scope, target)
             }
             (op == opcode.Op.DELETE) {
-                @key = kinds.key_from(regs.unstacked())
-                @o = natives.object_boxed(room, regs.unstacked())
-                @code_now = regs.current_code()
-                ((o.kind == datum.Kind.OBJECT) == no) {
-                    out declined(error.TypeError, "delete у undefined и null")
-                }
-
-                @gone = room.erased(o.handle, key)
-                ((gone == no) ○ (code_now.strict == yes)) {
-                    out declined(error.TypeError, "строгий режим: свойство не удаляется")
-                }
-                regs.stacked(kinds.truth_of(gone))
+                property_deleted(regs, room, names, natives)
             }
+            (op == opcode.Op.COPY_PROPERTIES) {
+                out copier_asked(regs, room, names, natives, step)
+            }
+
             (op == opcode.Op.REFUSE) {
-                out declined(error.ReferenceError, "вызов — не цель присваивания")
+                out declined(error.ReferenceError, "вызов и super.x — не цель присваивания или delete")
             }
 
             {
@@ -83,6 +83,48 @@ Guarding = Box {
             }
         }
         out yes
+    }
+
+    skill property_deleted(regs, room, names, natives) {
+        @key = kinds.key_from(regs.unstacked())
+        @o = natives.object_boxed(room, regs.unstacked())
+        @code_now = regs.current_code()
+        ((o.kind == datum.Kind.OBJECT) == no) {
+            out declined(error.TypeError, "delete у undefined и null")
+        }
+
+        @members = names.members
+        @gone = members.deleted(room, o, key) rescue |err| {
+            pending = members.pending
+            given = []
+            out err
+        }
+        ((gone == no) ○ (code_now.strict == yes)) {
+            out declined(error.TypeError, "строгий режим: свойство не удаляется")
+        }
+        regs.stacked(kinds.truth_of(gone))
+
+        out none
+    }
+
+    skill copier_asked(regs, room, names, natives, step) {
+        @members = names.members
+        members.passed = []
+
+        @left = kinds.undefined_of()
+        (step.b == 1) {
+            left = kinds.copied(regs.unstacked())
+        }
+        @source = kinds.copied(regs.unstacked())
+        @target = kinds.copied(regs.unstacked())
+
+        @played = natives.played
+        @log = played.log
+        @copier = room.own(log.intrinsics, weaving.woven(assign.COPIED))
+        pending = copier.handle
+
+        given = [target, source, left]
+        out error.NeedsCall
     }
 
     skill declined(kind, reason) {

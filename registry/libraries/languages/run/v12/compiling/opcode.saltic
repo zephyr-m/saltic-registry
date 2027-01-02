@@ -14,7 +14,7 @@
 --         SHIFT_RIGHT SHIFT_UNSIGNED BIT_AND BIT_OR BIT_XOR EQUAL NOT_EQUAL
 --         STRICT_EQUAL STRICT_NOT_EQUAL LESS GREATER LESS_EQUAL GREATER_EQUAL IN
 --     одинарные (v → r): NEGATE, POSITIVE (ToNumber), NOT, INVERT, TYPEOF
---     UPDATE_NAME a b (→ старое или новое), UPDATE_MEMBER b (o k → …)
+--     UPDATE_NAME a b (→ старое или новое), UPDATE_MEMBER a b (o k → …; a = 1 — super.x)
 --     ссылка на имя (ES5 §8.7, §11.13): NAME_REF a (→ r: где живёт имя a), LOAD_AT a (r → r
 --         значение), STORE_AT a (r v → v, имя a там = v); DELETE_NAME a (→ булево); REFUSE — слева
 --         вызов: ReferenceError; FUNCTION_STORE a b (f →; объявление function a; b 1 — из eval)
@@ -24,7 +24,8 @@
 --     THROW (v → к ближайшей ловушке); TRY_ENTER a (ловушка: при ошибке —
 --         на a, ошибка на стеке); TRY_EXIT (снять ловушку); CATCH_ENTER a (v →
 --         окружение catch с именем a); CATCH_EXIT (вернуть окружение: выход из catch,
---         with и блока); BLOCK_ENTER (→ окружение блока ES2015); LEXICAL a b (имя a —
+--         with и блока); BLOCK_ENTER (→ окружение блока ES2015); VARS_ENTER (→ окружение var
+--         тела с непростыми параметрами); CLAIM a b (можно ли объявить имя a, b — claiming); LEXICAL a b (имя a —
 --         привязка в мёртвой зоне, b = 1 — const); LEXICAL_INIT a (v → значение
 --         объявления let / const); BLOCK_RENEW (копия окружения на новый виток for); WITH_ENTER
 --         (o → окружение with); THIS_OF_NAME a (→ this вызова по имени);
@@ -32,13 +33,16 @@
 --         REGEXP (образец флаги → новый RegExp; литерал /…/, как OP_regexp у QuickJS);
 --         STRINGIFY (v → ToString(v); подстановка шаблона ES2015, §12.2.9);
 --         FREEZE (o → o, заморожен; объект шаблона с тегом, §13.2.8.3);
+--         SITE a (→ готовый объект шаблона a этого кода или undefined), SITE_KEEP a (o → o, запомнить);
+--         PARENT_SET (o v → o; __proto__: v — прототип, если v — объект или null);
 --         VAR_STORE a (v →; имя a — в ближайшее не лексическое окружение: функция блока
---         в нестрогом коде, Annex B.3.3); NAME_SET a (f → f; имя a — безымянной функции:
+--         в нестрогом коде, Annex B.3.3); NAME_SET a b (f → f; имя a — безымянной функции; b 1, 2, 3 — имя по ключу
+--         под ней: просто, «get …», «set …»:
 --         name пустое — ставится, SetFunctionName §9.2.11)
 --     ES2015: WELL_KNOWN a (→ символ; 0 — Symbol.iterator, 1 — Symbol.asyncIterator), REQUIRE_OBJECT (v → v; не объект — TypeError),
 --         APPEND b (массив v → массив; b 1 — дыра), CALL_SPREAD b, NEW_SPREAD (аргументы — массивом);
---         REQUIRE_OBJECT a 1 — только не null / undefined; a 2 — у итератора yield* нет throw; TO_KEY (o k → o ToPropertyKey(k); o null / undefined — TypeError); OWN_KEYS b (o [x] → o
---         ключи; b 1 — без ключей массива x), ENUMERABLE (o k → своё ли перечисляемое) — CopyDataProperties;
+--         REQUIRE_OBJECT a 1 — только не null / undefined; a 2 — у итератора yield* нет throw; TO_KEY (o k → o ToPropertyKey(k); o null / undefined — TypeError); COPY_PROPERTIES b (цель o [x] → цель)
+--         CopyDataProperties: свойства o — в цель; b 1 — без ключей массива x;
 --         классы (machine.classing): HOME_SET a b, SUPER_BASE, SUPER_CONSTRUCTOR, THIS_BIND, NEW_TARGET,
 --         HERITAGE, CLASS_EXTEND; GET b 1 — getter с this вызова (super.x); NEW b 1 — super(…);
 --     остановки тела (machine.runner.suspending; ES2015 §25.3, ES2017 §25.5, ES2018 §25.5): GENERATOR (→;
@@ -49,7 +53,7 @@
 --         с тремя аргументами); STEP_RESULT b (v → { value: v, done: b }); SETTLE b (v → вызов
 --         resolve, b 1 — reject, с v: Promise функции или первой просьбы); FROM_SYNC (итератор next →
 --         async-итератор над ним)
---     JUMP a, JUMP_FALSE a (v →), JUMP_TRUE a (v →); RESULT (v → итог программы); HALT
+--     JUMP a, JUMP_FALSE a (v →), JUMP_TRUE a (v →); RESULT (v → итог программы)
 -- NEXT, THROWN, RETURNED — как продолжили остановленное тело; WAITING — см. YIELD
 -- Step { op, a, b } — одна команда
 
@@ -127,6 +131,8 @@ Op = enum {
     CATCH_ENTER,
     CATCH_EXIT,
     BLOCK_ENTER,
+    VARS_ENTER,
+    CLAIM,
     LEXICAL,
     LEXICAL_INIT,
     BLOCK_RENEW,
@@ -137,6 +143,9 @@ Op = enum {
     REGEXP,
     STRINGIFY,
     FREEZE,
+    SITE,
+    SITE_KEEP,
+    PARENT_SET,
     VAR_STORE,
     NAME_SET,
     ACCESSOR,
@@ -146,8 +155,7 @@ Op = enum {
     CALL_SPREAD,
     NEW_SPREAD,
     TO_KEY,
-    OWN_KEYS,
-    ENUMERABLE,
+    COPY_PROPERTIES,
     HOME_SET,
     SUPER_BASE,
     SUPER_CONSTRUCTOR,
@@ -161,12 +169,11 @@ Op = enum {
     AWAIT,
     STEP_RESULT,
     SETTLE,
-    FROM_SYNC,
-    HALT
+    FROM_SYNC
 }
 
 Step = Box {
-    op = Op.HALT,
+    op = Op.UNDEFINED,
     a = 0,
     b = 0
 }

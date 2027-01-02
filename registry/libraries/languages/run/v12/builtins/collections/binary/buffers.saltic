@@ -1,0 +1,175 @@
+-- buffers — ArrayBuffer V12 (ECMA-262 §25.1; ребёнок binary): байты держит комната объектов (windowing.Windows),
+-- у объекта в слоте 0 — номер буфера. Отсоединить буфер скрипт не может, это дело хозяина движка
+-- (скрытая функция DETACH). Размер постоянный: изменяемый — ES2024.
+--
+-- Buffers { kinds, weaving, js, species }
+--     buffer_founded(room, global, base, functions, intrinsics)
+--     buffer_run(room, log, play) -> итог вызова журнала: конструктор, isView, slice, byteLength, species
+--     block_of(room, v) -> номер буфера или -1, если v — не ArrayBuffer
+--     buffer_filled(room, log, h, size) -> номер нового буфера у объекта h
+--     offset_read(log, v) -> ToIndex (§7.1.22): целое от 0 до 2^53 − 1, иначе RangeError
+--     bytes_moved(source, at, goal, place, size) — байты (core.bytes) по одному, от младшего
+-- Внутри: self_block — this обязан быть ArrayBuffer; part_made — slice
+-- LIMIT — больше байтов не даём: RangeError
+
+use core.bytes
+use core.group
+use builtins.array.arraylike
+use builtins.control.asking.species
+use matter.datum
+use matter.numeric
+use matter.strand
+
+CLASS = "ArrayBuffer"
+DETACH = "ArrayBuffer%detach"
+LIMIT = 2147483647
+
+Buffers = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    like = ArrayLike {},
+    species = Species {}
+
+    skill buffer_founded(room, global, base, functions, intrinsics) {
+        @shape = room.created(base)
+        @maker = functions.native_planted(room, global, CLASS, CLASS)
+        functions.maker_linked(room, maker, shape)
+        functions.native_planted(room, maker, "isView", "ArrayBuffer.isView")
+
+        @species_key = kinds.symbol_key(room.own(intrinsics, weaving.woven("species")))
+        functions.half_planted(room, maker, species_key, "get", "ArrayBuffer[Symbol.species]")
+        functions.native_planted(room, shape, "slice", "ArrayBuffer.prototype.slice")
+        functions.half_planted(room, shape, weaving.woven("byteLength"), "get", "ArrayBuffer.prototype.byteLength")
+
+        @tag_key = kinds.symbol_key(room.own(intrinsics, weaving.woven("toStringTag")))
+        room.put(shape, tag_key, kinds.words_of(weaving.woven(CLASS)))
+        room.marked(shape, tag_key, no, no, yes)
+        room.put(intrinsics, weaving.woven(CLASS), kinds.handle_of(maker))
+
+        functions.native_planted(room, intrinsics, DETACH, DETACH)
+        out none
+    }
+
+    skill offset_read(log, v) {
+        @n = js.integral(log.numbered(v))
+        ((n < 0) ○○ (n >= numeric.SAFE)) {
+            log.problem = "место или размер — не целое от 0 до 2^53 − 1"
+            out error.RangeError
+        }
+        out n
+    }
+
+    skill block_of(room, v) {
+        ((v.kind == datum.Kind.OBJECT) == no) {
+            out -1
+        }
+        ((room.class_of(v.handle) == CLASS) == no) {
+            out -1
+        }
+        @held = group.get(room.slots_of(v.handle), 0)
+        @figure = held.figure
+
+        out figure.whole
+    }
+
+    skill buffer_filled(room, log, h, size) {
+        (size > LIMIT) {
+            log.problem = "ArrayBuffer: столько байтов не дать"
+            out error.RangeError
+        }
+        @windows = room.windows
+        @block = windows.block_made(size)
+        room.class_set(h, CLASS)
+
+        room.slots_put(h, [kinds.figure_of(js.small(block))])
+        out block
+    }
+
+    skill bytes_moved(source, at, goal, place, size) {
+        drum (size) {
+            bytes.set(goal, place + beat, bytes.get(source, at + beat))
+        }
+        out none
+    }
+
+    skill self_block(room, log, play, v) {
+        @block = block_of(room, v)
+        (block < 0) {
+            log.problem = "{play.name}: не ArrayBuffer"
+            out error.TypeError
+        }
+        out block
+    }
+
+    skill buffer_run(room, log, play) {
+        @first = kinds.argument_at(play.args, 0)
+        @windows = room.windows
+        pick {
+            (play.name == CLASS) {
+                @self = play.raw
+                buffer_filled(room, log, self.handle, offset_read(log, first))
+                out kinds.copied(self)
+            }
+            (play.name == "ArrayBuffer.isView") {
+                @seen = species.windowed(room, first)
+                ((seen == no) ○ (first.kind == datum.Kind.OBJECT)) {
+                    seen = (room.class_of(first.handle) == "DataView")
+                }
+                out kinds.truth_of(seen)
+            }
+            (play.name == "ArrayBuffer[Symbol.species]") {
+                out kinds.copied(play.raw)
+            }
+            (play.name == DETACH) {
+                windows.block_lost(self_block(room, log, play, first))
+                out kinds.null_of()
+            }
+        }
+
+        @block = self_block(room, log, play, play.raw)
+        (play.name == "ArrayBuffer.prototype.byteLength") {
+            out kinds.figure_of(js.small(windows.block_size(block)))
+        }
+        out part_made(room, log, play, block)
+    }
+
+    skill attached(room, log, block) {
+        @windows = room.windows
+        (group.get(windows.lost, block) == yes) {
+            log.problem = "ArrayBuffer отсоединён"
+            out error.TypeError
+        }
+        out none
+    }
+
+    skill part_made(room, log, play, block) {
+        @pages = log.pages
+        @windows = room.windows
+        @whole = pages.once_read(kinds.figure_of(js.small(windows.block_size(block))))
+        @size = js.integral(whole.figure)
+
+        (pages.replaying() == no) {
+            attached(room, log, block)
+        }
+
+        @from = like.clamped(log, kinds.argument_at(play.args, 0), size, 0)
+        @count = like.clamped(log, kinds.argument_at(play.args, 1), size, size) - from
+        (count < 0) {
+            count = 0
+        }
+        @maker = species.species_of(room, log, play.raw, species.intrinsic(room, log, CLASS))
+
+        @made = log.newly_made(maker, [kinds.figure_of(js.small(count))], maker)
+        @goal = self_block(room, log, play, made)
+        attached(room, log, goal)
+        ((goal == block) ○○ (windows.block_size(goal) < count)) {
+            log.problem = "ArrayBuffer.prototype.slice: конструктор отдал тот же или короткий буфер"
+            out error.TypeError
+        }
+
+        attached(room, log, block)
+        bytes_moved(group.get(windows.blocks, block), from, group.get(windows.blocks, goal), 0, count)
+        out made
+    }
+}

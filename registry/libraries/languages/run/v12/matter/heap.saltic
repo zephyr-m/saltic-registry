@@ -5,18 +5,19 @@
 --
 -- Room { prototype, callable, closure, builtin, keys, cells, places, alive,
 --     hidden, accessors, getters, setters, locked, fixed, bound, slots, engine,
---     array, class, extensible, linked, links } — прототип; у функции — номер тела (callable, иначе -1) и
+--     array, class, extensible, linked, links, window } — прототип; у функции — номер тела (callable, иначе -1) и
 --     окружение-замыкание, у родной — callable = -2 и имя builtin; ключи
 --     (strand.Strand) по порядку, значения на тех же местах; places — «ключ
 --     текстом → место»; alive; признаки свойства (§8.6.1): hidden — не
 --     enumerable, accessors — get / set (getters, setters, -1 — нет), locked —
 --     не writable, fixed — не configurable; bound — у with: объект (иначе -1); extensible — [[Extensible]] (§8.6.2);
---     linked, links — у arguments: окружение вызова и имена параметров (linking)
--- Heap { rooms, kinds, weaving, js, ties } — все объекты запуска; значения, строки, числа
+--     linked, links — у arguments: окружение вызова и имена параметров (linking); window — у массива
+--     байтов: номер окна в буфер (windowing), ячейка 0 — признаки всех его элементов
+-- Heap { rooms, kinds, weaving, js, ties, windows } — все объекты запуска; значения, строки, числа
 --     linked(h, scope, names) — связать arguments с параметрами;
 --     created(prototype) -> номер; own / has_own / looked(h, key) —
 --     своё, есть ли, по цепочке ([[Get]] данных); holder_of(h, key) -> где
---     по цепочке или -1; put(h, key, v) — данные (копия v; у массива — правила
+--     по цепочке (Proxy отвечает за всё, что ниже), -1 или windowing.OUTSIDE — поиск кончился у массива байтов; put(h, key, v) — данные (копия v; у массива — правила
 --     length, RangeError); cell_put — без них; put_hidden; arrayed / is_array(h);
 --     class_set(h, name) / class_of(h) — [[Class]] (Array, String…; "" — Object)
 --     accessor_put(h, key, which, maker) — "get" или "set"; is_accessor,
@@ -38,7 +39,8 @@ use core.group
 use matter.strand
 use matter.datum
 use matter.numeric
-use matter.linking
+use matter.exotic.linking
+use matter.exotic.windowing
 
 MAX_INDEX = 4294967295
 
@@ -54,6 +56,7 @@ Room = Box {
     class = "",
     extensible = yes,
     linked = -1,
+    window = -1,
     links = [],
     keys = [],
     cells = [],
@@ -72,7 +75,8 @@ Heap = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
     js = numeric.Numbers {},
-    ties = Linking {}
+    ties = Linking {},
+    windows = windowing.Windows {}
 
     skill created(prototype) {
         rooms = group.add(rooms, Room {
@@ -145,17 +149,17 @@ Heap = Box {
 
     skill engine_has(h, key) {
         @room = group.get(rooms, h)
-        out dict.has(room.engine, weaving.keyed(key))
+        out dict.has(room.engine, weaving.key_text(key))
     }
 
     skill engine_get(h, key) {
         @room = group.get(rooms, h)
-        out kinds.copied(group.get(room.slots, dict.get(room.engine, weaving.keyed(key))))
+        out kinds.copied(group.get(room.slots, dict.get(room.engine, weaving.key_text(key))))
     }
 
     skill engine_put(h, key, v) {
         @room = group.get(rooms, h)
-        @name = weaving.keyed(key)
+        @name = weaving.key_text(key)
         (dict.has(room.engine, name) == yes) {
             room.slots = group.replaced(room.slots, dict.get(room.engine, name), kinds.copied(v))
             out none
@@ -168,7 +172,17 @@ Heap = Box {
 
     skill spot(h, key) {
         @room = group.get(rooms, h)
-        @name = weaving.keyed(key)
+        (room.window >= 0) {
+            @seat = windows.seat_in(room, key)
+            (seat >= 0) {
+                out 0
+            }
+            (seat == windowing.OUTSIDE) {
+                out -1
+            }
+        }
+
+        @name = weaving.key_text(key)
         (dict.has(room.places, name) == no) {
             out -1
         }
@@ -190,6 +204,10 @@ Heap = Box {
             out kinds.undefined_of()
         }
         @room = group.get(rooms, h)
+        ((room.window >= 0) ○ (place == 0)) {
+            out windows.item_read(room, windows.seat_in(room, key))
+        }
+
         (room.linked >= 0) {
             @name = ties.name_of(room, array_index(key))
             (group.count(name.units) > 0) {
@@ -197,7 +215,11 @@ Heap = Box {
             }
         }
 
-        out kinds.copied(group.get(room.cells, place))
+        @cell = group.get(room.cells, place)
+        (cell.kind == datum.Kind.ALIAS) {
+            out own(cell.handle, cell.words)
+        }
+        out kinds.copied(cell)
     }
 
     skill linked(h, scope, names) {
@@ -223,6 +245,11 @@ Heap = Box {
 
     skill cell_put(h, key, v) {
         @room = group.get(rooms, h)
+        @seat = windows.seat_in(room, key)
+        ((seat == windowing.NAMED) == no) {
+            out windows.item_put(room, seat, kinds.as_number(v))
+        }
+
         @kept = kinds.copied(v)
         @place = spot(h, key)
         (place >= 0) {
@@ -237,7 +264,7 @@ Heap = Box {
             out none
         }
 
-        dict.set(room.places, weaving.keyed(key), group.count(room.cells))
+        dict.set(room.places, weaving.key_text(key), group.count(room.cells))
         room.keys = group.add(room.keys, Strand {
             units = key.units
         })
@@ -360,10 +387,12 @@ Heap = Box {
         @place = spot(h, key)
         (place >= 0) {
             @room = group.get(rooms, h)
-            (group.get(room.fixed, place) == yes) {
+            @element = ((room.window >= 0) ○ (place == 0))
+            ((element == yes) ○○ (group.get(room.fixed, place) == yes)) {
                 out no
             }
             room.alive = group.replaced(room.alive, place, no)
+
             ties.cut(room, array_index(key))
         }
         out yes
@@ -371,7 +400,7 @@ Heap = Box {
 
     skill own_keys(h) {
         @room = group.get(rooms, h)
-        @indices = []
+        @indices = windows.index_keys(room)
         @numbers = []
         @names = []
 
@@ -434,10 +463,15 @@ Heap = Box {
             (at < 0) {
                 leave
             }
-            (has_own(at, key) == yes) {
+            @room = group.get(rooms, at)
+            ((has_own(at, key) == yes) ○○ (room.class == "Proxy")) {
                 out at
             }
-            at = prototype_of(at)
+            (windows.seat_in(room, key) == windowing.OUTSIDE) {
+                out windowing.OUTSIDE
+            }
+
+            at = room.prototype
         }
         out -1
     }
@@ -515,12 +549,16 @@ Heap = Box {
         @place = spot(h, key)
 
         @room = group.get(rooms, h)
+        ((room.window >= 0) ○ (place == 0)) {
+            out none
+        }
         ((open == no) ○ (room.linked >= 0)) {
             @last = own(h, key)
             ties.cut(room, array_index(key))
             room.cells = group.replaced(room.cells, place, last)
         }
         room.hidden = group.replaced(room.hidden, place, (shown == no))
+
         room.locked = group.replaced(room.locked, place, (open == no))
 
         room.fixed = group.replaced(room.fixed, place, (loose == no))

@@ -8,7 +8,10 @@
 -- Referencing { weaving }
 --     assigned_put(forms, code, tree, op) — a = v (op — -1) и a op= v: на стеке остаётся v
 --     updated_put(forms, code, tree) — ++ и --
---     deleted_put(forms, code, target) — delete
+--     target_of(element) -> цель элемента образца; slotted(target) -> yes у a.b и a[b]; slot_filled(forms, code,
+--         target) — (основа ключ v →) записать; defaulted(forms, code, element) — у "default" значение по
+--         умолчанию, если пришло undefined (имя — функции); hidden_kept(code, slot) — (v →) в скрытое имя
+--     deleted_put(forms, code, target) — delete (super.x — ReferenceError, §13.5.1.2)
 --     refused_put(forms, code, target) — цель — вызов; BadSyntax, если это не он или код строгий
 -- Внутри: name_assigned(forms, code, tree, op) — у имени; inert(forms, value) -> yes, если
 --     значение ничего не делает (литерал, функция)
@@ -21,6 +24,55 @@ PLAIN = -1
 
 Referencing = Box {
     weaving = strand.Strands {}
+
+    skill target_of(element) {
+        ((element.kind == "default") ○○ (element.kind == "rest")) {
+            out group.get(element.items, 0)
+        }
+        out element
+    }
+
+    skill slotted(target) {
+        out ((target.kind == "member") ○○ (target.kind == "index"))
+    }
+
+    skill slot_filled(forms, code, target) {
+        @maker = forms.class_maker
+        code.emitted(opcode.Op.SET, 0, maker.reading(group.get(target.items, 0)))
+        out code.emitted(opcode.Op.POP, 0, 0)
+    }
+
+    skill hidden_kept(code, slot) {
+        code.emitted(opcode.Op.DECLARE, slot, 0)
+        code.emitted(opcode.Op.STORE, slot, 0)
+        out code.emitted(opcode.Op.POP, 0, 0)
+    }
+
+    skill defaulted(forms, code, element) {
+        ((element.kind == "default") == no) {
+            out none
+        }
+        @target = group.get(element.items, 0)
+        @fallback = group.get(element.items, 1)
+
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        code.emitted(opcode.Op.UNDEFINED, 0, 0)
+        code.emitted(opcode.Op.STRICT_EQUAL, 0, 0)
+
+        @skip = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        pick {
+            (target.kind == "name") {
+                forms.named_compiled(code, fallback, weaving.woven(target.text))
+            }
+            {
+                forms.compiled(code, fallback)
+            }
+        }
+        code.patched(skip, code.here())
+
+        out none
+    }
 
     skill refused_put(forms, code, target) {
         @tagged = no
@@ -82,18 +134,21 @@ Referencing = Box {
             out refused_put(forms, code, target)
         }
 
-        forms.reference_put(code, target, yes)
+        @maker = forms.class_maker
+        @above = maker.reading(group.get(target.items, 0))
+        forms.reference_put(code, target)
         ((op == PLAIN) == no) {
             forms.simple(code, opcode.Op.TO_KEY)
             forms.simple(code, opcode.Op.DUPLICATE_PAIR)
-            forms.simple(code, opcode.Op.GET)
+            code.emitted(opcode.Op.GET, 0, above)
         }
+
         forms.compiled(code, group.get(tree.items, 1))
         ((op == PLAIN) == no) {
             forms.simple(code, op)
         }
 
-        out forms.simple(code, opcode.Op.SET)
+        out code.emitted(opcode.Op.SET, 0, above)
     }
 
     skill updated_put(forms, code, tree) {
@@ -106,8 +161,10 @@ Referencing = Box {
                 code.emitted(opcode.Op.UPDATE_NAME, forms.name_in(code, target.text), mode)
             }
             ((target.kind == "member") ○○ (target.kind == "index")) {
-                forms.reference_put(code, target, yes)
-                code.emitted(opcode.Op.UPDATE_MEMBER, 0, mode)
+                forms.reference_put(code, target)
+                @maker = forms.class_maker
+                @above = maker.reading(group.get(target.items, 0))
+                code.emitted(opcode.Op.UPDATE_MEMBER, above, mode)
             }
             {
                 refused_put(forms, code, target)
@@ -120,8 +177,13 @@ Referencing = Box {
     skill deleted_put(forms, code, target) {
         pick {
             ((target.kind == "member") ○○ (target.kind == "index")) {
-                forms.reference_put(code, target, yes)
+                forms.reference_put(code, target)
+                @base = group.get(target.items, 0)
+                (base.kind == "super") {
+                    out forms.simple(code, opcode.Op.REFUSE)
+                }
                 forms.simple(code, opcode.Op.TO_KEY)
+
                 forms.simple(code, opcode.Op.DELETE)
             }
             (target.kind == "name") {

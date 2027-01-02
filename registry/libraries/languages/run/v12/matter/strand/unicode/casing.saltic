@@ -1,0 +1,139 @@
+-- casing — регистр букв по Юникоду (Unicode, глава 3.13; ECMA-262 §22.1.3.28 и §22.2.2.7.3): таблицы
+-- generated/table, как CaseRanges и caseOrbit у Go.
+--
+-- Casing { database }
+--     capital_of(code), small_of(code) -> заглавная и строчная в одну букву; нет — сам код
+--     folded(code) -> ключ без учёта регистра: у всей родни один (simple case folding)
+--     kindred(code) -> вся родня буквы без учёта регистра, с ней самой
+--     recased(points, upper) -> буквы строки в другом регистре: ß → SS, İ → i̇, сигма в конце слова → ς
+--     lone_upper(code) -> заглавная; сам код, если заглавных несколько (ß)
+-- Внутри: moved(runs, code) -> код со сдвигом своего отрезка;
+--     sigma_final(points, i) -> yes, если сигма — последняя буква слова (Final_Sigma);
+--     letter_beside(points, i, step) -> yes, если в сторону step стоит буква (Cased) за Case_Ignorable
+-- SIGMA, FINAL_SIGMA — Σ и ς; PLAIN — до него только ASCII
+
+use core.group
+use matter.strand.unicode.generated.table
+use adapter.ucd
+
+SIGMA = 931
+FINAL_SIGMA = 962
+PLAIN = 128
+
+Casing = Box {
+    database = ucd.Database {}
+
+    skill moved(runs, code) {
+        @place = database.found(runs, code)
+        (place < 0) {
+            out code
+        }
+        @run = group.get(runs, place)
+        @steps = code - group.get(run, 0)
+
+        ((steps % group.get(run, 3)) == 0) {
+            out code + group.get(run, 2)
+        }
+        out code
+    }
+
+    skill capital_of(code) {
+        (code < PLAIN) {
+            ((code >= 97) ○ (code <= 122)) {
+                out code - 32
+            }
+            out code
+        }
+        out moved(table.UPPER, code)
+    }
+
+    skill small_of(code) {
+        (code < PLAIN) {
+            ((code >= 65) ○ (code <= 90)) {
+                out code + 32
+            }
+            out code
+        }
+        out moved(table.LOWER, code)
+    }
+
+    skill folded(code) {
+        (code < PLAIN) {
+            out small_of(code)
+        }
+        out moved(table.FOLD, code)
+    }
+
+    skill kindred(code) {
+        @key = folded(code)
+        @place = database.keyed(table.ORBITS, key)
+        (place >= 0) {
+            out group.get(group.get(table.ORBITS, place), 1)
+        }
+        out [key, capital_of(key)]
+    }
+
+    skill lone_upper(code) {
+        @place = database.keyed(table.SPECIAL, code)
+        (place < 0) {
+            out capital_of(code)
+        }
+        @capitals = group.get(group.get(table.SPECIAL, place), 2)
+        (group.count(capitals) > 1) {
+            out code
+        }
+
+        out group.get(capitals, 0)
+    }
+
+    skill recased(points, upper) {
+        @column = 1
+        (upper == yes) {
+            column = 2
+        }
+
+        @made = []
+        drum (points) {
+            @code = group.get(points, beat)
+            @place = -1
+            (code >= PLAIN) {
+                place = database.keyed(table.SPECIAL, code)
+            }
+            pick {
+                (place >= 0) {
+                    made = group.concat(made, group.get(group.get(table.SPECIAL, place), column))
+                }
+                (upper == yes) {
+                    made = group.add(made, capital_of(code))
+                }
+                ((code == SIGMA) ○ (sigma_final(points, beat) == yes)) {
+                    made = group.add(made, FINAL_SIGMA)
+                }
+                {
+                    made = group.add(made, small_of(code))
+                }
+            }
+        }
+        out made
+    }
+
+    skill sigma_final(points, i) {
+        @before = letter_beside(points, i, -1)
+        @after = letter_beside(points, i, 1)
+        out ((before == yes) ○ (after == no))
+    }
+
+    skill letter_beside(points, i, step) {
+        @at = i + step
+        always {
+            ((at < 0) ○○ (at >= group.count(points))) {
+                out no
+            }
+            @code = group.get(points, at)
+            (database.found(table.IGNORABLE, code) < 0) {
+                out (database.found(table.CASED, code) >= 0)
+            }
+            at = at + step
+        }
+    }
+}
