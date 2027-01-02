@@ -1,15 +1,12 @@
--- files — файловые системы прошивки UEFI: поиск handle по протоколу, тома,
+-- files — файловые системы прошивки UEFI: тома,
 -- папки, создание и запись файлов, установка BOOTX64.EFI.
 -- Имена — ASCII, в прошивку идут UTF-16 через wide_name; файл — адрес протокола
--- File, закрывать через close_file. Константы FILE_*, SCRATCH_*, BLOCK_IO_GUID,
--- BY_PROTOCOL, DIRECTORY — часть договора, их берут programs, pointer, usb.
+-- File, закрывать через close_file. Константы FILE_*, SCRATCH_*, DIRECTORY —
+-- часть договора, их берут programs. Поиск handle и адреса протоколов —
+-- firmware.handles, чтение UTF-16 — firmware.wide.
 --
--- write_guid(base, bytes) / wide_name(base, name) -> адрес в scratch
--- read_wide(base, at, offset, limit) -> текст из UTF-16 (не-ASCII — ".")
+-- wide_name(base, name) -> адрес в scratch
 -- megabytes(base, at, offset) -> МБ из 64-битного поля
--- handles_with(base, kind, guid) -> [handle]; при неудаче []
--- connect_all(base) -> число handle, к которым подключены драйверы
--- protocol_of(base, handle, guid) -> адрес протокола; NoProtocol
 -- disk_line(base, index, handle) -> строка о блочном устройстве
 -- file_systems(base) -> [handle] / open_root(base, handle) -> адрес; VolumeNotOpened
 -- close_file(base, file) -> Answer
@@ -27,17 +24,11 @@
 use core.str
 use core.group
 use registry.adapters.uefi_x86_64.firmware
-use registry.adapters.uefi_x86_64.firmware.uefi
-use registry.adapters.uefi_x86_64.net
+use registry.adapters.uefi_x86_64.firmware.handles
+use registry.adapters.uefi_x86_64.firmware.wide
 
 LOAD_HOME = "SALTIC"
 
-BOOT_CONNECT_CONTROLLER = 264
-BOOT_HANDLE_PROTOCOL = 152
-BOOT_LOCATE_HANDLE_BUFFER = 312
-ALL_HANDLES = 0
-BY_PROTOCOL = 2
-BLOCK_IO_GUID = [33, 91, 78, 150, 89, 100, 210, 17, 142, 57, 0, 160, 201, 105, 114, 59]
 BLOCK_MEDIA = 8
 MEDIA_REMOVABLE = 4
 MEDIA_PRESENT = 5
@@ -63,8 +54,6 @@ INFO_NAME = 80
 SYSTEM_VOLUME_SIZE = 16
 SYSTEM_FREE = 24
 SYSTEM_LABEL = 36
-SCRATCH_GUID = 0
-SCRATCH_COUNT = 16
 SCRATCH_POINTER = 24
 SCRATCH_SIZE = 56
 SCRATCH_NAME = 64
@@ -73,17 +62,9 @@ BUFFER_BYTES = 4096
 ENTRY_LIMIT = 64
 
 Files = Box {
-    uefi_ops = Uefi {},
-    net_ops = Net {},
+    handles_ops = Handles {},
+    wide_ops = Wide {},
     firmware_ops = Firmware {}
-
-    skill write_guid(base, bytes) {
-        @at = firmware_ops.fw_scratch(base, SCRATCH_GUID)
-        drum (16) {
-            firmware_ops.write8(at, base, beat, group.get(bytes, beat))
-        }
-        out at
-    }
 
     skill wide_name(base, name) {
         @at = firmware_ops.fw_scratch(base, SCRATCH_NAME)
@@ -94,70 +75,12 @@ Files = Box {
         out at
     }
 
-    skill read_wide(base, at, offset, limit) {
-        @name = ""
-        drum (limit) {
-            @code = firmware_ops.read16(at, base, offset + beat * 2)
-            (code == 0) {
-                out name
-            }
-            name = str.concat(name, net_ops.printable(code))
-        }
-        out name
-    }
-
     skill megabytes(base, at, offset) {
         out firmware_ops.read16(at, base, offset + 4) * 4096 + firmware_ops.read16(at, base, offset + 2) / 16
     }
 
-    skill handles_with(base, kind, guid) {
-        @services = uefi_ops.boot_services(base)
-        @count_at = firmware_ops.fw_scratch(base, SCRATCH_COUNT)
-        @buffer_at = firmware_ops.fw_scratch(base, SCRATCH_POINTER)
-
-        @key = firmware_ops.number(0)
-        (kind == BY_PROTOCOL) {
-            key = write_guid(base, guid)
-        }
-
-        @located = firmware_ops.fw_call(base, firmware_ops.pointer(services, base, BOOT_LOCATE_HANDLE_BUFFER), [firmware_ops.number(kind), key, firmware_ops.number(0), count_at, buffer_at])
-        (located.failed == yes) {
-            out []
-        }
-
-        @handles = firmware_ops.pointer(buffer_at, base, 0)
-        @found = []
-        drum (firmware_ops.read16(count_at, base, 0)) {
-            found = group.add(found, firmware_ops.pointer(handles, base, beat * 8))
-        }
-
-        out found
-    }
-
-    skill connect_all(base) {
-        @services = uefi_ops.boot_services(base)
-        @everything = handles_with(base, ALL_HANDLES, [])
-        drum (everything) {
-            @entry = group.get(everything, beat)
-            firmware_ops.fw_call(base, firmware_ops.pointer(services, base, BOOT_CONNECT_CONTROLLER), [entry, firmware_ops.number(0), firmware_ops.number(0), firmware_ops.number(1)])
-        }
-        out group.count(everything)
-    }
-
-    skill protocol_of(base, handle, guid) {
-        @services = uefi_ops.boot_services(base)
-        @protocol_at = firmware_ops.fw_scratch(base, SCRATCH_POINTER)
-
-        @got = firmware_ops.fw_call(base, firmware_ops.pointer(services, base, BOOT_HANDLE_PROTOCOL), [handle, write_guid(base, guid), protocol_at])
-        (got.failed == yes) {
-            out error.NoProtocol
-        }
-
-        out firmware_ops.pointer(protocol_at, base, 0)
-    }
-
     skill disk_line(base, index, handle) {
-        @device = protocol_of(base, handle, BLOCK_IO_GUID) rescue |err| {
+        @device = handles_ops.protocol_of(base, handle, handles.BLOCK_IO_GUID) rescue |err| {
             out "диск {index}: нет BlockIO ({err})"
         }
 
@@ -188,11 +111,11 @@ Files = Box {
     }
 
     skill file_systems(base) {
-        out handles_with(base, BY_PROTOCOL, FILE_SYSTEM_GUID)
+        out handles_ops.handles_with(base, handles.BY_PROTOCOL, FILE_SYSTEM_GUID)
     }
 
     skill open_root(base, handle) {
-        @volume = protocol_of(base, handle, FILE_SYSTEM_GUID)
+        @volume = handles_ops.protocol_of(base, handle, FILE_SYSTEM_GUID)
 
         @root_at = firmware_ops.fw_scratch(base, SCRATCH_POINTER)
 
@@ -214,7 +137,7 @@ Files = Box {
 
         @buffer = firmware_ops.fw_scratch(base, SCRATCH_BUFFER)
 
-        @asked = firmware_ops.fw_call(base, firmware_ops.pointer(root, base, FILE_GET_INFO), [root, write_guid(base, FILE_SYSTEM_INFO_GUID), size_at, buffer])
+        @asked = firmware_ops.fw_call(base, firmware_ops.pointer(root, base, FILE_GET_INFO), [root, handles_ops.write_guid(base, FILE_SYSTEM_INFO_GUID), size_at, buffer])
         (asked.failed == yes) {
             out error.NoVolumeInfo
         }
@@ -259,7 +182,7 @@ Files = Box {
                 out names
             }
 
-            @name = read_wide(base, buffer, INFO_NAME, 128)
+            @name = wide_ops.read_wide(base, buffer, INFO_NAME, 128)
             (firmware_ops.read16(buffer, base, INFO_ATTRIBUTE) / DIRECTORY % 2 == 1) {
                 name = str.concat(name, "/")
             }
@@ -311,9 +234,9 @@ Files = Box {
     }
 
     skill report(base) {
-        @connected = connect_all(base)
+        @connected = handles_ops.connect_all(base)
 
-        @disks = handles_with(base, BY_PROTOCOL, BLOCK_IO_GUID)
+        @disks = handles_ops.handles_with(base, handles.BY_PROTOCOL, handles.BLOCK_IO_GUID)
         @disk_total = group.count(disks)
         @lines = ["подключил драйверы к {connected} устройствам", "блочных устройств: {disk_total}"]
 
@@ -321,12 +244,12 @@ Files = Box {
             lines = group.add(lines, disk_line(base, beat, group.get(disks, beat)))
         }
 
-        @handles = file_systems(base)
-        @total = group.count(handles)
+        @volumes = file_systems(base)
+        @total = group.count(volumes)
         lines = group.add(lines, "файловых систем: {total}")
 
-        drum (handles) {
-            lines = group.concat(lines, volume_report(base, beat, group.get(handles, beat)))
+        drum (volumes) {
+            lines = group.concat(lines, volume_report(base, beat, group.get(volumes, beat)))
         }
 
         out str.join(lines, "\n")
@@ -347,16 +270,16 @@ Files = Box {
 
         @buffer = firmware_ops.fw_scratch(base, SCRATCH_BUFFER)
 
-        @asked = firmware_ops.fw_call(base, firmware_ops.pointer(root, base, FILE_GET_INFO), [root, write_guid(base, FILE_SYSTEM_INFO_GUID), size_at, buffer])
+        @asked = firmware_ops.fw_call(base, firmware_ops.pointer(root, base, FILE_GET_INFO), [root, handles_ops.write_guid(base, FILE_SYSTEM_INFO_GUID), size_at, buffer])
         (asked.failed == yes) {
             out ""
         }
 
-        out read_wide(base, buffer, SYSTEM_LABEL, 32)
+        out wide_ops.read_wide(base, buffer, SYSTEM_LABEL, 32)
     }
 
     skill fixed_volume(base, owner) {
-        @device = protocol_of(base, owner, BLOCK_IO_GUID) rescue |err| {
+        @device = handles_ops.protocol_of(base, owner, handles.BLOCK_IO_GUID) rescue |err| {
             out no
         }
         @media = firmware_ops.pointer(device, base, BLOCK_MEDIA)
