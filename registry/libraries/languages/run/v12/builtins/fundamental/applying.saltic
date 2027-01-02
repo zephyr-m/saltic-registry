@@ -1,0 +1,156 @@
+-- applying — родные функции V12, которые читают чужой объект и зовут JS (ES5.1 §15.3.4.3, §15.3.4.5,
+-- §15.11.4.4): Function.prototype.apply и bind, Error.prototype.toString. Идут по журналу
+-- (builtins.control.asking.journal).
+--
+-- Applying { kinds, weaving, js, calls, like }
+--     apply_run(room, log) -> итог верхнего вызова журнала; TypeError — this не функция, аргументы
+--         apply не объект, this у toString не объект
+-- Внутри: applied_list — apply: один аргумент из списка — один виток с контрольной точкой (play.parts);
+--     tied_made — bind: связанная функция — цель, this и первые аргументы в слотах, прототип — цели,
+--     length — tied_length(room, log, target, extra), name — «bound имя»; error_told — «имя:
+--     сообщение»; field_told(room, log, o, name, fallback) -> Strand
+-- APPLIED — имена функций отсюда
+
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+use matter.callability
+use builtins.array.arraylike
+
+APPLIED = ["Function.prototype.apply", "Function.prototype.bind", "Error.prototype.toString"]
+
+Applying = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    calls = Callability {},
+    like = ArrayLike {}
+
+    skill apply_run(room, log) {
+        @pages = log.pages
+        @play = pages.current()
+        (play.name == "Error.prototype.toString") {
+            out error_told(room, log, play.raw)
+        }
+        (calls.is_callable(room, play.raw) == no) {
+            log.problem = "{play.name}: this — не функция"
+            out error.TypeError
+        }
+
+        (play.name == "Function.prototype.bind") {
+            out tied_made(room, log, play)
+        }
+        out applied_list(room, log, play)
+    }
+
+    skill applied_list(room, log, play) {
+        @pages = log.pages
+        @listed = kinds.argument_at(play.args, 1)
+        @empty = ((listed.kind == datum.Kind.UNDEFINED) ○○ (listed.kind == datum.Kind.NULL))
+        (((listed.kind == datum.Kind.OBJECT) ○○ (empty == yes)) == no) {
+            log.problem = "apply: аргументы — не объект"
+            out error.TypeError
+        }
+
+        (play.at < 0) {
+            (empty == no) {
+                play.total = like.span_read(room, log, listed)
+            }
+            pages.kept(0)
+        }
+
+        drum (play.total - play.at) {
+            play.parts = group.add(play.parts, log.gotten(room, listed, like.slot_key(play.at)))
+            pages.kept(play.at + 1)
+        }
+        @given = []
+        drum (play.parts) {
+            given = group.add(given, kinds.copied(group.get(play.parts, beat)))
+        }
+        out log.consulted(play.raw, kinds.argument_at(play.args, 0), given)
+    }
+
+    skill tied_length(room, log, target, extra) {
+        @key = weaving.woven("length")
+        @zero = js.small(0)
+        (room.has_own(target.handle, key) == no) {
+            out zero
+        }
+        @length = log.gotten(room, target, key)
+
+        (((length.kind == datum.Kind.NUMBER) ○ (js.is_nan(length.figure) == no)) == no) {
+            out zero
+        }
+
+        @endless = js.is_nan(js.subtracted(length.figure, length.figure))
+        (((endless == yes) ○ (js.lesser(zero, length.figure) == yes)) == yes) {
+            out length.figure
+        }
+        @left = js.integral(length.figure) - extra
+        (left < 0) {
+            out zero
+        }
+
+        out js.small(left)
+    }
+
+    skill tied_made(room, log, play) {
+        @target = play.raw
+        @kept = [kinds.copied(target), kinds.argument_at(play.args, 0)]
+        @extra = 0
+        drum (play.args) {
+            (beat > 0) {
+                kept = group.add(kept, kinds.copied(group.get(play.args, beat)))
+                extra = beat
+            }
+        }
+
+        @length = tied_length(room, log, target, extra)
+        @shown = log.gotten(room, target, weaving.woven("name"))
+        @label = weaving.woven("bound ")
+        (shown.kind == datum.Kind.STRING) {
+            label = weaving.concatenated(label, shown.words)
+        }
+
+        @made = room.created(room.prototype_of(target.handle))
+        room.made_native(made, "Function.bound")
+        room.slots_put(made, kept)
+        @length_key = weaving.woven("length")
+
+        room.put_hidden(made, length_key, kinds.figure_of(length))
+        room.marked(made, length_key, no, no, yes)
+
+        @name_key = weaving.woven("name")
+        room.put_hidden(made, name_key, kinds.words_of(label))
+        room.marked(made, name_key, no, no, yes)
+        out kinds.handle_of(made)
+    }
+
+    skill field_told(room, log, o, name, fallback) {
+        @value = log.gotten(room, o, weaving.woven(name))
+        (value.kind == datum.Kind.UNDEFINED) {
+            out weaving.woven(fallback)
+        }
+        out log.lettered(value)
+    }
+
+    skill error_told(room, log, o) {
+        ((o.kind == datum.Kind.OBJECT) == no) {
+            log.problem = "Error.prototype.toString: this — не объект"
+            out error.TypeError
+        }
+
+        @name = field_told(room, log, o, "name", "Error")
+        @message = field_told(room, log, o, "message", "")
+        (weaving.extent(name) == 0) {
+            out kinds.words_of(message)
+        }
+        (weaving.extent(message) == 0) {
+            out kinds.words_of(name)
+        }
+
+        @colon = weaving.concatenated(name, weaving.woven(": "))
+        out kinds.words_of(weaving.concatenated(colon, message))
+    }
+}

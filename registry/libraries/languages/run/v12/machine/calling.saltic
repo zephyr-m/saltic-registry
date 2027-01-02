@@ -25,13 +25,16 @@
 --         у генератора и async-функции — свой прототип (flavored), у генератора prototype —
 --         объект от прототипа генераторов, без constructor (§14.4.13)
 --     entered(room, plan, callee, receiver, args, global, base, target) -> Entry: параметры,
---         arguments (прототип base; [Symbol.iterator] — values_maker, §9.4.4.7), ...остаток —
+--         arguments (прототип base, [[Class]] ARGUMENTS; [Symbol.iterator] — values_maker, §9.4.4.7), ...остаток —
 --         массив, имя функции-выражения, this (undefined и null → глобальный, у строгой — как
 --         есть; у производного конструктора — HOLE до super(), §9.2.2); не функция — TypeError
 --     instance_made(room, callee, target, base) -> объект для new (прототип — prototype target,
 --         new.target, иначе base); не конструктор — TypeError
 -- Внутри: flavor_put(room, made, flavor) — прототип и prototype по виду; части entered: listing_made(room, args, base) -> объект arguments; params_put(room,
---     scope, shape, args) — параметры и ...остаток; this_given(shape, receiver, global) -> this
+--     scope, shape, args) — параметры и ...остаток; callee_put(room, listing, strict, callee) — arguments.callee (у
+--     строгой — thrower, %ThrowTypeError%); linked_names(params, given) -> имена параметров,
+--     связанных с arguments (§10.4.4.7: у повторённого имени — последний); named_scope(room, scope,
+--     label, made) -> окружение с именем функции-выражения (его не изменить, §15.2.5); this_given(shape, receiver, global) -> this
 
 use core.str
 use core.group
@@ -40,6 +43,7 @@ use matter.strand
 use matter.numeric
 use machine.scoping
 
+ARGUMENTS = "Arguments"
 LEXICAL_THIS = "%this"
 LEXICAL_FUNCTION = "%function"
 LEXICAL_TARGET = "%new_target"
@@ -85,7 +89,8 @@ Calling = Box {
     iterator_symbol = datum.Value {},
     async_symbol = datum.Value {},
     flavored = [],
-    callee_name = ""
+    callee_name = "",
+    thrower = -1
 
     skill wired(natives) {
         @symbols = natives.symbols
@@ -94,6 +99,8 @@ Calling = Box {
         @generations = natives.generations
 
         flavored = generations.shapes
+        @functions = natives.functions
+        thrower = functions.thrower
 
         iterator_key = kinds.symbol_key(symbols.iterator)
 
@@ -112,9 +119,9 @@ Calling = Box {
 
     skill closure_made(room, plan, index, scope, base, maker_shape, outer) {
         @made = room.created(maker_shape)
-        room.made_callable(made, index, scope)
-
         @shape = group.get(plan.bodies, index)
+        room.made_callable(made, index, named_scope(room, scope, shape.label, made))
+
         (shape.arrow == yes) {
             room.engine_put(made, weaving.woven(LEXICAL_THIS), kinds.copied(outer.this_value))
             room.engine_put(made, weaving.woven(LEXICAL_FUNCTION), kinds.copied(outer.function_value))
@@ -128,9 +135,14 @@ Calling = Box {
         (shape.constructible == yes) {
             @prototype = room.created(base)
             room.put_hidden(prototype, weaving.woven("constructor"), kinds.handle_of(made))
-            room.put_hidden(made, weaving.woven("prototype"), kinds.handle_of(prototype))
+            @prototype_key = weaving.woven("prototype")
+            room.put(made, prototype_key, kinds.handle_of(prototype))
+
+            room.marked(made, prototype_key, no, (shape.classy == no), no)
         }
-        room.put_hidden(made, weaving.woven("length"), kinds.figure_of(js.small(shape.arity)))
+        @length_key = weaving.woven("length")
+        room.put(made, length_key, kinds.figure_of(js.small(shape.arity)))
+        room.marked(made, length_key, no, no, yes)
 
         @name_key = weaving.woven("name")
         @own_name = weaving.woven(shape.shown_name)
@@ -139,6 +151,18 @@ Calling = Box {
 
         flavor_put(room, made, shape.flavor)
         out kinds.handle_of(made)
+    }
+
+    skill named_scope(room, scope, label, made) {
+        (str.bytes(label) == 0) {
+            out scope
+        }
+        @own = room.created(scope)
+        @label_key = weaving.woven(label)
+        room.put(own, label_key, kinds.handle_of(made))
+
+        room.marked(own, label_key, yes, no, no)
+        out own
     }
 
     skill flavor_put(room, made, flavor) {
@@ -176,16 +200,16 @@ Calling = Box {
             out error.TypeError
         }
         @scope = room.created(room.closure_of(callee.handle))
-        @listing = listing_made(room, args, base)
-
         (shape.arrow == no) {
+            @listing = listing_made(room, args, base)
+            callee_put(room, listing, shape.strict, callee)
             room.put(scope, weaving.woven("arguments"), kinds.handle_of(listing))
+            ((shape.strict == no) ○ (shape.simple == yes)) {
+                room.linked(listing, scope, linked_names(shape.params, group.count(args)))
+            }
         }
 
         params_put(room, scope, shape, args)
-        (((str.bytes(shape.label) > 0) ○ (room.has_own(scope, weaving.woven(shape.label)) == no)) == yes) {
-            room.put(scope, weaving.woven(shape.label), callee)
-        }
 
         (shape.arrow == yes) {
             out Entry {
@@ -207,6 +231,7 @@ Calling = Box {
 
     skill listing_made(room, args, base) {
         @listing = room.created(base)
+        room.class_set(listing, ARGUMENTS)
         drum (args) {
             room.put(listing, weaving.phrased(js.small(beat)), group.get(args, beat))
         }
@@ -216,6 +241,43 @@ Calling = Box {
             room.put_hidden(listing, iterator_key, kinds.handle_of(values_maker))
         }
         out listing
+    }
+
+    skill callee_put(room, listing, strict, callee) {
+        @callee_key = weaving.woven("callee")
+        (strict == no) {
+            room.put_hidden(listing, callee_key, callee)
+            out none
+        }
+        room.accessor_put(listing, callee_key, "get", thrower)
+        room.accessor_put(listing, callee_key, "set", thrower)
+
+        room.marked(listing, callee_key, no, yes, no)
+        out none
+    }
+
+    skill linked_names(params, given) {
+        @texts = []
+        @names = []
+        drum (params) {
+            texts = group.add(texts, weaving.keyed(group.get(params, beat)))
+        }
+        drum (params) {
+            (beat >= given) {
+                leave
+            }
+            @name = group.get(params, beat)
+            @later = group.slice(texts, beat + 1, group.count(texts))
+            (group.contains(later, group.get(texts, beat)) == yes) {
+                name = weaving.woven("")
+            }
+
+            names = group.add(names, Strand {
+                units = name.units
+            })
+        }
+
+        out names
     }
 
     skill params_put(room, scope, shape, args) {

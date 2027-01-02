@@ -6,14 +6,14 @@
 -- снаружи их прячем и возвращаем.
 --
 -- Строгий режим: директива "use strict" в начале программы или тела (directed),
--- вложенные наследуют (strict_now); у строгого тела проверка параметров. Тело класса ES2015 —
+-- вложенные наследуют (strict_now); параметры и их ранние ошибки — ребёнок parameters (signs). Тело класса ES2015 —
 -- строгое всегда (§10.2.1); конструктор класса — тело с пометкой classy, с extends — derived.
 -- Контекст super и new.target (classes: super_calls, super_props, targets) — на каждое тело,
 -- у стрелки — снаружи (contexts_set / contexts_back).
 -- У генератора и async-функции начало и конец тела — stating.enveloping; yield и await там — не имена
 -- (forms.reserved).
--- Programming { rules, weaving, bodies, strict_now, base, scopes, shells } — stating.Stating,
---     strand.Strands, тела функций программы
+-- Programming { rules, weaving, bodies, strict_now, base, loose, scopes, shells, signs } —
+--     stating.Stating, strand.Strands, тела функций программы; loose — 1, если объявляет eval
 --     programmed(tree) -> bytecode.Code — вся программа (с bodies)
 -- Внутри: prepared(code, items) — всплытие var, окружение let / const тела (blocks: до
 --     объявлений function — их замыкания видят let; var и let одного имени — BadSyntax),
@@ -21,8 +21,7 @@
 --     functions_in(code, items) — тела всех функций внутри; body_of(tree) ->
 --     номер тела (имена var — blocks.hoisted); defaults_put(code, fallbacks) — пролог значений
 --     параметров по умолчанию (аргумент undefined — вычислить) и параметров-образцов (ES2015
---     §14.1.19: аргумент — в скрытом «%paramN», имена образца — var тела); directed(items) -> yes,
---     если "use strict"; params_checked(body, tree) — BadSyntax; reason() -> причина;
+--     §14.1.19: аргумент — в скрытом «%paramN», имена образца — var тела); reason() -> причина;
 --     eval_compiled(tree, offset, strict) -> тело eval (номера тел — с offset, base)
 
 use core.group
@@ -32,6 +31,7 @@ use compiling.bytecode
 use compiling.stating
 use compiling.stating.enveloping
 use compiling.blocks
+use compiling.programming.parameters
 use matter.strand
 
 Programming = Box {
@@ -40,13 +40,18 @@ Programming = Box {
     bodies = [],
     strict_now = no,
     base = 0,
+    loose = 0,
     scopes = Blocks {},
-    shells = Enveloping {}
+    shells = Enveloping {},
+    signs = Parameters {}
 
     skill programmed(tree) {
         @code = bytecode.Code {}
         strict_now = no
         rules.loops = []
+        @results = rules.results
+
+        results.valued = yes
 
         bodies = []
         prepared(code, tree.items)
@@ -57,12 +62,15 @@ Programming = Box {
         out code
     }
 
-
     skill eval_compiled(tree, offset, strict) {
         @code = bytecode.Code {}
         rules.loops = []
         bodies = []
+        @results = rules.results
 
+        results.valued = yes
+
+        loose = 1
         base = offset
         strict_now = strict
 
@@ -73,10 +81,12 @@ Programming = Box {
 
         bodies = []
         base = 0
+        loose = 0
         out code
     }
+
     skill prepared(code, items) {
-        code.strict = (strict_now ○○ directed(items))
+        code.strict = (strict_now ○○ signs.directed(items))
         strict_now = code.strict
 
         @forms = rules.forms
@@ -85,14 +95,16 @@ Programming = Box {
 
         @names = scopes.declared_here(items)
         drum (names) {
-            code.emitted(opcode.Op.DECLARE, forms.name_in(code, group.get(names, beat)), 0)
+            @name = group.get(names, beat)
+            forms.strict_name(name)
+            code.emitted(opcode.Op.DECLARE, forms.name_in(code, name), loose)
         }
 
         @lexical = scopes.lexical_names(items) rescue |err| {
-            out rules.syntax_said(scopes.problem)
+            out forms.syntax_fault(scopes.problem)
         }
         @apart = scopes.clashed(lexical, names) rescue |err| {
-            out rules.syntax_said(scopes.problem)
+            out forms.syntax_fault(scopes.problem)
         }
         (code.strict == no) {
             @annex = scopes.annexed(items, [], no, [])
@@ -110,19 +122,19 @@ Programming = Box {
                 (free == yes) {
                     @annex_text = weaving.woven(annex_name)
                     @annex_slot = code.named(annex_text)
-                    code.emitted(opcode.Op.DECLARE, annex_slot, 0)
+                    code.emitted(opcode.Op.DECLARE, annex_slot, loose)
                 }
             }
         }
 
         @scoped = scopes.block_opened(code, items, no) rescue |err| {
-            out rules.syntax_said(scopes.problem)
+            out forms.syntax_fault(scopes.problem)
         }
         @binds = forms.binds
         drum (items) {
             @item = group.get(items, beat)
             (item.kind == "function") {
-                binds.function_declared(forms, code, item)
+                binds.function_declared(forms, code, item, loose)
             }
         }
 
@@ -173,42 +185,15 @@ Programming = Box {
 
         body.derived = (group.count(tree.items) > 2)
         body.shown_name = tree.text
-        @params = group.get(tree.items, 0)
-
-        @arity = 0
-        @counting = yes
-        @fallbacks = []
-        drum (params.items) {
-            @param = group.get(params.items, beat)
-            (param.kind == "destructure") {
-                param.text = "%param{beat}"
-            }
-            body.params = group.add(body.params, weaving.woven(param.text))
-            (param.kind == "rest") {
-                body.rest = yes
-                counting = no
-            }
-
-            @patterned = (param.kind == "destructure")
-            @defaulted = (group.count(param.items) > 0)
-            (patterned == yes) {
-                defaulted = (group.count(param.items) > 1)
-            }
-            (defaulted == yes) {
-                counting = no
-            }
-
-            (((defaulted == yes) ○○ (patterned == yes)) == yes) {
-                fallbacks = group.add(fallbacks, param)
-            }
-            (counting == yes) {
-                arity = arity + 1
-            }
-        }
-
-        body.arity = arity
+        @fallbacks = signs.pattern_params(body, group.get(tree.items, 0))
         @saved_loops = rules.loops
+
         @saved_strict = strict_now
+
+        @results = rules.results
+        @outside = [loose, results.valued]
+        loose = 0
+        results.valued = no
 
         rules.loops = []
 
@@ -226,12 +211,15 @@ Programming = Box {
         rules.exits_put(body)
 
         rules.loops = saved_loops
-        params_checked(body, tree)
+        loose = group.get(outside, 0)
+        results.valued = group.get(outside, 1)
+        @forms = rules.forms
+
+        signs.checked(forms, body, tree)
         contexts_back(outer)
 
         strict_now = saved_strict
 
-        @forms = rules.forms
         forms.strict = saved_strict
         bodies = group.add(bodies, body)
         out base + group.count(bodies) - 1
@@ -271,24 +259,6 @@ Programming = Box {
         out none
     }
 
-    skill directed(items) {
-        drum (items) {
-            @item = group.get(items, beat)
-            ((item.kind == "expression") == no) {
-                out no
-            }
-
-            @inner = group.get(item.items, 0)
-            ((inner.kind == "string") == no) {
-                out no
-            }
-            (((inner.text == "'use strict'") ○○ (inner.text == "\"use strict\"")) == yes) {
-                out yes
-            }
-        }
-        out no
-    }
-
     skill defaults_put(code, fallbacks) {
         functions_in(code, fallbacks)
         @forms = rules.forms
@@ -320,78 +290,6 @@ Programming = Box {
                 }
                 code.emitted(opcode.Op.LOAD, slot, 0)
                 binds.bound(forms, code, group.get(param.items, 0), "var")
-            }
-        }
-
-        out none
-    }
-
-    skill params_checked(body, tree) {
-        @forms = rules.forms
-        @params = group.get(tree.items, 0)
-        @simple = yes
-        drum (params.items) {
-            @param = group.get(params.items, beat)
-            ((param.kind == "rest") ○○ (group.count(param.items) > 0)) {
-                simple = no
-            }
-        }
-
-        @block = group.get(tree.items, 1)
-        @declared_strict = directed(block.items)
-        (((simple == no) ○ (declared_strict == yes)) == yes) {
-            out rules.syntax_said("\"use strict\" в функции с непростыми параметрами")
-        }
-
-        @declared = []
-        drum (params.items) {
-            @param = group.get(params.items, beat)
-            pick {
-                (param.kind == "destructure") {
-                    declared = group.concat(declared, param.bound_names())
-                }
-                {
-                    declared = group.add(declared, param.text)
-                }
-            }
-        }
-        drum (declared) {
-            forms.name_in(body, group.get(declared, beat))
-        }
-
-        @lexical = scopes.lexical_names(block.items)
-        scopes.clashed(lexical, declared) rescue |err| {
-            out rules.syntax_said(scopes.problem)
-        }
-
-        @single = ((tree.kind == "arrow") ○○ (tree.kind == "method"))
-        @duplicates_matter = ((body.strict == yes) ○○ ((simple == no) ○○ (single == yes)))
-        (duplicates_matter == no) {
-            out none
-        }
-        @seen = []
-
-        @names = group.add([], tree.text)
-        drum (declared) {
-            @param_name = group.get(declared, beat)
-            @repeated = group.contains(seen, param_name)
-            (((repeated == yes) ○ (body.strict == yes)) == yes) {
-                out rules.syntax_said("строгий режим: параметр {param_name} дважды")
-            }
-            (repeated == yes) {
-                out rules.syntax_said("параметр {param_name} дважды: у стрелки и непростых параметров — нельзя")
-            }
-
-            seen = group.add(seen, param_name)
-            names = group.add(names, param_name)
-        }
-        (body.strict == no) {
-            out none
-        }
-        drum (names) {
-            @name = group.get(names, beat)
-            (((name == "eval") ○○ (name == "arguments")) == yes) {
-                out rules.syntax_said("строгий режим: имя {name} запрещено")
             }
         }
 

@@ -1,12 +1,12 @@
 -- strand — строка JavaScript (ECMA-262 §8.4): последовательность 16-битных
 -- единиц UTF-16, как велит стандарт («😀».length = 2). Сравнение — по кодам
 -- единиц, не по алфавиту. Перевод из текста Saltic (UTF-8) и обратно (одинокий
--- суррогат → U+FFFD). Строка → число — по грамматике StringNumericLiteral
+-- суррогат → U+FFFD; без потери — wobbling). Строка → число — по грамматике StringNumericLiteral
 -- (§9.3.1): пробелы JS по краям, пусто → 0, ±Infinity, 0x…, десятичная;
 -- иначе NaN (старая восьмеричная 017 здесь — 17).
 --
 -- Strand { units } — единицы UTF-16 (группа чисел 0…65535)
--- Strands { js, text_ops } — numeric.Numbers и json text (UTF-8)
+-- Strands { js, text_ops, wobbles } — numeric.Numbers и json text (UTF-8)
 --     woven(text) -> Strand из текста Saltic; unwoven(s) -> текст Saltic
 --     units_of(point) -> 1–2 единицы UTF-16 кодовой точки
 --     keyed(s) -> текст-ключ для словаря (коды единиц через «,», без потерь)
@@ -24,6 +24,7 @@ use core.group
 use craft.protocols.data.json
 use craft.protocols.data.json.text
 use matter.numeric
+use matter.wobbling
 
 BLANKS = [9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279]
 
@@ -33,7 +34,8 @@ Strand = Box {
 
 Strands = Box {
     js = numeric.Numbers {},
-    text_ops = Text {}
+    text_ops = Text {},
+    wobbles = Wobbling {}
 
     skill units_of(point) {
         (point < 65536) {
@@ -52,8 +54,17 @@ Strands = Box {
             }
             @read = text_ops.read_utf8(source, at)
             (read.ok == no) {
-                made = group.add(made, 65533)
-                at = at + 1
+                @lone = wobbles.lone_at(source, at)
+                pick {
+                    (lone >= 0) {
+                        made = group.add(made, lone)
+                        at = at + 3
+                    }
+                    {
+                        made = group.add(made, 65533)
+                        at = at + 1
+                    }
+                }
             }
             (read.ok == yes) {
                 made = group.concat(made, units_of(read.value))
@@ -66,39 +77,8 @@ Strands = Box {
     }
 
     skill unwoven(s) {
-        @points = []
-        @count = group.count(s.units)
-        @at = 0
-        drum (count) {
-            (at >= count) {
-                leave
-            }
-            @unit = group.get(s.units, at)
-            @next = -1
-            (at + 1 < count) {
-                next = group.get(s.units, at + 1)
-            }
-
-            @high = ((unit >= 55296) ○ (unit < 56320))
-            @low = ((next >= 56320) ○ (next < 57344))
-            pick {
-                ((high == yes) ○ (low == yes)) {
-                    points = group.add(points, 65536 + (unit - 55296) * 1024 + next - 56320)
-                    at = at + 2
-                }
-                ((unit >= 55296) ○ (unit < 57344)) {
-                    points = group.add(points, 65533)
-                    at = at + 1
-                }
-                {
-                    points = group.add(points, unit)
-                    at = at + 1
-                }
-            }
-        }
-
         out text_ops.utf8(json.Text {
-            units = points
+            units = wobbles.points_of(s.units, 65533)
         })
     }
 

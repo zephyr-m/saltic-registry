@@ -8,7 +8,8 @@
 --     suspending.Suspending (yield, await, async)
 --     phrase(flow, no_in) -> node.Node; assigned(flow, no_in) — без запятой (слева литерал
 --         массива или объекта — образец присваивания, ES2015 §12.14.5); property_name(flow) ->
---         имя свойства: "bare", "quoted" (text, units) или "computed" [выражение]; chained(flow,
+--         имя свойства: "bare", "quoted" (text, units), "reserved" (слово языка с \u) или
+--         "computed" [выражение]; chained(flow,
 --         calls) — LeftHandSideExpression: new, «.», «[ ]», вызовы (calls = no — для new),
 --         new.target — "newtarget" (§12.3.8), super(…) — "supercall" ["superconstructor",
 --         аргументы…], super.x и super[…] — "member" / "index" над "super" (§12.3.5)
@@ -20,7 +21,7 @@
 --     ...x — поле "spread", ES2018; у spread text «,» — за ним запятая; {a = 1} — "cover", только
 --     для образца; get / set — "method")
 -- ASSIGN — знаки присваивания; UNARY_SIGNS, UNARY_WORDS — префиксные; TARGETS — чему можно
---     присвоить
+--     присвоить (вызов — только в нестрогом коде: ReferenceError на ходу, §13.15.1, Annex B)
 
 use core.str
 use core.group
@@ -33,7 +34,7 @@ use syntax.expressions.suspending
 ASSIGN = ["=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", ">>>=", "&=", "|=", "^="]
 UNARY_SIGNS = ["!", "~", "+", "-"]
 UNARY_WORDS = ["delete", "void", "typeof"]
-TARGETS = ["name", "member", "index"]
+TARGETS = ["name", "member", "index", "call"]
 
 Expressions = Box {
     ranking = Ranking {},
@@ -47,7 +48,7 @@ Expressions = Box {
         }
 
         @items = [first]
-        drum (group.count(flow.tokens)) {
+        drum (flow.limit) {
             (flow.is(token.Kind.PUNCT, ",") == no) {
                 leave
             }
@@ -74,7 +75,7 @@ Expressions = Box {
         @left = chosen(flow, no_in)
         @here = flow.current()
         ((here.kind == token.Kind.PUNCT) ○ (group.contains(ASSIGN, here.text) == yes)) {
-            @pattern_left = (((left.kind == "array") ○○ (left.kind == "object")) ○ (here.text == "="))
+            @pattern_left = (((left.kind == "array") ○○ (left.kind == "object")) ○ ((here.text == "=") ○ (left.enclosed == no)))
             (((group.contains(TARGETS, left.kind) == no) ○ (pattern_left == no)) == yes) {
                 out flow.failed("слева от «{here.text}» — не то, чему можно присвоить")
             }
@@ -101,7 +102,7 @@ Expressions = Box {
 
     skill tiered(flow, rank, no_in) {
         @left = prefixed(flow)
-        drum (group.count(flow.tokens)) {
+        drum (flow.limit) {
             @here = flow.current()
             @level = 0
             ((here.kind == token.Kind.PUNCT) ○○ (here.kind == token.Kind.KEYWORD)) {
@@ -160,7 +161,7 @@ Expressions = Box {
     skill chained(flow, calls) {
         @value = flow.noded("empty", "", [])
         pick {
-            (((flow.is(token.Kind.KEYWORD, "new") == yes) ○ (flow.ahead_text(1) == ".")) == yes) {
+            (((flow.is(token.Kind.KEYWORD, "new") == yes) ○ (flow.after(token.Kind.PUNCT, ".") == yes)) == yes) {
                 value = literals.new_target(flow)
             }
             (flow.is(token.Kind.KEYWORD, "super") == yes) {
@@ -190,7 +191,7 @@ Expressions = Box {
                 value = basic(flow)
             }
         }
-        drum (group.count(flow.tokens)) {
+        drum (flow.limit) {
             @ahead = flow.current()
             @opening = ((ahead.kind == token.Kind.TEMPLATE) ○ (str.starts_with(ahead.text, "`") == yes))
             pick {
@@ -199,10 +200,7 @@ Expressions = Box {
                 }
                 (flow.is(token.Kind.PUNCT, ".") == yes) {
                     flow.next()
-                    @field = flow.next()
-                    (((field.kind == token.Kind.NAME) ○○ (field.kind == token.Kind.KEYWORD)) == no) {
-                        out flow.failed("после точки ожидалось имя")
-                    }
+                    @field = literals.field_name(flow)
                     value = flow.noded("member", field.text, [value])
                 }
 
@@ -226,14 +224,15 @@ Expressions = Box {
     skill passed(flow) {
         flow.required("(")
         @args = []
-        drum (group.count(flow.tokens)) {
+        drum (flow.limit) {
             (flow.is(token.Kind.PUNCT, ")") == yes) {
                 leave
             }
             args = group.add(args, spread_or_assigned(flow))
-            (flow.is(token.Kind.PUNCT, ",") == yes) {
-                flow.next()
+            (flow.is(token.Kind.PUNCT, ",") == no) {
+                leave
             }
+            flow.next()
         }
 
         flow.required(")")
@@ -254,6 +253,9 @@ Expressions = Box {
             flow.next()
             @shapes = Functions {}
             out shapes.function_of(flow, "lambda", "async")
+        }
+        ((flow.is(token.Kind.PUNCT, "/") == yes) ○○ (flow.is(token.Kind.PUNCT, "/=") == yes)) {
+            flow.regex_reread()
         }
         @plain = literals.plain_of(flow)
         ((plain.kind == "empty") == no) {
@@ -280,6 +282,8 @@ Expressions = Box {
                 flow.next()
                 @inner = phrase(flow, no)
                 flow.required(")")
+                inner.enclosed = yes
+
                 out inner
             }
             (flow.is(token.Kind.PUNCT, "[") == yes) {
@@ -299,7 +303,7 @@ Expressions = Box {
         @parts = [first]
 
         @open = str.ends_with(here.text, "$\{")
-        drum (group.count(flow.tokens)) {
+        drum (flow.limit) {
             (open == no) {
                 leave
             }
@@ -322,7 +326,7 @@ Expressions = Box {
     skill array_of(flow) {
         flow.next()
         @items = []
-        drum (group.count(flow.tokens)) {
+        drum (flow.limit) {
             pick {
                 (flow.is(token.Kind.PUNCT, "]") == yes) {
                     leave
@@ -333,13 +337,15 @@ Expressions = Box {
                 }
                 {
                     @item = spread_or_assigned(flow)
-                    (flow.is(token.Kind.PUNCT, ",") == yes) {
-                        flow.next()
-                        (item.kind == "spread") {
-                            item.text = ","
-                        }
-                    }
                     items = group.add(items, item)
+                    (flow.is(token.Kind.PUNCT, ",") == no) {
+                        leave
+                    }
+                    flow.next()
+
+                    (item.kind == "spread") {
+                        item.text = ","
+                    }
                 }
             }
         }
@@ -351,7 +357,7 @@ Expressions = Box {
     skill object_of(flow) {
         flow.next()
         @fields = []
-        drum (group.count(flow.tokens)) {
+        drum (flow.limit) {
             (flow.is(token.Kind.PUNCT, "\}") == yes) {
                 leave
             }
@@ -439,6 +445,9 @@ Expressions = Box {
         @kind = "quoted"
         (sign.kind == token.Kind.NAME) {
             kind = "bare"
+        }
+        (sign.kind == token.Kind.ESCAPED) {
+            kind = "reserved"
         }
 
         @made = flow.noded(kind, sign.text, [])

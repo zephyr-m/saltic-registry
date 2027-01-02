@@ -1,0 +1,151 @@
+-- scanning — место лексера в тексте (ребёнок lexer): байт под ним, номер строки, был ли перевод
+-- строки перед следующим токеном. Пропускает пробелы, концы строк и комментарии (ECMA-262 §11.2–
+-- §11.4; какие пробелы и концы строк — знает spacing), ещё и HTML: <!-- и --> в начале строки
+-- (Annex B.1.3).
+--
+-- Scanning { source, at, line, fresh, problem, gaps, naming } — текст, место, строка с 1, перевод
+--     строки позади, причина BadSource
+--     octet(i) -> байт или -1; decimal_byte(c) -> yes/no; ahead_piece(size) -> столько байтов с места
+--         или «»; start_at(i) / part_at(i) -> yes, если с места i — начало или часть имени;
+--         breaking_at(i) -> yes, если там конец строки
+--     skipped(first) — пробелы и комментарии; first — токенов ещё не было (--> в начале текста)
+--     failed(reason) — BadSource с номером строки
+-- Внутри: line_skipped() — до конца строки; html_comment(c, first) -> yes, если это комментарий HTML;
+--     comment_skipped() — /* … */ (перевод строки внутри — перевод строки)
+
+use core.str
+use core.group
+use syntax.lexer.spacing
+use syntax.lexer.naming
+
+Scanning = Box {
+    source = "",
+    at = 0,
+    line = 1,
+    fresh = no,
+    problem = "",
+    gaps = Spacing {},
+    naming = Naming {}
+
+    skill failed(reason) {
+        problem = "строка {line}: {reason}"
+        out error.BadSource
+    }
+
+    skill octet(i) {
+        ((i < 0) ○○ (i >= str.bytes(source))) {
+            out -1
+        }
+        out str.byte(source, i)
+    }
+
+    skill decimal_byte(c) {
+        out str.is_digit_code(c)
+    }
+
+    skill ahead_piece(size) {
+        @piece = str.slice(source, at, at + size) rescue |err| { "" }
+        out piece
+    }
+
+    skill start_at(i) {
+        @c = octet(i)
+        (str.is_latin(c) == yes) {
+            out yes
+        }
+        (c >= 128) {
+            @read = gaps.point_at(source, i)
+            out naming.starts(group.get(read, 0))
+        }
+        out (((c == 36) ○○ (c == 95)) ○○ (c == 92))
+    }
+
+    skill part_at(i) {
+        @c = octet(i)
+        out ((start_at(i) == yes) ○○ (decimal_byte(c) == yes))
+    }
+
+    skill breaking_at(i) {
+        @gap = gaps.gap_at(source, i)
+        out (group.get(gap, 0) == spacing.BREAK)
+    }
+
+    skill line_skipped() {
+        drum (str.bytes(source) - at) {
+            (breaking_at(at) == yes) {
+                leave
+            }
+            at = at + 1
+        }
+        out none
+    }
+
+    skill html_comment(c, first) {
+        (c == 60) {
+            out (ahead_piece(4) == "<!--")
+        }
+        ((c == 45) ○ ((fresh == yes) ○○ (first == yes))) {
+            out (ahead_piece(3) == "-->")
+        }
+        out no
+    }
+
+    skill comment_skipped() {
+        @close = str.find(source, "*/", at + 2)
+        (close < 0) {
+            out failed("комментарий /* не закрыт")
+        }
+
+        at = at + 2
+        drum (close - at) {
+            (at >= close) {
+                leave
+            }
+            @ahead = gaps.gap_at(source, at)
+            @step = 1
+            (group.get(ahead, 0) == spacing.BREAK) {
+                line = line + 1
+                fresh = yes
+                step = group.get(ahead, 1)
+            }
+
+            at = at + step
+        }
+        at = close + 2
+        out none
+    }
+
+    skill skipped(first) {
+        always {
+            @c = octet(at)
+            @gap = gaps.gap_at(source, at)
+            @kind = group.get(gap, 0)
+            @width = group.get(gap, 1)
+
+            pick {
+                (kind == spacing.BLANK) {
+                    at = at + width
+                }
+                (kind == spacing.BREAK) {
+                    line = line + 1
+                    fresh = yes
+                    at = at + width
+                }
+
+                ((c == 47) ○ (octet(at + 1) == 47)) {
+                    line_skipped()
+                }
+                ((c == 47) ○ (octet(at + 1) == 42)) {
+                    comment_skipped()
+                }
+                (html_comment(c, first) == yes) {
+                    line_skipped()
+                }
+                {
+                    leave
+                }
+            }
+        }
+        out none
+    }
+}

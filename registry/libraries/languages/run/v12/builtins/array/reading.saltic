@@ -1,0 +1,250 @@
+-- reading — методы Array.prototype, которые массив не меняют (ES5.1 §15.4.4): slice, concat, indexOf,
+-- lastIndexOf, join, toString, toLocaleString. Идут по журналу (builtins.control.asking.journal):
+-- чтения — его словами, один элемент — один виток с контрольной точкой. Дыры сохраняются, в join
+-- дыра, undefined и null — пусто. toString зовёт join самого объекта, а если это не функция —
+-- отвечает как Object.prototype.toString.
+--
+-- Reading { kinds, weaving, js, like, calls, objects }
+--     read_run(room, log, shape) -> итог верхнего вызова журнала; shape — Array.prototype
+-- Внутри: read_opened — длина, аргументы, число витков (play.marks — места метода); read_turn —
+--     один виток, yes — дальше не надо; sought_opened, sought_turn — indexOf и lastIndexOf;
+--     joined_turn — join и toLocaleString; parts_joined(room, log, play, shape) — concat: play.marks —
+--     [часть, место в ней, длина]; self_told(room, log, play) — toString
+-- LOOKING — имена методов отсюда
+
+use core.group
+use matter.datum
+use matter.strand
+use matter.numeric
+use matter.callability
+use builtins.array.arraylike
+use builtins.fundamental.object
+
+LOOKING = ["slice", "concat", "indexOf", "lastIndexOf", "join", "toString", "toLocaleString"]
+
+Reading = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    like = ArrayLike {},
+    calls = Callability {},
+    objects = object.Objects {}
+
+    skill read_run(room, log, shape) {
+        @pages = log.pages
+        @play = pages.current()
+        @method = like.method_of(play.name)
+        (method == "toString") {
+            out self_told(room, log, play)
+        }
+
+        (method == "concat") {
+            out parts_joined(room, log, play, shape)
+        }
+        (play.at < 0) {
+            read_opened(room, log, play, method, shape)
+            pages.kept(0)
+        }
+
+        drum (play.total - play.at) {
+            @ended = read_turn(room, log, play, method)
+            (ended == yes) {
+                leave
+            }
+            pages.kept(play.at + 1)
+        }
+        (play.made >= 0) {
+            out kinds.handle_of(play.made)
+        }
+        out kinds.copied(play.held)
+    }
+
+    skill read_opened(room, log, play, method, shape) {
+        @size = like.span_read(room, log, play.receiver)
+        pick {
+            (method == "slice") {
+                @from = like.clamped(log, kinds.argument_at(play.args, 0), size, 0)
+                @count = like.clamped(log, kinds.argument_at(play.args, 1), size, size) - from
+                (count < 0) {
+                    count = 0
+                }
+
+                play.made = like.array_made(room, shape)
+                like.span_sized(room, log, play.made, count)
+                play.marks = [from]
+                play.total = count
+            }
+            (((method == "indexOf") ○○ (method == "lastIndexOf")) == yes) {
+                sought_opened(log, play, method, size)
+            }
+            {
+                @sep = kinds.argument_at(play.args, 0)
+                @commas = ((method == "toLocaleString") ○○ (sep.kind == datum.Kind.UNDEFINED))
+                (commas == yes) {
+                    sep = kinds.words_of(weaving.woven(","))
+                }
+                play.marks = [kinds.words_of(log.lettered(sep))]
+
+                play.held = kinds.words_of(Strand {})
+                play.total = size
+            }
+        }
+        out none
+    }
+
+    skill sought_opened(log, play, method, size) {
+        play.held = kinds.figure_of(js.small(-1))
+        play.marks = [0, 1]
+        play.total = size
+        @back = (method == "lastIndexOf")
+
+        (back == yes) {
+            play.marks = [size - 1, -1]
+        }
+        (((size == 0) ○○ (group.count(play.args) < 2)) == yes) {
+            out none
+        }
+
+        @start = js.integral(log.numbered(group.get(play.args, 1)))
+        (start < 0) {
+            start = size + start
+        }
+        pick {
+            (back == yes) {
+                (start >= size) {
+                    start = size - 1
+                }
+                play.marks = [start, -1]
+                play.total = start + 1
+            }
+            {
+                (start < 0) {
+                    start = 0
+                }
+                play.marks = [start, 1]
+                play.total = size - start
+            }
+        }
+        (play.total < 0) {
+            play.total = 0
+        }
+
+        out none
+    }
+
+    skill read_turn(room, log, play, method) {
+        (((method == "join") ○○ (method == "toLocaleString")) == yes) {
+            out joined_turn(room, log, play, method)
+        }
+        (method == "slice") {
+            @key = like.slot_key(group.get(play.marks, 0) + play.at)
+            (log.present(room, play.receiver, key) == yes) {
+                room.put(play.made, like.slot_key(play.at), log.gotten(room, play.receiver, key))
+            }
+            out no
+        }
+        out sought_turn(room, log, play)
+    }
+
+    skill sought_turn(room, log, play) {
+        @place = group.get(play.marks, 0) + play.at * group.get(play.marks, 1)
+        @key = like.slot_key(place)
+        (log.present(room, play.receiver, key) == no) {
+            out no
+        }
+
+        @seen = log.gotten(room, play.receiver, key)
+        @same = kinds.strictly_equal(seen, kinds.argument_at(play.args, 0))
+        (same == yes) {
+            play.held = kinds.figure_of(js.small(place))
+        }
+        out same
+    }
+
+    skill joined_turn(room, log, play, method) {
+        @seen = log.gotten(room, play.receiver, like.slot_key(play.at))
+        @piece = Strand {}
+        @empty = ((seen.kind == datum.Kind.UNDEFINED) ○○ (seen.kind == datum.Kind.NULL))
+        (empty == no) {
+            (method == "toLocaleString") {
+                @teller = log.gotten(room, seen, weaving.woven("toLocaleString"))
+                seen = log.consulted(teller, seen, [])
+            }
+            piece = log.lettered(seen)
+        }
+
+        @text = play.held.words
+        (play.at > 0) {
+            @sep = group.get(play.marks, 0)
+            text = weaving.concatenated(text, sep.words)
+        }
+        play.held = kinds.words_of(weaving.concatenated(text, piece))
+        out no
+    }
+
+    skill parts_joined(room, log, play, shape) {
+        @pages = log.pages
+        (play.at < 0) {
+            play.made = like.array_made(room, shape)
+            play.marks = [0, 0, -1]
+            pages.kept(0)
+        }
+
+        always {
+            @part_at = group.get(play.marks, 0)
+            (part_at > group.count(play.args)) {
+                leave
+            }
+            chained_turn(room, log, play, part_at)
+            pages.kept(play.at + 1)
+        }
+        like.span_sized(room, log, play.made, play.count)
+        out kinds.handle_of(play.made)
+    }
+
+    skill chained_turn(room, log, play, part_at) {
+        @part = kinds.copied(play.receiver)
+        (part_at > 0) {
+            part = kinds.argument_at(play.args, part_at - 1)
+        }
+        @spread = no
+        (part.kind == datum.Kind.OBJECT) {
+            spread = room.is_array(part.handle)
+        }
+
+        (spread == no) {
+            room.put(play.made, like.slot_key(play.count), part)
+            play.count = play.count + 1
+            play.marks = [part_at + 1, 0, -1]
+            out none
+        }
+
+        @place = group.get(play.marks, 1)
+        @span = group.get(play.marks, 2)
+        (span < 0) {
+            span = like.span_read(room, log, part)
+        }
+        (place >= span) {
+            play.marks = [part_at + 1, 0, -1]
+            out none
+        }
+
+        @key = like.slot_key(place)
+        (log.present(room, part, key) == yes) {
+            room.put(play.made, like.slot_key(play.count), log.gotten(room, part, key))
+        }
+        play.count = play.count + 1
+        play.marks = [part_at, place + 1, span]
+
+        out none
+    }
+
+    skill self_told(room, log, play) {
+        @teller = log.gotten(room, play.receiver, weaving.woven("join"))
+        (calls.is_callable(room, teller) == yes) {
+            out log.consulted(teller, play.receiver, [])
+        }
+        @word = objects.class_word(room, play.receiver)
+        out kinds.words_of(weaving.woven("[object {word}]"))
+    }
+}

@@ -1,0 +1,70 @@
+-- wobbling — одиночные суррогаты в тексте V12 (кодировка WTF-8, ребёнок strand): строка JS может нести
+-- половину пары UTF-16, а код из eval и Function — её же; в байтах это три байта ED A0…BF xx, которых
+-- в обычном UTF-8 не бывает. Так исходник из строки доходит до лексера без потерь.
+--
+-- Wobbling { text_ops }
+--     points_of(units, lone) -> кодовые точки: пары склеены, одиночный суррогат — lone, а если lone
+--         меньше нуля — сам
+--     spelled(units) -> текст Saltic с одиночными суррогатами
+--     lone_at(source, at) -> одиночный суррогат с байта at (три байта) или -1
+
+use core.str
+use core.group
+use craft.protocols.data.json
+use craft.protocols.data.json.text
+
+Wobbling = Box {
+    text_ops = Text {}
+
+    skill points_of(units, lone) {
+        @points = []
+        @count = group.count(units)
+        @at = 0
+        drum (count) {
+            (at >= count) {
+                leave
+            }
+            @unit = group.get(units, at)
+            @next = -1
+            (at + 1 < count) {
+                next = group.get(units, at + 1)
+            }
+
+            @high = ((unit >= 55296) ○ (unit < 56320))
+            @low = ((next >= 56320) ○ (next < 57344))
+            @half = ((unit >= 55296) ○ (unit < 57344))
+            @point = unit
+
+            pick {
+                ((high == yes) ○ (low == yes)) {
+                    point = 65536 + (unit - 55296) * 1024 + next - 56320
+                    at = at + 1
+                }
+                ((half == yes) ○ (lone >= 0)) {
+                    point = lone
+                }
+            }
+            points = group.add(points, point)
+            at = at + 1
+        }
+
+        out points
+    }
+
+    skill spelled(units) {
+        out text_ops.utf8(json.Text {
+            units = points_of(units, -1)
+        })
+    }
+
+    skill lone_at(source, at) {
+        (at + 2 >= str.bytes(source)) {
+            out -1
+        }
+        @second = str.byte(source, at + 1)
+        ((str.byte(source, at) == 237) ○ (second >= 160)) {
+            out 53248 + (second - 128) * 64 + str.byte(source, at + 2) - 128
+        }
+        out -1
+    }
+}
