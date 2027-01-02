@@ -8,16 +8,16 @@
 -- add, has, delete (ключ — только объект; сборщика нет — слабость не видна); [Symbol.species]
 -- у Map и Set — сам this, [Symbol.toStringTag] — имя семейства. Обход — traversal.
 --
--- Collections { kinds, weaving, js, stores, steps, filling, rounds, owners } — записи, обходчик
---     (что позвать и текст ошибки — в steps: его builtins и спрашивает), конструктор с
---     итерируемым, обход, чей кадр сверху ("fill", "each")
+-- Collections { kinds, weaving, js, stores, steps, rounds } — записи, обходчик (что позвать и текст ошибки —
+--     в steps: его builtins и спрашивает), обход
 --     collection_founded(room, global, base, functions, symbols, iterations, array_made)
 --     collection_named(name) -> yes у имён модуля
---     collection_called(room, name, receiver, args, constructing, boxed, iterations) -> итог или
---         NeedsCall; TypeError (boxed — ToObject первого аргумента)
---     collection_resumed(room, got) -> дальше с ответом машины; frame_dropped()
+--     collection_called(room, name, receiver, args, constructing, iterations) -> итог или NeedsCall; TypeError
+--     collection_resumed() -> forEach дальше; frame_dropped()
+--     filling_asked(name, constructing, first) -> yes, если новой коллекции дано итерируемое: её заводит
+--         collection_opened(room, name, receiver), заполняет журнал (filling)
 -- Внутри: family_founded(room, global, base, functions, family, methods, tag_key) -> прототип;
---     owner_left(err) — снять владельца кадра, если не NeedsCall; key_text(v) -> текст
+--     key_text(v) -> текст
 --     SameValueZero; store_of(room, receiver, family, method) -> записи или TypeError;
 --     method_called(room, family, method, receiver, args) -> итог метода
 -- FAMILIES — семейства (длинные имена раньше: WeakMap до Map); METHODS — методы по семействам
@@ -29,7 +29,6 @@ use matter.strand
 use matter.numeric
 use builtins.control.asking.iteration
 use builtins.collections.store
-use builtins.collections.filling
 use builtins.collections.traversal
 
 FAMILIES = ["WeakMap", "WeakSet", "Map", "Set"]
@@ -41,9 +40,7 @@ Collections = Box {
     js = numeric.Numbers {},
     stores = [],
     steps = Iteration {},
-    filling = Filling {},
-    rounds = Traversal {},
-    owners = []
+    rounds = Traversal {}
 
     skill family_founded(room, global, base, functions, family, methods, tag_key) {
         @shape = room.created(base)
@@ -62,7 +59,6 @@ Collections = Box {
         @species_key = symbols.known_key(room, "species")
         @size_key = weaving.woven("size")
 
-        filling.iterator_key = iterator_key
         rounds.iterators_founded(room, functions, symbols, iterations, array_made)
         drum (FAMILIES) {
             @family = group.get(FAMILIES, beat)
@@ -97,13 +93,6 @@ Collections = Box {
             }
         }
         out ((name == "%MapIteratorPrototype%.next") ○○ (name == "%SetIteratorPrototype%.next"))
-    }
-
-    skill owner_left(err) {
-        ((err == error.NeedsCall) == no) {
-            owners = group.slice(owners, 0, group.count(owners) - 1)
-        }
-        out err
     }
 
     skill key_text(v) {
@@ -195,17 +184,12 @@ Collections = Box {
             out kinds.figure_of(js.small(records.size))
         }
         (method == "forEach") {
-            owners = group.add(owners, "each")
-            @walked = rounds.each_begun(room, number, receiver, args, stores, steps) rescue |err| {
-                out owner_left(err)
-            }
-            owners = group.slice(owners, 0, group.count(owners) - 1)
-            out walked
+            out rounds.each_begun(room, number, receiver, args, stores, steps)
         }
         out rounds.collection_iterator(room, family, number, method)
     }
 
-    skill collection_called(room, name, receiver, args, constructing, boxed, iterations) {
+    skill collection_called(room, name, receiver, args, constructing, iterations) {
         @next = ((name == "%MapIteratorPrototype%.next") ○○ (name == "%SetIteratorPrototype%.next"))
         (next == yes) {
             out rounds.collection_next(room, name, receiver, stores, iterations, steps)
@@ -230,50 +214,28 @@ Collections = Box {
             out steps.type_refused("{name}: конструктор зовут только с new")
         }
 
+        collection_opened(room, name, receiver)
+        out kinds.copied(receiver)
+    }
+
+    skill collection_opened(room, name, receiver) {
         room.class_set(receiver.handle, name)
         room.slots_put(receiver.handle, [kinds.figure_of(js.small(group.count(stores)))])
         stores = group.add(stores, Store {})
-
-        @iterable = kinds.argument_at(args, 0)
-        (((iterable.kind == datum.Kind.UNDEFINED) ○○ (iterable.kind == datum.Kind.NULL)) == yes) {
-            out kinds.copied(receiver)
-        }
-        @pairs = str.ends_with(name, "Map")
-
-        owners = group.add(owners, "fill")
-        @made = filling.fill_begun(room, receiver, iterable, boxed, pairs, steps) rescue |err| {
-            out owner_left(err)
-        }
-        owners = group.slice(owners, 0, group.count(owners) - 1)
-        out made
+        out none
     }
 
-    skill collection_resumed(room, got) {
-        @owner = group.get(owners, group.count(owners) - 1)
-        (owner == "each") {
-            @walked = rounds.each_resumed(stores, steps) rescue |err| {
-                out owner_left(err)
-            }
-            owners = group.slice(owners, 0, group.count(owners) - 1)
-            out walked
-        }
+    skill filling_asked(name, constructing, first) {
+        @given = (((first.kind == datum.Kind.UNDEFINED) ○○ (first.kind == datum.Kind.NULL)) == no)
+        out ((group.contains(FAMILIES, name) == yes) ○ ((constructing == yes) ○ (given == yes)))
+    }
 
-        @made = filling.fill_resumed(room, got, steps) rescue |err| {
-            out owner_left(err)
-        }
-        owners = group.slice(owners, 0, group.count(owners) - 1)
-        out made
+    skill collection_resumed() {
+        out rounds.each_resumed(stores, steps)
     }
 
     skill frame_dropped() {
-        @owner = group.get(owners, group.count(owners) - 1)
-        owners = group.slice(owners, 0, group.count(owners) - 1)
-        (owner == "each") {
-            rounds.each_dropped()
-            out none
-        }
-
-        filling.frame_dropped()
+        rounds.each_dropped()
         out none
     }
 }

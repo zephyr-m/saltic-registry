@@ -2,26 +2,30 @@
 -- исполняет вызов и как он продолжается после ответа JS. Берёт builtins.
 --
 -- INNER_SYMBOLS — символы для движка в log.intrinsics
--- Journaled { weaving, log, binaries, doors, hooked, object_shape, array_shape, describes, reflects, lists, words, guard, merges, jsons, applies, tells,
+-- Journaled { kinds, weaving, log, binaries, doors, hooked, object_shape, array_shape, describes, reflects, lists, words, guard, merges, jsons, applies, tells,
 --         like, steps, walks, change, reads, sorts } — журнал, двери к объекту и модули
 --     journaled_founded(room, global, base, listed, functions, symbols) — завести Reflect, Proxy и двоичные данные, раздать прототипы
 --     journaled_named(name) -> yes, если функция отсюда
 --     journaled_called(room, name, receiver, raw, args) -> итог или NeedsCall (receiver —
 --         уже ToObject)
---     journaled_resumed(room, got) -> дальше с ответом машины
--- Внутри: played(room) — исполнить верхний вызов с начала журнала; native_run — его модуль
+--     journaled_resumed(room, got, broken) -> дальше с ответом машины; broken — вместо ответа брошено
+-- Внутри: played(room) — исполнить верхний вызов с начала журнала; ended(room, play) — сорвалось посреди обхода:
+--     закрыть итератор, failed(play) — и отдать первую причину; native_run — его модуль
 
 use core.str
 use core.group
 use builtins.array.altering
+use builtins.array.array_from
 use builtins.array.array_sort
 use builtins.array.array_walks
 use builtins.array.arraylike
 use builtins.array.iterators
 use builtins.array.reading
 use builtins.collections.binary
+use builtins.collections.filling
 use builtins.control.asking.doors
 use builtins.control.asking.hooks
+use builtins.control.asking.iterating
 use builtins.control.asking.journal
 use builtins.fundamental.applying
 use builtins.fundamental.object.assign
@@ -32,11 +36,13 @@ use builtins.fundamental.object.tagging
 use builtins.fundamental.reflection
 use builtins.json
 use builtins.string.regexp.telling
+use matter.datum
 use matter.strand
 
 INNER_SYMBOLS = ["hasInstance", "isConcatSpreadable", "iterator", "match", "replace", "search", "species", "split", "toPrimitive", "toStringTag", "unscopables"]
 
 Journaled = Box {
+    kinds = datum.Values {},
     weaving = strand.Strands {},
     log = Journal {},
     binaries = binary.Binaries {},
@@ -54,6 +60,9 @@ Journaled = Box {
     applies = Applying {},
     tells = Telling {},
     like = ArrayLike {},
+    froms = array_from.ArrayFrom {},
+    fills = Filling {},
+    rounds = Iterating {},
     steps = iterators.ArrayIterators {},
     walks = array_walks.Walks {},
     change = Altering {},
@@ -114,6 +123,9 @@ Journaled = Box {
             (group.contains(applying.APPLIED, name) == yes) {
                 out yes
             }
+            (((name == filling.FILL) ○○ (group.contains(array_from.FROM, name) == yes)) == yes) {
+                out yes
+            }
         }
         out group.contains(describing.PROPERTY_MAKERS, name)
     }
@@ -142,24 +154,69 @@ Journaled = Box {
         out played(room)
     }
 
-    skill journaled_resumed(room, got) {
+    skill journaled_resumed(room, got, broken) {
         @pages = log.pages
-        pages.replied(got)
-        out played(room)
+        @play = pages.current()
+        (broken == no) {
+            pages.replied(got)
+            (play.ending == yes) {
+                out ended(room, play)
+            }
+            out played(room)
+        }
+
+        (play.ending == no) {
+            play.failure = error.Thrown
+            log.thrown_out = kinds.copied(got)
+            play.held = kinds.copied(got)
+            out ended(room, play)
+        }
+        out failed(play)
     }
 
     skill played(room) {
         @pages = log.pages
+        @play = pages.current()
         pages.rewound()
         @made = native_run(room) rescue |err| {
-            ((err == error.NeedsCall) == no) {
-                log.frame_dropped()
+            (err == error.NeedsCall) {
+                out err
             }
+            (play.closing == yes) {
+                play.failure = err
+                play.reason = log.problem
+                out ended(room, play)
+            }
+            log.frame_dropped()
             out err
         }
+
         log.frame_dropped()
 
         out made
+    }
+
+    skill ended(room, play) {
+        @pages = log.pages
+        pages.rewound()
+        (play.ending == no) {
+            play.ending = yes
+            pages.kept(play.at)
+        }
+
+        rounds.walker_ended(room, log, play) rescue |err| {
+            (err == error.NeedsCall) {
+                out err
+            }
+        }
+        out failed(play)
+    }
+
+    skill failed(play) {
+        log.thrown_out = kinds.copied(play.held)
+        log.problem = play.reason
+        log.frame_dropped()
+        out play.failure
     }
 
     skill native_run(room) {
@@ -197,6 +254,12 @@ Journaled = Box {
                 out applies.apply_run(room, log, doors)
             }
 
+            (play.name == filling.FILL) {
+                out fills.fill_run(room, log, play)
+            }
+            (group.contains(array_from.FROM, play.name) == yes) {
+                out froms.from_run(room, log, doors, play, array_shape)
+            }
             (group.contains(telling.TOLD, play.name) == yes) {
                 out tells.tell_run(room, log, array_shape)
             }

@@ -22,13 +22,12 @@
 --     протокол «позови и верни» — asks (asking.Asking: просьба asked_*, причина отказа problem):
 --         NeedsCall — машина исполняет просьбу, ответ — resumed(room, got, broken), итог —
 --         asks.given(); broken — вместо ответа пришло исключение (только ждущему asking.GUARDED);
---     unwound_to(level) — снять ждущих до глубины level;
+--     catching() -> yes, если верхний ждущий сам ловит исключения JS; unwound_to(level) — снять ждущих до глубины level;
 --     redirected(room, callee, receiver, args, constructing) -> yes, если звать надо другое (unbound_callee,
 --         unbound_args, unbound_new): у new связанной функции — её цель, у Proxy — Reflect.apply или construct
 -- Внутри: dropped_at(kind, wanted, module) — снять кадр ждущего модуля при размотке;
 --     native_called и resumed идут по семьям, звено за звеном: text_native — строки, символы,
---     регулярки, ошибки, JSON, URI, за ним figure_native — числа, даты, Math; array_native и
---     object_native — Array и Object; simple_resumed(room, got, kind) -> итог ждущего с простым
+--     регулярки, ошибки, JSON, URI, за ним figure_native — числа, даты, Math; object_native — Array и Object; simple_resumed(room, got, kind) -> итог ждущего с простым
 --     ответом (resumed ведёт тех, кто зовёт функции JS)
 -- BOXING — методы Object, чей первый аргумент — ToObject
 
@@ -54,6 +53,7 @@ use builtins.fundamental.symbol
 use builtins.array.iterators
 use builtins.string.string_iterator
 use builtins.collections
+use builtins.collections.filling
 use builtins.control.asking
 use builtins.control.journaled
 use builtins.control.promise
@@ -146,7 +146,6 @@ Builtins = Box {
         promises.promise_founded(room, global, shape, functions, symbols, failures, array_shape)
 
         generations.generators_founded(room, shape, functions, symbols, iterations)
-        arrays.iterator_keyed(symbols.known_key(room, "iterator"))
 
         played.journaled_founded(room, global, shape, array_shape, functions, symbols)
 
@@ -168,6 +167,11 @@ Builtins = Box {
             args = group.replaced(args, 0, object_boxed(room, first))
         }
 
+        (keepers.filling_asked(name, constructing, first) == yes) {
+            keepers.collection_opened(room, name, receiver)
+            name = filling.FILL
+        }
+
         pick {
             (group.contains(reflection.WARDERS, name) == yes) {
                 @reflects = played.reflects
@@ -183,7 +187,7 @@ Builtins = Box {
                 out stepped
             }
             (keepers.collection_named(name) == yes) {
-                @kept = keepers.collection_called(room, name, receiver, args, constructing, object_boxed(room, first), iterations) rescue |err| {
+                @kept = keepers.collection_called(room, name, receiver, args, constructing, iterations) rescue |err| {
                     out asks.deferred(err, "collection", keepers.steps)
                 }
                 out kept
@@ -218,10 +222,7 @@ Builtins = Box {
                 out made
             }
 
-            (str.starts_with(name, "Array") == yes) {
-                out array_native(room, name, args)
-            }
-            (str.starts_with(name, "Object") == yes) {
+            ((str.starts_with(name, "Array") == yes) ○○ (str.starts_with(name, "Object") == yes)) {
                 out object_native(room, name, receiver, args)
             }
         }
@@ -315,14 +316,24 @@ Builtins = Box {
         out asks.declined(error.Unsupported, "нет родной функции {name}")
     }
 
-    skill array_native(room, name, args) {
-        @made = arrays.array_called(room, name, args, array_shape, object_boxed(room, kinds.argument_at(args, 0))) rescue |err| {
-            out asks.deferred(err, "array", arrays)
+    skill catching() {
+        @log = played.log
+        @pages = log.pages
+        @walking = (asks.latest() == "journal")
+        (walking == yes) {
+            walking = pages.walk_guarded()
         }
-        out made
+
+        out ((walking == yes) ○○ (asks.latest() == asking.GUARDED))
     }
 
     skill object_native(room, name, receiver, args) {
+        (str.starts_with(name, "Array") == yes) {
+            @listed = arrays.array_called(room, name, args, array_shape) rescue |err| {
+                out asks.declined(err, arrays.problem)
+            }
+            out listed
+        }
         @given = object_boxed(room, kinds.argument_at(args, 0))
         (((name == "Object") ○ (given.kind == datum.Kind.OBJECT)) == yes) {
             out given
@@ -379,24 +390,20 @@ Builtins = Box {
                 out asks.answered(promised)
             }
             (kind == "collection") {
-                @kept = keepers.collection_resumed(room, got) rescue |err| {
+                @kept = keepers.collection_resumed() rescue |err| {
                     out asks.pending_kept(err, keepers.steps)
                 }
                 out asks.answered(kept)
             }
             (kind == "journal") {
-                @made = played.journaled_resumed(room, got) rescue |err| {
+                @made = played.journaled_resumed(room, got, broken) rescue |err| {
+                    @log = played.log
+                    asks.thrown = kinds.copied(log.thrown_out)
                     out asks.pending_kept(err, played.log)
                 }
                 out asks.answered(made)
             }
 
-            (kind == "array") {
-                @made = arrays.array_resumed(room, got) rescue |err| {
-                    out asks.pending_kept(err, arrays)
-                }
-                out asks.answered(made)
-            }
             (kind == "pass") {
                 out asks.answered(got)
             }
@@ -471,7 +478,6 @@ Builtins = Box {
     skill unwound_to(level) {
         drum (asks.depth() - level + 1) {
             @kind = asks.latest()
-            dropped_at(kind, "array", arrays)
             dropped_at(kind, "journal", played.log)
 
             dropped_at(kind, "string", strings)
