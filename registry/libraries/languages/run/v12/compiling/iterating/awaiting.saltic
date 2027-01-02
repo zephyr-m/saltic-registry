@@ -1,0 +1,157 @@
+-- awaiting — остановки тела в коде V12 (ребёнок iterating): await, yield без «*» и выход из
+-- генератора и async-функции (ES2015 §25.3.3, ES2017 §25.5.5, ES2018 §25.5.3). Тело останавливает
+-- YIELD, продолжает LAND: он получает значение и то, как продолжили, — next, throw или return. На
+-- return прыгает в выход — такой же, как у инструкции return: его допишет stating.exits_put, когда
+-- тело собрано (bytecode.Exit помнит стражей места).
+--
+-- Awaiting { kinds, weaving }
+--     awaited_put(code) — (v → итог Promise v); отказ — исключение в этом месте
+--     yielded_put(code) — (v → что передали в next); выход на return
+--     result_put(code, done) — (v → { value: v, done })
+--     settled_put(code, broken) — (v →): итог v — Promise функции или первой просьбы async-генератора
+--     exit_put(code) — (v →): уйти из функции с v, выполнив finally
+--     finished_put(code) — (v →): конец тела по его виду, стражи уже сняты
+--     asynchronous(code) -> yes у async-генератора
+--     answer_called(code, p) — CALL без аргументов; у async-итератора с местом p — и await
+--     async_found(code) — (v → async-итератор): [Symbol.asyncIterator] или обычный под FROM_SYNC
+
+use core.group
+use compiling.bytecode
+use compiling.opcode
+use matter.datum
+use matter.strand
+
+Awaiting = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {}
+
+    skill answer_called(code, p) {
+        code.emitted(opcode.Op.CALL, 0, 0)
+        (group.contains(code.awaited, p) == yes) {
+            awaited_put(code)
+        }
+        out none
+    }
+
+    skill async_found(code) {
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        code.emitted(opcode.Op.WELL_KNOWN, 1, 0)
+        code.emitted(opcode.Op.GET, 0, 0)
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+
+        code.emitted(opcode.Op.NULL, 0, 0)
+        code.emitted(opcode.Op.EQUAL, 0, 0)
+        @absent = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+        code.emitted(opcode.Op.CALL, 0, 0)
+
+        @over = code.emitted(opcode.Op.JUMP, 0, 0)
+        code.patched(absent, code.here())
+        code.emitted(opcode.Op.POP, 0, 0)
+
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        code.emitted(opcode.Op.WELL_KNOWN, 0, 0)
+        code.emitted(opcode.Op.GET, 0, 0)
+        code.emitted(opcode.Op.CALL, 0, 0)
+
+        code.emitted(opcode.Op.REQUIRE_OBJECT, 0, 0)
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        code.emitted(opcode.Op.CONSTANT, code.constant(kinds.words_of(weaving.woven("next"))), 0)
+        code.emitted(opcode.Op.GET, 0, 0)
+
+        code.emitted(opcode.Op.FROM_SYNC, 0, 0)
+        code.patched(over, code.here())
+        out none
+    }
+
+    skill asynchronous(code) {
+        out (code.flavor == "async_generator")
+    }
+
+    skill awaited_put(code) {
+        code.emitted(opcode.Op.AWAIT, 0, 0)
+        code.emitted(opcode.Op.CALL, 3, 0)
+        code.emitted(opcode.Op.YIELD, 0, opcode.WAITING)
+        code.emitted(opcode.Op.LAND, 0, 0)
+
+        out none
+    }
+
+    skill result_put(code, done) {
+        @flag = 0
+        (done == yes) {
+            flag = 1
+        }
+        code.emitted(opcode.Op.STEP_RESULT, 0, flag)
+        out none
+    }
+
+    skill settled_put(code, broken) {
+        @flag = 0
+        (broken == yes) {
+            flag = 1
+        }
+        code.emitted(opcode.Op.SETTLE, 0, flag)
+        code.emitted(opcode.Op.CALL, 1, 0)
+
+        code.emitted(opcode.Op.POP, 0, 0)
+        out none
+    }
+
+    skill exit_put(code) {
+        code.exits = group.add(code.exits, bytecode.Exit {
+            at = code.emitted(opcode.Op.JUMP, 0, 0),
+            guards = code.guards,
+            patterns = code.patterns
+        })
+        out none
+    }
+
+    skill yielded_put(code) {
+        @parallel = asynchronous(code)
+        (parallel == yes) {
+            awaited_put(code)
+        }
+        result_put(code, no)
+        (parallel == yes) {
+            settled_put(code, no)
+            code.emitted(opcode.Op.UNDEFINED, 0, 0)
+        }
+
+        code.emitted(opcode.Op.YIELD, 0, 0)
+        @landing = code.emitted(opcode.Op.LAND, 0, 0)
+        @over = code.emitted(opcode.Op.JUMP, 0, 0)
+        code.patched(landing, code.here())
+
+        (parallel == yes) {
+            awaited_put(code)
+        }
+        exit_put(code)
+        code.patched(over, code.here())
+        out none
+    }
+
+    skill finished_put(code) {
+        (code.flavor == "") {
+            code.emitted(opcode.Op.RETURN, 0, 0)
+            out none
+        }
+        ((code.flavor == "async") == no) {
+            result_put(code, yes)
+        }
+        (code.flavor == "generator") {
+            code.emitted(opcode.Op.RETURN, 0, 0)
+            out none
+        }
+
+        settled_put(code, no)
+        (code.flavor == "async") {
+            code.emitted(opcode.Op.UNDEFINED, 0, 0)
+            code.emitted(opcode.Op.YIELD, 0, opcode.WAITING)
+            out none
+        }
+        code.emitted(opcode.Op.UNDEFINED, 0, 0)
+        code.emitted(opcode.Op.JUMP, code.drain, 0)
+
+        out none
+    }
+}

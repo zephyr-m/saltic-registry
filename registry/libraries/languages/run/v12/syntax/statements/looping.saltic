@@ -1,0 +1,111 @@
+-- looping — циклы for в разборе V12 (ребёнок statements; вынесен, когда for await перевёл навык
+-- через стену закона 29): for (;;), for-in (ES5 §12.6.4), for-of (ES2015 §13.7.5) и for await
+-- (ES2018 §13.7.5, только в async-функции).
+--
+-- Looping { forms, rules } — expressions.Expressions, statements.Statements (тело, объявления)
+--     looped(flow) -> "for" [начало, условие, шаг, тело], "forin" [левая часть, объект, тело]
+--         или "forof" [левая часть, итерируемое, тело]; text «await» — for await
+-- Внутри: started(flow) -> начало — "empty", объявление или выражение; iterated_by(flow, start,
+--     waiting) — for-of; counted(flow, start) — for (;;)
+
+use core.group
+use syntax.token
+use syntax.expressions
+use syntax.statements
+
+DECLARING = ["var", "let", "const"]
+
+Looping = Box {
+    forms = Expressions {},
+    rules = Statements {}
+
+    skill started(flow) {
+        (flow.is(token.Kind.PUNCT, ";") == yes) {
+            out flow.noded("empty", "", [])
+        }
+        @opening = flow.current()
+        @word = opening.text
+        ((opening.kind == token.Kind.KEYWORD) ○ (group.contains(DECLARING, word) == yes)) {
+            flow.next()
+            out rules.declarations_of(flow, yes, word)
+        }
+
+        out forms.phrase(flow, yes)
+    }
+
+    skill looped(flow) {
+        flow.next()
+        @pauses = forms.pauses
+        @waiting = pauses.await_ahead(flow)
+        (waiting == yes) {
+            pauses.noted(flow)
+        }
+
+        flow.required("(")
+        @start = started(flow)
+        (flow.is(token.Kind.NAME, "of") == yes) {
+            out iterated_by(flow, start, waiting)
+        }
+        (waiting == yes) {
+            out flow.failed("for await бывает только с of")
+        }
+
+        (flow.is(token.Kind.KEYWORD, "in") == yes) {
+            flow.next()
+            @source = forms.phrase(flow, no)
+            flow.required(")")
+
+            @body = rules.body_of(flow)
+            out flow.noded("forin", "", [start, source, body])
+        }
+        out counted(flow, start)
+    }
+
+    skill iterated_by(flow, start, waiting) {
+        flow.next()
+        @declaring = ((start.kind == "var") ○○ (start.kind == "lexical"))
+        (declaring == yes) {
+            @first = group.get(start.items, 0)
+            @settled = (first.kind == "destructure")
+            @valued = (group.count(first.items) > 0)
+            (settled == yes) {
+                valued = (group.count(first.items) > 1)
+            }
+
+            (((valued == yes) ○○ (group.count(start.items) > 1)) == yes) {
+                out flow.failed("в for-of слева — одно объявление без значения")
+            }
+        }
+
+        @iterated = forms.assigned(flow, no)
+        flow.required(")")
+        (flow.is(token.Kind.KEYWORD, "function") == yes) {
+            out flow.failed("объявление function нельзя телом for-of")
+        }
+
+        @mark = ""
+        (waiting == yes) {
+            mark = "await"
+        }
+        @loop_body = rules.body_of(flow)
+        out flow.noded("forof", mark, [start, iterated, loop_body])
+    }
+
+    skill counted(flow, start) {
+        flow.required(";")
+        @test = flow.noded("empty", "", [])
+        (flow.is(token.Kind.PUNCT, ";") == no) {
+            test = forms.phrase(flow, no)
+        }
+        flow.required(";")
+
+        @step = flow.noded("empty", "", [])
+        (flow.is(token.Kind.PUNCT, ")") == no) {
+            step = forms.phrase(flow, no)
+        }
+
+        flow.required(")")
+        @body = rules.body_of(flow)
+        out flow.noded("for", "", [start, test, step, body])
+    }
+}

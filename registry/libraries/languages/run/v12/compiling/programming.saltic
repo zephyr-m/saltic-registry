@@ -10,7 +10,9 @@
 -- строгое всегда (§10.2.1); конструктор класса — тело с пометкой classy, с extends — derived.
 -- Контекст super и new.target (classes: super_calls, super_props, targets) — на каждое тело,
 -- у стрелки — снаружи (contexts_set / contexts_back).
--- Programming { rules, weaving, bodies, strict_now, base, scopes } — stating.Stating,
+-- У генератора и async-функции начало и конец тела — stating.enveloping; yield и await там — не имена
+-- (forms.reserved).
+-- Programming { rules, weaving, bodies, strict_now, base, scopes, shells } — stating.Stating,
 --     strand.Strands, тела функций программы
 --     programmed(tree) -> bytecode.Code — вся программа (с bodies)
 -- Внутри: prepared(code, items) — всплытие var, окружение let / const тела (blocks: до
@@ -24,9 +26,11 @@
 --     eval_compiled(tree, offset, strict) -> тело eval (номера тел — с offset, base)
 
 use core.group
+use core.str
 use compiling.opcode
 use compiling.bytecode
 use compiling.stating
+use compiling.stating.enveloping
 use compiling.blocks
 use matter.strand
 
@@ -36,13 +40,13 @@ Programming = Box {
     bodies = [],
     strict_now = no,
     base = 0,
-    scopes = Blocks {}
+    scopes = Blocks {},
+    shells = Enveloping {}
 
     skill programmed(tree) {
         @code = bytecode.Code {}
         strict_now = no
         rules.loops = []
-        rules.guards = []
 
         bodies = []
         prepared(code, tree.items)
@@ -57,7 +61,6 @@ Programming = Box {
     skill eval_compiled(tree, offset, strict) {
         @code = bytecode.Code {}
         rules.loops = []
-        rules.guards = []
         bodies = []
 
         base = offset
@@ -80,9 +83,9 @@ Programming = Box {
         forms.strict = code.strict
         functions_in(code, items)
 
-        @names = scopes.hoisted(items, [])
+        @names = scopes.declared_here(items)
         drum (names) {
-            code.emitted(opcode.Op.DECLARE, code.named(weaving.woven(group.get(names, beat))), 0)
+            code.emitted(opcode.Op.DECLARE, forms.name_in(code, group.get(names, beat)), 0)
         }
 
         @lexical = scopes.lexical_names(items) rescue |err| {
@@ -164,7 +167,8 @@ Programming = Box {
         }
 
         body.arrow = (tree.kind == "arrow")
-        body.constructible = (((tree.kind == "arrow") ○○ (tree.kind == "method")) == no)
+        body.flavor = tree.flavor
+        body.constructible = ((((tree.kind == "arrow") ○○ (tree.kind == "method")) ○○ (str.bytes(tree.flavor) > 0)) == no)
         body.classy = (tree.kind == "constructor")
 
         body.derived = (group.count(tree.items) > 2)
@@ -204,24 +208,26 @@ Programming = Box {
 
         body.arity = arity
         @saved_loops = rules.loops
-        @saved_guards = rules.guards
         @saved_strict = strict_now
 
         rules.loops = []
-        rules.guards = []
 
         @block = group.get(tree.items, 1)
         @outer = contexts_set(tree, body.derived)
+        shells.opening_put(body)
         defaults_put(body, fallbacks)
+
+        shells.start_put(body)
         prepared(body, block.items)
 
-        contexts_back(outer)
         body.emitted(opcode.Op.UNDEFINED, 0, 0)
-        body.emitted(opcode.Op.RETURN, 0, 0)
+        rules.conclusion_put(body)
+        shells.end_put(body)
+        rules.exits_put(body)
 
         rules.loops = saved_loops
-        rules.guards = saved_guards
         params_checked(body, tree)
+        contexts_back(outer)
 
         strict_now = saved_strict
 
@@ -235,7 +241,15 @@ Programming = Box {
     skill contexts_set(tree, derived) {
         @forms = rules.forms
         @maker = forms.class_maker
-        @outer = [maker.super_calls, maker.super_props, maker.targets]
+        @outer = [maker.super_calls, maker.super_props, maker.targets, forms.reserved]
+        forms.reserved = []
+
+        ((tree.flavor == "generator") ○○ (tree.flavor == "async_generator")) {
+            forms.reserved = ["yield"]
+        }
+        ((tree.flavor == "async") ○○ (tree.flavor == "async_generator")) {
+            forms.reserved = group.add(forms.reserved, "await")
+        }
 
         ((tree.kind == "arrow") == no) {
             maker.super_calls = derived
@@ -252,6 +266,8 @@ Programming = Box {
         maker.super_calls = group.get(outer, 0)
         maker.super_props = group.get(outer, 1)
         maker.targets = group.get(outer, 2)
+        forms.reserved = group.get(outer, 3)
+
         out none
     }
 
@@ -311,6 +327,7 @@ Programming = Box {
     }
 
     skill params_checked(body, tree) {
+        @forms = rules.forms
         @params = group.get(tree.items, 0)
         @simple = yes
         drum (params.items) {
@@ -326,13 +343,6 @@ Programming = Box {
             out rules.syntax_said("\"use strict\" в функции с непростыми параметрами")
         }
 
-        @duplicates_matter = ((body.strict == yes) ○○ ((simple == no) ○○ (tree.kind == "arrow")))
-        (duplicates_matter == no) {
-            out none
-        }
-
-        @seen = []
-        @names = group.add([], tree.text)
         @declared = []
         drum (params.items) {
             @param = group.get(params.items, beat)
@@ -345,7 +355,23 @@ Programming = Box {
                 }
             }
         }
+        drum (declared) {
+            forms.name_in(body, group.get(declared, beat))
+        }
 
+        @lexical = scopes.lexical_names(block.items)
+        scopes.clashed(lexical, declared) rescue |err| {
+            out rules.syntax_said(scopes.problem)
+        }
+
+        @single = ((tree.kind == "arrow") ○○ (tree.kind == "method"))
+        @duplicates_matter = ((body.strict == yes) ○○ ((simple == no) ○○ (single == yes)))
+        (duplicates_matter == no) {
+            out none
+        }
+        @seen = []
+
+        @names = group.add([], tree.text)
         drum (declared) {
             @param_name = group.get(declared, beat)
             @repeated = group.contains(seen, param_name)
@@ -368,6 +394,7 @@ Programming = Box {
                 out rules.syntax_said("строгий режим: имя {name} запрещено")
             }
         }
+
         out none
     }
 

@@ -1,0 +1,169 @@
+-- coroutines — остановленные тела V12 (ребёнок runner; приём — сопрограмма на сохранённом кадре, как
+-- у V8 и QuickJS): YIELD снимает кадр целиком — тело, адрес, окружение, this, свой кусок стека и
+-- ловушки, — продолжение кладёт его поверх текущего. Номер записи хранит кадр (calling.Frame) и
+-- объект генератора. Идёт ли тело сейчас, видно по кадрам: кадр, снятый исключением, — конец тела.
+--
+-- State — STARTED (ждёт первого next), YIELDED (стоит на yield), AWAITING (ждёт Promise), RUNNING, DONE
+-- Request { mode, value, capability } — просьба к async-генератору: как продолжить (opcode.NEXT…)
+-- Coroutine { state, entry, pc, stack, traps, answer, capability, requests } — куда вернуться
+--     (calling.Entry), адрес, стек от основания кадра, ловушки (calling.Handler, стек и глубина — от
+--     основания); answer — что получит продолживший async-тело; возможность Promise async-функции;
+--     очередь просьб async-генератора
+-- Coroutines { kinds, kept } — все записи запуска
+--     coroutine_opened(regs, capability) -> номер записи текущего кадра; coroutine_at(index);
+--         frame_of(regs) -> верхний кадр; latest_of(regs) -> запись текущего кадра
+--     frozen(regs, state, given) — остановить текущий кадр, вызвавшему — given
+--     thawed(regs, index, mode, v) — продолжить поверх текущего кадра: v и mode — на стеке
+--     landed(regs) — вернуть ловушки (команда LAND: уже в цикле машины, под её присмотром)
+--     in_progress(regs, index) -> yes, если тело идёт; кадра нет — запись становится DONE
+-- Внутри: traps_taken(regs, base) — снять ловушки кадра; trap_moved(trap, offset, depth) -> её копия на
+--     другом месте стека
+
+use core.group
+use machine.calling
+use matter.datum
+use matter.numeric
+
+State = enum {
+    STARTED,
+    YIELDED,
+    AWAITING,
+    RUNNING,
+    DONE
+}
+
+Request = Box {
+    mode = 0,
+    value = datum.Value {},
+    capability = datum.Value {}
+}
+
+Coroutine = Box {
+    state = State.RUNNING,
+    entry = calling.Entry {},
+    pc = 0,
+    stack = [],
+    traps = [],
+    answer = datum.Value {},
+    capability = datum.Value {},
+    requests = []
+}
+
+Coroutines = Box {
+    kinds = datum.Values {},
+    js = numeric.Numbers {},
+    kept = []
+
+    skill frame_of(regs) {
+        @frames = regs.frames
+        out group.get(frames, group.count(frames) - 1)
+    }
+
+    skill coroutine_opened(regs, capability) {
+        @index = group.count(kept)
+        kept = group.add(kept, Coroutine {
+            capability = kinds.copied(capability),
+            answer = kinds.undefined_of()
+        })
+
+        @frame = frame_of(regs)
+        frame.coroutine = index
+        out index
+    }
+
+    skill coroutine_at(index) {
+        out group.get(kept, index)
+    }
+
+    skill latest_of(regs) {
+        @frame = frame_of(regs)
+        out group.get(kept, frame.coroutine)
+    }
+
+    skill in_progress(regs, index) {
+        @frames = regs.frames
+        drum (frames) {
+            @frame = group.get(frames, beat)
+            (frame.coroutine == index) {
+                out yes
+            }
+        }
+        @ended = group.get(kept, index)
+        ended.state = State.DONE
+
+        out no
+    }
+
+    skill trap_moved(trap, offset, depth) {
+        out calling.Handler {
+            pc = trap.pc,
+            top = trap.top + offset,
+            depth = depth,
+            body = trap.body,
+            scope = trap.scope
+        }
+    }
+
+    skill traps_taken(regs, base) {
+        @open = regs.handlers
+        @depth = regs.depth()
+        @own = []
+        drum (open) {
+            @trap = group.get(open, beat)
+            (trap.depth == depth) {
+                own = group.add(own, trap_moved(trap, 0 - base, 0))
+            }
+        }
+
+        regs.handlers = group.slice(open, 0, group.count(open) - group.count(own))
+        out own
+    }
+
+    skill frozen(regs, state, given) {
+        @frame = frame_of(regs)
+        @record = group.get(kept, frame.coroutine)
+        record.state = state
+        record.entry = regs.context()
+
+        @entry = record.entry
+        entry.body = regs.body
+        entry.scope = regs.scope
+        record.pc = regs.pc
+
+        record.traps = traps_taken(regs, frame.base)
+        record.stack = regs.gathered(regs.top - frame.base)
+        regs.returned(given)
+        out none
+    }
+
+    skill thawed(regs, index, mode, v) {
+        @record = group.get(kept, index)
+        regs.framed(no, -1)
+        @frame = frame_of(regs)
+        frame.coroutine = index
+
+        regs.went_into(record.entry)
+        regs.pc = record.pc
+        drum (record.stack) {
+            regs.stacked(group.get(record.stack, beat))
+        }
+        record.stack = []
+
+        record.state = State.RUNNING
+        regs.stacked(v)
+        regs.stacked(kinds.figure_of(js.small(mode)))
+        out none
+    }
+
+    skill landed(regs) {
+        @frame = frame_of(regs)
+        @record = group.get(kept, frame.coroutine)
+        drum (record.traps) {
+            @trap = group.get(record.traps, beat)
+            regs.handlers = group.add(regs.handlers, trap_moved(trap, frame.base, regs.depth()))
+        }
+        record.traps = []
+
+        out none
+    }
+}

@@ -1,0 +1,239 @@
+-- bridging — await и async-итератор над обычным в V12 (ребёнок promise; шаги — в desk.Desk).
+-- await (ES2017 §25.5.5.3): PromiseResolve и две реакции, которые продолжат тело. Обёртка (ES2018
+-- §25.1.4, %AsyncFromSyncIteratorPrototype%): next, return и throw зовут обычный итератор, итог —
+-- Promise { value, done }, где value — дождавшееся; отказ value закрывает итератор (ES2025).
+--
+-- Bridging { kinds, calls, results, shape } — results — array.iterators.ArrayIterators (step_result)
+--     bridging_done(room, desk, pledges, makers, step, got) -> итог шага из DEEDS; у функций JS
+--         held — [сама функция, this], args — аргументы
+--     bridge_founded(room, functions, base); bridge_wrapped(room, iterator, next) -> обёртка (слоты —
+--         итератор и next)
+-- Внутри: bridge_begun — next, return, throw; method_found(room, desk, makers, held, args, method) —
+--     прочли return или throw; result_done — шаги итога; value_awaited(room, desk, pledges, makers,
+--     held, v) — value — Promise; closing_begun(desk, iterator) — IteratorClose: return, если есть
+--     held_longer(held, v) -> копия первых BRIDGED значений шага (возможность, итератор, закрывать ли) и v
+-- DEEDS — действия модуля
+
+use core.group
+use matter.callability
+use matter.datum
+use builtins.array.iterators
+use builtins.control.promise.capabilities
+
+BRIDGED = 3
+DEEDS = [
+    "Promise%await",
+    "await_ready",
+    "Promise%bridge_next",
+    "Promise%bridge_return",
+    "Promise%bridge_throw",
+    "bridge_over",
+    "bridge_broken",
+    "bridge_method",
+    "bridge_result",
+    "bridge_done",
+    "bridge_value",
+    "bridge_wrapped",
+    "bridge_unwrapped",
+    "bridge_rethrown",
+    "bridge_refused",
+    "close_read",
+    "close_checked",
+    "Promise%unwrap",
+    "Promise%bridge_close"
+]
+
+Bridging = Box {
+    kinds = datum.Values {},
+    calls = Callability {},
+    results = iterators.ArrayIterators {},
+    shape = -1
+
+    skill bridge_founded(room, functions, base) {
+        results.base = base
+        shape = room.created(base)
+        functions.native_planted(room, shape, "next", "Promise%bridge_next")
+        functions.native_planted(room, shape, "return", "Promise%bridge_return")
+
+        functions.native_planted(room, shape, "throw", "Promise%bridge_throw")
+        out none
+    }
+
+    skill bridge_wrapped(room, iterator, next) {
+        @made = room.created(shape)
+        room.slots_put(made, [kinds.copied(iterator), kinds.copied(next)])
+        out kinds.handle_of(made)
+    }
+
+    skill bridge_begun(room, desk, pledges, makers, step) {
+        @self = group.get(step.held, 1)
+        @iterator = makers.slot_of(room, self, 0)
+        @capability = makers.capability_begun(room, desk, pledges, makers.maker)
+        desk.followed("bridge_over", "bridge_broken", [kinds.copied(capability)], [])
+
+        (step.deed == "Promise%bridge_next") {
+            desk.followed("bridge_result", "", [capability, kinds.copied(iterator), kinds.truth_of(yes)], [])
+            out desk.call_asked(makers.slot_of(room, self, 1), iterator, step.args)
+        }
+        @throwing = (step.deed == "Promise%bridge_throw")
+        desk.followed("bridge_method", "", [capability, kinds.copied(iterator), kinds.truth_of(throwing)], step.args)
+        (throwing == yes) {
+            out desk.named_asked(iterator, "throw")
+        }
+
+        out desk.named_asked(iterator, "return")
+    }
+
+    skill method_found(room, desk, makers, step, method) {
+        @held = step.held
+        @capability = group.get(held, 0)
+        @iterator = group.get(held, 1)
+        @throwing = group.get(held, 2)
+
+        @absent = ((method.kind == datum.Kind.UNDEFINED) ○○ (method.kind == datum.Kind.NULL))
+        (absent == no) {
+            desk.followed("bridge_result", "", [kinds.copied(capability), kinds.copied(iterator), kinds.copied(throwing)], [])
+            out desk.call_asked(method, iterator, step.args)
+        }
+
+        (throwing.truth == yes) {
+            desk.followed("bridge_refused", "", [kinds.undefined_of()], [])
+            out closing_begun(desk, iterator)
+        }
+        @final = results.step_result(room, kinds.argument_at(step.args, 0), yes)
+        out makers.called_through(room, desk, capability, capabilities.RESOLVE, kinds.handle_of(final))
+    }
+
+    skill closing_begun(desk, iterator) {
+        desk.followed("close_read", "", [kinds.copied(iterator)], [])
+        out desk.named_asked(iterator, "return")
+    }
+
+    skill value_awaited(room, desk, pledges, makers, held, v) {
+        @iterator = group.get(held, 1)
+        @closing = group.get(held, 2)
+        @done = group.get(held, 3)
+        @guarded = ((closing.truth == yes) ○ (done.truth == no))
+
+        @rescuer = ""
+        (guarded == yes) {
+            rescuer = "bridge_unwrapped"
+        }
+
+        desk.followed("bridge_wrapped", rescuer, [kinds.copied(group.get(held, 0)), kinds.copied(iterator), kinds.truth_of(guarded), kinds.copied(done)], [])
+        out makers.resolved_begun(room, desk, pledges, makers.maker, v)
+    }
+
+    skill held_longer(held, v) {
+        @made = []
+        drum (BRIDGED) {
+            made = group.add(made, kinds.copied(group.get(held, beat)))
+        }
+        out group.add(made, kinds.copied(v))
+    }
+
+    skill result_done(room, desk, pledges, makers, step, got) {
+        @held = step.held
+        @deed = step.deed
+        pick {
+            (deed == "bridge_result") {
+                ((got.kind == datum.Kind.OBJECT) == no) {
+                    out desk.refused("итератор: итог шага — не объект")
+                }
+                desk.followed("bridge_done", "", held_longer(held, got), [])
+                out desk.named_asked(got, "done")
+            }
+            (deed == "bridge_done") {
+                @subject = group.get(held, 3)
+                desk.followed("bridge_value", "", held_longer(held, kinds.truth_of(kinds.truthy(got))), [])
+                out desk.named_asked(subject, "value")
+            }
+            (deed == "bridge_value") {
+                out value_awaited(room, desk, pledges, makers, held, got)
+            }
+        }
+
+        @unwrapping = makers.native_holding(room, "Promise%unwrap", [kinds.copied(group.get(held, 3))])
+        @guarded = group.get(held, 2)
+        @closer = kinds.undefined_of()
+        (guarded.truth == yes) {
+            closer = makers.native_holding(room, "Promise%bridge_close", [kinds.copied(group.get(held, 1))])
+        }
+
+        pledges.reacted(room, got, group.get(held, 0), unwrapping, closer)
+        out kinds.undefined_of()
+    }
+
+    skill closing_done(room, desk, makers, step, got) {
+        @held = step.held
+        @deed = step.deed
+        @subject = group.get(held, 0)
+        pick {
+            (deed == "Promise%bridge_close") {
+                desk.followed("bridge_rethrown", "bridge_rethrown", [kinds.argument_at(step.args, 0)], [])
+                out closing_begun(desk, makers.slot_of(room, subject, 0))
+            }
+            (deed == "bridge_unwrapped") {
+                desk.followed("bridge_rethrown", "bridge_rethrown", [kinds.copied(got)], [])
+                out closing_begun(desk, group.get(held, 1))
+            }
+            (deed == "bridge_rethrown") {
+                out desk.thrown_with(subject)
+            }
+            (deed == "bridge_refused") {
+                out desk.refused("yield*: у итератора нет throw")
+            }
+
+            (deed == "close_read") {
+                ((got.kind == datum.Kind.UNDEFINED) ○○ (got.kind == datum.Kind.NULL)) {
+                    out kinds.undefined_of()
+                }
+                desk.followed("close_checked", "", [kinds.undefined_of()], [])
+                out desk.call_asked(got, subject, [])
+            }
+        }
+
+        ((got.kind == datum.Kind.OBJECT) == no) {
+            out desk.refused("итератор: итог return — не объект")
+        }
+        out kinds.undefined_of()
+    }
+
+    skill bridging_done(room, desk, pledges, makers, step, got) {
+        @held = step.held
+        @deed = step.deed
+        @subject = group.get(held, 0)
+        pick {
+            (deed == "Promise%await") {
+                desk.followed("await_ready", "", [kinds.argument_at(step.args, 1), kinds.argument_at(step.args, 2)], [])
+                out makers.resolved_begun(room, desk, pledges, makers.maker, kinds.argument_at(step.args, 0))
+            }
+            (deed == "await_ready") {
+                pledges.reacted(room, got, kinds.undefined_of(), subject, group.get(held, 1))
+                out kinds.undefined_of()
+            }
+            (group.contains(["Promise%bridge_next", "Promise%bridge_return", "Promise%bridge_throw"], deed) == yes) {
+                out bridge_begun(room, desk, pledges, makers, step)
+            }
+            (deed == "bridge_over") {
+                out makers.slot_of(room, subject, 0)
+            }
+
+            (deed == "bridge_broken") {
+                out makers.called_through(room, desk, subject, capabilities.REJECT, got)
+            }
+            (deed == "bridge_method") {
+                out method_found(room, desk, makers, step, got)
+            }
+            (deed == "Promise%unwrap") {
+                @done = makers.slot_of(room, subject, 0)
+                out kinds.handle_of(results.step_result(room, kinds.argument_at(step.args, 0), done.truth))
+            }
+            (group.contains(["bridge_result", "bridge_done", "bridge_value", "bridge_wrapped"], deed) == yes) {
+                out result_done(room, desk, pledges, makers, step, got)
+            }
+        }
+
+        out closing_done(room, desk, makers, step, got)
+    }
+}

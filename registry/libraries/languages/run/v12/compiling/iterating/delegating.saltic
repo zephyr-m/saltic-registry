@@ -1,0 +1,162 @@
+-- delegating — yield* в коде V12 (ребёнок iterating; ES2015 §14.4.14, ES2018 §14.4.14): всё, что
+-- передают генератору, — next, throw, return — идёт внутреннему итератору. У sync-генератора итог
+-- внутреннего итератора отдаётся как есть, у async — его value. Нет throw — итератор закрываем и
+-- TypeError; нет return — выходим сами.
+--
+-- Delegating { awaits, iterators } — awaiting.Awaiting, iterating.Iterating
+--     delegated_put(code) — (итерируемое → итог внутреннего итератора)
+-- Внутри (p — место записи итератора; «%mode», «%sent» — как продолжили и чем): method_put(code,
+--     p, word) -> адрес прыжка «метода нет» (на стеке — this и пусто), иначе — вызов с %sent;
+--     mode_ahead(code, p, mode) -> адрес прыжка «продолжили так»; kept_put(code, p, word) — со
+--     стека в скрытое имя; answer_put(code) — (итог вызова → объект): у async — дождаться;
+--     field_put(code, word) — (o → o[word]); paused_put(code, p) — отдать итог и узнать, как
+--     продолжили; return_awaited(code, p) — у async: значение return — дождаться, отказ — как throw
+
+use compiling.opcode
+use compiling.iterating
+use compiling.iterating.awaiting
+use matter.datum
+use matter.numeric
+
+Delegating = Box {
+    awaits = Awaiting {},
+    iterators = Iterating {},
+    kinds = datum.Values {},
+    js = numeric.Numbers {}
+
+    skill kept_put(code, p, word) {
+        code.emitted(opcode.Op.STORE, iterators.hidden(code, word, p), 0)
+        code.emitted(opcode.Op.POP, 0, 0)
+        out none
+    }
+
+    skill field_put(code, word) {
+        iterators.key_put(code, word)
+        code.emitted(opcode.Op.GET, 0, 0)
+        out none
+    }
+
+    skill answer_put(code) {
+        (awaits.asynchronous(code) == yes) {
+            awaits.awaited_put(code)
+        }
+        code.emitted(opcode.Op.REQUIRE_OBJECT, 0, 0)
+        out none
+    }
+
+    skill method_put(code, p, word) {
+        iterators.called_back(code, p, word)
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        code.emitted(opcode.Op.NULL, 0, 0)
+        code.emitted(opcode.Op.EQUAL, 0, 0)
+
+        @absent = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+        code.emitted(opcode.Op.LOAD, iterators.hidden(code, "sent", p), 0)
+        code.emitted(opcode.Op.CALL, 1, 0)
+        answer_put(code)
+
+        out absent
+    }
+
+    skill mode_ahead(code, p, mode) {
+        code.emitted(opcode.Op.LOAD, iterators.hidden(code, "mode", p), 0)
+        code.emitted(opcode.Op.CONSTANT, code.constant(kinds.figure_of(js.small(mode))), 0)
+        code.emitted(opcode.Op.STRICT_EQUAL, 0, 0)
+        out code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+    }
+
+    skill paused_put(code, p) {
+        (awaits.asynchronous(code) == yes) {
+            field_put(code, "value")
+            awaits.result_put(code, no)
+            awaits.settled_put(code, no)
+            code.emitted(opcode.Op.UNDEFINED, 0, 0)
+        }
+        code.emitted(opcode.Op.YIELD, 0, 0)
+        code.emitted(opcode.Op.LAND, 0, 1)
+
+        kept_put(code, p, "mode")
+        kept_put(code, p, "sent")
+        out none
+    }
+
+    skill return_awaited(code, p) {
+        @handler = code.emitted(opcode.Op.TRY_ENTER, 0, 0)
+        code.emitted(opcode.Op.LOAD, iterators.hidden(code, "sent", p), 0)
+        awaits.awaited_put(code)
+        kept_put(code, p, "sent")
+
+        code.emitted(opcode.Op.TRY_EXIT, 0, 0)
+        @over = code.emitted(opcode.Op.JUMP, 0, 0)
+        code.patched(handler, code.here())
+        kept_put(code, p, "sent")
+
+        @broken = code.emitted(opcode.Op.JUMP, 0, 0)
+        code.patched(over, code.here())
+        out broken
+    }
+
+    skill delegated_put(code) {
+        @parallel = awaits.asynchronous(code)
+        @p = iterators.iterator_opened(code, parallel)
+        code.emitted(opcode.Op.DECLARE, iterators.hidden(code, "mode", p), 0)
+        code.emitted(opcode.Op.DECLARE, iterators.hidden(code, "sent", p), 0)
+
+        code.emitted(opcode.Op.UNDEFINED, 0, 0)
+        kept_put(code, p, "sent")
+
+        @forward = code.here()
+        iterators.called_back(code, p, "next")
+        code.emitted(opcode.Op.LOAD, iterators.hidden(code, "sent", p), 0)
+        code.emitted(opcode.Op.CALL, 1, 0)
+
+        answer_put(code)
+
+        @answered = code.here()
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        field_put(code, "done")
+        @over = code.emitted(opcode.Op.JUMP_TRUE, 0, 0)
+
+        @pause = code.here()
+        paused_put(code, p)
+        code.patched(mode_ahead(code, p, opcode.NEXT), forward)
+        @throwing = mode_ahead(code, p, opcode.THROWN)
+
+        @broken = -1
+        (parallel == yes) {
+            broken = return_awaited(code, p)
+        }
+
+        @unreturned = method_put(code, p, "return")
+        code.emitted(opcode.Op.DUPLICATE, 0, 0)
+        field_put(code, "done")
+        code.emitted(opcode.Op.JUMP_FALSE, pause, 0)
+
+        field_put(code, "value")
+        awaits.exit_put(code)
+        code.patched(unreturned, code.here())
+        code.emitted(opcode.Op.LOAD, iterators.hidden(code, "sent", p), 0)
+
+        (parallel == yes) {
+            awaits.awaited_put(code)
+        }
+        awaits.exit_put(code)
+
+        code.patched(throwing, code.here())
+        (parallel == yes) {
+            code.patched(broken, code.here())
+        }
+        @unthrown = method_put(code, p, "throw")
+        code.emitted(opcode.Op.JUMP, answered, 0)
+
+        code.patched(unthrown, code.here())
+
+        iterators.iterator_closed(code, p)
+        code.emitted(opcode.Op.UNDEFINED, 0, 0)
+        code.emitted(opcode.Op.REQUIRE_OBJECT, 2, 0)
+        code.patched(over, code.here())
+
+        field_put(code, "value")
+        out none
+    }
+}

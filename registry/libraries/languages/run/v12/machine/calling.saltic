@@ -8,24 +8,29 @@
 -- new.target; у стрелки они — снаружи (слоты LEXICAL_THIS, LEXICAL_FUNCTION, LEXICAL_TARGET).
 --
 -- Frame { body, pc, scope, base, this_value, function_value, target_value, constructing, made }
---     — кадр вызова у машины: куда вернуться; base — вершина стека до вызова; у new — объект
+--     — кадр вызова у машины: куда вернуться; base — вершина стека до вызова; у new — объект;
+--         coroutine — запись остановленного тела (runner.coroutines), если это оно
 -- Handler { pc, top, depth, body, scope } — ловушка try: куда прыгнуть и что вернуть
 -- Entry { body, scope, this_value, function_value, target_value } — куда войти (и контекст стрелки)
--- Calling { kinds, weaving, js, problem, array_shape, iterator_key, values_maker, iterator_symbol }
---     — причина отказа; Array.prototype, Symbol.iterator (ключ и символ), Array.prototype.values —
+-- Calling { kinds, weaving, js, problem, array_shape, iterator_key, values_maker, iterator_symbol,
+--     async_symbol, flavored, callee_name }
+--     — причина отказа; Array.prototype, Symbol.iterator (ключ и символ), Symbol.asyncIterator, Array.prototype.values, прототипы
+--     функций-генераторов и async-функций (generators.shapes), имя вызываемого для текста ошибки —
 --     wired(natives) при запуске
 --     kind_name(room, v) -> typeof («function» у функции)
 --     closure_made(room, plan, index, scope, base, maker_shape, outer) -> функция с телом
 --         index (прототип — maker_shape; prototype — объект с прототипом base, prototype,
 --         constructor и length — неперечисляемые); у стрелки — контекст outer (Entry) в слотах,
---         у стрелки и метода — без prototype и с NOT_CONSTRUCTOR: new — TypeError (§14.2, §14.3)
+--         у стрелки и метода — без prototype и с NOT_CONSTRUCTOR: new — TypeError (§14.2, §14.3);
+--         у генератора и async-функции — свой прототип (flavored), у генератора prototype —
+--         объект от прототипа генераторов, без constructor (§14.4.13)
 --     entered(room, plan, callee, receiver, args, global, base, target) -> Entry: параметры,
 --         arguments (прототип base; [Symbol.iterator] — values_maker, §9.4.4.7), ...остаток —
 --         массив, имя функции-выражения, this (undefined и null → глобальный, у строгой — как
 --         есть; у производного конструктора — HOLE до super(), §9.2.2); не функция — TypeError
 --     instance_made(room, callee, target, base) -> объект для new (прототип — prototype target,
 --         new.target, иначе base); не конструктор — TypeError
--- Внутри (части entered): listing_made(room, args, base) -> объект arguments; params_put(room,
+-- Внутри: flavor_put(room, made, flavor) — прототип и prototype по виду; части entered: listing_made(room, args, base) -> объект arguments; params_put(room,
 --     scope, shape, args) — параметры и ...остаток; this_given(shape, receiver, global) -> this
 
 use core.str
@@ -49,7 +54,8 @@ Frame = Box {
     function_value = datum.Value {},
     target_value = datum.Value {},
     constructing = no,
-    made = -1
+    made = -1,
+    coroutine = -1
 }
 
 Handler = Box {
@@ -76,11 +82,19 @@ Calling = Box {
     array_shape = -1,
     iterator_key = Strand {},
     values_maker = -1,
-    iterator_symbol = datum.Value {}
+    iterator_symbol = datum.Value {},
+    async_symbol = datum.Value {},
+    flavored = [],
+    callee_name = ""
 
     skill wired(natives) {
         @symbols = natives.symbols
         iterator_symbol = kinds.copied(symbols.iterator)
+        async_symbol = kinds.copied(symbols.async_iterator)
+        @generations = natives.generations
+
+        flavored = generations.shapes
+
         iterator_key = kinds.symbol_key(symbols.iterator)
 
         array_shape = natives.array_shape
@@ -123,7 +137,24 @@ Calling = Box {
         room.put(made, name_key, kinds.words_of(own_name))
         room.marked(made, name_key, no, no, yes)
 
+        flavor_put(room, made, shape.flavor)
         out kinds.handle_of(made)
+    }
+
+    skill flavor_put(room, made, flavor) {
+        drum (flavored) {
+            @row = group.get(flavored, beat)
+            (group.get(row, 0) == flavor) {
+                room.prototype_set(made, group.get(row, 1))
+                @steps = group.get(row, 2)
+                (steps >= 0) {
+                    @prototype_key = weaving.woven("prototype")
+                    room.put_hidden(made, prototype_key, kinds.handle_of(room.created(steps)))
+                    room.marked(made, prototype_key, no, yes, no)
+                }
+            }
+        }
+        out none
     }
 
     skill entered(room, plan, callee, receiver, args, global, base, target) {
@@ -133,12 +164,20 @@ Calling = Box {
         }
         (index < 0) {
             problem = "вызов не функции"
+            (str.bytes(callee_name) > 0) {
+                problem = "{callee_name} — не функция"
+            }
             out error.TypeError
         }
 
         @shape = group.get(plan.bodies, index)
+        ((shape.classy == yes) ○ (target.kind == datum.Kind.UNDEFINED)) {
+            problem = "конструктор класса без new"
+            out error.TypeError
+        }
         @scope = room.created(room.closure_of(callee.handle))
         @listing = listing_made(room, args, base)
+
         (shape.arrow == no) {
             room.put(scope, weaving.woven("arguments"), kinds.handle_of(listing))
         }

@@ -5,10 +5,11 @@
 -- ...name последним (ES2015 §14.1).
 --
 -- Functions { forms, rules } — expressions.Expressions, statements.Statements (тела — блоки)
---     function_of(flow, kind) — после слова function (или имени get / set): "function"
+--     function_of(flow, kind, flavor) — после слова function (или имени метода): "function"
 --         (объявление, имя обязательно) или "lambda" (выражение) с детьми "params" и
---         "block"; "method" — короткий метод; "constructor" — конструктор класса
---     arrow_of(flow) -> "arrow": параметры — имя или (список), тело — блок или выражение
+--         "block"; "method" — короткий метод; "constructor" — конструктор класса;
+--         flavor — вид (node.Node), «*» после слова function видит сам
+--     arrow_of(flow, flavor) -> "arrow": параметры — имя или (список), тело — блок или выражение
 --         (тогда блок с return)
 --     class_parsed(flow, named) -> "class": дети — "constructor" (свой или пустой), "members",
 --         "statics" (узлы init / get / set с "method") и после extends — наследуемое (§14.5);
@@ -16,7 +17,8 @@
 --         ("superforward": аргументы как есть, без итератора — §14.5.14 шаг 10, ES2022); ранние
 --         ошибки: два конструктора, get / set constructor, static prototype (§14.5.1)
 --     accessor_checked(flow, kind, shape) — у get нет параметров, у set ровно один (ранняя ошибка)
--- Внутри (части class_parsed): maker_absent(flow, name, derived) -> пустой конструктор;
+-- Внутри: params_settled(flow) — yield и await в параметрах — ранняя ошибка (§14.4.1, §14.6.1);
+--     части class_parsed: maker_absent(flow, name, derived) -> пустой конструктор;
 --     lone_word(flow) -> yes, если за словом «(»; static_taken(flow) -> yes, если было static;
 --     member_of(flow, fixed) -> "constructor" или узел init / get / set
 --     params_of(flow) -> группа узлов (param_of): "name" (ребёнок — значение по умолчанию, если
@@ -66,10 +68,13 @@ Functions = Box {
             flow.next()
         }
 
+        @pauses = forms.pauses
+        @pausing = pauses.pause_ahead(flow)
         @param = flow.next()
-        ((param.kind == token.Kind.NAME) == no) {
+        ((pausing == yes) ○○ ((param.kind == token.Kind.NAME) == no)) {
             out flow.failed("ожидалось имя параметра")
         }
+
         (spread == yes) {
             (flow.is(token.Kind.PUNCT, ")") == no) {
                 out flow.failed("после ...{param.text} — только «)»")
@@ -85,8 +90,20 @@ Functions = Box {
         out flow.noded("name", param.text, [])
     }
 
-    skill arrow_of(flow) {
+    skill params_settled(flow) {
+        @context = flow.context
+        (context.suspensions > 0) {
+            out flow.failed("yield и await нельзя в параметрах функции")
+        }
+        out none
+    }
+
+    skill arrow_of(flow, flavor) {
         @start = flow.at
+        @outer = flow.context
+        @waiting = (flavor == "async")
+        flow.context_set(outer.yielding, ((outer.awaiting == yes) ○○ (waiting == yes)))
+
         @params = []
         @here = flow.current()
         (here.kind == token.Kind.NAME) {
@@ -97,7 +114,10 @@ Functions = Box {
         (flow.is(token.Kind.PUNCT, "(") == yes) {
             params = params_of(flow)
         }
+        params_settled(flow)
         flow.required("=>")
+        flow.context_set(no, waiting)
+
         @body = flow.noded("block", "", [])
         pick {
             (flow.is(token.Kind.PUNCT, "\{") == yes) {
@@ -110,8 +130,11 @@ Functions = Box {
             }
         }
 
+        flow.context = outer
         @made = flow.noded("arrow", "", [flow.noded("params", "", params), body])
         made.place = start
+        made.flavor = flavor
+
         out made
     }
 
@@ -122,6 +145,10 @@ Functions = Box {
         (here.kind == token.Kind.NAME) {
             flow.next()
             name = here.text
+        }
+
+        (name == "yield") {
+            out flow.failed("класс — строгий код: yield там не имя")
         }
 
         ((named == yes) ○ (str.bytes(name) == 0)) {
@@ -211,20 +238,26 @@ Functions = Box {
             kind = word.text
         }
 
+        @flavor = ""
+        (kind == "init") {
+            @pauses = forms.pauses
+            flavor = pauses.method_flavor(flow)
+        }
         @name = forms.property_name(flow)
         @plain = ((name.kind == "computed") == no)
+
         @constructing = ((plain == yes) ○ ((fixed == no) ○ (name.text == "constructor")))
 
         @static_shape = ((plain == yes) ○ ((fixed == yes) ○ (name.text == "prototype")))
-        @refused = ((static_shape == yes) ○○ ((constructing == yes) ○ ((kind == "init") == no)))
+        @refused = ((static_shape == yes) ○○ ((constructing == yes) ○ (((kind == "init") == no) ○○ (str.bytes(flavor) > 0))))
         (refused == yes) {
-            out flow.failed("у класса нельзя: static prototype, get / set constructor")
+            out flow.failed("у класса нельзя: static prototype, get / set / async / * constructor")
         }
         (constructing == yes) {
-            out function_of(flow, "constructor")
+            out function_of(flow, "constructor", "")
         }
 
-        @shape = function_of(flow, "method")
+        @shape = function_of(flow, "method", flavor)
         accessor_checked(flow, kind, shape)
 
         @member = flow.noded(kind, name.text, group.concat([shape], name.items))
@@ -250,10 +283,19 @@ Functions = Box {
         out none
     }
 
-    skill function_of(flow, kind) {
+    skill function_of(flow, kind, flavor) {
         @start = flow.at - 1
+        @own = flavor
+        ((kind == "function") ○○ (kind == "lambda")) {
+            @pauses = forms.pauses
+            own = pauses.flavored(flow, flavor)
+        }
+
+        @yields = ((own == "generator") ○○ (own == "async_generator"))
+        @waits = ((own == "async") ○○ (own == "async_generator"))
         @name = ""
         @here = flow.current()
+
         (here.kind == token.Kind.NAME) {
             flow.next()
             name = here.text
@@ -262,11 +304,22 @@ Functions = Box {
         ((kind == "function") ○ (str.bytes(name) == 0)) {
             out flow.failed("у объявления function нет имени")
         }
+        @taken = (((yields == yes) ○ (name == "yield")) ○○ ((waits == yes) ○ (name == "await")))
+        ((kind == "lambda") ○ (taken == yes)) {
+            out flow.failed("{name} не может быть именем такой функции")
+        }
+
+        @outer = flow.context
+        flow.context_set(yields, waits)
         @params = params_of(flow)
+        params_settled(flow)
 
         @body = rules.block(flow)
+        flow.context = outer
         @made = flow.noded(kind, name, [flow.noded("params", "", params), body])
         made.place = start
+
+        made.flavor = own
         out made
     }
 }

@@ -1,0 +1,311 @@
+-- suspending — генераторы и async-функции в машине V12 (ребёнок runner): команды остановки тела
+-- (opcode: GENERATOR … FROM_SYNC) и родные функции, которые его продолжают, — next, throw и return
+-- генератора (ES2015 §25.3.1), async-генератора (ES2018 §25.5.1: просьба — в очередь, ответ — Promise)
+-- и обработчики await. Кадры — у coroutines; тело продолжает сама машина: родная функция кладёт
+-- кадр, его команды идут в общем цикле.
+--
+-- Suspending { kinds, routines, problem } — coroutines.Coroutines; причина TypeError
+--     suspended(regs, room, natives, step) -> yes, если команда — отсюда и сделана;
+--         Thrown (значение — natives.asks.thrown), TypeError
+--     resuming(name) -> yes у родных функций модуля
+--     resumed_by(regs, room, natives, callee, receiver, args) — позвать такую: ответ — на стеке или
+--         кадр тела — сверху
+-- Внутри: generator_opened — GENERATOR; stopped — YIELD; landed_at — LAND; waited — AWAIT; settler_put —
+--     SETTLE; native_put(regs, room, natives, name, index) — обработчик await; index_of(room, v,
+--     class) -> запись объекта или -1; generator_resumed / parallel_resumed — next, throw и return
+--     у генератора и async-генератора
+-- PREFIXES — начала имён родных функций; GENERATOR, PARALLEL — [[Class]] объектов
+
+use core.str
+use core.group
+use compiling.opcode
+use machine.runner.coroutines
+use matter.datum
+use matter.numeric
+use matter.strand
+
+PREFIXES = ["Generator.", "AsyncGenerator.", "Coroutine%"]
+GENERATOR = "Generator"
+PARALLEL = "AsyncGenerator"
+
+Suspending = Box {
+    kinds = datum.Values {},
+    js = numeric.Numbers {},
+    weaving = strand.Strands {},
+    routines = Coroutines {},
+    problem = ""
+
+    skill generator_opened(regs, room, natives, code_now) {
+        @promises = natives.promises
+        @capable = promises.makers
+        (code_now.flavor == "async") {
+            @capability = promises.capability_made(room)
+            @index = routines.coroutine_opened(regs, capability)
+            @record = routines.coroutine_at(index)
+            record.answer = capable.promise_of(room, capability)
+
+            out none
+        }
+
+        @generations = natives.generations
+        @maker = regs.function_now
+        @shape = room.looked(maker.handle, weaving.woven("prototype"))
+        @parent = generations.shape_of(code_now.flavor)
+
+        (shape.kind == datum.Kind.OBJECT) {
+            parent = shape.handle
+        }
+
+        @made = room.created(parent)
+        @class_name = GENERATOR
+        ((code_now.flavor == "generator") == no) {
+            class_name = PARALLEL
+        }
+        room.class_set(made, class_name)
+
+        @place = routines.coroutine_opened(regs, kinds.undefined_of())
+        room.slots_put(made, [kinds.figure_of(js.small(place))])
+        routines.frozen(regs, coroutines.State.STARTED, kinds.handle_of(made))
+        out none
+    }
+
+    skill stopped(regs, code_now, step) {
+        @given = kinds.copied(regs.unstacked())
+        @record = routines.latest_of(regs)
+        @state = coroutines.State.YIELDED
+        (step.b == opcode.WAITING) {
+            state = coroutines.State.AWAITING
+        }
+
+        ((step.b == 0) ○ (group.count(record.requests) > 0)) {
+            @request = group.get(record.requests, 0)
+            regs.stacked(request.value)
+            regs.stacked(kinds.figure_of(js.small(request.mode)))
+            out none
+        }
+        ((code_now.flavor == "generator") == no) {
+            given = kinds.copied(record.answer)
+            record.answer = kinds.undefined_of()
+        }
+        routines.frozen(regs, state, given)
+        out none
+    }
+
+    skill landed_at(regs, natives, step) {
+        routines.landed(regs)
+        (step.b == 1) {
+            out none
+        }
+        @how = regs.unstacked()
+        @figure = how.figure
+
+        (figure.whole == opcode.THROWN) {
+            @asks = natives.asks
+            asks.thrown = kinds.copied(regs.unstacked())
+            out error.Thrown
+        }
+
+        (figure.whole == opcode.RETURNED) {
+            regs.pc = step.a
+        }
+        out none
+    }
+
+    skill native_put(regs, room, natives, name, index) {
+        @promises = natives.promises
+        @makers = promises.makers
+        regs.stacked(makers.native_holding(room, name, [kinds.figure_of(js.small(index))]))
+        out none
+    }
+
+    skill waited(regs, room, natives) {
+        @awaited = kinds.copied(regs.unstacked())
+        @frame = routines.frame_of(regs)
+        @promises = natives.promises
+        regs.stacked(kinds.undefined_of())
+
+        regs.stacked(promises.waiter)
+        regs.stacked(awaited)
+        native_put(regs, room, natives, "Coroutine%next", frame.coroutine)
+        native_put(regs, room, natives, "Coroutine%throw", frame.coroutine)
+
+        out none
+    }
+
+    skill settler_put(regs, room, natives, step) {
+        @settled = kinds.copied(regs.unstacked())
+        @record = routines.latest_of(regs)
+        @capability = kinds.copied(record.capability)
+        @waiting = group.count(record.requests)
+
+        (waiting > 0) {
+            @request = group.get(record.requests, 0)
+            capability = kinds.copied(request.capability)
+            record.requests = group.slice(record.requests, 1, waiting)
+        }
+
+        @promises = natives.promises
+        @capable = promises.makers
+        regs.stacked(kinds.undefined_of())
+        regs.stacked(capable.settler_of(room, capability, (step.b == 1)))
+
+        regs.stacked(settled)
+
+        out none
+    }
+
+    skill suspended(regs, room, natives, step) {
+        @op = step.op
+        @iterations = natives.iterations
+        @code_now = regs.current_code()
+        pick {
+            (op == opcode.Op.YIELD) {
+                stopped(regs, code_now, step)
+            }
+            (op == opcode.Op.LAND) {
+                landed_at(regs, natives, step)
+            }
+            (op == opcode.Op.AWAIT) {
+                waited(regs, room, natives)
+            }
+            (op == opcode.Op.STEP_RESULT) {
+                @value = kinds.copied(regs.unstacked())
+                regs.stacked(kinds.handle_of(iterations.step_result(room, value, (step.b == 1))))
+            }
+
+            (op == opcode.Op.SETTLE) {
+                settler_put(regs, room, natives, step)
+            }
+            (op == opcode.Op.GENERATOR) {
+                generator_opened(regs, room, natives, code_now)
+            }
+            (op == opcode.Op.FROM_SYNC) {
+                @next = kinds.copied(regs.unstacked())
+                @iterator = kinds.copied(regs.unstacked())
+                @promises = natives.promises
+                @bridging = promises.bridges
+
+                regs.stacked(bridging.bridge_wrapped(room, iterator, next))
+            }
+            {
+                out no
+            }
+        }
+
+        out yes
+    }
+
+    skill resuming(name) {
+        drum (PREFIXES) {
+            (str.starts_with(name, group.get(PREFIXES, beat)) == yes) {
+                out yes
+            }
+        }
+        out no
+    }
+
+    skill index_of(room, v, class_name) {
+        ((v.kind == datum.Kind.OBJECT) == no) {
+            out -1
+        }
+        ((room.class_of(v.handle) == class_name) == no) {
+            out -1
+        }
+        @place = group.get(room.slots_of(v.handle), 0)
+        @figure = place.figure
+
+        out figure.whole
+    }
+
+    skill resumed_by(regs, room, natives, callee, receiver, args) {
+        @name = room.native_of(callee.handle)
+        @sent = kinds.argument_at(args, 0)
+        @mode = opcode.NEXT
+        (str.ends_with(name, "throw") == yes) {
+            mode = opcode.THROWN
+        }
+
+        (str.ends_with(name, "return") == yes) {
+            mode = opcode.RETURNED
+        }
+
+        (str.starts_with(name, "Coroutine%") == yes) {
+            @place = group.get(room.slots_of(callee.handle), 0)
+            @figure = place.figure
+            out routines.thawed(regs, figure.whole, mode, sent)
+        }
+        (str.starts_with(name, "AsyncGenerator.") == yes) {
+            out parallel_resumed(regs, room, natives, receiver, mode, sent)
+        }
+        out generator_resumed(regs, room, natives, receiver, mode, sent)
+    }
+
+    skill generator_resumed(regs, room, natives, receiver, mode, sent) {
+        @index = index_of(room, receiver, GENERATOR)
+        (index < 0) {
+            problem = "метод генератора: this — не генератор"
+            out error.TypeError
+        }
+        @record = routines.coroutine_at(index)
+        (record.state == coroutines.State.RUNNING) {
+            (routines.in_progress(regs, index) == yes) {
+                problem = "генератор уже идёт"
+                out error.TypeError
+            }
+        }
+
+        ((record.state == coroutines.State.STARTED) ○ ((mode == opcode.NEXT) == no)) {
+            record.state = coroutines.State.DONE
+        }
+        ((record.state == coroutines.State.DONE) == no) {
+            out routines.thawed(regs, index, mode, sent)
+        }
+
+        (mode == opcode.THROWN) {
+            @asks = natives.asks
+            asks.thrown = kinds.copied(sent)
+            out error.Thrown
+        }
+        (mode == opcode.NEXT) {
+            sent = kinds.undefined_of()
+        }
+
+        @iterations = natives.iterations
+        regs.stacked(kinds.handle_of(iterations.step_result(room, sent, yes)))
+        out none
+    }
+
+    skill parallel_resumed(regs, room, natives, receiver, mode, sent) {
+        @promises = natives.promises
+        @capable = promises.makers
+        @capability = promises.capability_made(room)
+        @promise = capable.promise_of(room, capability)
+
+        @index = index_of(room, receiver, PARALLEL)
+
+        (index < 0) {
+            @failures = natives.failures
+            @pledges = promises.pledges
+            @refusal = failures.error_object(room, error.TypeError, "метод async-генератора: this — не async-генератор")
+            pledges.settled_as(room, promise, refusal, yes)
+
+            regs.stacked(promise)
+            out none
+        }
+
+        @record = routines.coroutine_at(index)
+        record.requests = group.add(record.requests, coroutines.Request {
+            mode = mode,
+            value = kinds.copied(sent),
+            capability = capability
+        })
+        @idle = ((record.state == coroutines.State.STARTED) ○○ (record.state == coroutines.State.YIELDED))
+        (idle == no) {
+            regs.stacked(promise)
+            out none
+        }
+
+        record.answer = promise
+        out routines.thawed(regs, index, mode, sent)
+    }
+}
