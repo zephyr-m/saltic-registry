@@ -23,7 +23,9 @@
 --     constructor(room, v) -> yes у функции, которую можно new (не стрелка и не метод);
 --     above_of(room, h) -> прототип объекта h или null; this_bound — THIS_BIND; super_base ->
 --     SUPER_BASE; class_extended — CLASS_EXTEND
--- HOME — служебный слот [[HomeObject]]
+--     self_known(regs, room) -> this; у производного конструктора его мог дать super() в стрелке или eval: он
+--     в ячейке окружения конструктора (self_cell)
+-- HOME — служебный слот [[HomeObject]]; SELF — ячейка this производного конструктора (заводит calling)
 
 use core.str
 use core.group
@@ -33,6 +35,7 @@ use matter.strand
 use matter.callability
 
 HOME = "%home"
+SELF = "%self"
 
 Classing = Box {
     kinds = datum.Values {},
@@ -43,6 +46,31 @@ Classing = Box {
     skill declined(kind, reason) {
         problem = reason
         out kind
+    }
+
+    skill self_cell(regs, room) {
+        @cell_key = weaving.woven(SELF)
+        @at = regs.scope
+        always {
+            ((at < 0) ○○ (room.engine_has(at, cell_key) == yes)) {
+                leave
+            }
+            at = room.prototype_of(at)
+        }
+        out at
+    }
+
+    skill self_known(regs, room) {
+        @self = regs.this_now
+        @cell = -1
+        (self.kind == datum.Kind.HOLE) {
+            cell = self_cell(regs, room)
+        }
+        (cell >= 0) {
+            regs.this_now = room.engine_get(cell, weaving.woven(SELF))
+        }
+
+        out regs.this_now
     }
 
     skill late_made(room, plan, callee, target) {
@@ -67,7 +95,7 @@ Classing = Box {
         @active = regs.function_now
         pick {
             (op == opcode.Op.THIS) {
-                @self = regs.this_now
+                @self = self_known(regs, room)
                 (self.kind == datum.Kind.HOLE) {
                     out declined(error.ReferenceError, "this до super() в конструкторе производного класса")
                 }
@@ -118,11 +146,13 @@ Classing = Box {
 
     skill this_bound(regs, room) {
         @made = regs.peeked(0)
-        @self = regs.this_now
+        @self = self_known(regs, room)
         ((self.kind == datum.Kind.HOLE) == no) {
             out declined(error.ReferenceError, "super() второй раз: this уже связан")
         }
         regs.this_now = kinds.copied(made)
+
+        room.engine_put(self_cell(regs, room), weaving.woven(SELF), kinds.copied(made))
 
         @active = regs.function_now
         @target = regs.target_now
@@ -144,7 +174,7 @@ Classing = Box {
 
     skill super_base(regs, room) {
         @active = regs.function_now
-        @self = regs.this_now
+        @self = self_known(regs, room)
         (self.kind == datum.Kind.HOLE) {
             out declined(error.ReferenceError, "super.x до super() в конструкторе производного класса")
         }

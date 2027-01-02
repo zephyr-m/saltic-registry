@@ -11,8 +11,9 @@
 -- Внутри: declarations_of(flow, no_in, word) — var -> "var"; let / const (ES2015 §13.3.1) ->
 --     "lexical" с text let или const (const и образец без значения — ошибка, кроме for-in и
 --     for-of; образец — "destructure" [образец, значение]); no_in —
---     в начале for; body_of(flow) — тело if, while, do, for, with, метки: let / const там —
---     ранняя ошибка (Statement, не StatementListItem, ES2015 §13); looped(flow) —
+--     в начале for; substatement(flow, place) — тело if, while, do, for, with, метки (place): let / const там —
+--     ранняя ошибка (Statement, не StatementListItem, ES2015 §13), функция — только у if и метки и только в
+--     нестрогом коде (Annex B.3.2, B.3.4): у неё enclosed — yes, строгость проверит programming; looped(flow) —
 --     for, for-in и for-of (ES2015 §13.7.5: "forof" — левая часть, итерируемое, тело; text «await» —
 --     for await, ES2018);
 --     tried(flow) — try ("catch" — имя в text, дети [блок] или [блок, образец]; без «(…)» —
@@ -72,7 +73,11 @@ Statements = Box {
         (((here.kind == token.Kind.NAME) ○ (pauses.pause_ahead(flow) == no)) ○ (flow.after(token.Kind.PUNCT, ":") == yes)) {
             flow.next()
             flow.next()
-            @body = body_of(flow)
+            @body = substatement(flow, "label")
+            (body.kind == "function") {
+                out body
+            }
+
             out flow.noded("label", word, [body])
         }
         @value = forms.phrase(flow, no)
@@ -140,7 +145,7 @@ Statements = Box {
     skill governed(flow, word) {
         flow.next()
         (word == "do") {
-            @body = body_of(flow)
+            @body = substatement(flow, word)
             (flow.is(token.Kind.KEYWORD, "while") == no) {
                 out flow.failed("после do ожидалось while")
             }
@@ -154,10 +159,10 @@ Statements = Box {
         }
 
         @head = bracketed(flow)
-        @then = body_of(flow)
+        @then = substatement(flow, word)
         ((word == "if") ○ (flow.is(token.Kind.KEYWORD, "else") == yes)) {
             flow.next()
-            @other = body_of(flow)
+            @other = substatement(flow, word)
             out flow.noded("if", "", [head, then, other])
         }
         out flow.noded(word, "", [head, then])
@@ -219,18 +224,32 @@ Statements = Box {
         out flow.noded("block", "", body)
     }
 
-    skill body_of(flow) {
+    skill substatement(flow, place) {
+        @after = flow.ahead(1)
+        @named = ((flow.is(token.Kind.NAME, "let") == yes) ○ (after.fresh_line == yes))
+        (named == yes) {
+            (after.text == "[") {
+                out flow.failed("инструкция не начинается с «let [»")
+            }
+            @value = forms.phrase(flow, no)
+            flow.finished()
+            out flow.noded("expression", "", [value])
+        }
+
         @made = sentence(flow)
         (made.kind == "lexical") {
             out flow.failed("{made.text} нельзя телом инструкции — только в блоке")
         }
-        (str.bytes(made.flavor) > 0) {
-            out flow.failed("генератор и async-функцию нельзя телом инструкции — только в блоке")
-        }
         (made.kind == "function") {
-            out flow.noded("block", "", [made])
+            @fit = ((place == "label") ○○ ((place == "if") ○ (made.enclosed == no)))
+            ((fit == no) ○○ (str.bytes(made.flavor) > 0)) {
+                out flow.failed("функция телом инструкции — только простая, у if и метки")
+            }
+            made.enclosed = yes
+            (place == "if") {
+                out flow.noded("block", "", [made])
+            }
         }
-
         out made
     }
 

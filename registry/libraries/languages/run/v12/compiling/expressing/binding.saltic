@@ -26,8 +26,9 @@
 --         скрытое «%e…» (у образца оно ещё и в служебном слоте: DECLARE, STORE — его читает LOAD),
 --         имена образца — LEXICAL в окружении catch (§13.15.7; имя дважды — ранняя ошибка)
 -- Внутри: member_bound(forms, code, target) — a.b и a[b] (значение — через скрытое «%v…»);
---     element_bound(forms, code, element, p, mode) — элемент образца; defaulted(forms, code,
---     element) -> цель: у "default" — значение по умолчанию, если undefined (имя — функции)
+--     element_bound(forms, code, element, p, mode) — элемент образца: у a.b и
+--     a[b] сперва основа и ключ, потом значение (§12.14.5.3); left_over(forms, code, source, excluded) —
+--     объект из остальных полей
 
 use core.str
 use core.group
@@ -206,21 +207,30 @@ Binding = Box {
     }
 
     skill element_bound(forms, code, element, p, mode) {
+        (element.kind == "hole") {
+            iterators.iterator_taken(code, p)
+            out code.emitted(opcode.Op.POP, 0, 0)
+        }
+
+        @target = refs.target_of(element)
+        @early = refs.slotted(target)
+        (early == yes) {
+            forms.reference_put(code, target)
+        }
         pick {
-            (element.kind == "hole") {
-                iterators.iterator_taken(code, p)
-                code.emitted(opcode.Op.POP, 0, 0)
-            }
             (element.kind == "rest") {
                 iterators.iterator_rest(code, p)
-                bound(forms, code, group.get(element.items, 0), mode)
             }
             {
                 iterators.iterator_taken(code, p)
-                bound(forms, code, defaulted(forms, code, element), mode)
+                refs.defaulted(forms, code, element)
             }
         }
-        out none
+
+        (early == yes) {
+            out refs.slot_filled(forms, code, target)
+        }
+        out bound(forms, code, target, mode)
     }
 
     skill pattern_bound(forms, code, pattern, mode) {
@@ -244,30 +254,13 @@ Binding = Box {
         out none
     }
 
-    skill defaulted(forms, code, element) {
-        ((element.kind == "default") == no) {
-            out element
-        }
-        @target = group.get(element.items, 0)
-        @fallback = group.get(element.items, 1)
+    skill left_over(forms, code, source, excluded) {
+        @copier = forms.copier
+        code.emitted(opcode.Op.OBJECT, 0, 0)
+        code.emitted(opcode.Op.LOAD, source, 0)
+        code.emitted(opcode.Op.LOAD, excluded, 0)
 
-        code.emitted(opcode.Op.DUPLICATE, 0, 0)
-        code.emitted(opcode.Op.UNDEFINED, 0, 0)
-        code.emitted(opcode.Op.STRICT_EQUAL, 0, 0)
-
-        @skip = code.emitted(opcode.Op.JUMP_FALSE, 0, 0)
-        code.emitted(opcode.Op.POP, 0, 0)
-        pick {
-            (target.kind == "name") {
-                forms.named_compiled(code, fallback, weaving.woven(target.text))
-            }
-            {
-                forms.compiled(code, fallback)
-            }
-        }
-
-        code.patched(skip, code.here())
-        out target
+        out copier.properties_copied(code, yes)
     }
 
     skill object_bound(forms, code, pattern, mode) {
@@ -282,26 +275,17 @@ Binding = Box {
         @resting = (last.kind == "rest")
 
         code.emitted(opcode.Op.REQUIRE_OBJECT, 1, 0)
-        code.emitted(opcode.Op.DECLARE, source, 0)
-        code.emitted(opcode.Op.STORE, source, 0)
-        code.emitted(opcode.Op.POP, 0, 0)
+        refs.hidden_kept(code, source)
 
         (resting == yes) {
-            code.emitted(opcode.Op.DECLARE, excluded, 0)
             code.emitted(opcode.Op.OBJECT, 0, 1)
-            code.emitted(opcode.Op.STORE, excluded, 0)
-            code.emitted(opcode.Op.POP, 0, 0)
+            refs.hidden_kept(code, excluded)
         }
         @literal = forms.literal_ops
         drum (pattern.items) {
             @prop = group.get(pattern.items, beat)
             (prop.kind == "rest") {
-                @copier = forms.copier
-                code.emitted(opcode.Op.OBJECT, 0, 0)
-                code.emitted(opcode.Op.LOAD, source, 0)
-                code.emitted(opcode.Op.LOAD, excluded, 0)
-
-                copier.properties_copied(code, yes)
+                left_over(forms, code, source, excluded)
                 out bound(forms, code, group.get(prop.items, 0), mode)
             }
             code.emitted(opcode.Op.LOAD, source, 0)
@@ -315,18 +299,39 @@ Binding = Box {
                 }
             }
 
-            (resting == yes) {
-                @key = code.named(weaving.woven("%k{p}"))
+            @target = refs.target_of(group.get(prop.items, 0))
+            @early = refs.slotted(target)
+            @key = code.named(weaving.woven("%k{p}"))
+            ((resting == yes) ○○ (early == yes)) {
                 code.emitted(opcode.Op.DECLARE, key, 0)
                 code.emitted(opcode.Op.STORE, key, 0)
+            }
 
+            (resting == yes) {
                 code.emitted(opcode.Op.LOAD, excluded, 0)
                 code.emitted(opcode.Op.LOAD, key, 0)
                 code.emitted(opcode.Op.APPEND, 0, 0)
                 code.emitted(opcode.Op.POP, 0, 0)
             }
+            (early == yes) {
+                code.emitted(opcode.Op.POP, 0, 0)
+                code.emitted(opcode.Op.POP, 0, 0)
+                forms.reference_put(code, target)
+                code.emitted(opcode.Op.LOAD, source, 0)
+
+                code.emitted(opcode.Op.LOAD, key, 0)
+            }
+
             code.emitted(opcode.Op.GET, 0, 0)
-            bound(forms, code, defaulted(forms, code, group.get(prop.items, 0)), mode)
+            refs.defaulted(forms, code, group.get(prop.items, 0))
+            pick {
+                (early == yes) {
+                    refs.slot_filled(forms, code, target)
+                }
+                {
+                    bound(forms, code, target, mode)
+                }
+            }
         }
         out none
     }
