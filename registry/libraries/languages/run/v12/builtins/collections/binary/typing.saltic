@@ -1,0 +1,209 @@
+-- typing — конструкторы массивов байтов V12 (ECMA-262 §23.2.5) и %TypedArray%.from, of (§23.2.2; ребёнок
+-- binary): из длины, буфера, другого массива байтов, итерируемого и похожего на массив (два последних — gathering).
+--
+-- Typing { kinds, weaving, js, calls, elements, species, buffers, gathers }
+--     kind_of(name) -> номер вида по имени конструктора или -1
+--     type_run(room, log, play) -> итог вызова журнала
+-- Внутри: sized(room, log, h, kind, count) — новый буфер и окно в него; seated(room, h, buffer, pane) —
+--     сделать объект окном; buffer_viewed — окно в данный буфер; window_copied — из массива байтов;
+--     listed(room, log, play) — of; each_from — from; target_made — итог от this
+
+use core.group
+use core.str
+use builtins.collections.binary.buffers
+use builtins.collections.binary.gathering
+use builtins.control.asking.species
+use matter.callability
+use matter.datum
+use matter.exotic.elements
+use matter.exotic.windowing
+use matter.numeric
+use matter.strand
+
+SUFFIX = "Array"
+
+Typing = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    calls = Callability {},
+    elements = Elements {},
+    species = Species {},
+    buffers = Buffers {},
+    gathers = Gathering {}
+
+    skill kind_of(name) {
+        (str.ends_with(name, SUFFIX) == no) {
+            out -1
+        }
+        out elements.kind_named(str.slice(name, 0, str.bytes(name) - str.bytes(SUFFIX)))
+    }
+
+    skill type_run(room, log, play) {
+        pick {
+            (play.name == "TypedArray") {
+                log.problem = "TypedArray сам ничего не создаёт: зовут Int8Array и соседей"
+                out error.TypeError
+            }
+            (play.name == "TypedArray[Symbol.species]") {
+                out kinds.copied(play.raw)
+            }
+            (str.starts_with(play.name, "TypedArray.") == yes) {
+                (calls.is_constructor(room, play.raw) == no) {
+                    log.problem = "{play.name}: this — не конструктор"
+                    out error.TypeError
+                }
+                (play.name == "TypedArray.of") {
+                    out listed(room, log, play)
+                }
+                out each_from(room, log, play)
+            }
+        }
+        out type_built(room, log, play, kind_of(play.name))
+    }
+
+    skill type_built(room, log, play, kind) {
+        @self = play.raw
+        @source = kinds.argument_at(play.args, 0)
+        ((source.kind == datum.Kind.OBJECT) == no) {
+            sized(room, log, self.handle, kind, buffers.offset_read(log, source))
+            out kinds.copied(self)
+        }
+        (buffers.block_of(room, source) >= 0) {
+            buffer_viewed(room, log, play, kind)
+            out kinds.copied(self)
+        }
+
+        (species.windowed(room, source) == yes) {
+            window_copied(room, log, self, kind, source)
+            out kinds.copied(self)
+        }
+
+        gathers.source_read(room, log, play, source)
+        (play.made < 0) {
+            sized(room, log, self.handle, kind, play.total)
+            play.made = self.handle
+        }
+        out gathers.poured(room, log, play, source, kinds.undefined_of())
+    }
+
+    skill sized(room, log, h, kind, count) {
+        @held = species.intrinsic(room, log, "ArrayBuffer")
+        @maker_shape = room.own(held.handle, weaving.woven("prototype"))
+        @buffer = room.created(maker_shape.handle)
+        @size = elements.size_of(kind)
+
+        (count > buffers.LIMIT / size) {
+            log.problem = "массив байтов: столько элементов не дать"
+            out error.RangeError
+        }
+
+        @block = buffers.buffer_filled(room, log, buffer, count * size)
+        seated(room, log, h, kinds.handle_of(buffer), windowing.Window {
+            block = block,
+            span = count,
+            kind = kind
+        })
+        out none
+    }
+
+    skill seated(room, log, h, buffer, pane) {
+        @sample = weaving.woven("")
+        room.put(h, sample, kinds.undefined_of())
+        room.erased(h, sample)
+        room.slots_put(h, [kinds.copied(buffer), kinds.undefined_of(), kinds.handle_of(log.intrinsics)])
+
+        @windows = room.windows
+        windows.window_made(group.get(room.rooms, h), pane.block, pane.start, pane.span, pane.kind)
+        out none
+    }
+
+    skill buffer_viewed(room, log, play, kind) {
+        @self = play.raw
+        @buffer = kinds.argument_at(play.args, 0)
+        @size = elements.size_of(kind)
+        @start = buffers.offset_read(log, kinds.argument_at(play.args, 1))
+
+        (start % size > 0) {
+            log.problem = "{play.name}: начало не кратно размеру элемента"
+            out error.RangeError
+        }
+
+        @asked = kinds.argument_at(play.args, 2)
+        @whole = (asked.kind == datum.Kind.UNDEFINED)
+        @span = 0
+        (whole == no) {
+            span = buffers.offset_read(log, asked)
+        }
+
+        @block = buffers.block_of(room, buffer)
+        buffers.attached(room, log, block)
+
+        @windows = room.windows
+        @rest = windows.block_size(block) - start
+        (whole == yes) {
+            span = rest / size
+        }
+        @uneven = ((whole == yes) ○ (windows.block_size(block) % size > 0))
+
+        (((rest < 0) ○○ (uneven == yes)) ○○ (span * size > rest)) {
+            log.problem = "{play.name}: окно не ложится в буфер"
+            out error.RangeError
+        }
+
+        seated(room, log, self.handle, buffer, windowing.Window {
+            block = block,
+            start = start,
+            span = span,
+            kind = kind
+        })
+        out none
+    }
+
+    skill window_copied(room, log, self, kind, source) {
+        @from = species.window_checked(room, log, source)
+        @windows = room.windows
+        @count = windows.span_of(from)
+
+        sized(room, log, self.handle, kind, count)
+        @pane = windows.pane_of(from)
+        windows.items_moved(group.get(windows.blocks, pane.block), pane.start, pane.kind, group.get(room.rooms, self.handle), 0, count)
+        out none
+    }
+
+    skill listed(room, log, play) {
+        play.total = group.count(play.args)
+        play.parts = play.args
+        play.holding = yes
+        play.marks = ["of"]
+
+        target_made(room, log, play)
+        out gathers.poured(room, log, play, play.raw, kinds.undefined_of())
+    }
+
+    skill target_made(room, log, play) {
+        (play.made >= 0) {
+            out none
+        }
+        @pages = log.pages
+        @made = species.binary_made(room, log, play.raw, [kinds.figure_of(js.small(play.total))])
+        play.made = made.handle
+
+        pages.kept(0)
+        out none
+    }
+
+    skill each_from(room, log, play) {
+        @mapper = kinds.argument_at(play.args, 1)
+        @mapping = ((mapper.kind == datum.Kind.UNDEFINED) == no)
+        ((mapping == yes) ○ (calls.is_callable(room, mapper) == no)) {
+            log.problem = "TypedArray.from: mapFn — не функция"
+            out error.TypeError
+        }
+
+        @source = kinds.argument_at(play.args, 0)
+        gathers.source_read(room, log, play, source)
+        target_made(room, log, play)
+        out gathers.poured(room, log, play, source, mapper)
+    }
+}

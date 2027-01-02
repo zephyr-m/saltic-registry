@@ -3,8 +3,7 @@
 -- JS не зовёт: геттер и сеттер — NeedsCall, функция — в pending, позовёт машина. Комнату
 -- (heap.Heap) получает параметром; отказ — ошибка, причина — в problem.
 --
--- Membering { kinds, weaving, js, wards, problem, pending, passed, string_shape, number_shape, boolean_shape,
---     symbol_shape } — прототипы простых
+-- Membering { kinds, weaving, js, wards, problem, pending, passed, plains }
 --     base_required(o, k) — основа undefined или null и ключ — объект: TypeError до ToPropertyKey (§13.3.3)
 --     fetched(room, o, key) -> свойство; у undefined и null — TypeError
 --     member_set(room, o, key, v, strict) — записать (не writable или нет set — тихо мимо, у
@@ -13,13 +12,15 @@
 --     spanning(room, o, key) -> yes, если это length массива
 --     passing(plain, tail) -> аргументы для pending: plain у геттера и сеттера; у Reflect.* — passed
 --         (Proxy и ключ) и за ними tail
--- Внутри: door_asked(room, holder, name, key) — ключ дошёл до Proxy: NeedsCall к Reflect.name; shape_of(o) -> прототип простого или -1; held(room, holder, key) -> значение или
+-- Внутри: item_set(room, o, key, v, seat) — элемент массива байтов (объект в число превращает Reflect.set); door_asked(room, holder, name, key) — ключ дошёл до Proxy: NeedsCall к Reflect.name; held(room, holder, key) -> значение или
 --     NeedsCall; set_refused(strict, reason) — TypeError у строгого
 
 use core.group
 use matter.datum
 use matter.strand
 use matter.numeric
+use matter.exotic.windowing
+use machine.scoping.plains
 use machine.scoping.warding
 
 Membering = Box {
@@ -30,10 +31,7 @@ Membering = Box {
     pending = -1,
     passed = [],
     wards = Warding {},
-    string_shape = -1,
-    number_shape = -1,
-    boolean_shape = -1,
-    symbol_shape = -1
+    plains = Plains {}
 
     skill set_refused(strict, reason) {
         (strict == no) {
@@ -51,24 +49,6 @@ Membering = Box {
             out error.TypeError
         }
         out none
-    }
-
-    skill shape_of(o) {
-        pick {
-            (o.kind == datum.Kind.STRING) {
-                out string_shape
-            }
-            (o.kind == datum.Kind.NUMBER) {
-                out number_shape
-            }
-            (o.kind == datum.Kind.BOOLEAN) {
-                out boolean_shape
-            }
-            (o.kind == datum.Kind.SYMBOL) {
-                out symbol_shape
-            }
-        }
-        out -1
     }
 
     skill door_asked(room, holder, name, key) {
@@ -125,7 +105,7 @@ Membering = Box {
                 out error.TypeError
             }
         }
-        out held(room, room.holder_of(shape_of(o), key), key)
+        out held(room, room.holder_of(plains.shape_of(o), key), key)
     }
 
     skill member_set(room, o, key, v, strict) {
@@ -138,7 +118,15 @@ Membering = Box {
         @start = o.handle
 
         (own == no) {
-            start = shape_of(o)
+            start = plains.shape_of(o)
+        }
+        (own == yes) {
+            @cell = group.get(room.rooms, o.handle)
+            @windows = room.windows
+            @seat = windows.seat_in(cell, key)
+            ((seat == windowing.NAMED) == no) {
+                out item_set(room, o, key, v, seat)
+            }
         }
 
         passed = []
@@ -146,6 +134,10 @@ Membering = Box {
         (wards.warded(room, holder) == yes) {
             out door_asked(room, holder, "set", key)
         }
+        (holder == windowing.OUTSIDE) {
+            out none
+        }
+
         (holder >= 0) {
             (room.is_accessor(holder, key) == yes) {
                 pending = room.setter_of(holder, key)
@@ -183,6 +175,20 @@ Membering = Box {
         out none
     }
 
+
+    skill item_set(room, o, key, v, seat) {
+        (v.kind == datum.Kind.OBJECT) {
+            out door_asked(room, o.handle, "set", key)
+        }
+        @figure = kinds.as_number(v) rescue |err| {
+            problem = "элемент массива байтов — только число"
+            out err
+        }
+        @windows = room.windows
+        windows.item_put(group.get(room.rooms, o.handle), seat, figure)
+
+        out none
+    }
 
     skill spanning(room, o, key) {
         (((o.kind == datum.Kind.OBJECT) ○ (weaving.unwoven(key) == "length")) == no) {

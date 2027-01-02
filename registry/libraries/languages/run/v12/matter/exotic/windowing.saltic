@@ -1,0 +1,161 @@
+-- windowing — окно массива байтов в общий буфер V12 (TypedArray Exotic Objects, ECMA-262 §10.4.5; ребёнок
+-- heap): a[3] у Uint8Array — не свойство, а байты буфера. Ключ-число (CanonicalNumericIndexString,
+-- §7.1.21) либо попадает в окно, либо мимо — по прототипам такой ключ не ищут. Признаки у всех
+-- элементов одни, поэтому их держит одна ячейка комнаты — нулевая (приём flyweight).
+--
+-- Window { block, start, span, kind } — номер буфера, первый байт, сколько элементов, вид (elements.KINDS)
+-- Windows { kinds, weaving, js, elements, blocks, lost, windows } — буферы запуска; отсоединённые — lost
+--     block_made(size) -> номер нового буфера из нулей; block_lost(block) — отсоединить;
+--         block_size(block) -> байтов (у отсоединённого 0)
+--     window_made(cell, block, start, span, kind) — сделать комнату (heap.Room) окном; pane_of(cell) -> Window
+--     blind(cell) -> yes, если буфер отсоединён; span_of(cell) -> сколько элементов
+--     seat_in(cell, key) -> место элемента, OUTSIDE — число мимо окна, NAMED — обычное свойство
+--     item_read(cell, seat) -> datum.Value; item_put(cell, seat, figure) — мимо окна молча
+--     items_moved(source, at, kind, goal, place, count) — элементы вида kind
+--         из байтов source с места at в окно goal: того же вида — байтами, иного — через число
+--     index_keys(cell) -> ключи элементов по порядку
+-- STARTS — с чего начинается запись числа: «-», цифры, Infinity, NaN
+
+use core.bytes
+use core.group
+use matter.datum
+use matter.exotic.elements
+use matter.numeric
+use matter.strand
+
+NAMED = -1
+OUTSIDE = -2
+STARTS = [45, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 73, 78]
+
+Window = Box {
+    block = -1,
+    start = 0,
+    span = 0,
+    kind = 0
+}
+
+Windows = Box {
+    kinds = datum.Values {},
+    weaving = strand.Strands {},
+    js = numeric.Numbers {},
+    elements = Elements {},
+    blocks = [],
+    lost = [],
+    windows = []
+
+    skill block_made(size) {
+        blocks = group.add(blocks, bytes.new(size))
+        lost = group.add(lost, no)
+        out group.count(blocks) - 1
+    }
+
+    skill block_lost(block) {
+        lost = group.replaced(lost, block, yes)
+        out none
+    }
+
+    skill block_size(block) {
+        (group.get(lost, block) == yes) {
+            out 0
+        }
+        out bytes.count(group.get(blocks, block))
+    }
+
+    skill window_made(cell, block, start, span, kind) {
+        cell.window = group.count(windows)
+        windows = group.add(windows, Window {
+            block = block,
+            start = start,
+            span = span,
+            kind = kind
+        })
+        out none
+    }
+
+    skill pane_of(cell) {
+        out group.get(windows, cell.window)
+    }
+
+    skill blind(cell) {
+        @pane = pane_of(cell)
+        out group.get(lost, pane.block)
+    }
+
+    skill span_of(cell) {
+        (blind(cell) == yes) {
+            out 0
+        }
+        @pane = pane_of(cell)
+        out pane.span
+    }
+
+    skill seat_in(cell, key) {
+        ((cell.window < 0) ○○ (group.count(key.units) == 0)) {
+            out NAMED
+        }
+        (group.contains(STARTS, group.get(key.units, 0)) == no) {
+            out NAMED
+        }
+        @text = weaving.unwoven(key)
+        (text == "-0") {
+            out OUTSIDE
+        }
+
+        @figure = kinds.as_number(kinds.words_of(key))
+        ((js.spelled(figure) == text) == no) {
+            out NAMED
+        }
+        @within = ((figure.exact == yes) ○ ((figure.whole >= 0) ○ (figure.whole < span_of(cell))))
+        (within == yes) {
+            out figure.whole
+        }
+
+        out OUTSIDE
+    }
+
+    skill item_read(cell, seat) {
+        @pane = pane_of(cell)
+        @at = pane.start + seat * elements.size_of(pane.kind)
+        out elements.item_decoded(group.get(blocks, pane.block), at, pane.kind, yes)
+    }
+
+    skill item_put(cell, seat, figure) {
+        ((seat < 0) ○○ (seat >= span_of(cell))) {
+            out none
+        }
+        @pane = pane_of(cell)
+        @at = pane.start + seat * elements.size_of(pane.kind)
+        elements.item_encoded(group.get(blocks, pane.block), at, pane.kind, yes, figure)
+
+        out none
+    }
+
+    skill items_moved(source, at, kind, goal, place, count) {
+        @write = pane_of(goal)
+        @size = elements.size_of(kind)
+        @target = group.get(blocks, write.block)
+        (kind == write.kind) {
+            drum (count * size) {
+                bytes.set(target, write.start + place * size + beat, bytes.get(source, at + beat))
+            }
+            out none
+        }
+
+        drum (count) {
+            @v = elements.item_decoded(source, at + beat * size, kind, yes)
+            item_put(goal, place + beat, v.figure)
+        }
+        out none
+    }
+
+    skill index_keys(cell) {
+        (cell.window < 0) {
+            out []
+        }
+        @keys = []
+        drum (span_of(cell)) {
+            keys = group.add(keys, weaving.phrased(js.small(beat)))
+        }
+        out keys
+    }
+}
