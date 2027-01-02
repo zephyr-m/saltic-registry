@@ -1,0 +1,140 @@
+-- escaping — escape и unescape V12 (ES5.1 §B.2.1, §B.2.2, ребёнок string): escape пишет единицы вне набора
+-- «%XY» (до 256) или «%uWXYZ» заглавными, unescape читает оба вида обратно, прочее — как есть.
+--
+-- Escaping { weaving }
+--     escape_run(name, text) -> Strand: name — «escape» или «unescape»
+-- Внутри: plain(u) -> yes у единиц, что остаются собой; digits_of(u, count) -> цифры 16-ричного
+--     числа; read_at(units, at, count) -> число из count цифр с места at или -1
+
+use core.group
+use matter.strand
+
+KEPT = "@*_+-./"
+HEX = "0123456789ABCDEF"
+PERCENT = 37
+LETTER_U = 117
+
+Escaping = Box {
+    weaving = strand.Strands {}
+
+    skill escape_run(name, text) {
+        (name == "escape") {
+            out escaped_units(text.units)
+        }
+        out restored_units(text.units)
+    }
+
+    skill plain(u) {
+        @small = ((u >= 97) ○ (u <= 122))
+        @big = ((u >= 65) ○ (u <= 90))
+        @digit = ((u >= 48) ○ (u <= 57))
+        ((small ○○ big) ○○ digit) {
+            out yes
+        }
+
+        @kept = weaving.woven(KEPT)
+        out group.contains(kept.units, u)
+    }
+
+    skill digits_of(u, count) {
+        @hex = weaving.woven(HEX)
+        @made = []
+        @rest = u
+        drum (count) {
+            @higher = rest / 16
+            @digit = group.get(hex.units, rest - higher * 16)
+            made = group.concat([digit], made)
+            rest = higher
+        }
+
+        out made
+    }
+
+    skill escaped_units(units) {
+        @made = []
+        drum (units) {
+            @u = group.get(units, beat)
+            pick {
+                (plain(u) == yes) {
+                    made = group.add(made, u)
+                }
+                (u < 256) {
+                    made = group.concat(group.add(made, PERCENT), digits_of(u, 2))
+                }
+                {
+                    made = group.concat(group.concat(made, [PERCENT, LETTER_U]), digits_of(u, 4))
+                }
+            }
+        }
+        out Strand {
+            units = made
+        }
+    }
+
+    skill read_at(units, at, count) {
+        (at + count > group.count(units)) {
+            out -1
+        }
+        @hex = weaving.woven(HEX)
+        @value = 0
+        drum (count) {
+            @u = group.get(units, at + beat)
+            (((u >= 97) ○ (u <= 102)) == yes) {
+                u = u - 32
+            }
+            (group.contains(hex.units, u) == no) {
+                out -1
+            }
+
+            @digit = u - 48
+            (u >= 65) {
+                digit = u - 55
+            }
+            value = value * 16 + digit
+        }
+
+        out value
+    }
+
+    skill restored_units(units) {
+        @made = []
+        @size = group.count(units)
+        @at = 0
+        drum (size) {
+            (at >= size) {
+                leave
+            }
+            @u = group.get(units, at)
+            @value = -1
+            @taken = 1
+
+            (u == PERCENT) {
+                @long = no
+                (at + 1 < size) {
+                    long = (group.get(units, at + 1) == LETTER_U)
+                }
+                pick {
+                    (long == yes) {
+                        value = read_at(units, at + 2, 4)
+                        taken = 6
+                    }
+                    {
+                        value = read_at(units, at + 1, 2)
+                        taken = 3
+                    }
+                }
+            }
+
+            (value < 0) {
+                value = u
+                taken = 1
+            }
+            made = group.add(made, value)
+            at = at + taken
+        }
+
+        out Strand {
+            units = made
+        }
+    }
+}

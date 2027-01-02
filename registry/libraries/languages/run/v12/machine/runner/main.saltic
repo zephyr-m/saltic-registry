@@ -29,7 +29,7 @@
 --     арифметика и сравнения;
 --     primitive(v, hint) — ToPrimitive (valueOf и toString — [[Get]], и геттером); invoked(f, this,
 --     args, constructing) — вызов посреди команды; sheltered(depth) — крутить машину (без внешних
---     ловушек), пока кадров больше depth; eval_run(args, direct) — eval: тела
+--     ловушек), пока кадров больше depth; eval_run(name, args, direct) — eval: тела
 --     копией в программу (evaluating), свой кадр, итог — RESULT_PUSH;
 --     fulfilled() — просьба builtins.control.asking: call, construct, number, string, primitive,
 --     get — [[Get]] received, set — [[Set]] property_set строго; NEW b 1 — super(…): new.target — свой
@@ -52,6 +52,9 @@ use machine.registers
 use machine.stepping
 use machine.classing
 use machine.runner.guarding
+
+WORDING = ["string", "key"]
+SETTLING = ["number", "primitive", "string", "key"]
 
 Runner = Box {
     room = Heap {},
@@ -186,8 +189,7 @@ Runner = Box {
             @composer = natives_ops.composer
 
             (composer.composed(name) == yes) {
-                @inside = ((direct == yes) ○ (name == "eval"))
-                regs.stacked(eval_run(composer.source_args(args, name), inside))
+                regs.stacked(eval_run(name, args, direct))
                 out none
             }
 
@@ -230,19 +232,13 @@ Runner = Box {
         @asked = asks.asked_value
         @args = asks.asked_args
 
-        (asks.asked_kind == "number") {
-            out kinds.figure_of(kinds.as_number(primitive(asked, "number")))
+        (group.contains(SETTLING, asks.asked_kind) == yes) {
+            @hint = "number"
+            (group.contains(WORDING, asks.asked_kind) == yes) {
+                hint = "string"
+            }
+            out ops.answer_made(asks.asked_kind, primitive(asked, hint))
         }
-        (asks.asked_kind == "string") {
-            out kinds.words_of(kinds.as_words(primitive(asked, "string")))
-        }
-        (asks.asked_kind == "key") {
-            out primitive(asked, "string")
-        }
-        (asks.asked_kind == "primitive") {
-            out primitive(asked, "number")
-        }
-
         (asks.asked_kind == "get") {
             out received(asked, group.get(args, 0), asks.asked_receiver)
         }
@@ -320,7 +316,15 @@ Runner = Box {
         out kinds.copied(regs.unstacked())
     }
 
-    skill eval_run(args, direct) {
+    skill eval_run(name, args, direct) {
+        ((name == "eval") == no) {
+            direct = no
+            drum (args) {
+                args = group.replaced(args, beat, primitive(group.get(args, beat), "string"))
+            }
+            @composer = natives_ops.composer
+            args = composer.source_args(args, name)
+        }
         @source = kinds.argument_at(args, 0)
         ((source.kind == datum.Kind.STRING) == no) {
             out source
@@ -329,10 +333,6 @@ Runner = Box {
         @code_now = regs.current_code()
         @outer_strict = ((direct == yes) ○ (code_now.strict == yes))
         @made = evals.eval_code(weaving.unwoven(source.words), regs.bodies_count(), outer_strict) rescue |err| {
-            @parsed_badly = ((err == error.BadSource) ○○ (err == error.BadSyntax))
-            (parsed_badly == yes) {
-                out fault(error.SyntaxError, evals.problem)
-            }
             out fault(err, evals.problem)
         }
         evals.bodies_loaded(regs, made)
@@ -362,7 +362,9 @@ Runner = Box {
         ((v.kind == datum.Kind.OBJECT) == no) {
             out kinds.copied(v)
         }
-        @order = ops.primitive_order(hint)
+        @dated = (room.class_of(v.handle) == "Date")
+        @order = ops.primitive_order(hint, dated)
+
         drum (order) {
             @method_name = group.get(order, beat)
             @method_key = kinds.words_of(weaving.woven(method_name))

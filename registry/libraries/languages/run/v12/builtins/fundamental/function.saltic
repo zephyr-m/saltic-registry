@@ -1,8 +1,5 @@
 -- function — Function.prototype V12 (ES5.1 §15.3.4): call (this — первый
--- аргумент, дальше аргументы), apply (аргументы — из массива или похожего на
--- массив: length и индексы; undefined и null — без аргументов), bind (связанная
--- функция: цель, this и первые аргументы — во внутренних слотах, не в
--- свойствах; length — длина цели минус связанные), toString (текст функции не
+-- аргумент, дальше аргументы), toString (текст функции не
 -- храним — «function имя() { [native code] }»). Вызвать функцию сам модуль не
 -- может: отвечает NeedsCall, а что позвать — в полях callee_out,
 -- receiver_out, args_out (протокол «позови и верни», builtins).
@@ -15,12 +12,12 @@
 --         свойством; planted_each(room, holder, prefix, names) — по имени на метод;
 --         maker_linked(room, maker, shape) — prototype и constructor; getter_planted(room, holder,
 --         key, name) — геттер («get имя»); name_put(room, h, shown) — свойство name
---     function_called(room, name, callee, receiver, args, shape) -> datum.Value или
---         NeedsCall (позвать); TypeError (shape — Function.prototype)
+--     function_called(room, name, callee, receiver, args) -> datum.Value или
+--         NeedsCall (позвать); TypeError
 --     unbound(room, callee, args) -> yes у связанной (bind): цель и все аргументы —
 --         в unbound_callee, unbound_args (раскрывает и цепочку bind)
--- Внутри: thrower_planted(room) — caller и arguments у Function.prototype (§10.2.4); list_of(room, v) -> аргументы из массива;
---     tied_made(room, receiver, args, shape) -> связанная функция (bind)
+-- Внутри: thrower_planted(room) — caller и arguments у Function.prototype (§10.2.4);
+--     length_put(room, h, n) — свойство length
 
 use core.group
 use matter.datum
@@ -48,12 +45,17 @@ Functions = Box {
         @made = room.created(function_shape)
         room.made_native(made, name)
 
-        @length_key = weaving.woven("length")
-        room.put_hidden(made, length_key, kinds.figure_of(js.small(signs.native_length(name))))
-        room.marked(made, length_key, no, no, yes)
+        length_put(room, made, signs.native_length(name))
         name_put(room, made, signs.native_name(name))
 
         out made
+    }
+
+    skill length_put(room, h, n) {
+        @length_key = weaving.woven("length")
+        room.put_hidden(h, length_key, kinds.figure_of(js.small(n)))
+        room.marked(h, length_key, no, no, yes)
+        out none
     }
 
     skill name_put(room, h, shown) {
@@ -97,6 +99,9 @@ Functions = Box {
     skill function_founded(room, shape) {
         function_shape = room.created(shape)
         room.made_native(function_shape, "Function.prototype")
+        length_put(room, function_shape, 0)
+        name_put(room, function_shape, "")
+
         planted_each(room, function_shape, "Function.prototype.", ["call", "apply", "bind", "toString"])
         thrower_planted(room)
 
@@ -118,25 +123,7 @@ Functions = Box {
         out none
     }
 
-    skill list_of(room, v) {
-        (((v.kind == datum.Kind.UNDEFINED) ○○ (v.kind == datum.Kind.NULL)) == yes) {
-            out []
-        }
-        ((v.kind == datum.Kind.OBJECT) == no) {
-            problem = "apply: аргументы — не объект"
-            out error.TypeError
-        }
-        @size = kinds.as_number(room.looked(v.handle, weaving.woven("length")))
-        @count = js.unsigned32(size)
-
-        @found = []
-        drum (count) {
-            found = group.add(found, room.looked(v.handle, weaving.phrased(js.small(beat))))
-        }
-        out found
-    }
-
-    skill function_called(room, name, callee, receiver, args, shape) {
+    skill function_called(room, name, callee, receiver, args) {
         (name == "Function.prototype") {
             out kinds.undefined_of()
         }
@@ -184,45 +171,9 @@ Functions = Box {
 
             out error.NeedsCall
         }
-        (name == "Function.prototype.apply") {
-            callee_out = kinds.copied(receiver)
-            receiver_out = kinds.argument_at(args, 0)
-            args_out = list_of(room, kinds.argument_at(args, 1))
-            out error.NeedsCall
-        }
-        (name == "Function.prototype.bind") {
-            out tied_made(room, receiver, args, shape)
-        }
 
         problem = "нет родной функции {name}"
         out error.Unsupported
-    }
-
-    skill tied_made(room, receiver, args, shape) {
-        @made = room.created(shape)
-        room.made_native(made, "Function.bound")
-
-        @kept = [kinds.copied(receiver), kinds.argument_at(args, 0)]
-        @extra = group.count(args) - 1
-        (extra < 0) {
-            extra = 0
-        }
-        drum (extra) {
-            kept = group.add(kept, kinds.copied(group.get(args, beat + 1)))
-        }
-
-        room.slots_put(made, kept)
-        @length = room.looked(receiver.handle, weaving.woven("length"))
-        @left = 0
-        (length.kind == datum.Kind.NUMBER) {
-            left = js.unsigned32(length.figure) - extra
-        }
-
-        (left < 0) {
-            left = 0
-        }
-        room.put_hidden(made, weaving.woven("length"), kinds.figure_of(js.small(left)))
-        out kinds.handle_of(made)
     }
 
     skill unbound(room, callee, args) {

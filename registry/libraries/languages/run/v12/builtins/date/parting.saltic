@@ -1,0 +1,89 @@
+-- parting — время Date V12 из частей (ES5.1 §15.9.1.11–15.9.1.14, ребёнок date): MakeTime и MakeDate
+-- считаются числами JS в порядке стандарта (округление — как у операторов), TimeClip — в конце.
+--
+-- Parting { kinds, js, ticks }
+--     whole_of(n) -> целое или calendar.OUT (NaN, бесконечность); number_of(t) -> Number (OUT — NaN)
+--     composed(values) -> время из [год, месяц, число, часы, минуты, секунды, мс] или OUT
+--     parted_time(args) -> Number: время из частей (Date.UTC, new Date(год, месяц…)), год 0…99 — 1900+
+-- Внутри: integral_number(n) -> Number: целая часть без предела 2^53
+
+use core.group
+use matter.datum
+use matter.numeric
+use builtins.date.calendar
+
+Parting = Box {
+    kinds = datum.Values {},
+    js = numeric.Numbers {},
+    ticks = Calendar {}
+
+    skill whole_of(n) {
+        @spread = js.subtracted(n, n)
+        (js.is_nan(spread) == yes) {
+            out calendar.OUT
+        }
+        out js.integral(n)
+    }
+
+    skill integral_number(n) {
+        @whole = js.integral(n)
+        (((whole >= numeric.SAFE) ○○ (whole <= 0 - numeric.SAFE)) == yes) {
+            out n
+        }
+        out js.small(whole)
+    }
+
+    skill number_of(t) {
+        (t == calendar.OUT) {
+            out js.nan()
+        }
+        out js.small(t)
+    }
+
+    skill composed(values) {
+        @wholes = []
+        @numbers = []
+        drum (values) {
+            @value = group.get(values, beat)
+            @whole = whole_of(value)
+            (whole == calendar.OUT) {
+                out calendar.OUT
+            }
+            wholes = group.add(wholes, whole)
+
+            numbers = group.add(numbers, integral_number(value))
+        }
+
+        @year = group.get(wholes, 0)
+        @month = group.get(wholes, 1)
+        @date = group.get(wholes, 2)
+        @day = ticks.made_day(year, month, date)
+
+        @inside = js.multiplied(group.get(numbers, 3), js.small(calendar.HOUR))
+        inside = js.summed(inside, js.multiplied(group.get(numbers, 4), js.small(calendar.MINUTE)))
+        inside = js.summed(inside, js.multiplied(group.get(numbers, 5), js.small(calendar.SECOND)))
+        inside = js.summed(inside, group.get(numbers, 6))
+
+        (day == calendar.OUT) {
+            out calendar.OUT
+        }
+        @made = js.summed(js.multiplied(js.small(day), js.small(calendar.DAY)), inside)
+        out ticks.clipped(js.integral(made))
+    }
+
+    skill parted_time(args) {
+        @values = [js.nan(), js.small(0), js.small(1), js.small(0), js.small(0), js.small(0), js.small(0)]
+        drum (group.count(args)) {
+            (beat < 7) {
+                @arg = kinds.argument_at(args, beat)
+                values = group.replaced(values, beat, kinds.as_number(arg))
+            }
+        }
+
+        @year = whole_of(group.get(values, 0))
+        (((year >= 0) ○ (year <= 99)) == yes) {
+            values = group.replaced(values, 0, js.small(1900 + year))
+        }
+        out number_of(composed(values))
+    }
+}

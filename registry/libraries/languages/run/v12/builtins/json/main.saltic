@@ -1,21 +1,21 @@
--- json — объект JSON V12 (ES5.1 §15.12, шаг 10д): JSON.parse — текст разбирает
--- craft json (один способ разбора JSON в языке), значения собираются в комнате:
--- объекты (прототип Object.prototype, позднее имя перекрывает раннее),
--- массивы, строки (кодовые точки → UTF-16), числа (StringNumericLiteral);
--- не JSON — SyntaxError; reviver-функция и текст-объект — пока Unsupported с
--- причиной (нужен вызов JS). JSON.stringify — ребёнок writing.
+-- json — объект JSON V12 (ES5.1 §15.12). JSON.parse: текст — ToString, разбирает craft json (один
+-- способ разбора JSON в языке), значения собираются в комнате: объекты (позднее имя перекрывает
+-- раннее), массивы, строки (кодовые точки → UTF-16), числа (StringNumericLiteral); не JSON —
+-- SyntaxError; reviver — ребёнок reviving. JSON.stringify — ребёнок writing. Обе идут по журналу
+-- (builtins.control.journaled).
 --
--- Jsons { kinds, weaving, problem, reading, writing } — datum.Values,
---     strand.Strands, причина отказа, craft json Reader, writing.Writing
---     json_called(room, name, args, shape, array_shape) -> datum.Value
+-- Jsons { kinds, weaving, calls, revives, reading, writing } — reading: craft json Reader
+--     json_run(room, log, shape, array_shape) -> итог верхнего вызова журнала
 --     json_founded(room, global, shape, functions) -> объект JSON
--- Внутри: parsed(room, args, shape, array_shape); made_value(room, item, shape,
---     array_shape) -> значение комнаты; strand_of(text) -> Strand из кодовых точек
+-- Внутри: parsed(room, log, words, shape, array_shape); made_value(room, item, shape, array_shape) ->
+--     значение комнаты; strand_of(text) -> Strand из кодовых точек
 
 use core.group
 use matter.datum
 use matter.strand
+use matter.callability
 use builtins.array.arraylike
+use builtins.json.reviving
 use builtins.json.writing
 use craft.protocols.data.json
 use craft.protocols.data.json.reader
@@ -23,7 +23,8 @@ use craft.protocols.data.json.reader
 Jsons = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
-    problem = "",
+    calls = Callability {},
+    revives = Reviving {},
     reading = Reader {},
     writing = Writing {}
 
@@ -34,21 +35,6 @@ Jsons = Box {
         functions.planted_each(room, made, "JSON.", ["parse", "stringify"])
 
         out made
-    }
-
-    skill json_called(room, name, args, shape, array_shape) {
-        (name == "JSON.parse") {
-            out parsed(room, args, shape, array_shape)
-        }
-        (name == "JSON.stringify") {
-            @made = writing.stringified(room, args) rescue |err| {
-                problem = writing.problem
-                out err
-            }
-            out made
-        }
-        problem = "нет родной функции {name}"
-        out error.Unsupported
     }
 
     skill strand_of(text) {
@@ -100,26 +86,29 @@ Jsons = Box {
         out kinds.handle_of(made)
     }
 
-    skill parsed(room, args, shape, array_shape) {
-        @reviver = kinds.argument_at(args, 1)
-        (reviver.kind == datum.Kind.OBJECT) {
-            ((room.callable_of(reviver.handle) == -1) == no) {
-                problem = "JSON.parse: reviver-функция — нужен вызов JS, ещё не сделано"
-                out error.Unsupported
+    skill json_run(room, log, shape, array_shape) {
+        @pages = log.pages
+        @play = pages.current()
+        (play.name == "JSON.stringify") {
+            out writing.stringify_run(room, log, shape)
+        }
+        (play.at < 0) {
+            @value = parsed(room, log, log.lettered(kinds.argument_at(play.args, 0)), shape, array_shape)
+            (calls.is_callable(room, kinds.argument_at(play.args, 1)) == no) {
+                out value
             }
+            revives.revival_opened(room, play, value, shape)
+            pages.kept(0)
         }
 
-        @given = kinds.argument_at(args, 0)
-        (given.kind == datum.Kind.OBJECT) {
-            problem = "JSON.parse: текст — объект, его ToString здесь ещё не сделан"
-            out error.Unsupported
-        }
-        @words = kinds.as_words(given)
+        out revives.revived(room, log, play)
+    }
+
+    skill parsed(room, log, words, shape, array_shape) {
         @text = weaving.unwoven(words)
-
         @read = reading.parse(text)
         (read.ok == no) {
-            problem = "JSON.parse: {read.message} (знак {read.index})"
+            log.problem = "JSON.parse: {read.message} (знак {read.index})"
             out error.SyntaxError
         }
         out made_value(room, read.value, shape, array_shape)

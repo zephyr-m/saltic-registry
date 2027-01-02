@@ -1,0 +1,130 @@
+-- reviving — reviver у JSON.parse V12 (ES5.1 §15.12.2, InternalizeJSONProperty; ребёнок json): обход
+-- готового значения снизу вверх, каждое свойство — reviver.call(владелец, имя, значение), undefined —
+-- удалить, иначе записать заново. Идёт по журналу (builtins.control.asking.journal): вложенность —
+-- стопка Visit в play.parts, один шаг — один виток с контрольной точкой.
+--
+-- Visit { holder, key, value, keys, at } — свойство key у holder: его значение, свои ключи (если это
+--     объект) и сколько из них пройдено
+-- Reviving { kinds, like }
+--     revival_opened(room, play, value, shape) — начать с обёртки {"": value}; shape — Object.prototype
+--     revived(room, log, play) -> итог reviver'а
+-- Внутри: visit_opened(room, log, play, holder, key) — прочитать свойство; visit_closed — позвать
+--     reviver и отдать ответ владельцу; property_kept(room, h, key, v) — без ошибок: неизменяемое
+--     остаётся как есть
+
+use core.group
+use matter.datum
+use matter.strand
+use builtins.array.arraylike
+
+Visit = Box {
+    holder = datum.Value {},
+    key = Strand {},
+    value = datum.Value {},
+    keys = [],
+    at = 0
+}
+
+Reviving = Box {
+    kinds = datum.Values {},
+    like = ArrayLike {}
+
+    skill revival_opened(room, play, value, shape) {
+        @wrapper = room.created(shape)
+        room.put(wrapper, Strand {}, value)
+        play.held = kinds.handle_of(wrapper)
+        out none
+    }
+
+    skill revived(room, log, play) {
+        @pages = log.pages
+        (group.count(play.parts) == 0) {
+            visit_opened(room, log, play, play.held, Strand {})
+            pages.kept(play.at + 1)
+        }
+
+        always {
+            @depth = group.count(play.parts)
+            (depth == 0) {
+                leave
+            }
+            @visit = group.get(play.parts, depth - 1)
+            pick {
+                (visit.at < group.count(visit.keys)) {
+                    @key = group.get(visit.keys, visit.at)
+                    visit_opened(room, log, play, visit.value, key)
+                    visit.at = visit.at + 1
+                }
+                {
+                    visit_closed(room, log, play, visit)
+                }
+            }
+
+            pages.kept(play.at + 1)
+        }
+        out kinds.copied(play.held)
+    }
+
+    skill visit_opened(room, log, play, holder, key) {
+        @value = log.gotten(room, holder, key)
+        @keys = []
+        (value.kind == datum.Kind.OBJECT) {
+            pick {
+                (room.is_array(value.handle) == yes) {
+                    drum (like.span_read(room, log, value)) {
+                        keys = group.add(keys, like.slot_key(beat))
+                    }
+                }
+                {
+                    keys = room.shown_keys(value.handle)
+                }
+            }
+        }
+
+        play.parts = group.add(play.parts, Visit {
+            holder = kinds.copied(holder),
+            key = Strand {
+                units = key.units
+            },
+            value = value,
+            keys = keys
+        })
+        out none
+    }
+
+    skill visit_closed(room, log, play, visit) {
+        @reviver = kinds.argument_at(play.args, 1)
+        @given = [kinds.words_of(visit.key), kinds.copied(visit.value)]
+        @got = log.consulted(reviver, visit.holder, given)
+        @depth = group.count(play.parts)
+
+        pick {
+            (depth == 1) {
+                play.held = kinds.copied(got)
+            }
+            (got.kind == datum.Kind.UNDEFINED) {
+                room.erased(visit.holder.handle, visit.key)
+            }
+            {
+                property_kept(room, visit.holder.handle, visit.key, got)
+            }
+        }
+        play.parts = group.slice(play.parts, 0, depth - 1)
+        out none
+    }
+
+    skill property_kept(room, h, key, v) {
+        @closed = (room.extensible(h) == no)
+        (room.has_own(h, key) == yes) {
+            closed = (room.configurable(h, key) == no)
+        }
+        (closed == yes) {
+            out none
+        }
+        room.put(h, key, kinds.undefined_of())
+
+        room.put(h, key, v)
+        room.marked(h, key, yes, yes, yes)
+        out none
+    }
+}

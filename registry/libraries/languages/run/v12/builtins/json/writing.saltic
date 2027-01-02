@@ -1,368 +1,318 @@
--- writing — JSON.stringify V12 (ES5.1 §15.12.3, ребёнок json): Str, JO, JA и
--- Quote по спецификации; текст копится единицами UTF-16 (группа чисел), строка
--- JS — в конце. Quote: \" \\ \b \f \n \r \t, прочие < 0x20 — \u00xx, остальные
--- единицы как есть. Числа — конечные ToString, иначе null; обёртки Number,
--- String, Boolean — их значение; функции и undefined — пропуск (в массиве —
--- null); replacer-массив — список имён (строки и числа, без повторов); space —
--- число (до 10 пробелов) или строка (до 10 знаков); круг — TypeError. Пока
--- Unsupported с причиной: replacer-функция, toJSON-функция, свойство с get —
--- им нужен вызов JS (протокол NeedsCall).
+-- writing — JSON.stringify V12 (ES5.1 §15.12.3, ребёнок json): SerializeJSONProperty, JO и JA. Идёт по
+-- журналу (builtins.control.asking.journal): свойства — Get, toJSON и replacer-функция — Call, обёртки
+-- Number и String — ToNumber и ToString. Вложенность — стопка Nest в play.parts, одно свойство —
+-- один виток с контрольной точкой. replacer-массив — список имён (строки и числа, без повторов);
+-- space — число (до 10 пробелов) или строка (до 10 знаков); круг — TypeError; функции и undefined —
+-- пропуск, в массиве — null. Текст копится единицами UTF-16.
 --
--- Writing { kinds, weaving, js, problem }
---     stringified(room, args) -> строка JS или undefined; TypeError, Unsupported
--- Внутри: Writer { stack, indent, gap, names, listed } — состояние записи;
---     Piece { present, units } — кусок текста (present = no — пропуск);
---     piece_of(room, writer, value) -> Piece; nested_in(writer, h) -> прежний отступ (круг —
---     TypeError); object_text / array_text(room,
---     writer, h) -> единицы; joined(writer, parts, open, close, stepback);
---     unwrapped(room, v) -> значение обёртки; spaces(room, v) -> gap;
---     names_listed(room, writer, replacer); quoted(units) -> единицы в кавычках
+-- Nest { holder, keys, at, pieces, indent, form } — открытый объект: чьи ключи идут, какой по счёту,
+--     готовые части, его отступ и вид: ROOT (обёртка вокруг значения), OBJECT, ARRAY
+-- Writing { kinds, weaving, js, calls, like, quotes }
+--     stringify_run(room, log, shape) -> строка JS или undefined; TypeError (shape — Object.prototype)
+-- Внутри: writing_opened — replacer и space (play.names — список имён, play.holding — есть ли он,
+--     play.marks — [replacer, gap]); names_listed, spaces; property_turn — одно свойство;
+--     value_prepared(room, log, play, nest, key) -> значение после toJSON, replacer и обёрток;
+--     plain_piece(v) -> единицы простого или [] — пропуск; nest_opened, nest_closed;
+--     piece_given(play, key, units) — часть — открытому объекту
 
 use core.group
 use matter.datum
 use matter.strand
 use matter.numeric
+use matter.callability
 use builtins.array.arraylike
+use builtins.json.quoting
 
-QUOTE = 34
-BACKSLASH = 92
-COMMA = 44
 COLON = 58
 SPACE = 32
-NEWLINE = 10
-OPEN_OBJECT = 123
-CLOSE_OBJECT = 125
-OPEN_ARRAY = 91
-CLOSE_ARRAY = 93
 GAP_LIMIT = 10
-ESCAPED = [
-    [8, 98],
-    [12, 102],
-    [10, 110],
-    [13, 114],
-    [9, 116]
-]
+
+Form = enum {
+    ROOT,
+    OBJECT,
+    ARRAY
+}
+
+Nest = Box {
+    holder = datum.Value {},
+    keys = [],
+    at = 0,
+    pieces = [],
+    indent = [],
+    form = Form.ROOT
+}
 
 Writing = Box {
     kinds = datum.Values {},
     weaving = strand.Strands {},
     js = numeric.Numbers {},
-    problem = ""
+    calls = Callability {},
+    like = ArrayLike {},
+    quotes = Quoting {}
 
-    Writer = Box {
-        stack = [],
-        indent = [],
-        gap = [],
-        names = [],
-        listed = no
-    }
-
-    Piece = Box {
-        present = yes,
-        units = []
-    }
-
-    skill unwrapped(room, v) {
-        ((v.kind == datum.Kind.OBJECT) == no) {
-            out kinds.copied(v)
+    skill stringify_run(room, log, shape) {
+        @pages = log.pages
+        @play = pages.current()
+        (play.at < 0) {
+            writing_opened(room, log, play, shape)
+            pages.kept(0)
         }
 
-        @kind = room.class_of(v.handle)
-        @wrapper = (((kind == "Number") ○○ (kind == "String")) ○○ (kind == "Boolean"))
-        (wrapper == yes) {
-            @slots = room.slots_of(v.handle)
-            out kinds.copied(group.get(slots, 0))
-        }
-        out kinds.copied(v)
-    }
-
-    skill spaces(room, v) {
-        @plain = unwrapped(room, v)
-        (plain.kind == datum.Kind.STRING) {
-            @units = plain.words.units
-            @size = group.count(units)
-            (size > GAP_LIMIT) {
-                out group.slice(units, 0, GAP_LIMIT)
-            }
-            out units
-        }
-        ((plain.kind == datum.Kind.NUMBER) == no) {
-            out []
-        }
-        @count = js.integral(plain.figure)
-
-        (count < 1) {
-            out []
-        }
-        (count > GAP_LIMIT) {
-            count = GAP_LIMIT
-        }
-
-        @made = []
-        drum (count) {
-            made = group.add(made, SPACE)
-        }
-        out made
-    }
-
-    skill names_listed(room, writer, replacer) {
-        @like = ArrayLike {}
-        @size = like.size_of(room, replacer.handle)
-
-        writer.listed = yes
-        drum (size) {
-            @item = like.item_at(room, replacer.handle, beat)
-            @plain = unwrapped(room, item)
-
-            @name = Strand {}
-            @usable = no
-            (plain.kind == datum.Kind.STRING) {
-                name = plain.words
-                usable = yes
-            }
-            (plain.kind == datum.Kind.NUMBER) {
-                name = weaving.phrased(plain.figure)
-                usable = yes
+        always {
+            @depth = group.count(play.parts)
+            @nest = group.get(play.parts, depth - 1)
+            @finished = (nest.at >= group.count(nest.keys))
+            (((finished == yes) ○ (depth == 1)) == yes) {
+                leave
             }
 
-            @seen = no
-            drum (writer.names) {
-                (weaving.alike(group.get(writer.names, beat), name) == yes) {
-                    seen = yes
+            pick {
+                (finished == yes) {
+                    nest_closed(play, nest)
+                }
+                {
+                    property_turn(room, log, play, nest)
                 }
             }
-            (((usable == yes) ○ (seen == no)) == yes) {
-                writer.names = group.add(writer.names, name)
-            }
-        }
-        out none
-    }
-
-    skill stringified(room, args) {
-        @value = kinds.argument_at(args, 0)
-        @replacer = kinds.argument_at(args, 1)
-        @writer = Writer {}
-        (replacer.kind == datum.Kind.OBJECT) {
-            ((room.callable_of(replacer.handle) == -1) == no) {
-                problem = "JSON.stringify: replacer-функция — нужен вызов JS, ещё не сделано"
-                out error.Unsupported
-            }
-            (room.is_array(replacer.handle) == yes) {
-                names_listed(room, writer, replacer)
-            }
+            pages.kept(play.at + 1)
         }
 
-        writer.gap = spaces(room, kinds.argument_at(args, 2))
-        @piece = piece_of(room, writer, value)
-        (piece.present == no) {
+        @root = group.get(play.parts, 0)
+        (group.count(root.pieces) == 0) {
             out kinds.undefined_of()
         }
         out kinds.words_of(Strand {
-            units = piece.units
+            units = group.get(root.pieces, 0)
         })
     }
 
-    skill piece_of(room, writer, value) {
-        @v = kinds.copied(value)
+    skill writing_opened(room, log, play, shape) {
+        @replacer = kinds.argument_at(play.args, 1)
+        @calling = calls.is_callable(room, replacer)
+        @listed = no
+        (((replacer.kind == datum.Kind.OBJECT) ○ (calling == no)) == yes) {
+            listed = room.is_array(replacer.handle)
+        }
+
+        (listed == yes) {
+            play.holding = yes
+            names_listed(room, log, play, replacer)
+        }
+
+        @gap = spaces(room, log, kinds.argument_at(play.args, 2))
+        play.marks = [calling, gap]
+
+        @wrapper = room.created(shape)
+        @empty = weaving.woven("")
+        room.put(wrapper, empty, kinds.argument_at(play.args, 0))
+        play.parts = group.add(play.parts, Nest {
+            holder = kinds.handle_of(wrapper),
+            keys = [empty]
+        })
+
+        out none
+    }
+
+    skill class_named(room, v, name) {
         (v.kind == datum.Kind.OBJECT) {
-            @hook = room.looked(v.handle, weaving.woven("toJSON"))
-            (hook.kind == datum.Kind.OBJECT) {
-                ((room.callable_of(hook.handle) == -1) == no) {
-                    problem = "JSON.stringify: toJSON-функция — нужен вызов JS, ещё не сделано"
-                    out error.Unsupported
-                }
-            }
-            v = unwrapped(room, v)
+            out (room.class_of(v.handle) == name)
         }
-        (v.kind == datum.Kind.NULL) {
-            @empty = weaving.woven("null")
-            out Piece {
-                units = empty.units
-            }
-        }
-        (v.kind == datum.Kind.BOOLEAN) {
-            @word = "false"
-            (v.truth == yes) {
-                word = "true"
-            }
-            @spelled = weaving.woven(word)
-            out Piece {
-                units = spelled.units
-            }
-        }
-
-        (v.kind == datum.Kind.STRING) {
-            out Piece {
-                units = quoted(v.words.units)
-            }
-        }
-        (v.kind == datum.Kind.NUMBER) {
-            @finite = (js.is_nan(js.subtracted(v.figure, v.figure)) == no)
-            @text = weaving.woven("null")
-            (finite == yes) {
-                text = weaving.phrased(v.figure)
-            }
-            out Piece {
-                units = text.units
-            }
-        }
-
-        @callable = no
-        (v.kind == datum.Kind.OBJECT) {
-            callable = ((room.callable_of(v.handle) == -1) == no)
-        }
-        (((v.kind == datum.Kind.OBJECT) ○ (callable == no)) == no) {
-            out Piece {
-                present = no
-            }
-        }
-
-        (room.is_array(v.handle) == yes) {
-            out Piece {
-                units = array_text(room, writer, v.handle)
-            }
-        }
-        out Piece {
-            units = object_text(room, writer, v.handle)
-        }
+        out no
     }
 
-    skill nested_in(writer, h) {
-        (group.contains(writer.stack, h) == yes) {
-            problem = "JSON.stringify: круг ссылок"
-            out error.TypeError
+    skill names_listed(room, log, play, replacer) {
+        @found = []
+        drum (like.span_read(room, log, replacer)) {
+            @item = log.gotten(room, replacer, like.slot_key(beat))
+            @wrapped = (class_named(room, item, "String") ○○ class_named(room, item, "Number"))
+            @plain = ((item.kind == datum.Kind.STRING) ○○ (item.kind == datum.Kind.NUMBER))
+            ((wrapped ○○ plain) == yes) {
+                @name = log.lettered(item)
+                @seen = no
+                drum (found) {
+                    (weaving.alike(group.get(found, beat), name) == yes) {
+                        seen = yes
+                    }
+                }
+                (seen == no) {
+                    found = group.add(found, name)
+                }
+            }
         }
-
-        writer.stack = group.add(writer.stack, h)
-        @stepback = writer.indent
-        writer.indent = group.concat(writer.indent, writer.gap)
-        out stepback
+        play.names = found
+        out none
     }
 
-    skill object_text(room, writer, h) {
-        @stepback = nested_in(writer, h)
-        @keys = room.shown_keys(h)
-        (writer.listed == yes) {
-            keys = writer.names
+    skill spaces(room, log, v) {
+        @gap = []
+        (class_named(room, v, "Number") == yes) {
+            v = kinds.figure_of(log.numbered(v))
+        }
+        (class_named(room, v, "String") == yes) {
+            v = kinds.words_of(log.lettered(v))
         }
 
-        @parts = []
-        drum (keys) {
-            @key = group.get(keys, beat)
-            (room.is_accessor(h, key) == yes) {
-                problem = "JSON.stringify: свойство с get — нужен вызов JS, ещё не сделано"
-                out error.Unsupported
+        pick {
+            (v.kind == datum.Kind.STRING) {
+                gap = v.words.units
             }
-
-            @value = room.looked(h, key)
-            @piece = piece_of(room, writer, value)
-            (piece.present == yes) {
-                @member = group.add(quoted(key.units), COLON)
-                (group.count(writer.gap) > 0) {
-                    member = group.add(member, SPACE)
+            (v.kind == datum.Kind.NUMBER) {
+                @count = js.integral(v.figure)
+                drum (GAP_LIMIT) {
+                    (beat < count) {
+                        gap = group.add(gap, SPACE)
+                    }
                 }
-                parts = group.add(parts, group.concat(member, piece.units))
             }
         }
-
-        @made = joined(writer, parts, OPEN_OBJECT, CLOSE_OBJECT, stepback)
-        writer.stack = group.slice(writer.stack, 0, group.count(writer.stack) - 1)
-        writer.indent = stepback
-        out made
+        (group.count(gap) > GAP_LIMIT) {
+            out group.slice(gap, 0, GAP_LIMIT)
+        }
+        out gap
     }
 
-    skill array_text(room, writer, h) {
-        @stepback = nested_in(writer, h)
-        @like = ArrayLike {}
-        @size = like.size_of(room, h)
-
-        @parts = []
-        drum (size) {
-            @value = like.item_at(room, h, beat)
-            @piece = piece_of(room, writer, value)
-
-            @blank = weaving.woven("null")
-            @units = blank.units
-            (piece.present == yes) {
-                units = piece.units
+    skill value_prepared(room, log, play, nest, key) {
+        @value = log.gotten(room, nest.holder, key)
+        @name = kinds.words_of(key)
+        (value.kind == datum.Kind.OBJECT) {
+            @hook = log.gotten(room, value, weaving.woven("toJSON"))
+            (calls.is_callable(room, hook) == yes) {
+                value = log.consulted(hook, value, [name])
             }
-            parts = group.add(parts, units)
         }
 
-        @made = joined(writer, parts, OPEN_ARRAY, CLOSE_ARRAY, stepback)
-        writer.stack = group.slice(writer.stack, 0, group.count(writer.stack) - 1)
-        writer.indent = stepback
-        out made
+        (group.get(play.marks, 0) == yes) {
+            @replacer = kinds.argument_at(play.args, 1)
+            value = log.consulted(replacer, nest.holder, [name, kinds.copied(value)])
+        }
+        (class_named(room, value, "Number") == yes) {
+            out kinds.figure_of(log.numbered(value))
+        }
+        (class_named(room, value, "String") == yes) {
+            out kinds.words_of(log.lettered(value))
+        }
+        (class_named(room, value, "Boolean") == yes) {
+            @slots = room.slots_of(value.handle)
+            out kinds.copied(group.get(slots, 0))
+        }
+
+        out value
     }
 
-    skill joined(writer, parts, open, close, stepback) {
-        (group.count(parts) == 0) {
-            out [open, close]
-        }
-        @spaced = (group.count(writer.gap) > 0)
-        @made = [open]
-        (spaced == yes) {
-            made = group.concat(group.add(made, NEWLINE), writer.indent)
-        }
+    skill property_turn(room, log, play, nest) {
+        @key = group.get(nest.keys, nest.at)
+        @value = value_prepared(room, log, play, nest, key)
+        nest.at = nest.at + 1
 
-        drum (parts) {
-            (beat > 0) {
-                made = group.add(made, COMMA)
-                (spaced == yes) {
-                    made = group.concat(group.add(made, NEWLINE), writer.indent)
-                }
-            }
-            made = group.concat(made, group.get(parts, beat))
+        @opening = ((value.kind == datum.Kind.OBJECT) ○ (calls.is_callable(room, value) == no))
+        (opening == yes) {
+            out nest_opened(room, log, play, nest, value)
         }
-        (spaced == yes) {
-            made = group.concat(group.add(made, NEWLINE), stepback)
-        }
-        out group.add(made, close)
+        out piece_given(play, key, plain_piece(value))
     }
 
-    skill quoted(units) {
-        @made = [QUOTE]
-        drum (units) {
-            @unit = group.get(units, beat)
-            @escape = -1
-            drum (ESCAPED) {
-                @pair = group.get(ESCAPED, beat)
-                (group.get(pair, 0) == unit) {
-                    escape = group.get(pair, 1)
+    skill plain_piece(v) {
+        @text = weaving.woven("null")
+        pick {
+            (v.kind == datum.Kind.STRING) {
+                out quotes.quoted(v.words.units)
+            }
+            (v.kind == datum.Kind.BOOLEAN) {
+                text = kinds.as_words(v)
+            }
+            (v.kind == datum.Kind.NUMBER) {
+                @finite = (js.is_nan(js.subtracted(v.figure, v.figure)) == no)
+                (finite == yes) {
+                    text = weaving.phrased(v.figure)
                 }
             }
-
-            @plain = yes
-            (((unit == QUOTE) ○○ (unit == BACKSLASH)) == yes) {
-                made = group.add(group.add(made, BACKSLASH), unit)
-                plain = no
-            }
-            (escape >= 0) {
-                made = group.add(group.add(made, BACKSLASH), escape)
-                plain = no
-            }
-
-            (((plain == yes) ○ (unit < 32)) == yes) {
-                @high = unit / 16
-                @low = unit - high * 16
-                @high_code = 48 + high
-                (high > 9) {
-                    high_code = 87 + high
-                }
-
-                @low_code = 48 + low
-                (low > 9) {
-                    low_code = 87 + low
-                }
-
-                made = group.concat(made, [BACKSLASH, 117, 48, 48])
-                made = group.concat(made, [high_code, low_code])
-                plain = no
-            }
-            (plain == yes) {
-                made = group.add(made, unit)
+            ((v.kind == datum.Kind.NULL) == no) {
+                out []
             }
         }
-        out group.add(made, QUOTE)
+        out text.units
+    }
+
+    skill nest_opened(room, log, play, nest, value) {
+        drum (play.parts) {
+            @above = group.get(play.parts, beat)
+            (((beat > 0) ○ (above.holder.handle == value.handle)) == yes) {
+                log.problem = "JSON.stringify: круг ссылок"
+                out error.TypeError
+            }
+        }
+
+        @form = Form.OBJECT
+        @keys = []
+        pick {
+            (room.is_array(value.handle) == yes) {
+                form = Form.ARRAY
+                drum (like.span_read(room, log, value)) {
+                    keys = group.add(keys, like.slot_key(beat))
+                }
+            }
+            (play.holding == yes) {
+                drum (play.names) {
+                    @name = group.get(play.names, beat)
+                    keys = group.add(keys, Strand {
+                        units = name.units
+                    })
+                }
+            }
+            {
+                keys = room.shown_keys(value.handle)
+            }
+        }
+        play.parts = group.add(play.parts, Nest {
+            holder = kinds.copied(value),
+            keys = keys,
+            indent = group.concat(nest.indent, group.get(play.marks, 1)),
+            form = form
+        })
+
+        out none
+    }
+
+    skill nest_closed(play, nest) {
+        @depth = group.count(play.parts)
+        @owner = group.get(play.parts, depth - 2)
+        @gap = group.get(play.marks, 1)
+        @open = quoting.OPEN_OBJECT
+
+        @close = quoting.CLOSE_OBJECT
+        (nest.form == Form.ARRAY) {
+            open = quoting.OPEN_ARRAY
+            close = quoting.CLOSE_ARRAY
+        }
+
+        @made = quotes.lines_joined(nest.pieces, open, close, gap, nest.indent, owner.indent)
+        play.parts = group.slice(play.parts, 0, depth - 1)
+        out piece_given(play, group.get(owner.keys, owner.at - 1), made)
+    }
+
+    skill piece_given(play, key, units) {
+        @nest = group.get(play.parts, group.count(play.parts) - 1)
+        @missing = (group.count(units) == 0)
+        pick {
+            (nest.form == Form.ARRAY) {
+                (missing == yes) {
+                    @blank = weaving.woven("null")
+                    units = blank.units
+                }
+            }
+            (missing == yes) {
+                out none
+            }
+            (nest.form == Form.OBJECT) {
+                @named = group.add(quotes.quoted(key.units), COLON)
+                (group.count(group.get(play.marks, 1)) > 0) {
+                    named = group.add(named, SPACE)
+                }
+                units = group.concat(named, units)
+            }
+        }
+        nest.pieces = group.add(nest.pieces, units)
+
+        out none
     }
 }
