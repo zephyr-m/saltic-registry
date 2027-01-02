@@ -82,7 +82,7 @@ UIEngine — библиотека реестра (`git@github.com:zephyr-m/salti
 - `registry/libraries/graphics/draw/uiengine/jtml/read/` — текст JTML → дерево атомов (main; дети properties, residents, charts, plots).
 - `registry/libraries/graphics/draw/uiengine/jtml/reader.saltic` — разбор JSON-подмножества (переехал из
   uiengine).
-- Проверка — `uiengine/checks/jtml.saltic` (разбор, жители) и `uiengine/checks/line.saltic` (атом LINE).
+- Проверка — `uiengine/checks/jtml.saltic` (разбор, жители) и `uiengine/checks/lines/line.saltic` (атом LINE).
 
 - `registry/libraries/graphics/draw/uiengine/jtml/calls.saltic` — вызов жителя из программы
   (`calls.call(имя, свойства)`), `jtml/measure.saltic` — размеры.
@@ -236,7 +236,7 @@ readout, hint, gap, trend, mono-cut) и его хозяин `library/frames.salt
 "ceiling": 0, "width", "height", "tone"}}`; ceiling 0 — по наибольшему значению; под
 графиком — тонкая черта `line`. Точки считает атлас (box `plot`, jtml/read/plots).
 
-Проверки — `checks/frames.saltic`, `checks/trend.saltic`.
+Проверки — `checks/frames.saltic`, `checks/lines/trend.saltic`.
 
 ## Геймпад
 

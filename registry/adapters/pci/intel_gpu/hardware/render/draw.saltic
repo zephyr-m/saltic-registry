@@ -7,15 +7,10 @@
 -- до правого нижнего угла, нечётных размеров, другим цветом с альфой не 255.
 -- Нет видеокарты Intel — честный пропуск.
 --
--- Probe — frame(buffer) -> graphics.Screen над буфером; matching(view, value) ->
---     сколько точек равны value (вместе с альфой); сверка кадров по RGB — graphics/likeness
+-- Кадр над буфером — reference.Reference, счёт точек цвета — hardware/pixels, сверка кадров по RGB — graphics/likeness
 -- program() -> none; TestsFailed
 
 use io
-use core.mem
-use core.num
-use core.usize
-use core.address
 use core.time
 use core.group
 use craft.mantis
@@ -23,42 +18,19 @@ use registry.libraries.graphics.draw.graphics
 use registry.libraries.graphics.draw.graphics.likeness
 use registry.adapters.pci.intel_gpu
 use registry.adapters.pci.intel_gpu.gen12.drawing.draw
+use registry.adapters.pci.intel_gpu.hardware.pixels
+use registry.adapters.pci.intel_gpu.hardware.render.reference
 
-WIDE = 64
-TALL = 64
-POINTS = 4096
-BACKGROUND = 4280295456
 COLOR = 4282417407
 OTHER = 2160124671
 
-Probe = Box {
-    skill frame(buffer) {
-        out graphics.Screen {
-            width = WIDE,
-            height = TALL,
-            stride = WIDE,
-            format = graphics.FORMAT_BGR,
-            frame = 0,
-            memory = buffer.view,
-            accel = [],
-            vsync = no
-        }
-    }
-
-    skill matching(view, value) {
-        @count = 0
-        drum (POINTS) {
-            (num.from(mem.load32(address.from(view), usize.from(beat * 4))) == value) {
-                count = count + 1
-            }
-        }
-        out count
-    }
-}
-
 program() {
     @exam = Mantis {}
-    @probe = Probe {}
+    @probe = Reference {}
+    @pixels_ops = Pixels {
+        width = reference.WIDE,
+        height = reference.TALL
+    }
 
     @gpu_ops = intel_gpu.IntelGpu {}
     @graphics_ops = Graphics {}
@@ -66,7 +38,7 @@ program() {
     @draw_ops = Draw {}
     @likeness_ops = Likeness {}
 
-    @whole = [0, 0, WIDE, TALL]
+    @whole = [0, 0, reference.WIDE, reference.TALL]
 
     @node = gpu_ops.gpu_open(0) rescue |err| {
         (err == error.NoIntelGpu) {
@@ -75,36 +47,36 @@ program() {
         out err
     }
 
-    @target = gpu_ops.buffer(node, POINTS * 4)
-    @mirror = gpu_ops.buffer(node, POINTS * 4)
+    @target = gpu_ops.buffer(node, reference.POINTS * 4)
+    @mirror = gpu_ops.buffer(node, reference.POINTS * 4)
 
     @painted = probe.frame(target)
     @expected = probe.frame(mirror)
 
-    graphics_ops.gfx_cpu_fill(painted, 0, 0, WIDE, TALL, BACKGROUND)
-    graphics_ops.gfx_cpu_fill(expected, 0, 0, WIDE, TALL, BACKGROUND)
+    graphics_ops.gfx_cpu_fill(painted, 0, 0, reference.WIDE, reference.TALL, reference.BACKGROUND)
+    graphics_ops.gfx_cpu_fill(expected, 0, 0, reference.WIDE, reference.TALL, reference.BACKGROUND)
 
     @surface = intel_gpu.Surface {
         at = target.at,
-        pitch = WIDE * 4,
-        width = WIDE,
-        height = TALL
+        pitch = reference.WIDE * 4,
+        width = reference.WIDE,
+        height = reference.TALL
     }
 
-    exam.equal("до заливки — ни одной точки цвета", probe.matching(target.view, COLOR), 0)
+    exam.equal("до заливки — ни одной точки цвета", pixels_ops.matching(target.view, COLOR), 0)
 
     @began = time.now()
     exam.confirms("прямоугольник 40×20 залит за срок (3D, RECTLIST, кольцо RENDER)", draw_ops.rect_filled(node, surface, 8, 4, 40, 20, COLOR))
     @spent = time.now() - began
 
     graphics_ops.gfx_cpu_fill(expected, 8, 4, 40, 20, COLOR)
-    exam.equal("точек цвета — ровно 40 × 20", probe.matching(target.view, COLOR), 800)
+    exam.equal("точек цвета — ровно 40 × 20", pixels_ops.matching(target.view, COLOR), 800)
     exam.equal("кадр видеокарты против процессорного — расхождений", group.get(likeness_ops.canvas_spread(painted, expected, whole, 0), 0), 0)
 
     exam.confirms("второй прямоугольник 27×35 до угла залит за срок", draw_ops.rect_filled(node, surface, 37, 29, 27, 35, OTHER))
     graphics_ops.gfx_cpu_fill(expected, 37, 29, 27, 35, OTHER)
 
-    exam.equal("точек второго цвета — 27 × 35", probe.matching(target.view, OTHER), 945)
+    exam.equal("точек второго цвета — 27 × 35", pixels_ops.matching(target.view, OTHER), 945)
     exam.equal("после второго — расхождений с процессорным кадром", group.get(likeness_ops.canvas_spread(painted, expected, whole, 0), 0), 0)
 
     io.show("время первой заливки с ожиданием: {spent} мс")
